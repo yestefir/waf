@@ -1,16 +1,19 @@
 use ipnet::IpNet;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, de};
 use std::{
     env, fs,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
 };
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub sites: Vec<Site>,
+    pub rules_dir: Option<PathBuf>,
     #[serde(default)]
+    pub ip_filter: IpFilter,
+    #[serde(default, deserialize_with = "deserialize_networks")]
     pub trusted_proxies: Vec<IpNet>,
     #[serde(default)]
     pub limits: Limits,
@@ -18,6 +21,16 @@ pub struct Config {
     pub rate_limit: RateLimit,
     #[serde(default)]
     pub timeouts: Timeouts,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct IpFilter {
+    #[serde(deserialize_with = "deserialize_networks")]
+    pub allow: Vec<IpNet>,
+    #[serde(deserialize_with = "deserialize_networks")]
+    pub block: Vec<IpNet>,
+    pub block_empty_user_agent: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -30,15 +43,28 @@ pub struct Site {
     pub hosts: Vec<String>,
     #[serde(default)]
     pub max_upload_bytes: Option<u64>,
+    pub max_body_bytes: Option<u64>,
+    pub max_action_bytes: Option<u64>,
+    pub max_chunk_bytes: Option<u64>,
+    pub chunk_paths: Option<Vec<String>>,
+    pub max_concurrent_requests: Option<usize>,
+    #[serde(default)]
+    pub challenge: bool,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Limits {
     pub max_header_bytes: usize,
     pub max_url_length: usize,
     pub max_body_bytes: u64,
+    pub max_action_bytes: u64,
+    pub max_upload_bytes: u64,
+    pub max_chunk_bytes: u64,
+    pub chunk_paths: Vec<String>,
     pub max_concurrent_requests: usize,
+    pub request_inspection_bytes: usize,
+    pub response_inspection_bytes: usize,
 }
 impl Default for Limits {
     fn default() -> Self {
@@ -46,12 +72,18 @@ impl Default for Limits {
             max_header_bytes: 64 * 1024,
             max_url_length: 16 * 1024,
             max_body_bytes: 1024 * 1024,
+            max_action_bytes: 1024 * 1024,
+            max_upload_bytes: 512 * 1024 * 1024,
+            max_chunk_bytes: 64 * 1024 * 1024,
+            chunk_paths: vec!["upload/chunk".into(), "chunked/chunk".into()],
             max_concurrent_requests: 1024,
+            request_inspection_bytes: 1024 * 1024,
+            response_inspection_bytes: 512 * 1024,
         }
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RateLimit {
     pub enabled: bool,
@@ -73,14 +105,15 @@ impl Default for RateLimit {
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Timeouts {
-    pub read_header_seconds: u64,
+    #[serde(alias = "read_header_seconds")]
+    pub request_body_seconds: u64,
     pub idle_seconds: u64,
     pub upstream_seconds: u64,
 }
 impl Default for Timeouts {
     fn default() -> Self {
         Self {
-            read_header_seconds: 10,
+            request_body_seconds: 10,
             idle_seconds: 120,
             upstream_seconds: 30,
         }
@@ -101,27 +134,60 @@ impl Config {
             return Err("configuration must define at least one site".into());
         }
         let mut names = std::collections::HashSet::new();
-        let mut listens = std::collections::HashMap::<&str, Vec<&str>>::new();
+        let mut listens = std::collections::HashMap::<SocketAddr, Vec<&str>>::new();
         for site in &mut self.sites {
             if site.name.trim().is_empty() || !names.insert(site.name.to_lowercase()) {
                 return Err(format!("site name is empty or duplicated: {}", site.name).into());
             }
-            let _: SocketAddr = site
+            let listen: SocketAddr = site
                 .listen
                 .parse()
                 .map_err(|e| format!("site {} listen address: {e}", site.name))?;
             let upstream = url::Url::parse(&site.upstream)?;
-            if !matches!(upstream.scheme(), "http" | "https") || upstream.host_str().is_none() {
+            if !matches!(upstream.scheme(), "http" | "https")
+                || upstream.host_str().is_none()
+                || upstream.query().is_some()
+                || upstream.fragment().is_some()
+                || !upstream.username().is_empty()
+                || upstream.password().is_some()
+            {
                 return Err(format!("site {} upstream must be an http(s) URL", site.name).into());
             }
-            if site.upstream.ends_with('/') {
-                site.upstream.pop();
+            site.listen = listen.to_string();
+            site.upstream = upstream.as_str().trim_end_matches('/').to_owned();
+            if site.challenge {
+                return Err(format!("site {}: challenge is unavailable", site.name).into());
+            }
+            if site.max_body_bytes == Some(0)
+                || site.max_action_bytes == Some(0)
+                || site.max_concurrent_requests == Some(0)
+                || site
+                    .max_concurrent_requests
+                    .is_some_and(|limit| limit > tokio::sync::Semaphore::MAX_PERMITS)
+            {
+                return Err(format!(
+                    "site {}: body/action/concurrency limits must be positive",
+                    site.name
+                )
+                .into());
             }
             for host in &mut site.hosts {
                 *host = normalize_host(host);
             }
-            for host in &site.hosts {
-                listens.entry(&site.listen).or_default().push(host);
+            let hosts = listens.entry(listen).or_default();
+            if site.hosts.is_empty() {
+                hosts.push("");
+            } else {
+                for host in &site.hosts {
+                    if host.is_empty()
+                        || !host
+                            .parse::<http::uri::Authority>()
+                            .is_ok_and(|authority| authority.host() == host)
+                    {
+                        return Err(format!("site {}: invalid host {host:?}", site.name).into());
+                    }
+                    hosts.push(host);
+                }
             }
         }
         for (listen, hosts) in listens {
@@ -133,17 +199,59 @@ impl Config {
             }
         }
         if self.limits.max_url_length == 0
+            || self.limits.max_header_bytes == 0
             || self.limits.max_body_bytes == 0
+            || self.limits.max_action_bytes == 0
             || self.limits.max_concurrent_requests == 0
+            || self.limits.max_concurrent_requests > tokio::sync::Semaphore::MAX_PERMITS
         {
-            return Err("URL/body/concurrency limits must be positive".into());
+            return Err("invalid URL/header/body/concurrency limits".into());
         }
-        let _ = path;
+        if self.rate_limit.enabled
+            && (!self.rate_limit.requests_per_second.is_finite()
+                || self.rate_limit.requests_per_second <= 0.0
+                || self.rate_limit.burst == 0
+                || std::time::Instant::now()
+                    .checked_add(std::time::Duration::from_secs(self.rate_limit.ban_seconds))
+                    .is_none())
+        {
+            return Err("invalid rate-limit settings".into());
+        }
+        if let Some(dir) = &mut self.rules_dir {
+            if dir.as_os_str().is_empty() {
+                return Err("rules_dir must not be empty".into());
+            }
+            *dir = path.parent().unwrap_or_else(|| Path::new(".")).join(&dir);
+        }
         Ok(())
     }
 }
 pub fn normalize_host(host: &str) -> String {
     host.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+fn deserialize_networks<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<IpNet>, D::Error> {
+    Vec::<String>::deserialize(deserializer)?
+        .into_iter()
+        .map(|value| {
+            let network = value
+                .trim()
+                .parse::<IpNet>()
+                .or_else(|_| value.trim().parse::<IpAddr>().map(IpNet::from))
+                .map_err(|_| de::Error::custom(format!("invalid IP address or CIDR {value:?}")))?;
+            if let IpNet::V6(v6) = network
+                && v6.prefix_len() >= 96
+                && let Some(ip) = v6.addr().to_ipv4_mapped()
+            {
+                return ipnet::Ipv4Net::new(ip, v6.prefix_len() - 96)
+                    .map(IpNet::V4)
+                    .map_err(de::Error::custom);
+            }
+            Ok(network)
+        })
+        .collect()
 }
 fn expand_env(raw: &str) -> Result<String, Box<dyn std::error::Error>> {
     let mut result = String::with_capacity(raw.len());

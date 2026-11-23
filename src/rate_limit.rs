@@ -10,8 +10,14 @@ struct Bucket {
     updated: Instant,
     blocked_until: Option<Instant>,
 }
+
+struct Buckets {
+    entries: HashMap<String, Bucket>,
+    last_sweep: Instant,
+}
+
 pub struct Limiter {
-    buckets: Mutex<HashMap<String, Bucket>>,
+    buckets: Mutex<Buckets>,
     rate: f64,
     burst: f64,
     ban: Duration,
@@ -19,18 +25,28 @@ pub struct Limiter {
 impl Limiter {
     pub fn new(rate: f64, burst: u32, ban: Duration) -> Self {
         Self {
-            buckets: Mutex::new(HashMap::new()),
-            rate: rate.max(0.1),
-            burst: f64::from(burst.max(1)),
+            buckets: Mutex::new(Buckets {
+                entries: HashMap::new(),
+                last_sweep: Instant::now(),
+            }),
+            rate,
+            burst: f64::from(burst),
             ban,
         }
     }
     pub fn allow(&self, key: &str) -> bool {
+        let mut buckets = self.buckets.lock().expect("rate limiter mutex poisoned");
         let now = Instant::now();
-        let mut map = self.buckets.lock().expect("rate limiter mutex poisoned");
-        if map.len() >= 100_000 {
-            map.retain(|_, bucket| now.duration_since(bucket.updated) < Duration::from_secs(600));
+        if now.duration_since(buckets.last_sweep) >= Duration::from_secs(60) {
+            buckets.entries.retain(|_, bucket| {
+                let idle = now.duration_since(bucket.updated);
+                idle < Duration::from_secs(600)
+                    || bucket.blocked_until.is_some_and(|until| now < until)
+                    || bucket.tokens + idle.as_secs_f64() * self.rate < self.burst
+            });
+            buckets.last_sweep = now;
         }
+        let map = &mut buckets.entries;
         if map.len() >= 200_000 && !map.contains_key(key) {
             return false;
         }

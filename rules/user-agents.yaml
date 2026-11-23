@@ -1,0 +1,119 @@
+version: 1
+kind: user_agents
+
+patterns:
+  - name: ua-sqlmap
+    category: bad_user_agent
+    severity: high
+    description: SQL injection tarama aracı olarak bilinen sqlmap User-Agent'ını yakalar.
+    pattern: '(?i)sqlmap'
+  - name: ua-nikto
+    category: bad_user_agent
+    severity: high
+    description: Web sunucusu keşif aracı olarak bilinen Nikto User-Agent'ını yakalar.
+    pattern: '(?i)nikto'
+  - name: ua-nessus
+    category: bad_user_agent
+    severity: high
+    description: Güvenlik zafiyeti tarayıcısı Nessus User-Agent'ını yakalar.
+    pattern: '(?i)nessus'
+  - name: ua-masscan
+    category: bad_user_agent
+    severity: high
+    description: Yüksek hızlı port tarayıcısı Masscan User-Agent'ını yakalar.
+    pattern: '(?i)masscan'
+  - name: ua-zgrab
+    category: bad_user_agent
+    severity: medium
+    description: İnternet ölçüm ve servis keşif aracı ZGrab User-Agent'ını yakalar.
+    pattern: '(?i)zgrab'
+  - name: ua-dirbuster
+    category: bad_user_agent
+    severity: medium
+    description: Dizin keşif aracı DirBuster User-Agent'ını yakalar.
+    pattern: '(?i)dirbuster'
+  - name: ua-nuclei
+    category: bad_user_agent
+    severity: high
+    description: Güvenlik açığı tarayıcısı Nuclei User-Agent'ını yakalar.
+    pattern: '(?i)\bnuclei\b'
+  - name: ua-nmap
+    category: bad_user_agent
+    severity: high
+    description: Nmap Scripting Engine (NSE) User-Agent'ını yakalar.
+    pattern: '(?i)nmap\s+(?:scripting\s+engine|nse)'
+  - name: ua-wpscan
+    category: bad_user_agent
+    severity: high
+    description: WordPress güvenlik tarayıcısı WPScan User-Agent'ını yakalar.
+    pattern: '(?i)\bwpscan\b'
+  - name: ua-gobuster
+    category: bad_user_agent
+    severity: medium
+    description: Dizin ve DNS fuzzer aracı Gobuster User-Agent'ını yakalar.
+    pattern: '(?i)\bgobuster\b'
+  - name: ua-ffuf
+    category: bad_user_agent
+    severity: medium
+    description: Web fuzzer aracı ffuf User-Agent'ını yakalar.
+    pattern: '(?i)\bffuf\b'
+  - name: ua-feroxbuster
+    category: bad_user_agent
+    severity: medium
+    description: Hızlı dizin tarayıcısı Feroxbuster User-Agent'ını yakalar.
+    pattern: '(?i)\bferoxbuster\b'
+  - name: ua-acunetix
+    category: bad_user_agent
+    severity: high
+    description: Web güvenlik tarayıcısı Acunetix User-Agent'ını yakalar.
+    pattern: '(?i)\bacunetix\b'
+  - name: ua-openvas
+    category: bad_user_agent
+    severity: high
+    description: Güvenlik açığı tarayıcısı OpenVAS User-Agent'ını yakalar.
+    pattern: '(?i)\bopenvas\b'
+  - name: ua-arachni
+    category: bad_user_agent
+    severity: high
+    description: Web uygulama güvenlik tarayıcısı Arachni User-Agent'ını yakalar.
+    pattern: '(?i)\barachni\b'
+  - name: ua-w3af
+    category: bad_user_agent
+    severity: high
+    description: Web uygulama saldırı ve denetim aracı w3af User-Agent'ını yakalar.
+    pattern: '(?i)\bw3af\b'
+  - name: ua-havij
+    category: bad_user_agent
+    severity: high
+    description: Otomatik SQL enjeksiyon aracı Havij User-Agent'ını yakalar.
+    pattern: '(?i)\bhavij\b'
+  - name: ua-whatweb
+    category: bad_user_agent
+    severity: medium
+    description: Web teknolojileri parmak izi aracı WhatWeb User-Agent'ını yakalar.
+    pattern: '(?i)\bwhatweb\b'
+  - name: ua-censys
+    category: bad_user_agent
+    severity: medium
+    description: Censys tarama User-Agent'ını yakalar.
+    pattern: '(?i)\bcensysinspect\b'
+  - name: ua-shodan
+    category: bad_user_agent
+    severity: medium
+    description: Shodan port ve servis tarayıcısı User-Agent'ını yakalar.
+    pattern: '(?i)\bshodan\b'
+  - name: ua-zaproxy
+    category: bad_user_agent
+    severity: high
+    description: OWASP ZAP (Zed Attack Proxy) User-Agent'ını yakalar.
+    pattern: '(?i)\b(owasp\s*zap|zaproxy)\b'
+  - name: ua-wfuzz
+    category: bad_user_agent
+    severity: medium
+    description: Web uygulama fuzzer aracı Wfuzz User-Agent'ını yakalar.
+    pattern: '(?i)\bwfuzz\b'
+  - name: ua-hydra
+    category: bad_user_agent
+    severity: high
+    description: Kaba kuvvet parola saldırı aracı THC-Hydra User-Agent'ını yakalar.
+    pattern: '(?i)\bhydra\b'

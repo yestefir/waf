@@ -3,16 +3,28 @@ sites:
     listen: "127.0.0.1:8080"
     hosts: ["localhost", "example.test"]
     upstream: "http://127.0.0.1:3000"
-    max_upload_bytes: 536870912
+
+rules_dir: rules
 
 # Only list actual reverse proxies directly in front of this listener.
 trusted_proxies: []
+
+ip_filter:
+  allow: []
+  block: []
+  block_empty_user_agent: false
 
 limits:
   max_header_bytes: 65536
   max_url_length: 16384
   max_body_bytes: 1048576
+  max_action_bytes: 1048576
+  max_upload_bytes: 536870912
+  max_chunk_bytes: 67108864
+  chunk_paths: ["upload/chunk", "chunked/chunk"]
   max_concurrent_requests: 1024
+  request_inspection_bytes: 1048576
+  response_inspection_bytes: 524288
 
 rate_limit:
   enabled: true
@@ -21,6 +33,6 @@ rate_limit:
   ban_seconds: 5
 
 timeouts:
-  read_header_seconds: 10
+  request_body_seconds: 10
   idle_seconds: 120
   upstream_seconds: 30

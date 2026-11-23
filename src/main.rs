@@ -1,6 +1,7 @@
 mod config;
 mod proxy;
 mod rate_limit;
+mod rules;
 
 use std::{net::SocketAddr, sync::Arc};
 
@@ -19,8 +20,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
 
-    let path = std::env::args().nth(1).unwrap_or_else(|| "waf.yml".into());
+    let mut args = std::env::args().skip(1).peekable();
+    let check = args.next_if(|arg| arg == "--check").is_some();
+    let path = args.next().unwrap_or_else(|| "waf.yml".into());
+    if args.next().is_some() {
+        return Err("usage: waf [--check] [waf.yml]".into());
+    }
     let cfg = Config::load(&path)?;
+    let rules = Arc::new(match &cfg.rules_dir {
+        Some(dir) => rules::RuleSet::load(dir)?,
+        None => rules::RuleSet::default(),
+    });
+    if check {
+        info!(config = %path, "configuration and rules verified");
+        return Ok(());
+    }
     let mut groups: std::collections::BTreeMap<String, Vec<Site>> = Default::default();
     for site in cfg.sites.iter().cloned() {
         groups.entry(site.listen.clone()).or_default().push(site);
@@ -28,7 +42,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut servers = Vec::new();
 
     for (listen, sites) in groups {
-        let state = Arc::new(AppState::new(&cfg, sites)?);
+        let state = Arc::new(AppState::new(&cfg, sites, rules.clone())?);
         let app = Router::new()
             .route("/__waf/health", any(health))
             .fallback(proxy::handle)

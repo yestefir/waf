@@ -1,0 +1,36 @@
+version: 1
+kind: response
+
+patterns:
+  - name: leak-sql-error
+    category: data_leak
+    severity: high
+    description: Yanıtta veritabanı hata ayrıntılarının dışarı sızdığını gösterir.
+    min_status: 400
+    pattern: '(?i)(you have an error in your sql syntax|SQLSTATE\[|unclosed quotation mark after|pg_query\(\)|mysql_fetch|syntax error at or near|ORA-\d{5}|SQLite3::|psycopg2\.)'
+  - name: leak-stack-trace
+    category: data_leak
+    severity: high
+    description: Yanıtta uygulama stack trace veya çalışma zamanı hata ayrıntısı bulunduğunu gösterir.
+    min_status: 400
+    pattern: '(?i)(Traceback \(most recent call last\)|at [\w.$]+\([\w.]+\.(java|kt):\d+\)|System\.\w+Exception|goroutine \d+ \[|\.rb:\d+:in `|Fatal error: Uncaught)'
+  - name: leak-dotenv
+    category: data_leak
+    severity: critical
+    description: Yanıtta özel anahtar veya ortam değişkeni sırrı bulunduğunu gösterir.
+    pattern: '(?i)(-----BEGIN (RSA |EC )?PRIVATE KEY-----(?:\\[nr]|\s)*[A-Za-z0-9+/]{16,}|\b[A-Z0-9_]*(?:DB_PASSWORD|AWS_SECRET_ACCESS_KEY)\s*=\s*[^\s"''\\]{8,})'
+  - name: leak-private-key-variants
+    category: data_leak
+    severity: critical
+    description: Yanıtta özel anahtar materyali bulunduğunu gösterir.
+    pattern: '(?i)-----BEGIN (OPENSSH|DSA|PGP) PRIVATE KEY-----(?:\\[nr]|\s)*[A-Za-z0-9+/]{16,}'
+  - name: leak-cloud-secret-setting
+    category: data_leak
+    severity: critical
+    description: Yanıtta bulut kimlik bilgisi veya secret ayarı bulunduğunu gösterir.
+    pattern: '(?i)(?:AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN|GOOGLE_APPLICATION_CREDENTIALS)\s*[:=]\s*[^\s"'']{8,}'
+  - name: leak-cloud-credentials
+    category: data_leak
+    severity: critical
+    description: Yanıtta yaygın bulut, GitHub veya Slack credential formatı bulunduğunu gösterir.
+    pattern: '(?i)(AKIA[0-9A-Z]{16}|xox[baprs]-[0-9A-Za-z-]{20,}|gh[pousr]_[A-Za-z0-9_]{20,})'

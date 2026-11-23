@@ -1,0 +1,246 @@
+version: 1
+kind: request
+
+patterns:
+  - name: sqli-union-select
+    category: sql_injection
+    severity: high
+    description: Birleşik SELECT sorgusuyla SQL enjeksiyonu denemesi.
+    targets: [query, body]
+    pattern: '(?i)\bunion\b[\s/*+()]+(?:(?:all|distinct)[\s/*+()]+)?\bselect\b'
+  - name: sqli-quote-or-eq
+    category: sql_injection
+    severity: high
+    description: Tırnak ve mantıksal karşılaştırma kullanarak SQL koşulunu manipüle etme denemesi.
+    targets: [query, body]
+    pattern: '(?i)[''\"]\s*(?:or|and)\s+[''\"]?[\w@]+[''\"]?\s*(?:=|<|>|like|ilike)\s*[''\"]?[\w@%_]+'
+  - name: sqli-time-based
+    category: sql_injection
+    severity: high
+    description: Veritabanı gecikme fonksiyonlarıyla zaman tabanlı SQL enjeksiyonu denemesi.
+    targets: [query, body]
+    pattern: '(?i)\b(sleep|benchmark|pg_sleep)\s*\(|\bwaitfor\s+delay\b'
+  - name: sqli-stacked-query
+    category: sql_injection
+    severity: high
+    description: İkinci bir SQL komutunu zincirleyerek sorgu akışını değiştirme denemesi.
+    targets: [query, body]
+    pattern: '(?i);\s*(select|insert|update|delete|drop|truncate|alter|create)\b'
+  - name: sqli-comment-terminator
+    category: sql_injection
+    severity: medium
+    description: SQL yorum veya komut sonlandırıcısıyla sorgunun kalanını devre dışı bırakma denemesi.
+    targets: [query, body]
+    pattern: '(?i)(?:\b\w+[''\"]\s*(?:--|#)|['']\s*--)'
+  - name: sqli-information-schema
+    category: sql_injection
+    severity: high
+    description: Veritabanı sistem kataloglarını keşfetmeye yönelik SQL enjeksiyonu.
+    targets: [query, body]
+    pattern: '(?i)\binformation_schema\b|\bsysobjects\b|\bpg_catalog\b'
+  - name: sqli-exec-sp
+    category: sql_injection
+    severity: high
+    description: Veritabanı saklı yordamlarını veya genişletilmiş komutlarını çalıştırma denemesi.
+    targets: [query, body]
+    pattern: '(?i)\b(exec|execute)\s+(xp|sp)_\w+'
+  - name: sqli-database-version
+    category: sql_injection
+    severity: medium
+    description: Veritabanı sürümünü sorgu çıktısından keşfetme denemesi.
+    targets: [query, body]
+    pattern: '(?i)@@version\b|\b(version|database)\s*\(\s*\)'
+  - name: sqli-document-operator
+    category: sql_injection
+    severity: high
+    description: Doküman veritabanı operatörlerini enjekte ederek sorgu filtresini değiştirme denemesi.
+    targets: [query, body]
+    pattern: '(?i)[\"''?]?\$(where|regex|gt|gte|lt|lte|ne|in|nin|exists)[\"''?]?\s*:'
+  - name: sqli-file-io
+    category: sql_injection
+    severity: high
+    description: SQL üzerinden dosya okuma veya dosyaya yazma denemesi.
+    targets: [query, body]
+    pattern: '(?i)\bload_file\s*\(|\binto\s+(?:out|dump)file\b'
+
+  - name: xss-script-tag
+    category: xss
+    severity: high
+    description: HTML veya script etiketi enjekte ederek istemci tarafında kod çalıştırma denemesi.
+    pattern: '(?i)<\s*/?\s*script\b'
+  - name: xss-event-handler
+    category: xss
+    severity: high
+    description: HTML olay işleyicisi üzerinden çalıştırılabilir JavaScript yerleştirme denemesi.
+    pattern: '(?i)\bon(error|load|unload|beforeunload|click|dblclick|contextmenu|mouse[a-z]+|pointer[a-z]+|focus|blur|focusin|focusout|submit|input|change|select|reset|key[a-z]+|animation[a-z]+|transition[a-z]+|toggle|page[a-z]+|wheel|scroll|copy|cut|paste|drag[a-z]*|drop)\s*='
+  - name: xss-js-uri
+    category: xss
+    severity: high
+    description: JavaScript veya VBScript URI şemasıyla istemci kodu çalıştırma denemesi.
+    pattern: '(?i)(javascript|vbscript)\s*:'
+  - name: xss-dangerous-tag
+    category: xss
+    severity: high
+    description: Gömülü veya tarayıcı davranışını değiştiren tehlikeli HTML etiketi denemesi.
+    pattern: '(?i)<\s*(iframe|object|embed|applet|meta\s+http-equiv)\b'
+  - name: xss-svg-onload
+    category: xss
+    severity: high
+    description: SVG veya medya etiketi olay özelliğiyle XSS çalıştırma denemesi.
+    pattern: '(?i)<\s*(svg|img|body|video|audio|details|marquee)\b[^>]*\bon\w+\s*='
+  - name: xss-js-sink
+    category: xss
+    severity: medium
+    description: Belge, eval veya zamanlayıcı sink'lerine yönelik istemci kodu enjeksiyonu.
+    pattern: '(?i)\b(document\s*\.\s*(cookie|write|location)|eval\s*\(|atob\s*\(|settimeout\s*\()'
+  - name: xss-template-gadget
+    category: xss
+    severity: high
+    description: Şablon nesne zincirleri üzerinden istemci tarafı prototip veya constructor istismarı.
+    pattern: '(?i)\{\{[\s\S]{0,200}(constructor|__proto__|prototype)\b'
+  - name: xss-data-html
+    category: xss
+    severity: high
+    description: data:text/html URI şemasıyla doğrudan zararlı HTML/JS yürütme denemesi.
+    pattern: '(?i)data:\s*text/html\s*(?:;\s*base64\s*)?,[\s\S]+'
+  - name: xss-srcdoc
+    category: xss
+    severity: high
+    description: iframe srcdoc özelliğiyle zararlı içerik gömme denemesi.
+    pattern: '(?i)\bsrcdoc\s*=\s*[''\"][\s\S]*?[<>]'
+
+  - name: template-injection-gadget
+    category: template_injection
+    severity: high
+    description: Sunucu şablon motoru ifadeleriyle nesne veya komut erişimi elde etme denemesi.
+    targets: [query, body]
+    pattern: '(?i)(?:\{\{|\$\{|<%)[\s\S]{0,160}(?:__class__|__mro__|__subclasses__|constructor|freemarker|ognl|jndi:)'
+  - name: prototype-pollution-key
+    category: prototype_pollution
+    severity: high
+    description: __proto__ veya prototype anahtarlarıyla nesne prototipini değiştirme denemesi.
+    targets: [query, body]
+    pattern: '(?i)(?:__proto__|constructor\[prototype\]|prototype\.)\s*(?:[:=\[])'
+  - name: deserialization-gadget
+    category: deserialization
+    severity: high
+    description: Bilinen serileştirme formatı veya gadget zinciriyle nesne yükleme denemesi.
+    targets: [query, body]
+    pattern: '(?i)rO0AB|aced0005|O:\d+:"(?:php|stdClass)"|java\.lang\.(?:Runtime|ProcessBuilder|ObjectInputStream)'
+
+  - name: traversal-dotdot
+    category: path_traversal
+    severity: high
+    description: Üst dizin geçişiyle uygulama kökü dışındaki dosyalara erişme denemesi.
+    pattern: '(?i)(?:\.\.|%2e%2e)[/\\]|(?:\.\.|%2e%2e)(?:%2f|%5c)'
+  - name: traversal-sensitive-file
+    category: path_traversal
+    severity: high
+    description: İşletim sistemi gizli veya hassas dosyalarına erişme denemesi.
+    pattern: '(?i)/etc/(passwd|shadow|hosts)\b|/proc/self/|boot\.ini|win\.ini|windows[/\\]system32'
+  - name: traversal-null-byte
+    category: path_traversal
+    severity: high
+    description: Dosya yolu doğrulamasını aşmak için null byte kullanma denemesi.
+    pattern: '%00|\x00'
+  - name: traversal-sensitive-directory
+    category: path_traversal
+    severity: medium
+    description: Hassas işletim sistemi dizinlerini doğrudan hedefleme denemesi.
+    pattern: '(?i)(?:^|[/\\])(?:root|home/[^/]+|var/log|var/run)(?:[/\\]|$)'
+
+  - name: cmdi-chained-command
+    category: command_injection
+    severity: high
+    description: Shell ayırıcılarıyla sistem komutunu mevcut girdiye zincirleme denemesi.
+    pattern: '(?i)(;|\||&&|\$\(|`)\s*[\(\{]?\s*(cat|ls|id|whoami|uname|wget|curl|nc|ncat|bash|sh|zsh|cmd(\.exe)?|powershell|ping|nslookup|rm|del|python[23]?|perl|ruby|node|php|busybox|socat|awk|sed|lua)\b'
+  - name: cmdi-shell-read
+    category: command_injection
+    severity: high
+    description: Shell dosya okuma komutlarıyla yerel dosya içeriği alma denemesi.
+    pattern: '(?i)\b(cat|type|more|less)\s+(/etc/|c:\\)'
+  - name: cmdi-var-expansion
+    category: command_injection
+    severity: high
+    description: Ortam veya satır sonu genişletmesiyle komut enjeksiyonu denemesi.
+    pattern: '(?i)\$\{\s*ifs\s*\}|%0a(cat|ls|id|whoami)\b'
+  - name: cmdi-newline-chain
+    category: command_injection
+    severity: high
+    description: Kodlanmış satır sonuyla yeni bir shell komutu başlatma denemesi.
+    pattern: '(?i)(?:%0a|%0d|\r|\n)\s*(cat|curl|wget|bash|sh|powershell)\b'
+
+  - name: header-crlf-injection
+    category: header_injection
+    severity: high
+    description: CRLF karakterleriyle yanıt başlığı veya cookie enjekte etme denemesi.
+    targets: [query, headers, body]
+    pattern: '(?i)(?:\r|\n)\s*(set-cookie|location|content-(type|length)|x-[a-z0-9-]+)\s*:'
+
+  - name: ssrf-local-target
+    category: ssrf
+    severity: high
+    description: SSRF üzerinden localhost veya bulut metadata adreslerini hedefleme denemesi.
+    targets: [path, query]
+    pattern: '(?i)https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|::1|169\.254\.169\.254|metadata\.google\.internal)(?::\d+)?(?:[/\\?]|$)'
+  - name: ssrf-private-target
+    category: ssrf
+    severity: high
+    description: SSRF üzerinden özel ağ veya carrier-grade NAT adreslerini hedefleme denemesi.
+    targets: [path, query]
+    pattern: '(?i)https?://(?:10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])(?:\.\d{1,3}){2})(?::\d+)?(?:[/\\?]|$)'
+  - name: ssrf-ipv6-private-target
+    category: ssrf
+    severity: high
+    description: SSRF üzerinden yerel, özel veya link-local IPv6 adreslerini hedefleme denemesi.
+    targets: [path, query]
+    pattern: '(?i)https?://\[(?:::1|fc[0-9a-f]{2}:|fd[0-9a-f]{2}:|fe80:)[^\]]*\]'
+  - name: ssrf-obfuscated-local-target
+    category: ssrf
+    severity: high
+    description: Sayısal veya sekizlik gösterimle gizlenmiş localhost adresini hedefleme denemesi.
+    targets: [path, query]
+    pattern: '(?i)https?://(?:0x7f000001|2130706433|017700000001)(?::\d+)?(?:[/\\?]|$)'
+  - name: ssrf-cloud-metadata-alias
+    category: ssrf
+    severity: high
+    description: Bulut sağlayıcı metadata servislerinin alternatif adreslerini hedefleme denemesi.
+    targets: [path, query]
+    pattern: '(?i)https?://(?:169\.254\.170\.2|100\.100\.100\.200|metadata\.google\.internal)(?::\d+)?(?:[/\\?]|$)'
+  - name: ssrf-aws-imds-v2
+    category: ssrf
+    severity: high
+    description: AWS IMDSv2 token veya metadata uç noktası hedefleme denemesi.
+    targets: [path, query]
+    pattern: '(?i)/latest/api/token|/latest/user-data|/latest/dynamic/instance-identity'
+
+  - name: recon-source-map
+    category: reconnaissance
+    severity: medium
+    description: Üretim kaynak haritasını isteyerek uygulama kaynaklarını keşfetme denemesi.
+    targets: [path]
+    pattern: '(?i)\.map(?:\?.*)?$'
+  - name: recon-env-config
+    category: reconnaissance
+    severity: high
+    description: Ortam, sürüm kontrolü veya IDE yapılandırma dosyalarını keşfetme denemesi.
+    targets: [path]
+    pattern: '(?i)(^|/)(\.env|\.git|\.svn|\.hg|\.bzr|\.ds_store|\.idea|\.vscode|\.npmrc|\.yarnrc)\b'
+  - name: recon-backup-dump
+    category: reconnaissance
+    severity: high
+    description: Yedek, dump veya geçici arşiv dosyalarını keşfetme denemesi.
+    targets: [path]
+    pattern: '(?i)\.(bak|backup|old|orig|save|swp|sql|tar|gz|zip|rar|7z|dump|db)$'
+  - name: recon-admin-probe
+    category: reconnaissance
+    severity: medium
+    description: Yaygın yönetim, debug, API dokümantasyon veya secret yollarını tarama denemesi.
+    targets: [path]
+    pattern: '(?i)/(wp-admin|wp-content|wp-includes|phpmyadmin|admin\.php|xmlrpc\.php|eval-stdin\.php|actuator|swagger-ui|api-docs|openapi\.json|server-status|server-info|\.aws/|\.ssh/|id_rsa|docker\.sock)\b'
+  - name: recon-honeypot
+    category: reconnaissance
+    severity: high
+    description: Bilinçli recon tuzak yollarına erişim denemesi.
+    targets: [path]
+    pattern: '(?i)/(__probe_trap|trap/db-dump|__recon_canary__|honey-trap)\b'
