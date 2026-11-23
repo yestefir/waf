@@ -1,0 +1,156 @@
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
+
+use axum::body::{Body, Bytes};
+use futures_util::StreamExt;
+use reqwest::{Client, RequestBuilder, Response, Url};
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, oneshot},
+    time::{Instant, sleep_until, timeout},
+};
+
+use crate::config::Config;
+
+pub struct Upstreams {
+    pub client: Client,
+    limits: HashMap<url::Origin, Arc<Semaphore>>,
+    standard: Option<Duration>,
+    upload: Option<Duration>,
+}
+
+impl Upstreams {
+    pub fn new(cfg: &Config) -> Result<Self, reqwest::Error> {
+        let pool = &cfg.upstream_pool;
+        let origins = cfg
+            .sites
+            .iter()
+            .flat_map(|site| std::iter::once(&site.upstream).chain(&site.ws_upstream))
+            .map(|upstream| {
+                Url::parse(upstream)
+                    .expect("validated upstream URL")
+                    .origin()
+            })
+            .collect::<HashSet<_>>();
+        let idle_per_origin = pool
+            .max_idle_conns_per_host
+            .min(pool.max_idle_conns / origins.len().max(1));
+        let client = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(pool.dial_timeout_seconds))
+            .pool_max_idle_per_host(idle_per_origin)
+            .pool_idle_timeout(duration(
+                pool.idle_conn_seconds.unwrap_or(cfg.timeouts.idle_seconds),
+            ))
+            .tcp_keepalive(Duration::from_secs(30))
+            .build()?;
+        let limits = origins
+            .into_iter()
+            .filter(|_| pool.max_in_flight_per_origin > 0)
+            .map(|origin| {
+                (
+                    origin,
+                    Arc::new(Semaphore::new(pool.max_in_flight_per_origin)),
+                )
+            })
+            .collect();
+        Ok(Self {
+            client,
+            limits,
+            standard: duration(
+                pool.response_header_seconds
+                    .unwrap_or(cfg.timeouts.upstream_seconds),
+            ),
+            upload: duration(cfg.timeouts.upload_seconds),
+        })
+    }
+
+    pub fn acquire(&self, url: &Url) -> Result<Option<OwnedSemaphorePermit>, TryAcquireError> {
+        self.limits
+            .get(&url.origin())
+            .map(|limit| limit.clone().try_acquire_owned())
+            .transpose()
+    }
+
+    pub fn header_timeout(&self, upload: bool) -> Option<Duration> {
+        if upload { self.upload } else { self.standard }
+    }
+}
+
+pub fn duration(seconds: u64) -> Option<Duration> {
+    (seconds > 0).then(|| Duration::from_secs(seconds))
+}
+
+#[derive(Debug)]
+pub enum SendError {
+    ClientTimeout,
+    Body,
+    HeaderTimeout,
+    Upstream(reqwest::Error),
+}
+
+pub fn request_body(
+    body: Body,
+    length: u64,
+) -> (reqwest::Body, Option<oneshot::Receiver<Result<(), ()>>>) {
+    if length == 0 {
+        return (reqwest::Body::from(Bytes::new()), None);
+    }
+    let (done, complete) = oneshot::channel();
+    let mut done = Some(done);
+    let mut remaining = length;
+    let stream = body.into_data_stream().map(move |item| {
+        let result = match &item {
+            Ok(bytes) => {
+                remaining = remaining.saturating_sub(bytes.len() as u64);
+                (remaining == 0).then_some(Ok(()))
+            }
+            Err(_) => Some(Err(())),
+        };
+        if let Some(result) = result
+            && let Some(done) = done.take()
+        {
+            let _ = done.send(result);
+        }
+        item
+    });
+    (reqwest::Body::wrap_stream(stream), Some(complete))
+}
+
+pub async fn send(
+    request: RequestBuilder,
+    complete: Option<oneshot::Receiver<Result<(), ()>>>,
+    read_deadline: Option<Instant>,
+    header_timeout: Option<Duration>,
+) -> Result<Response, SendError> {
+    let sending = request.send();
+    tokio::pin!(sending);
+    if let Some(mut complete) = complete {
+        let deadline = async {
+            match read_deadline {
+                Some(at) => sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            biased;
+            result = &mut complete => {
+                if matches!(result, Ok(Err(()))) {
+                    return Err(SendError::Body);
+                }
+            }
+            result = &mut sending => return result.map_err(SendError::Upstream),
+            () = deadline => return Err(SendError::ClientTimeout),
+        }
+    }
+    let result = match header_timeout {
+        Some(limit) => timeout(limit, sending)
+            .await
+            .map_err(|_| SendError::HeaderTimeout)?,
+        None => sending.await,
+    };
+    result.map_err(SendError::Upstream)
+}

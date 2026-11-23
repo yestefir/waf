@@ -1,0 +1,150 @@
+use std::{collections::BTreeMap, time::Duration};
+
+use sqlx::types::Json;
+use tokio::time::timeout;
+
+use crate::{
+    postgres::Database,
+    rules::{Pattern, RulePatterns},
+};
+
+const TIMEOUT: Duration = Duration::from_secs(5);
+
+pub struct RuleState {
+    pub digest: String,
+    pub version: i64,
+    pub history_depth: i64,
+}
+
+pub struct StoredRules {
+    pub directory: String,
+    pub core: RulePatterns,
+    pub sites: Option<BTreeMap<String, RulePatterns>>,
+}
+
+type RuleRow = (
+    String,
+    Json<Option<Vec<Pattern>>>,
+    Json<Option<Vec<Pattern>>>,
+    Json<Option<Vec<Pattern>>>,
+    Option<Json<BTreeMap<String, RulePatterns>>>,
+);
+
+impl Database {
+    pub async fn rule_state(&self) -> Result<Option<RuleState>, sqlx::Error> {
+        let pool = self.migrated_pool()?;
+        let row = timeout(
+            TIMEOUT,
+            sqlx::query_as::<_, (String, i64, i64)>(
+                "SELECT digest, version,
+                        (SELECT count(*) FROM waf_rule_snapshots AS snapshots
+                         WHERE snapshots.digest <> state.digest)
+                 FROM waf_rule_state AS state WHERE id",
+            )
+            .fetch_optional(pool),
+        )
+        .await
+        .map_err(|_| sqlx::Error::PoolTimedOut)??;
+        Ok(row.map(|(digest, version, history_depth)| RuleState {
+            digest,
+            version,
+            history_depth,
+        }))
+    }
+
+    pub async fn rule_snapshot(&self, digest: &str) -> Result<StoredRules, sqlx::Error> {
+        let pool = self.migrated_pool()?;
+        let (directory, Json(requests), Json(responses), Json(user_agents), sites) = timeout(
+            TIMEOUT,
+            sqlx::query_as::<_, RuleRow>(
+                "SELECT directory, requests, responses, user_agents, sites
+                 FROM waf_rule_snapshots LEFT JOIN waf_rust_rule_sites USING (digest)
+                 WHERE digest = $1",
+            )
+            .bind(digest)
+            .fetch_one(pool),
+        )
+        .await
+        .map_err(|_| sqlx::Error::PoolTimedOut)??;
+        Ok(StoredRules {
+            directory,
+            core: RulePatterns {
+                requests,
+                responses,
+                user_agents,
+            },
+            sites: sites.map(|Json(sites)| sites),
+        })
+    }
+
+    pub async fn activate_rules(
+        &self,
+        digest: &str,
+        rules: &StoredRules,
+        expected_version: i64,
+    ) -> Result<(), sqlx::Error> {
+        let pool = self.migrated_pool()?;
+        timeout(TIMEOUT, async {
+            let mut tx = pool.begin().await?;
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtext('waf:rules'))")
+                .execute(&mut *tx)
+                .await?;
+            let current: Option<(String, i64)> =
+                sqlx::query_as("SELECT digest, version FROM waf_rule_state WHERE id")
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            if current.as_ref().is_some_and(|(current, _)| current == digest)
+                || current.as_ref().map_or(0, |(_, version)| *version) != expected_version
+            {
+                return Ok(());
+            }
+            sqlx::query(
+                "INSERT INTO waf_rule_snapshots (digest, directory, requests, responses, user_agents)
+                 VALUES ($1, $2, $3, $4, $5)
+                 ON CONFLICT (digest) DO UPDATE SET created_at = now()",
+            )
+            .bind(digest)
+            .bind(&rules.directory)
+            .bind(Json(&rules.core.requests))
+            .bind(Json(&rules.core.responses))
+            .bind(Json(&rules.core.user_agents))
+            .execute(&mut *tx)
+            .await?;
+            if let Some(sites) = &rules.sites {
+                sqlx::query(
+                    "INSERT INTO waf_rust_rule_sites (digest, sites) VALUES ($1, $2)
+                     ON CONFLICT (digest) DO UPDATE SET sites = EXCLUDED.sites",
+                )
+                .bind(digest)
+                .bind(Json(sites))
+                .execute(&mut *tx)
+                .await?;
+            }
+            let changed = sqlx::query(
+                "INSERT INTO waf_rule_state (id, digest) VALUES (TRUE, $1)
+                 ON CONFLICT (id) DO UPDATE SET digest = EXCLUDED.digest,
+                     version = waf_rule_state.version + 1, updated_at = now()
+                 WHERE waf_rule_state.version = $2",
+            )
+            .bind(digest)
+            .bind(expected_version)
+            .execute(&mut *tx)
+            .await?;
+            if changed.rows_affected() == 0 {
+                return Ok(());
+            }
+            sqlx::query(
+                "DELETE FROM waf_rule_snapshots WHERE digest <> $1 AND id NOT IN (
+                    SELECT id FROM waf_rule_snapshots WHERE digest <> $1
+                    ORDER BY created_at DESC, id DESC LIMIT 5
+                 )",
+            )
+            .bind(digest)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await
+        })
+        .await
+        .map_err(|_| sqlx::Error::PoolTimedOut)?
+    }
+}

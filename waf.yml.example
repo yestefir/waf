@@ -3,11 +3,59 @@ sites:
     listen: "127.0.0.1:8080"
     hosts: ["localhost", "example.test"]
     upstream: "http://127.0.0.1:3000"
+    # allowed_paths: ['^/apps/', '^/status$']
+    # rules_overlay_dir: "site-rules/web"
+    # ws_upstream: "http://127.0.0.1:3001"
+    # ws_routes:
+    #   - path: /proxy/socket.io
+    #     strip_prefix: /proxy
 
 rules_dir: rules
+rule_reload_interval_seconds: 30
+mode: block
+rules: {}
+exclusions: []
+trusted_domains: []
+paths:
+  no_inspect: ['^/_next/static/', '^/_next/image']
+  shielded: []
 
 # Only list actual reverse proxies directly in front of this listener.
 trusted_proxies: []
+# List only Cloudflare peers when Cloudflare connects directly to this listener.
+cloudflare_proxies: []
+
+data_api:
+  enabled: false
+  listen: "127.0.0.1:9090"
+  token: ""
+
+log:
+  file: ""
+
+postgres:
+  url: ""
+  retention_days: 90
+  purge_interval_minutes: 60
+
+reputation:
+  enabled: false
+  auto_ban: true
+  window_hours: 24
+  threshold: 20
+  ban_hours: 24
+  scan_interval_seconds: 30
+  refresh_interval_seconds: 15
+
+redis:
+  url: ""
+  namespace: "waf:module:"
+  timeout_ms: 2000
+
+tls:
+  enabled: false
+  cert_file: "tls/fullchain.pem"
+  key_file: "tls/privkey.pem"
 
 ip_filter:
   allow: []
@@ -31,13 +79,30 @@ rate_limit:
   requests_per_second: 100
   burst: 300
   ban_seconds: 5
+  max_ban_seconds: 300
+  escalation_window_seconds: 3600
+  profiles: []
   # redis:
   #   url: "redis://127.0.0.1:6379"
   #   namespace: waf-production
   #   timeout_ms: 200
+  #   on_failure: unavailable
+
+upstream_pool:
+  max_idle_conns: 1024
+  max_idle_conns_per_host: 256
+  max_in_flight_per_origin: 0
+  idle_conn_seconds: 90
+  dial_timeout_seconds: 5
+  response_header_seconds: 30
 
 timeouts:
+  read_header_seconds: 10
+  read_seconds: 0
+  write_seconds: 0
   request_body_seconds: 10
   idle_seconds: 120
   upstream_seconds: 30
+  upload_seconds: 900
   shutdown_seconds: 30
+  tls_handshake_seconds: 10

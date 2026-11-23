@@ -1,0 +1,417 @@
+use std::{
+    collections::{BTreeMap, VecDeque},
+    net::IpAddr,
+    path::Path,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+use http::{HeaderValue, Request, Uri, header};
+use ring::rand::{SecureRandom, SystemRandom};
+use serde::Serialize;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use tokio::{
+    fs::OpenOptions,
+    io::{AsyncWriteExt, BufWriter},
+    sync::mpsc,
+    task::JoinHandle,
+};
+use tokio_util::sync::CancellationToken;
+
+use crate::postgres::Database;
+
+const RING_SIZE: usize = 1000;
+const LOG_QUEUE: usize = 8192;
+const FIELD_BYTES: usize = 512;
+
+#[derive(Serialize)]
+pub struct Event {
+    id: u64,
+    time: String,
+    site: String,
+    ip: IpAddr,
+    method: String,
+    path: String,
+    category: String,
+    rule: String,
+    severity: String,
+    action: &'static str,
+    user_agent: String,
+    detail: String,
+}
+
+#[derive(Default)]
+pub struct Filter {
+    pub limit: usize,
+    pub before_id: Option<u64>,
+    pub site: String,
+    pub category: String,
+    pub severity: String,
+    pub ip: String,
+    pub ray: String,
+}
+
+impl Filter {
+    fn matches(&self, event: &Event) -> bool {
+        self.before_id.is_none_or(|id| event.id < id)
+            && (self.site.is_empty() || event.site == self.site)
+            && (self.category.is_empty() || event.category == self.category)
+            && (self.severity.is_empty() || event.severity == self.severity)
+            && (self.ip.is_empty() || event.ip.to_string() == self.ip)
+            && (self.ray.is_empty()
+                || event
+                    .detail
+                    .strip_prefix("ray=")
+                    .and_then(|value| value.split(';').next())
+                    .is_some_and(|value| value == self.ray))
+    }
+}
+
+#[derive(Serialize)]
+pub struct Stats {
+    pub total_requests: u64,
+    pub total_events: u64,
+    pub by_category: BTreeMap<String, u64>,
+}
+
+#[derive(Default)]
+struct State {
+    ring: VecDeque<Arc<Event>>,
+    sequence: u64,
+    by_category: BTreeMap<String, u64>,
+}
+
+pub struct Store {
+    state: Mutex<State>,
+    requests: AtomicU64,
+    log: Option<mpsc::Sender<Arc<Event>>>,
+    log_dropped: AtomicU64,
+    log_errors: Arc<AtomicU64>,
+    pub database: Option<Arc<Database>>,
+}
+
+impl Store {
+    pub async fn open(
+        path: Option<&Path>,
+        database: Option<Arc<Database>>,
+    ) -> std::io::Result<(Self, Option<LogWriter>)> {
+        let errors = Arc::new(AtomicU64::new(0));
+        let (log, writer) = if let Some(path) = path {
+            let file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .await?;
+            let (tx, rx) = mpsc::channel(LOG_QUEUE);
+            let stop = CancellationToken::new();
+            let task = tokio::spawn(write_log(
+                BufWriter::with_capacity(64 * 1024, file),
+                rx,
+                stop.clone(),
+                errors.clone(),
+            ));
+            (Some(tx), Some(LogWriter { stop, task }))
+        } else {
+            (None, None)
+        };
+        Ok((
+            Self {
+                state: Mutex::new(State::default()),
+                requests: AtomicU64::new(0),
+                log,
+                log_dropped: AtomicU64::new(0),
+                log_errors: errors,
+                database,
+            },
+            writer,
+        ))
+    }
+
+    pub fn audit<'a>(
+        &'a self,
+        site: &'a str,
+        ip: IpAddr,
+        request: &Request<impl Sized>,
+    ) -> Audit<'a> {
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        if let Some(database) = &self.database {
+            database.count_request();
+        }
+        Audit {
+            store: self,
+            site,
+            ip,
+            uri: request.uri().clone(),
+            method: request.method().clone(),
+            user_agent: request.headers().get(header::USER_AGENT).cloned(),
+        }
+    }
+
+    pub fn recent(&self, filter: &Filter) -> Vec<Arc<Event>> {
+        let state = self.state.lock().expect("event store mutex poisoned");
+        state
+            .ring
+            .iter()
+            .rev()
+            .filter(|event| filter.matches(event))
+            .take(filter.limit)
+            .cloned()
+            .collect()
+    }
+
+    pub fn stats(&self) -> Stats {
+        let state = self.state.lock().expect("event store mutex poisoned");
+        Stats {
+            total_requests: self.requests.load(Ordering::Relaxed),
+            total_events: state.sequence,
+            by_category: state.by_category.clone(),
+        }
+    }
+
+    pub fn log_stats(&self) -> (u64, u64) {
+        (
+            self.log_dropped.load(Ordering::Relaxed),
+            self.log_errors.load(Ordering::Relaxed),
+        )
+    }
+
+    pub fn record_auto_ban(&self, ip: IpAddr, reason: &str) {
+        self.add(Event {
+            id: 0,
+            time: OffsetDateTime::now_utc()
+                .format(&Rfc3339)
+                .unwrap_or_default(),
+            site: "-".into(),
+            ip,
+            method: String::new(),
+            path: String::new(),
+            category: "reputation".into(),
+            rule: "auto-ban".into(),
+            severity: "medium".into(),
+            action: "banned",
+            user_agent: String::new(),
+            detail: truncate(reason),
+        });
+    }
+
+    fn add(&self, mut event: Event) {
+        let mut state = self.state.lock().expect("event store mutex poisoned");
+        state.sequence += 1;
+        event.id = state.sequence;
+        *state.by_category.entry(event.category.clone()).or_default() += 1;
+        let event = Arc::new(event);
+        if state.ring.len() == RING_SIZE {
+            state.ring.pop_front();
+        }
+        state.ring.push_back(event.clone());
+        if let Some(database) = &self.database {
+            database.enqueue(event.clone());
+        }
+        if self
+            .log
+            .as_ref()
+            .is_some_and(|log| log.try_send(event).is_err())
+        {
+            self.log_dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+pub struct Audit<'a> {
+    store: &'a Store,
+    pub site: &'a str,
+    ip: IpAddr,
+    uri: Uri,
+    method: http::Method,
+    user_agent: Option<HeaderValue>,
+}
+
+impl Audit<'_> {
+    pub fn record(
+        &self,
+        category: &str,
+        rule: &str,
+        severity: &str,
+        action: &'static str,
+        detail: &str,
+    ) -> Option<String> {
+        let ray = (action == "blocked").then(ray_id);
+        let tagged = match (&ray, detail.is_empty()) {
+            (Some(ray), true) => format!("ray={ray}"),
+            (Some(ray), false) => format!("ray={ray}; {detail}"),
+            (None, _) => detail.to_owned(),
+        };
+        let user_agent = self
+            .user_agent
+            .as_ref()
+            .map(|value| String::from_utf8_lossy(value.as_bytes()));
+        self.store.add(Event {
+            id: 0,
+            time: OffsetDateTime::now_utc()
+                .format(&Rfc3339)
+                .unwrap_or_default(),
+            site: self.site.into(),
+            ip: self.ip,
+            method: self.method.as_str().into(),
+            path: redacted_path(&self.uri),
+            category: category.into(),
+            rule: rule.into(),
+            severity: if severity.is_empty() {
+                "medium".into()
+            } else {
+                severity.into()
+            },
+            action,
+            user_agent: truncate(user_agent.as_deref().unwrap_or_default()),
+            detail: truncate(&tagged),
+        });
+        ray
+    }
+}
+
+fn ray_id() -> String {
+    let mut bytes = [0; 8];
+    let _ = SystemRandom::new().fill(&mut bytes);
+    let mut ray = String::with_capacity(16);
+    for byte in bytes {
+        use std::fmt::Write;
+        let _ = write!(ray, "{byte:02x}");
+    }
+    ray
+}
+
+fn redacted_path(uri: &Uri) -> String {
+    let path = uri.path();
+    let Some(query) = uri.query().filter(|query| !query.is_empty()) else {
+        return truncate(path);
+    };
+    if query.contains(';')
+        || query.match_indices('%').any(|(i, _)| {
+            !query
+                .as_bytes()
+                .get(i + 1..i + 3)
+                .is_some_and(|digits| digits.iter().all(u8::is_ascii_hexdigit))
+        })
+    {
+        return truncate(&format!("{path}?[REDACTED]"));
+    }
+    let mut names: Vec<_> = url::form_urlencoded::parse(query.as_bytes())
+        .map(|(name, _)| name)
+        .collect();
+    names.sort_unstable();
+    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+    for name in names {
+        serializer.append_pair(&name, "[REDACTED]");
+    }
+    truncate(&format!("{path}?{}", serializer.finish()))
+}
+
+fn truncate(field: &str) -> String {
+    if field.len() <= FIELD_BYTES {
+        return field.to_owned();
+    }
+    let end = field.floor_char_boundary(FIELD_BYTES);
+    format!("{}...", &field[..end])
+}
+
+pub struct LogWriter {
+    stop: CancellationToken,
+    task: JoinHandle<()>,
+}
+
+impl LogWriter {
+    pub async fn close(self) {
+        self.stop.cancel();
+        if let Err(err) = self.task.await {
+            tracing::warn!(%err, "WAF event log task stopped");
+        }
+    }
+}
+
+async fn write_log(
+    mut file: BufWriter<tokio::fs::File>,
+    mut queue: mpsc::Receiver<Arc<Event>>,
+    stop: CancellationToken,
+    errors: Arc<AtomicU64>,
+) {
+    async fn append(
+        file: &mut BufWriter<tokio::fs::File>,
+        event: Arc<Event>,
+    ) -> std::io::Result<()> {
+        let mut line = serde_json::to_vec(&event)?;
+        line.push(b'\n');
+        file.write_all(&line).await
+    }
+    let mut flush = tokio::time::interval(Duration::from_millis(500));
+    let result: std::io::Result<()> = async {
+        loop {
+            tokio::select! {
+                biased;
+                () = stop.cancelled() => {
+                    queue.close();
+                    while let Some(event) = queue.recv().await {
+                        append(&mut file, event).await?;
+                    }
+                    return file.flush().await;
+                }
+                _ = flush.tick() => file.flush().await?,
+                event = queue.recv() => match event {
+                    Some(event) => append(&mut file, event).await?,
+                    None => return file.flush().await,
+                }
+            }
+        }
+    }
+    .await;
+    if let Err(err) = result {
+        errors.fetch_add(1, Ordering::Relaxed);
+        tracing::warn!(%err, "WAF event log writer failed");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn event_path_redacts_every_query_value() {
+        let uri = "/x?b=secret&a=one&a=two".parse().unwrap();
+        assert_eq!(
+            redacted_path(&uri),
+            "/x?a=%5BREDACTED%5D&a=%5BREDACTED%5D&b=%5BREDACTED%5D"
+        );
+        let malformed = "/x?secret=%zz".parse().unwrap();
+        assert_eq!(redacted_path(&malformed), "/x?[REDACTED]");
+    }
+
+    #[tokio::test]
+    async fn event_ring_keeps_recent_events_and_filters_by_ray_and_cursor() {
+        let (store, _) = Store::open(None, None).await.unwrap();
+        let request = Request::new(());
+        let audit = store.audit("site", IpAddr::from([127, 0, 0, 1]), &request);
+        for _ in 0..RING_SIZE {
+            assert_eq!(audit.record("policy", "rule", "", "monitored", ""), None);
+        }
+        let ray = audit.record("policy", "rule", "", "blocked", "").unwrap();
+        let mut filter = Filter {
+            limit: RING_SIZE + 1,
+            ..Filter::default()
+        };
+        let recent = store.recent(&filter);
+        assert_eq!(recent.len(), RING_SIZE);
+        assert_eq!(recent.last().unwrap().id, 2);
+        assert_eq!(store.stats().total_events, RING_SIZE as u64 + 1);
+
+        filter.ray = ray;
+        filter.site = "site".into();
+        filter.ip = "127.0.0.1".into();
+        let filtered = store.recent(&filter);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].id, recent[0].id);
+        filter.before_id = Some(recent[0].id);
+        assert!(store.recent(&filter).is_empty());
+    }
+}

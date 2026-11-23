@@ -1,0 +1,184 @@
+use std::net::IpAddr;
+
+use http::HeaderMap;
+use ipnet::IpNet;
+
+pub struct Resolver {
+    trusted: Vec<IpNet>,
+    cloudflare: Vec<IpNet>,
+}
+
+impl Resolver {
+    pub fn new(trusted: &[IpNet], cloudflare: &[IpNet]) -> Self {
+        Self {
+            trusted: trusted.to_vec(),
+            cloudflare: cloudflare.to_vec(),
+        }
+    }
+
+    pub fn trusts(&self, address: IpAddr) -> bool {
+        let address = address.to_canonical();
+        contains(&self.trusted, address) || contains(&self.cloudflare, address)
+    }
+
+    pub fn resolve(&self, headers: &HeaderMap, peer: IpAddr) -> IpAddr {
+        let peer = peer.to_canonical();
+        if !self.trusts(peer) {
+            return peer;
+        }
+
+        let cf_values = headers.get_all("cf-connecting-ip");
+        let mut cf_values = cf_values.iter();
+        let cf_ip = cf_values
+            .next()
+            .filter(|_| cf_values.next().is_none())
+            .and_then(|value| parse_ip(value.as_bytes()));
+        if contains(&self.cloudflare, peer)
+            && let Some(ip) = cf_ip
+        {
+            return ip;
+        }
+
+        let mut current = peer;
+        let forwarded = headers.get_all("x-forwarded-for");
+        for value in forwarded
+            .iter()
+            .rev()
+            .flat_map(|header| header.as_bytes().rsplit(|byte| *byte == b','))
+        {
+            let Some(hop) = parse_ip(value) else {
+                break;
+            };
+            if !self.trusts(hop) {
+                return hop;
+            }
+            current = hop;
+        }
+        // A trusted forwarder can preserve the Cloudflare identity when the
+        // chain provides no untrusted client address of its own.
+        cf_ip.unwrap_or(current)
+    }
+}
+
+pub fn contains(networks: &[IpNet], ip: IpAddr) -> bool {
+    networks.iter().any(|network| network.contains(&ip))
+}
+
+fn parse_ip(value: &[u8]) -> Option<IpAddr> {
+    std::str::from_utf8(value.trim_ascii())
+        .ok()?
+        .parse::<IpAddr>()
+        .ok()
+        .map(|ip| ip.to_canonical())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http::HeaderValue;
+
+    #[test]
+    fn go_client_ip_cases() {
+        let resolver = Resolver::new(
+            &[
+                "10.0.0.0/8".parse().unwrap(),
+                "127.0.0.1/32".parse().unwrap(),
+            ],
+            &["172.64.0.0/13".parse().unwrap()],
+        );
+        let cases = [
+            (
+                "untrusted peer",
+                "198.51.100.7",
+                "203.0.113.2",
+                "203.0.113.3",
+                "198.51.100.7",
+                false,
+            ),
+            (
+                "trusted chain",
+                "10.0.0.1",
+                "203.0.113.2, 198.51.100.7, 10.0.0.2",
+                "",
+                "198.51.100.7",
+                true,
+            ),
+            (
+                "malformed hop",
+                "10.0.0.1",
+                "203.0.113.2, invalid",
+                "",
+                "10.0.0.1",
+                true,
+            ),
+            (
+                "CDN precedence",
+                "172.64.1.2",
+                "198.51.100.7",
+                "203.0.113.4",
+                "203.0.113.4",
+                true,
+            ),
+            (
+                "forwarder fallback",
+                "127.0.0.1",
+                "",
+                "203.0.113.5",
+                "203.0.113.5",
+                true,
+            ),
+            (
+                "malformed CDN address",
+                "172.64.1.2",
+                "198.51.100.7",
+                "invalid",
+                "198.51.100.7",
+                true,
+            ),
+            (
+                "IPv6 peer",
+                "2001:db8::1",
+                "203.0.113.2",
+                "",
+                "2001:db8::1",
+                false,
+            ),
+            (
+                "mapped peer and client",
+                "::ffff:10.0.0.1",
+                "::ffff:203.0.113.8",
+                "",
+                "203.0.113.8",
+                true,
+            ),
+        ];
+        for (name, peer, xff, cf, expected, trusted) in cases {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-forwarded-for", HeaderValue::from_str(xff).unwrap());
+            headers.insert("cf-connecting-ip", HeaderValue::from_str(cf).unwrap());
+            headers.insert("x-real-ip", HeaderValue::from_static("192.0.2.99"));
+            let peer = peer.parse().unwrap();
+            assert_eq!(resolver.trusts(peer), trusted, "{name}");
+            assert_eq!(
+                resolver.resolve(&headers, peer),
+                expected.parse::<IpAddr>().unwrap(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn combines_forwarding_fields_and_ignores_ambiguous_cloudflare_identity() {
+        let resolver = Resolver::new(&[], &["172.64.0.0/13".parse().unwrap()]);
+        let mut headers = HeaderMap::new();
+        headers.append("x-forwarded-for", HeaderValue::from_static("203.0.113.2"));
+        headers.append(
+            "x-forwarded-for",
+            HeaderValue::from_static("198.51.100.7, 172.64.1.2"),
+        );
+        headers.append("cf-connecting-ip", HeaderValue::from_static("203.0.113.4"));
+        headers.append("cf-connecting-ip", HeaderValue::from_static("203.0.113.5"));
+        let ip = resolver.resolve(&headers, "172.64.1.2".parse().unwrap());
+        assert_eq!(ip, "198.51.100.7".parse::<IpAddr>().unwrap());
+    }
+}

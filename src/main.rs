@@ -1,7 +1,21 @@
+mod admin;
+mod body_inspect;
+mod client_ip;
 mod config;
+mod events;
+mod ingress;
+mod ip_share;
+mod nextjs;
+mod path_policy;
+mod postgres;
+mod postgres_rules;
 mod proxy;
 mod rate_limit;
+mod reputation;
+mod rule_bank;
 mod rules;
+mod upstream;
+mod websocket;
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
@@ -12,9 +26,11 @@ use axum::{
     routing::{any, get},
 };
 use config::{Config, Site};
+use ingress::{ConnectionPolicy, TlsListener};
 use proxy::AppState;
 use rate_limit::RateLimiter;
 use tokio::{net::TcpListener, sync::watch, task::JoinSet, time::timeout};
+use tokio_util::task::TaskTracker;
 use tracing::{info, warn};
 
 #[tokio::main]
@@ -33,23 +49,55 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("usage: waf [--check] [waf.yml]".into());
     }
     let cfg = Config::load(&path)?;
-    let rules = Arc::new(match &cfg.rules_dir {
-        Some(dir) => rules::RuleSet::load(dir)?,
-        None => rules::RuleSet::default(),
-    });
+    let shared_ips = ip_share::Lists::open(&cfg.ip_share)?;
+    let database_options = postgres::options(&cfg.postgres)?;
+    let redis_state = cfg.redis.store()?;
+    let tls = ingress::load_tls(&cfg.tls)?;
+    let rules = Arc::new(
+        rule_bank::RuleBank::open(&cfg).map_err(|err| -> Box<dyn std::error::Error> { err })?,
+    );
+    let limiter = Arc::new(RateLimiter::new(&cfg.rate_limit, &cfg.skip_paths)?);
     if check {
         info!(config = %path, "configuration and rules verified");
         return Ok(());
     }
+    let (database, mut database_writer) = database_options
+        .map(|options| postgres::Database::start(options, &cfg.postgres))
+        .unzip();
+    if let Some(database) = &database {
+        rules.initialize(database).await;
+    }
+    let rule_database = database.clone();
+    let reputation = database
+        .as_ref()
+        .filter(|_| cfg.reputation.enabled)
+        .map(|db| Arc::new(reputation::Store::new(db.clone(), cfg.reputation.clone())));
+    if let Some(store) = &reputation {
+        let _ = store.refresh().await;
+    }
+    let (events, mut event_log) = events::Store::open(cfg.log.file.as_deref(), database).await?;
+    let events = Arc::new(events);
     let mut groups: std::collections::BTreeMap<String, Vec<Site>> = Default::default();
     for site in cfg.sites.iter().cloned() {
         groups.entry(site.listen.clone()).or_default().push(site);
     }
-    let limiter = Arc::new(RateLimiter::new(&cfg.rate_limit)?);
+    let upstreams = Arc::new(upstream::Upstreams::new(&cfg)?);
+    let tunnels = TaskTracker::new();
     let mut listeners = Vec::new();
 
     for (listen, sites) in groups {
-        let state = Arc::new(AppState::new(&cfg, sites, rules.clone(), limiter.clone())?);
+        let state = Arc::new(
+            AppState::new(
+                &cfg,
+                sites,
+                rules.clone(),
+                limiter.clone(),
+                tunnels.clone(),
+                upstreams.clone(),
+                events.clone(),
+            )
+            .with_ip_policy(reputation.clone(), shared_ips.clone()),
+        );
         let app = Router::new()
             .route("/__waf/health", any(health))
             .route("/__waf/ready", get(proxy::ready))
@@ -57,24 +105,51 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .with_state(state);
         let addr: SocketAddr = listen.parse()?;
         let listener = TcpListener::bind(addr).await?;
-        listeners.push((listener, app));
+        listeners.push((listener, app, tls.clone()));
+    }
+    if let Some(addr) = cfg.data_api.address()? {
+        let listener = TcpListener::bind(addr).await?;
+        let app = admin::router(
+            &cfg,
+            limiter,
+            events.clone(),
+            rules.clone(),
+            redis_state,
+            reputation.clone(),
+            shared_ips.clone(),
+        );
+        listeners.push((listener, app, None));
     }
 
     let (shutdown, _) = watch::channel(false);
+    let ip_share_task = shared_ips.map(|lists| tokio::spawn(lists.run(shutdown.subscribe())));
+    let reputation_task =
+        reputation.map(|store| tokio::spawn(store.run(events, shutdown.subscribe())));
+    let rule_reload = tokio::spawn(rules.run(
+        cfg.rule_reload_interval_seconds,
+        rule_database,
+        shutdown.subscribe(),
+    ));
     let mut servers = JoinSet::new();
-    for (listener, app) in listeners {
+    let handshake_timeout = Duration::from_secs(cfg.timeouts.tls_handshake_seconds);
+    let connection_policy = ConnectionPolicy::new(&cfg);
+    for (listener, app, tls) in listeners {
         let addr = listener.local_addr()?;
-        let mut stop = shutdown.subscribe();
-        info!(%addr, "WAF listener ready");
+        let stop = shutdown.subscribe();
+        info!(%addr, tls = tls.is_some(), "WAF listener ready");
         servers.spawn(async move {
-            axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .with_graceful_shutdown(async move {
-                let _ = stop.wait_for(|stopping| *stopping).await;
-            })
-            .await
+            match tls {
+                Some(tls) => {
+                    ingress::serve(
+                        TlsListener::new(listener, tls, handshake_timeout),
+                        app,
+                        stop,
+                        connection_policy,
+                    )
+                    .await
+                }
+                None => ingress::serve(listener, app, stop, connection_policy).await,
+            }
         });
     }
 
@@ -87,6 +162,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         while let Some(result) = servers.join_next().await {
             result??;
         }
+        tunnels.close();
+        tunnels.wait().await;
+        if let Some(task) = reputation_task {
+            task.await?;
+        }
+        if let Some(task) = ip_share_task {
+            task.await?;
+        }
+        tokio::join!(
+            async {
+                if let Some(log) = event_log.take() {
+                    log.close().await;
+                }
+            },
+            async {
+                if let Some(writer) = database_writer.take() {
+                    writer.close().await;
+                }
+            },
+        );
         Ok::<_, Box<dyn std::error::Error>>(())
     })
     .await
@@ -97,6 +192,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             servers.abort_all();
         }
     }
+    rule_reload.abort();
     if let Some(result) = unexpected_exit {
         result??;
         return Err("listener stopped unexpectedly".into());

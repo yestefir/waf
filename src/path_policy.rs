@@ -1,0 +1,275 @@
+use std::borrow::Cow;
+
+use http::{HeaderMap, Method, Uri, header};
+use percent_encoding::percent_decode_str;
+use regex::bytes::{RegexSet, RegexSetBuilder};
+use serde::{Deserialize, Deserializer, de};
+
+#[derive(Clone, Debug, Default)]
+pub struct AllowedPaths(Option<RegexSet>);
+
+#[derive(Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct InspectionPaths {
+    no_inspect: AllowedPaths,
+    shielded: AllowedPaths,
+}
+
+impl Default for InspectionPaths {
+    fn default() -> Self {
+        let no_inspect = RegexSet::new([r"^/_next/static/", r"^/_next/image"])
+            .expect("valid default no_inspect patterns");
+        Self {
+            no_inspect: AllowedPaths(Some(no_inspect)),
+            shielded: AllowedPaths::default(),
+        }
+    }
+}
+
+impl InspectionPaths {
+    pub fn skip_response(&self, raw: &str) -> bool {
+        self.no_inspect.matches_decoded(raw)
+    }
+
+    pub fn shield(
+        &self,
+        uri: &Uri,
+        method: &Method,
+        headers: &HeaderMap,
+        host: &str,
+        trusted: &[String],
+    ) -> Option<ShieldViolation> {
+        if !self.shielded.matches_decoded(uri.path()) {
+            return None;
+        }
+        if headers
+            .get("sec-fetch-site")
+            .is_some_and(|value| value == "cross-site")
+        {
+            return Some(ShieldViolation::CrossSite);
+        }
+        if let Some(referer) = headers
+            .get(header::REFERER)
+            .filter(|value| !value.is_empty())
+        {
+            let referer = referer.to_str().ok()?;
+            let referer = if referer.starts_with("//") {
+                url::Url::parse(&format!("http:{referer}"))
+            } else {
+                url::Url::parse(referer)
+            }
+            .ok()?;
+            if let Some(referer) = referer.host_str()
+                && !same_site(referer, host, trusted)
+            {
+                return Some(ShieldViolation::ForeignReferer);
+            }
+        } else if method == Method::POST
+            && headers
+                .get(header::ORIGIN)
+                .is_none_or(|value| value.is_empty())
+        {
+            return Some(ShieldViolation::MissingOrigin);
+        }
+        None
+    }
+}
+
+pub enum ShieldViolation {
+    CrossSite,
+    ForeignReferer,
+    MissingOrigin,
+}
+
+impl ShieldViolation {
+    pub fn decision(&self) -> (&'static str, &'static str) {
+        match self {
+            Self::CrossSite => ("shield-cross-site-forbidden", "cross-site access forbidden"),
+            Self::ForeignReferer => ("shield-untrusted-referer", "untrusted referer"),
+            Self::MissingOrigin => ("shield-missing-origin", "request missing origin"),
+        }
+    }
+}
+
+fn same_site(referer: &str, host: &str, trusted: &[String]) -> bool {
+    let referer = crate::config::normalize_host(referer);
+    let host = crate::config::normalize_host(host);
+    referer == host
+        || host.is_empty()
+        || matches!(referer.as_str(), "localhost" | "127.0.0.1")
+            && matches!(host.as_str(), "localhost" | "127.0.0.1")
+        || trusted
+            .iter()
+            .any(|domain| under_domain(&referer, domain) && under_domain(&host, domain))
+}
+
+fn under_domain(host: &str, domain: &str) -> bool {
+    host == domain
+        || host
+            .strip_suffix(domain)
+            .is_some_and(|prefix| prefix.ends_with('.'))
+}
+
+impl AllowedPaths {
+    fn matches_decoded(&self, raw: &str) -> bool {
+        self.0.as_ref().is_some_and(|patterns| {
+            let path = percent_decode_str(raw).decode_utf8_lossy();
+            patterns.is_match(path.as_bytes())
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for AllowedPaths {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let patterns = Vec::<String>::deserialize(deserializer)?;
+        if patterns.is_empty() {
+            return Ok(Self::default());
+        }
+        let compiled = RegexSetBuilder::new(patterns)
+            .unicode(false)
+            .build()
+            .map_err(de::Error::custom)?;
+        Ok(Self(Some(compiled)))
+    }
+}
+
+impl AllowedPaths {
+    pub fn permits(&self, raw: &str) -> bool {
+        let Some(patterns) = &self.0 else {
+            return true;
+        };
+        canonical_path(raw).is_some_and(|path| patterns.is_match(path.as_bytes()))
+    }
+}
+
+pub fn canonical_path(raw: &str) -> Option<Cow<'_, str>> {
+    let bytes = raw.as_bytes();
+    if !raw.starts_with('/')
+        || bytes
+            .windows(3)
+            .any(|triple| triple.eq_ignore_ascii_case(b"%2f"))
+        || raw.match_indices('%').any(|(index, _)| {
+            !bytes
+                .get(index + 1..index + 3)
+                .is_some_and(|digits| digits.iter().all(u8::is_ascii_hexdigit))
+        })
+    {
+        return None;
+    }
+    let path = percent_decode_str(raw).decode_utf8().ok()?;
+    let p = path.as_ref();
+    let canonical = !p.contains(['\\', '\0'])
+        && !p.contains("//")
+        && !p.split('/').any(|part| matches!(part, "." | ".."));
+    canonical.then_some(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restricted_sites_only_allow_matching_canonical_paths() {
+        let policy: AllowedPaths = serde_yaml::from_str("['^/apps/', '^/status$']").unwrap();
+        for path in ["/apps/", "/apps/search", "/apps/%66eed", "/status"] {
+            assert!(policy.permits(path), "{path}");
+        }
+        for path in [
+            "/",
+            "/apps",
+            "/application",
+            "/status/x",
+            "/apps//feed",
+            "/apps/./feed",
+            "/apps/../admin",
+            "/apps/%2e%2e/admin",
+            "/apps%2Ffeed",
+            "/apps/%2ffeed",
+            "/apps/%5cfeed",
+            "/apps/feed%00",
+            "/apps/feed%zz",
+            "/apps/feed%ff",
+        ] {
+            assert!(!policy.permits(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn empty_list_is_unrestricted_and_invalid_regex_is_rejected() {
+        let empty: AllowedPaths = serde_yaml::from_str("[]").unwrap();
+        assert!(empty.permits("/dash/users"));
+        assert!(serde_yaml::from_str::<AllowedPaths>("['^/apps/(']").is_err());
+    }
+
+    #[test]
+    fn shield_requires_browser_metadata_on_protected_paths() {
+        use http::HeaderValue;
+
+        let policy: InspectionPaths = serde_yaml::from_str("shielded: ['^/vault/']").unwrap();
+        let protected = "/vault/item".parse().unwrap();
+        let public = "/public".parse().unwrap();
+        let domains = vec!["example.org".into()];
+        let mut headers = HeaderMap::new();
+        assert!(matches!(
+            policy.shield(
+                &protected,
+                &Method::POST,
+                &headers,
+                "api.example.org",
+                &domains
+            ),
+            Some(ShieldViolation::MissingOrigin)
+        ));
+        assert!(
+            policy
+                .shield(
+                    &public,
+                    &Method::POST,
+                    &headers,
+                    "api.example.org",
+                    &domains
+                )
+                .is_none()
+        );
+        headers.insert(
+            header::REFERER,
+            HeaderValue::from_static("https://other-example.org/read"),
+        );
+        assert!(matches!(
+            policy.shield(
+                &protected,
+                &Method::GET,
+                &headers,
+                "api.example.org",
+                &domains
+            ),
+            Some(ShieldViolation::ForeignReferer)
+        ));
+        headers.insert(
+            header::REFERER,
+            HeaderValue::from_static("https://www.example.org/read"),
+        );
+        assert!(
+            policy
+                .shield(
+                    &protected,
+                    &Method::POST,
+                    &headers,
+                    "api.example.org",
+                    &domains
+                )
+                .is_none()
+        );
+        headers.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        assert!(matches!(
+            policy.shield(
+                &protected,
+                &Method::GET,
+                &headers,
+                "api.example.org",
+                &domains
+            ),
+            Some(ShieldViolation::CrossSite)
+        ));
+    }
+}

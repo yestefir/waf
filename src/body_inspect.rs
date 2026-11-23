@@ -1,0 +1,546 @@
+use std::{borrow::Cow, collections::HashSet};
+
+use axum::body::{Body, Bytes};
+use bytes::{Buf, BytesMut};
+use futures_util::{StreamExt, stream};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+const STEP: usize = 32 * 1024;
+const HEADER_LIMIT: usize = 32 * 1024;
+const WINDOW: usize = 256 * 1024;
+const OVERLAP: usize = 4096;
+
+#[derive(Debug)]
+pub enum Failure<E> {
+    Invalid,
+    Blocked(E),
+}
+
+pub fn channel() -> (mpsc::Sender<Bytes>, Body) {
+    let (tx, rx) = mpsc::channel(2);
+    let body = Body::from_stream(stream::unfold(rx, |mut rx| async {
+        rx.recv()
+            .await
+            .map(|bytes| (Ok::<_, std::io::Error>(bytes), rx))
+    }));
+    (tx, body)
+}
+
+pub async fn inspect_stream<E>(
+    body: Body,
+    length: u64,
+    boundary: Option<&str>,
+    mut forward: Option<(mpsc::Sender<Bytes>, CancellationToken)>,
+    mut inspect: impl FnMut(&[u8]) -> Result<(), E>,
+) -> Result<(), Failure<E>> {
+    let mut reader = body.into_data_stream();
+    let mut scanner = boundary.map_or_else(
+        || Scanner::Text(Window::default()),
+        |boundary| Scanner::Multipart(Multipart::new(boundary)),
+    );
+    let mut received = 0;
+    while let Some(item) = reader.next().await {
+        let mut chunk = item.map_err(|_| Failure::Invalid)?;
+        while !chunk.is_empty() {
+            let slice = chunk.split_to(chunk.len().min(STEP));
+            received += slice.len() as u64;
+            if received > length {
+                return Err(Failure::Invalid);
+            }
+            scanner.push(&slice, received == length, &mut inspect)?;
+            if let Some((tx, stop)) = &forward {
+                let sent = tokio::select! {
+                    biased;
+                    () = stop.cancelled() => false,
+                    result = tx.send(slice) => result.is_ok(),
+                };
+                if !sent {
+                    forward = None;
+                }
+            }
+        }
+    }
+    if received != length {
+        return Err(Failure::Invalid);
+    }
+    Ok(())
+}
+
+pub fn multipart_boundary(content_type: &str) -> Option<String> {
+    let media = content_type.parse::<mime::Mime>().ok()?;
+    let boundary = media.get_param(mime::BOUNDARY)?.as_str();
+    (!boundary.is_empty()
+        && boundary.len() <= 70
+        && boundary
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"'()+_,-./:=? ".contains(&byte))
+        && !boundary.ends_with(' '))
+    .then(|| boundary.to_owned())
+}
+
+enum Scanner {
+    Text(Window),
+    Multipart(Multipart),
+}
+
+impl Scanner {
+    fn push<E>(
+        &mut self,
+        bytes: &[u8],
+        eof: bool,
+        inspect: &mut impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<(), Failure<E>> {
+        match self {
+            Self::Text(window) => {
+                window.push(bytes, inspect)?;
+                if eof {
+                    window.finish(inspect)?;
+                }
+                Ok(())
+            }
+            Self::Multipart(parser) => parser.push(bytes, eof, inspect),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Window {
+    data: Vec<u8>,
+    new_data: bool,
+}
+
+impl Window {
+    fn push<E>(
+        &mut self,
+        mut bytes: &[u8],
+        inspect: &mut impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<(), Failure<E>> {
+        while !bytes.is_empty() {
+            let take = bytes.len().min(WINDOW - self.data.len());
+            self.data.extend_from_slice(&bytes[..take]);
+            self.new_data = true;
+            bytes = &bytes[take..];
+            if self.data.len() == WINDOW {
+                inspect(&self.data).map_err(Failure::Blocked)?;
+                self.data.drain(..WINDOW - OVERLAP);
+                self.new_data = false;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish<E>(
+        &mut self,
+        inspect: &mut impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<(), Failure<E>> {
+        if self.new_data {
+            inspect(&self.data).map_err(Failure::Blocked)?;
+        }
+        self.data.clear();
+        self.new_data = false;
+        Ok(())
+    }
+}
+
+struct Multipart {
+    buffer: BytesMut,
+    boundary: Vec<u8>,
+    first: Vec<u8>,
+    state: PartState,
+    text: Option<TextPart>,
+}
+
+#[derive(Default)]
+struct TextPart {
+    window: Window,
+    quoted: Option<BytesMut>,
+}
+
+impl TextPart {
+    fn push<E>(
+        &mut self,
+        data: &[u8],
+        inspect: &mut impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<(), Failure<E>> {
+        let Some(pending) = &mut self.quoted else {
+            return self.window.push(data, inspect);
+        };
+        pending.extend_from_slice(data);
+        while let Some(at) = memchr::memchr(b'=', pending) {
+            self.window.push(&pending.split_to(at), inspect)?;
+            if pending.starts_with(b"=\n") {
+                pending.advance(2);
+                continue;
+            }
+            if pending.len() < 3 {
+                return Ok(());
+            }
+            if !pending.starts_with(b"=\r\n") {
+                let hi = char::from(pending[1])
+                    .to_digit(16)
+                    .ok_or(Failure::Invalid)?;
+                let lo = char::from(pending[2])
+                    .to_digit(16)
+                    .ok_or(Failure::Invalid)?;
+                self.window.push(&[(hi * 16 + lo) as u8], inspect)?;
+            }
+            pending.advance(3);
+        }
+        self.window.push(pending, inspect)?;
+        pending.clear();
+        Ok(())
+    }
+
+    fn finish<E>(
+        &mut self,
+        inspect: &mut impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<(), Failure<E>> {
+        if self
+            .quoted
+            .as_ref()
+            .is_some_and(|pending| !pending.is_empty())
+        {
+            return Err(Failure::Invalid);
+        }
+        self.window.finish(inspect)
+    }
+}
+
+enum PartState {
+    Preamble,
+    Boundary,
+    Headers,
+    Data,
+    End,
+}
+
+impl Multipart {
+    fn new(boundary: &str) -> Self {
+        Self {
+            buffer: BytesMut::new(),
+            boundary: format!("\r\n--{boundary}").into_bytes(),
+            first: format!("--{boundary}").into_bytes(),
+            state: PartState::Preamble,
+            text: None,
+        }
+    }
+
+    fn push<E>(
+        &mut self,
+        chunk: &[u8],
+        eof: bool,
+        inspect: &mut impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<(), Failure<E>> {
+        if matches!(self.state, PartState::End) {
+            return Ok(());
+        }
+        self.buffer.extend_from_slice(chunk);
+        loop {
+            match self.state {
+                PartState::Preamble => {
+                    if self.buffer.len() < self.first.len() {
+                        break;
+                    }
+                    if self.buffer.starts_with(&self.first) {
+                        self.buffer.advance(self.first.len());
+                    } else if let Some(index) = memchr::memmem::find(&self.buffer, &self.boundary) {
+                        if index > HEADER_LIMIT {
+                            return Err(Failure::Invalid);
+                        }
+                        self.buffer.advance(index + self.boundary.len());
+                    } else {
+                        if self.buffer.len() > HEADER_LIMIT {
+                            return Err(Failure::Invalid);
+                        }
+                        break;
+                    }
+                    self.state = PartState::Boundary;
+                }
+                PartState::Boundary => match suffix(&self.buffer, eof) {
+                    Boundary::More => break,
+                    Boundary::Invalid => return Err(Failure::Invalid),
+                    Boundary::Part(n) => {
+                        self.buffer.advance(n);
+                        self.state = PartState::Headers;
+                    }
+                    Boundary::End => {
+                        self.buffer.clear();
+                        self.state = PartState::End;
+                        return Ok(());
+                    }
+                },
+                PartState::Headers => {
+                    let headers = if self.buffer.starts_with(b"\r\n") {
+                        Some(2)
+                    } else {
+                        memchr::memmem::find(&self.buffer, b"\r\n\r\n").map(|at| at + 4)
+                    };
+                    let Some(size) = headers else {
+                        if self.buffer.len() > HEADER_LIMIT {
+                            return Err(Failure::Invalid);
+                        }
+                        break;
+                    };
+                    if size > HEADER_LIMIT {
+                        return Err(Failure::Invalid);
+                    }
+                    let raw = self.buffer.split_to(size);
+                    let (name, filename, quoted) = part_headers(&raw).ok_or(Failure::Invalid)?;
+                    if let Some(filename) = filename {
+                        let text = format!("{name}= filename={filename}");
+                        inspect(text.as_bytes()).map_err(Failure::Blocked)?;
+                    } else {
+                        let mut window = Window::default();
+                        if !name.is_empty() {
+                            window.push(format!("{name}=").as_bytes(), inspect)?;
+                        }
+                        self.text = Some(TextPart {
+                            window,
+                            quoted: quoted.then(BytesMut::new),
+                        });
+                    }
+                    self.state = PartState::Data;
+                }
+                PartState::Data => {
+                    let finder = memchr::memmem::Finder::new(&self.boundary);
+                    let mut consumed = 0;
+                    for at in finder.find_iter(&self.buffer) {
+                        let after = at + self.boundary.len();
+                        match suffix(&self.buffer[after..], eof) {
+                            Boundary::More => {
+                                consumed = at;
+                                break;
+                            }
+                            Boundary::Invalid => {
+                                consumed = after;
+                            }
+                            Boundary::Part(_) | Boundary::End => {
+                                if let Some(mut text) = self.text.take() {
+                                    text.push(&self.buffer[..at], inspect)?;
+                                    text.finish(inspect)?;
+                                }
+                                self.buffer.advance(after);
+                                self.state = PartState::Boundary;
+                                break;
+                            }
+                        }
+                    }
+                    if matches!(self.state, PartState::Boundary) {
+                        continue;
+                    }
+                    let candidate_incomplete = consumed < self.buffer.len()
+                        && self.buffer[consumed..].starts_with(&self.boundary)
+                        && matches!(
+                            suffix(&self.buffer[consumed + self.boundary.len()..], eof),
+                            Boundary::More
+                        );
+                    let take = if candidate_incomplete {
+                        consumed
+                    } else {
+                        consumed.max(self.buffer.len().saturating_sub(self.boundary.len() - 1))
+                    };
+                    if let Some(text) = &mut self.text {
+                        text.push(&self.buffer[..take], inspect)?;
+                    }
+                    self.buffer.advance(take);
+                    break;
+                }
+                PartState::End => return Ok(()),
+            }
+        }
+        if eof { Err(Failure::Invalid) } else { Ok(()) }
+    }
+}
+
+enum Boundary {
+    More,
+    Invalid,
+    Part(usize),
+    End,
+}
+
+fn suffix(bytes: &[u8], eof: bool) -> Boundary {
+    let closed = bytes.starts_with(b"--");
+    let start = if closed { 2 } else { 0 };
+    let Some(padding) = bytes[start..]
+        .iter()
+        .position(|byte| !matches!(byte, b' ' | b'\t'))
+    else {
+        return if bytes.len() > HEADER_LIMIT {
+            Boundary::Invalid
+        } else if eof && closed {
+            Boundary::End
+        } else {
+            Boundary::More
+        };
+    };
+    let at = start + padding;
+    if bytes[at..].starts_with(b"\r\n") {
+        if closed {
+            Boundary::End
+        } else {
+            Boundary::Part(at + 2)
+        }
+    } else if !eof && matches!(&bytes[at..], b"-" | b"\r") {
+        Boundary::More
+    } else {
+        Boundary::Invalid
+    }
+}
+
+fn part_headers(raw: &[u8]) -> Option<(String, Option<String>, bool)> {
+    let mut fields = [httparse::EMPTY_HEADER; 64];
+    let httparse::Status::Complete((_, fields)) = httparse::parse_headers(raw, &mut fields).ok()?
+    else {
+        return None;
+    };
+    let mut disposition = fields
+        .iter()
+        .filter(|field| field.name.eq_ignore_ascii_case("content-disposition"));
+    let field = disposition.next()?;
+    if disposition.next().is_some() {
+        return None;
+    }
+    let raw = std::str::from_utf8(field.value).ok()?;
+    let metadata = format!("application/{raw}").parse::<mime::Mime>().ok()?;
+    if metadata.subtype().as_str() != "form-data" {
+        return None;
+    }
+    let mut parameters = HashSet::new();
+    if !metadata
+        .params()
+        .all(|(key, _)| parameters.insert(key.as_str()))
+    {
+        return None;
+    }
+    let name = metadata
+        .get_param("name")
+        .map_or("", |value| value.as_str())
+        .to_owned();
+    let filename = if let Some(value) = metadata.get_param("filename*") {
+        let mut parts = value.as_str().splitn(3, '\'');
+        let charset = parts.next()?.to_ascii_lowercase();
+        parts.next()?;
+        let decoded = percent_encoding::percent_decode_str(parts.next()?);
+        Some(match charset.as_str() {
+            "utf-8" | "us-ascii" => decoded.decode_utf8().ok()?.into_owned(),
+            "iso-8859-1" => decoded.map(char::from).collect(),
+            _ => return None,
+        })
+    } else {
+        metadata
+            .get_param("filename")
+            .map(|value| value.as_str().to_owned())
+    };
+    let mut transfers = fields
+        .iter()
+        .filter(|field| field.name.eq_ignore_ascii_case("content-transfer-encoding"));
+    let transfer = transfers.next();
+    if transfers.next().is_some() {
+        return None;
+    }
+    let quoted = transfer.is_some_and(|field| {
+        field
+            .value
+            .trim_ascii()
+            .eq_ignore_ascii_case(b"quoted-printable")
+    });
+    if filename.is_none()
+        && !quoted
+        && transfer.is_some_and(|field| {
+            let value = field.value.trim_ascii();
+            !value.eq_ignore_ascii_case(b"7bit")
+                && !value.eq_ignore_ascii_case(b"8bit")
+                && !value.eq_ignore_ascii_case(b"binary")
+        })
+    {
+        return None;
+    }
+    Some((
+        name,
+        filename.map(|filename| unquote_name(&filename).into_owned()),
+        quoted,
+    ))
+}
+
+fn unquote_name(value: &str) -> Cow<'_, str> {
+    if !value.contains('\\') {
+        return Cow::Borrowed(value);
+    }
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some(next @ ('\\' | '"')) => out.push(next),
+                Some(next) => {
+                    out.push(ch);
+                    out.push(next);
+                }
+                None => out.push(ch),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Cow::Owned(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multipart_reads_split_boundaries_and_inspects_names_and_decoded_fields() {
+        let body = b"--sample\r\nContent-Disposition: form-data; name=\"image\"; filename*=UTF-8''cover%20page.jpg\r\n\r\nignored-binary\r\n--sample\r\nContent-Disposition: form-data; name=\"description\"\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nhel=6Co=\r\nworld\r\n--sample--\r\n";
+        let mut seen = Vec::new();
+        let mut inspect = |bytes: &[u8]| {
+            seen.push(String::from_utf8_lossy(bytes).into_owned());
+            Ok::<_, ()>(())
+        };
+        for size in 1..=20 {
+            let mut scanner = Multipart::new("sample");
+            for (index, chunk) in body.chunks(size).enumerate() {
+                scanner
+                    .push(chunk, (index + 1) * size >= body.len(), &mut inspect)
+                    .unwrap();
+            }
+        }
+        for [filename, field] in seen.as_chunks::<2>().0 {
+            assert_eq!(filename, "image= filename=cover page.jpg");
+            assert_eq!(field, "description=helloworld");
+        }
+        assert_eq!(seen.len(), 40);
+    }
+
+    #[test]
+    fn text_inspection_includes_matches_across_window_boundaries() {
+        let mut window = Window::default();
+        let mut inspect = |bytes: &[u8]| {
+            if memchr::memmem::find(bytes, b"fixture-marker").is_some() {
+                Err(())
+            } else {
+                Ok(())
+            }
+        };
+        window.push(&vec![b'a'; WINDOW - 4], &mut inspect).unwrap();
+        window.push(b"fixture-", &mut inspect).unwrap();
+        window.push(b"marker", &mut inspect).unwrap();
+        assert!(matches!(
+            window.finish(&mut inspect),
+            Err(Failure::Blocked(()))
+        ));
+    }
+
+    #[test]
+    fn truncated_multipart_is_rejected() {
+        let mut scanner = Multipart::new("sample");
+        let body = b"--sample\r\nContent-Disposition: form-data; name=x\r\n\r\ntruncated";
+        let mut inspect = |_: &[u8]| Ok::<_, ()>(());
+        assert!(matches!(
+            scanner.push(body, true, &mut inspect),
+            Err(Failure::Invalid)
+        ));
+    }
+}

@@ -1,0 +1,272 @@
+use std::{
+    error::Error,
+    future::Future,
+    io,
+    net::SocketAddr,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+    time::Duration,
+};
+
+use axum::{Router, body::Body, extract::ConnectInfo, serve::Listener};
+use hyper::{body::Incoming, service::service_fn};
+use hyper_util::{
+    rt::{TokioExecutor, TokioIo, TokioTimer},
+    server::conn::auto::Builder,
+};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    net::{TcpListener, TcpStream},
+    sync::watch,
+    task::JoinSet,
+    time::{Sleep, sleep, timeout},
+};
+use tokio_rustls::{TlsAcceptor, server::TlsStream};
+use tokio_util::task::TaskTracker;
+use tower::ServiceExt;
+
+use crate::{
+    config::{Config, Tls},
+    upstream::duration,
+};
+
+#[derive(Clone, Copy)]
+pub struct Peer(pub SocketAddr);
+
+#[derive(Clone, Copy)]
+pub struct ConnectionPolicy {
+    header_timeout: Option<Duration>,
+    write_timeout: Option<Duration>,
+    max_header_bytes: u32,
+}
+
+impl ConnectionPolicy {
+    pub fn new(cfg: &Config) -> Self {
+        let header_timeout = duration(cfg.timeouts.read_header_seconds);
+        let idle_timeout = duration(cfg.timeouts.idle_seconds);
+        Self {
+            header_timeout: header_timeout.into_iter().chain(idle_timeout).min(),
+            write_timeout: duration(cfg.timeouts.write_seconds),
+            max_header_bytes: u32::try_from(cfg.limits.max_header_bytes).unwrap_or(u32::MAX),
+        }
+    }
+}
+
+pub async fn serve(
+    mut listener: impl Listener<Addr = SocketAddr>,
+    app: Router,
+    mut stop: watch::Receiver<bool>,
+    policy: ConnectionPolicy,
+) -> io::Result<()> {
+    let mut builder = Builder::new(TokioExecutor::new());
+    builder
+        .http1()
+        .timer(TokioTimer::new())
+        .header_read_timeout(policy.header_timeout);
+    builder
+        .http2()
+        .max_header_list_size(policy.max_header_bytes);
+    let builder = Arc::new(builder);
+    let connections = TaskTracker::new();
+    loop {
+        let (io, peer) = tokio::select! {
+            biased;
+            _ = stop.wait_for(|stopping| *stopping) => break,
+            accepted = listener.accept() => accepted,
+        };
+        let app = app.clone();
+        let builder = builder.clone();
+        let mut stop_connection = stop.clone();
+        connections.spawn(async move {
+            let handler = service_fn(move |request: hyper::Request<Incoming>| {
+                let mut request = request.map(Body::new);
+                request.extensions_mut().insert(ConnectInfo(Peer(peer)));
+                app.clone().oneshot(request)
+            });
+            let connection = builder.serve_connection_with_upgrades(
+                TokioIo::new(WriteDeadline::new(io, policy.write_timeout)),
+                handler,
+            );
+            tokio::pin!(connection);
+            let result = tokio::select! {
+                result = &mut connection => result,
+                () = async { let _ = stop_connection.wait_for(|stopping| *stopping).await; } => {
+                    connection.as_mut().graceful_shutdown();
+                    connection.await
+                }
+            };
+            if let Err(err) = result {
+                tracing::debug!(error = %err, "ingress connection closed");
+            }
+        });
+    }
+    drop(listener);
+    connections.close();
+    connections.wait().await;
+    Ok(())
+}
+
+struct WriteDeadline<I> {
+    io: I,
+    limit: Option<Duration>,
+    timer: Option<Pin<Box<Sleep>>>,
+}
+
+impl<I> WriteDeadline<I> {
+    fn new(io: I, limit: Option<Duration>) -> Self {
+        Self {
+            io,
+            limit,
+            timer: None,
+        }
+    }
+
+    fn poll_progress<T>(
+        &mut self,
+        cx: &mut Context<'_>,
+        result: Poll<io::Result<T>>,
+    ) -> Poll<io::Result<T>> {
+        if result.is_ready() {
+            self.timer = None;
+            return result;
+        }
+        if let Some(limit) = self.limit
+            && self
+                .timer
+                .get_or_insert_with(|| Box::pin(sleep(limit)))
+                .as_mut()
+                .poll(cx)
+                .is_ready()
+        {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "client write stalled",
+            )));
+        }
+        Poll::Pending
+    }
+}
+
+impl<I: AsyncRead + Unpin> AsyncRead for WriteDeadline<I> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+
+impl<I: AsyncWrite + Unpin> AsyncWrite for WriteDeadline<I> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let result = Pin::new(&mut self.io).poll_write(cx, buf);
+        self.poll_progress(cx, result)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let result = Pin::new(&mut self.io).poll_write_vectored(cx, bufs);
+        self.poll_progress(cx, result)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let result = Pin::new(&mut self.io).poll_flush(cx);
+        self.poll_progress(cx, result)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let result = Pin::new(&mut self.io).poll_shutdown(cx);
+        self.poll_progress(cx, result)
+    }
+}
+
+pub fn load_tls(settings: &Tls) -> Result<Option<TlsAcceptor>, Box<dyn Error>> {
+    if !settings.enabled {
+        return Ok(None);
+    }
+    let certificates =
+        CertificateDer::pem_file_iter(&settings.cert_file)?.collect::<Result<Vec<_>, _>>()?;
+    let key = PrivateKeyDer::from_pem_file(&settings.key_file)?;
+    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .with_no_client_auth()
+    .with_single_cert(certificates, key)?;
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(Some(TlsAcceptor::from(Arc::new(config))))
+}
+
+pub struct TlsListener {
+    tcp: TcpListener,
+    acceptor: TlsAcceptor,
+    deadline: Duration,
+    handshakes: JoinSet<Option<(TlsStream<TcpStream>, SocketAddr)>>,
+}
+
+impl TlsListener {
+    pub fn new(tcp: TcpListener, acceptor: TlsAcceptor, deadline: Duration) -> Self {
+        Self {
+            tcp,
+            acceptor,
+            deadline,
+            handshakes: JoinSet::new(),
+        }
+    }
+}
+
+impl Listener for TlsListener {
+    type Io = TlsStream<TcpStream>;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            tokio::select! {
+                (socket, peer) = Listener::accept(&mut self.tcp), if self.handshakes.len() < 256 => {
+                    let acceptor = self.acceptor.clone();
+                    let deadline = self.deadline;
+                    self.handshakes.spawn(async move {
+                        timeout(deadline, acceptor.accept(socket)).await.ok()?.ok().map(|io| (io, peer))
+                    });
+                }
+                Some(result) = self.handshakes.join_next(), if !self.handshakes.is_empty() => {
+                    if let Ok(Some(connection)) = result {
+                        return connection;
+                    }
+                }
+            }
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<Self::Addr> {
+        self.tcp.local_addr()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn blocked_client_write_times_out() {
+        let (writer, _reader) = tokio::io::duplex(1);
+        let mut writer = WriteDeadline::new(writer, Some(Duration::from_millis(20)));
+        writer.write_all(b"a").await.unwrap();
+        let error = writer.write_all(b"b").await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
+}

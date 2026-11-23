@@ -1,9 +1,14 @@
-use std::{collections::HashSet, error::Error, fmt, fs, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    error::Error,
+    fmt,
+    path::PathBuf,
+};
 
-use http::{HeaderMap, Uri};
-use percent_encoding::percent_decode;
+use http::{HeaderMap, Method, Uri};
+use percent_encoding::{percent_decode, percent_decode_str};
 use regex::bytes::{Regex, RegexBuilder};
-use serde::{Deserialize, de};
+use serde::{Deserialize, Serialize, de};
 
 #[derive(Clone, Copy, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -13,7 +18,7 @@ enum Kind {
     UserAgents,
 }
 
-#[derive(Clone, Copy, Deserialize, PartialEq)]
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 enum Target {
     Path,
@@ -22,29 +27,143 @@ enum Target {
     Body,
 }
 
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Exclusion {
+    #[serde(deserialize_with = "deserialize_regex")]
+    path: Regex,
+    #[serde(default)]
+    categories: HashSet<String>,
+    #[serde(default)]
+    rules: HashSet<String>,
+    #[serde(default, deserialize_with = "deserialize_methods")]
+    methods: HashSet<Method>,
+    #[serde(default)]
+    targets: Vec<Target>,
+}
+
+fn deserialize_regex<'de, D: de::Deserializer<'de>>(deserializer: D) -> Result<Regex, D::Error> {
+    let pattern = String::deserialize(deserializer)?;
+    RegexBuilder::new(&pattern)
+        .unicode(false)
+        .build()
+        .map_err(de::Error::custom)
+}
+
+fn deserialize_methods<'de, D: de::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<HashSet<Method>, D::Error> {
+    Vec::<String>::deserialize(deserializer)?
+        .into_iter()
+        .map(|method| {
+            Method::from_bytes(method.trim().to_ascii_uppercase().as_bytes())
+                .map_err(de::Error::custom)
+        })
+        .collect()
+}
+
+pub struct Scope<'a> {
+    categories: &'a HashMap<String, bool>,
+    matched: Vec<&'a Exclusion>,
+    method: &'a Method,
+}
+
+impl<'a> Scope<'a> {
+    pub fn new(
+        categories: &'a HashMap<String, bool>,
+        exclusions: &'a [Exclusion],
+        method: &'a Method,
+        path: &str,
+    ) -> Self {
+        let path = percent_decode_str(path).decode_utf8_lossy();
+        Self::decoded(categories, exclusions, method, &path)
+    }
+
+    pub fn decoded(
+        categories: &'a HashMap<String, bool>,
+        exclusions: &'a [Exclusion],
+        method: &'a Method,
+        path: &str,
+    ) -> Self {
+        let matched = exclusions
+            .iter()
+            .filter(|exclusion| exclusion.path.is_match(path.as_bytes()))
+            .collect();
+        Self {
+            categories,
+            matched,
+            method,
+        }
+    }
+
+    pub fn category_enabled(&self, category: &str) -> bool {
+        self.categories.get(category).copied().unwrap_or(true)
+    }
+
+    pub fn permits_check(&self, category: &str, name: &str) -> bool {
+        self.permits_named(category, name, None)
+    }
+
+    fn permits(&self, rule: &Rule, target: Option<Target>) -> bool {
+        self.permits_named(&rule.category, &rule.name, target)
+    }
+
+    fn permits_named(&self, category: &str, name: &str, target: Option<Target>) -> bool {
+        self.category_enabled(category)
+            && !self.matched.iter().any(|exclusion| {
+                let applies = match target {
+                    Some(target) => {
+                        (exclusion.methods.is_empty() || exclusion.methods.contains(self.method))
+                            && (exclusion.targets.is_empty() || exclusion.targets.contains(&target))
+                    }
+                    None => exclusion.methods.is_empty() && exclusion.targets.is_empty(),
+                };
+                applies
+                    && (exclusion.categories.is_empty() && exclusion.rules.is_empty()
+                        || exclusion.categories.contains(category)
+                        || exclusion.rules.contains(name))
+            })
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RuleFile {
     version: u32,
     kind: Kind,
+    #[serde(default)]
     patterns: Vec<Pattern>,
+    #[serde(default)]
+    disable: Vec<String>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Pattern {
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
+pub struct Pattern {
+    #[serde(alias = "name")]
     name: String,
+    #[serde(alias = "category")]
     category: String,
+    #[serde(alias = "pattern")]
     pattern: String,
-    #[serde(default)]
-    targets: Vec<Target>,
+    #[serde(alias = "targets")]
+    targets: Option<Vec<Target>>,
+    #[serde(alias = "severity")]
     severity: Option<String>,
-    #[serde(rename = "description")]
-    _description: Option<String>,
-    #[serde(default)]
+    #[serde(alias = "description")]
+    description: Option<String>,
+    #[serde(alias = "min_status", default)]
     min_status: u16,
 }
 
+#[derive(Deserialize, Serialize)]
+pub struct RulePatterns {
+    pub requests: Option<Vec<Pattern>>,
+    pub responses: Option<Vec<Pattern>>,
+    pub user_agents: Option<Vec<Pattern>>,
+}
+
+#[derive(Clone)]
 pub struct Rule {
     pub name: String,
     pub category: String,
@@ -52,6 +171,7 @@ pub struct Rule {
     regex: Regex,
     targets: Vec<Target>,
     min_status: u16,
+    description: Option<String>,
 }
 
 impl Rule {
@@ -66,7 +186,7 @@ impl Rule {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct RuleSet {
     requests: Vec<Rule>,
     responses: Vec<Rule>,
@@ -74,90 +194,162 @@ pub struct RuleSet {
 }
 
 impl RuleSet {
-    pub fn load(dir: &Path) -> Result<Self, Box<dyn Error>> {
-        let load = || -> Result<Self, Box<dyn Error>> {
-            let mut paths = fs::read_dir(dir)?
-                .map(|entry| entry.map(|entry| entry.path()))
-                .collect::<Result<Vec<_>, _>>()?;
-            paths.retain(|path| {
-                path.is_file()
-                    && path
-                        .extension()
-                        .and_then(|ext| ext.to_str())
-                        .is_some_and(|ext| {
-                            ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml")
-                        })
-            });
-            paths.sort_unstable();
-            if paths.is_empty() {
-                return Err("no YAML rule files found".into());
-            }
-            let mut rules = Self::default();
-            let mut seen = HashSet::new();
-            for path in paths {
-                let doc: RuleFile = serde_yaml::from_str(&fs::read_to_string(&path)?)
-                    .map_err(|err| format!("{}: {err}", path.display()))?;
-                if doc.version != 1 || doc.patterns.is_empty() {
-                    return Err(format!(
-                        "{}: expected version 1 and nonempty patterns",
-                        path.display()
-                    )
-                    .into());
-                }
-                let target = match doc.kind {
-                    Kind::Request => &mut rules.requests,
-                    Kind::Response => &mut rules.responses,
-                    Kind::UserAgents => &mut rules.user_agents,
-                };
-                for pattern in doc.patterns {
-                    let severity = pattern
-                        .severity
-                        .as_deref()
-                        .unwrap_or("")
-                        .trim()
-                        .to_ascii_lowercase();
-                    let severity = if severity.is_empty() {
-                        "medium".into()
-                    } else {
-                        severity
-                    };
-                    if pattern.name.trim().is_empty()
-                        || pattern.category.trim().is_empty()
-                        || pattern.pattern.is_empty()
-                        || pattern.pattern.len() > 16 * 1024
-                        || !matches!(severity.as_str(), "low" | "medium" | "high" | "critical")
-                        || pattern.min_status != 0 && !(100..=599).contains(&pattern.min_status)
-                        || !seen.insert(pattern.name.clone())
-                    {
-                        return Err(format!(
-                            "{}: invalid or duplicate rule {:?}",
-                            path.display(),
-                            pattern.name
-                        )
-                        .into());
-                    }
-                    let regex = RegexBuilder::new(&pattern.pattern)
-                        .unicode(false)
-                        .build()
-                        .map_err(|err| {
-                            format!("{}: rule {:?}: {err}", path.display(), pattern.name)
-                        })?;
-                    target.push(Rule {
-                        name: pattern.name,
-                        category: pattern.category,
-                        severity,
-                        regex,
-                        targets: pattern.targets,
-                        min_status: pattern.min_status,
-                    });
-                }
-            }
-            Ok(rules)
-        };
-        load().map_err(|err| format!("rules_dir {}: {err}", dir.display()).into())
+    pub fn counts(&self) -> (usize, usize) {
+        (self.requests.len(), self.responses.len())
     }
 
-    pub fn request_head(&self, uri: &Uri, headers: &HeaderMap) -> Option<&Rule> {
+    pub fn extend(
+        &mut self,
+        files: &[(PathBuf, Vec<u8>)],
+        seen: &mut HashSet<String>,
+        overlay: bool,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let mut disabled = HashSet::new();
+        for (path, data) in files {
+            let doc: RuleFile =
+                serde_yaml::from_slice(data).map_err(|err| format!("{}: {err}", path.display()))?;
+            if doc.version != 1 || doc.patterns.is_empty() && doc.disable.is_empty() {
+                return Err(format!(
+                    "{}: expected version 1 and rules or disable entries",
+                    path.display()
+                )
+                .into());
+            }
+            if !overlay && !doc.disable.is_empty() {
+                return Err(
+                    format!("{}: disable is only valid in an overlay", path.display()).into(),
+                );
+            }
+            disabled.extend(doc.disable);
+            self.add_patterns(doc.kind, doc.patterns, seen, &path.display().to_string())?;
+        }
+        if let Some(name) = disabled.iter().find(|name| !seen.contains(*name)) {
+            return Err(
+                format!("invalid overlay: disable references unknown rule {name:?}").into(),
+            );
+        }
+        for list in [
+            &mut self.requests,
+            &mut self.responses,
+            &mut self.user_agents,
+        ] {
+            list.retain(|rule| !disabled.contains(&rule.name));
+        }
+        Ok(())
+    }
+
+    fn add_patterns(
+        &mut self,
+        kind: Kind,
+        patterns: impl IntoIterator<Item = Pattern>,
+        seen: &mut HashSet<String>,
+        source: &str,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let target = match kind {
+            Kind::Request => &mut self.requests,
+            Kind::Response => &mut self.responses,
+            Kind::UserAgents => &mut self.user_agents,
+        };
+        for pattern in patterns {
+            let severity = pattern
+                .severity
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let severity = if severity.is_empty() {
+                "medium".into()
+            } else {
+                severity
+            };
+            if pattern.name.trim().is_empty()
+                || pattern.category.trim().is_empty()
+                || pattern.pattern.is_empty()
+                || pattern.pattern.len() > 16 * 1024
+                || !matches!(severity.as_str(), "low" | "medium" | "high" | "critical")
+                || pattern.min_status != 0 && !(100..=599).contains(&pattern.min_status)
+                || !seen.insert(pattern.name.clone())
+            {
+                return Err(
+                    format!("{source}: invalid or duplicate rule {:?}", pattern.name).into(),
+                );
+            }
+            let regex = RegexBuilder::new(&pattern.pattern)
+                .unicode(false)
+                .build()
+                .map_err(|err| format!("{source}: rule {:?}: {err}", pattern.name))?;
+            target.push(Rule {
+                name: pattern.name,
+                category: pattern.category,
+                severity,
+                regex,
+                targets: pattern.targets.unwrap_or_default(),
+                min_status: pattern.min_status,
+                description: pattern.description,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn from_patterns(patterns: RulePatterns) -> Result<Self, Box<dyn Error + Send + Sync>> {
+        let mut set = Self::default();
+        let mut seen = HashSet::new();
+        for (kind, entries) in [
+            (Kind::Request, patterns.requests),
+            (Kind::Response, patterns.responses),
+            (Kind::UserAgents, patterns.user_agents),
+        ] {
+            set.add_patterns(
+                kind,
+                entries.into_iter().flatten(),
+                &mut seen,
+                "stored rules",
+            )?;
+        }
+        Ok(set)
+    }
+
+    pub fn patterns(&self) -> RulePatterns {
+        let patterns = |rules: &[Rule]| {
+            Some(
+                rules
+                    .iter()
+                    .map(|rule| Pattern {
+                        name: rule.name.clone(),
+                        category: rule.category.clone(),
+                        pattern: rule.regex.as_str().into(),
+                        targets: Some(rule.targets.clone()),
+                        severity: Some(rule.severity.clone()),
+                        description: Some(rule.description.clone().unwrap_or_default()),
+                        min_status: rule.min_status,
+                    })
+                    .collect(),
+            )
+        };
+        RulePatterns {
+            requests: patterns(&self.requests),
+            responses: patterns(&self.responses),
+            user_agents: patterns(&self.user_agents),
+        }
+    }
+
+    pub fn categories(&self) -> impl Iterator<Item = &str> {
+        self.requests
+            .iter()
+            .chain(&self.responses)
+            .chain(&self.user_agents)
+            .map(|rule| rule.category.as_str())
+    }
+
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.requests
+            .iter()
+            .chain(&self.responses)
+            .chain(&self.user_agents)
+            .map(|rule| rule.name.as_str())
+    }
+
+    pub fn request_head(&self, uri: &Uri, headers: &HeaderMap, scope: &Scope<'_>) -> Option<&Rule> {
         if self.requests.is_empty() {
             return None;
         }
@@ -174,22 +366,29 @@ impl RuleSet {
             }
         }
         self.requests.iter().find(|rule| {
-            inputs
-                .iter()
-                .any(|(target, value)| rule.targets(*target) && rule.matches(value))
+            inputs.iter().any(|(target, value)| {
+                rule.targets(*target) && scope.permits(rule, Some(*target)) && rule.matches(value)
+            })
         })
     }
 
-    pub fn user_agent(&self, value: &str) -> Option<&Rule> {
-        self.user_agents.iter().find(|rule| rule.matches(value))
+    pub fn user_agent(&self, value: &str, scope: &Scope<'_>) -> Option<&Rule> {
+        self.user_agents
+            .iter()
+            .find(|rule| scope.category_enabled(&rule.category) && rule.matches(value))
     }
 
-    pub fn has_request_body_rules(&self) -> bool {
-        self.requests.iter().any(|rule| rule.targets(Target::Body))
-            || self.responses.iter().any(|rule| rule.min_status == 0)
+    pub fn has_request_body_rules(&self, scope: &Scope<'_>) -> bool {
+        self.requests
+            .iter()
+            .any(|rule| rule.targets(Target::Body) && scope.permits(rule, Some(Target::Body)))
+            || self
+                .responses
+                .iter()
+                .any(|rule| rule.min_status == 0 && scope.permits(rule, None))
     }
 
-    pub fn request_body(&self, body: &[u8], media: &str) -> Option<&Rule> {
+    pub fn request_body(&self, body: &[u8], media: &str, scope: &Scope<'_>) -> Option<&Rule> {
         let raw = String::from_utf8_lossy(body);
         let parsed = media
             .contains("json")
@@ -201,27 +400,33 @@ impl RuleSet {
         let decoded = decode(text);
         self.requests
             .iter()
-            .find(|rule| rule.targets(Target::Body) && rule.matches(&decoded))
+            .find(|rule| {
+                rule.targets(Target::Body)
+                    && scope.permits(rule, Some(Target::Body))
+                    && rule.matches(&decoded)
+            })
             .or_else(|| {
-                self.responses
-                    .iter()
-                    .find(|rule| rule.min_status == 0 && rule.matches(text))
+                self.responses.iter().find(|rule| {
+                    rule.min_status == 0 && scope.permits(rule, None) && rule.matches(text)
+                })
             })
     }
 
-    pub fn has_response_rules(&self, status: u16) -> bool {
-        self.responses.iter().any(|rule| status >= rule.min_status)
-    }
-
-    pub fn response_body(&self, status: u16, body: &[u8]) -> Option<&Rule> {
-        let text = String::from_utf8_lossy(body);
+    pub fn has_response_rules(&self, status: u16, scope: &Scope<'_>) -> bool {
         self.responses
             .iter()
-            .find(|rule| status >= rule.min_status && rule.matches(&text))
+            .any(|rule| status >= rule.min_status && scope.permits(rule, None))
+    }
+
+    pub fn response_body(&self, status: u16, body: &[u8], scope: &Scope<'_>) -> Option<&Rule> {
+        let text = String::from_utf8_lossy(body);
+        self.responses.iter().find(|rule| {
+            status >= rule.min_status && scope.permits(rule, None) && rule.matches(&text)
+        })
     }
 }
 
-fn decode(input: &str) -> String {
+pub fn decode(input: &str) -> String {
     let once = percent_decode(input.replace('+', " ").as_bytes())
         .decode_utf8_lossy()
         .into_owned();
@@ -294,5 +499,63 @@ impl<'de> de::Visitor<'de> for JsonText {
             self.0.push_str(&value.0);
         }
         Ok(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exclusions_preserve_unrelated_inputs_and_response_scopes() {
+        let files = vec![
+            (
+                PathBuf::from("request.yml"),
+                br#"version: 1
+kind: request
+patterns:
+  - {name: fixture, category: test, targets: [query, body], pattern: MARKER}
+"#
+                .to_vec(),
+            ),
+            (
+                PathBuf::from("response.yml"),
+                br#"version: 1
+kind: response
+patterns:
+  - {name: response-fixture, category: test, min_status: 400, pattern: MARKER}
+"#
+                .to_vec(),
+            ),
+        ];
+        let mut rules = RuleSet::default();
+        rules.extend(&files, &mut HashSet::new(), false).unwrap();
+        let exclusions: Vec<Exclusion> = serde_yaml::from_str(
+            "- {path: '^/form$', methods: [post], targets: [body], rules: [fixture]}",
+        )
+        .unwrap();
+        let categories = HashMap::new();
+        let scope = Scope::new(&categories, &exclusions, &Method::POST, "/form");
+        assert!(!rules.has_request_body_rules(&scope));
+        assert!(
+            rules
+                .request_head(
+                    &"/form?q=MARKER".parse().unwrap(),
+                    &HeaderMap::new(),
+                    &scope
+                )
+                .is_some()
+        );
+        assert!(rules.response_body(500, b"MARKER", &scope).is_some());
+        let scope = Scope::new(&categories, &exclusions, &Method::PUT, "/form");
+        assert!(
+            rules
+                .request_body(b"MARKER", "text/plain", &scope)
+                .is_some()
+        );
+        let categories = HashMap::from([("test".into(), false)]);
+        let scope = Scope::new(&categories, &[], &Method::GET, "/form");
+        assert!(!rules.has_request_body_rules(&scope));
+        assert!(!rules.has_response_rules(500, &scope));
     }
 }

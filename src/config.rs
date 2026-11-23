@@ -1,9 +1,15 @@
 use ipnet::IpNet;
 use serde::{Deserialize, Deserializer, de};
 use std::{
+    collections::HashMap,
     env, fs,
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
+};
+
+use crate::{
+    path_policy::{AllowedPaths, InspectionPaths},
+    rules::Exclusion,
 };
 
 #[derive(Deserialize)]
@@ -11,16 +17,188 @@ use std::{
 pub struct Config {
     pub sites: Vec<Site>,
     pub rules_dir: Option<PathBuf>,
+    #[serde(default = "default_rule_reload_interval")]
+    pub rule_reload_interval_seconds: u64,
+    #[serde(default)]
+    pub mode: Mode,
+    #[serde(default)]
+    pub log: LogConfig,
+    #[serde(default)]
+    pub postgres: Postgres,
+    #[serde(default)]
+    pub redis: RedisState,
+    #[serde(default)]
+    pub reputation: Reputation,
+    #[serde(default)]
+    pub ip_share: crate::ip_share::Config,
+    #[serde(default)]
+    pub rules: HashMap<String, bool>,
+    #[serde(default)]
+    pub exclusions: Vec<Exclusion>,
+    #[serde(default)]
+    pub paths: InspectionPaths,
+    #[serde(default)]
+    pub trusted_domains: Vec<String>,
+    #[serde(default = "default_skip_paths")]
+    pub skip_paths: Vec<String>,
     #[serde(default)]
     pub ip_filter: IpFilter,
     #[serde(default, deserialize_with = "deserialize_networks")]
     pub trusted_proxies: Vec<IpNet>,
+    #[serde(default, deserialize_with = "deserialize_networks")]
+    pub cloudflare_proxies: Vec<IpNet>,
     #[serde(default)]
     pub limits: Limits,
     #[serde(default)]
     pub rate_limit: RateLimit,
     #[serde(default)]
     pub timeouts: Timeouts,
+    #[serde(default)]
+    pub upstream_pool: UpstreamPool,
+    #[serde(default)]
+    pub tls: Tls,
+    #[serde(default)]
+    pub data_api: DataApi,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LogConfig {
+    pub file: Option<PathBuf>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Reputation {
+    pub enabled: bool,
+    pub auto_ban: bool,
+    pub window_hours: i32,
+    pub threshold: i64,
+    pub ban_hours: i32,
+    pub scan_interval_seconds: u64,
+    pub refresh_interval_seconds: u64,
+}
+
+impl Default for Reputation {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            auto_ban: true,
+            window_hours: 24,
+            threshold: 20,
+            ban_hours: 24,
+            scan_interval_seconds: 30,
+            refresh_interval_seconds: 15,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Postgres {
+    pub url: String,
+    pub retention_days: i32,
+    pub purge_interval_minutes: u32,
+}
+
+impl Default for Postgres {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            retention_days: 90,
+            purge_interval_minutes: 60,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RedisState {
+    url: String,
+    namespace: String,
+    timeout_ms: u64,
+}
+
+impl Default for RedisState {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            namespace: "waf:module:".into(),
+            timeout_ms: 2000,
+        }
+    }
+}
+
+impl RedisState {
+    pub fn store(&self) -> Result<Option<waf::redis_state::Store>, waf::redis_state::Error> {
+        let url = self.url.trim();
+        if url.is_empty() {
+            return Ok(None);
+        }
+        waf::redis_state::Store::new(
+            url,
+            &self.namespace,
+            std::time::Duration::from_millis(self.timeout_ms),
+        )
+        .map(Some)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DataApi {
+    pub enabled: bool,
+    pub listen: String,
+    pub token: String,
+}
+
+impl Default for DataApi {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            listen: "127.0.0.1:9090".into(),
+            token: String::new(),
+        }
+    }
+}
+
+impl DataApi {
+    pub fn address(&self) -> Result<Option<SocketAddr>, Box<dyn std::error::Error>> {
+        if !self.enabled {
+            return Ok(None);
+        }
+        if self.token.trim().is_empty()
+            || self.token.contains("${")
+            || http::HeaderValue::from_str(&self.token).is_err()
+        {
+            return Err("data_api.enabled requires a valid data_api.token".into());
+        }
+        let listen = self.listen.trim();
+        let addr = if listen.starts_with(':') {
+            format!("0.0.0.0{listen}").parse::<SocketAddr>()
+        } else {
+            listen.parse::<SocketAddr>()
+        };
+        Ok(Some(addr.map_err(|err| {
+            format!("invalid data_api.listen: {err}")
+        })?))
+    }
+}
+
+#[derive(Clone, Copy, Default, Deserialize, serde::Serialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    #[default]
+    Block,
+    Monitor,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Tls {
+    pub enabled: bool,
+    pub cert_file: PathBuf,
+    pub key_file: PathBuf,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -39,8 +217,14 @@ pub struct Site {
     pub name: String,
     pub listen: String,
     pub upstream: String,
+    pub rules_overlay_dir: Option<PathBuf>,
+    pub ws_upstream: Option<String>,
+    #[serde(default)]
+    pub ws_routes: Vec<WsRoute>,
     #[serde(default)]
     pub hosts: Vec<String>,
+    #[serde(default)]
+    pub allowed_paths: AllowedPaths,
     #[serde(default)]
     pub max_upload_bytes: Option<u64>,
     pub max_body_bytes: Option<u64>,
@@ -50,6 +234,18 @@ pub struct Site {
     pub max_concurrent_requests: Option<usize>,
     #[serde(default)]
     pub challenge: bool,
+}
+
+fn default_rule_reload_interval() -> u64 {
+    30
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WsRoute {
+    pub path: String,
+    #[serde(default)]
+    pub strip_prefix: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -88,8 +284,11 @@ impl Default for Limits {
 pub struct RateLimit {
     pub enabled: bool,
     pub requests_per_second: f64,
-    pub burst: u32,
+    pub burst: f64,
     pub ban_seconds: u64,
+    pub max_ban_seconds: Option<u64>,
+    pub escalation_window_seconds: u64,
+    pub profiles: Vec<RateProfile>,
     pub redis: Option<RedisRateLimit>,
 }
 impl Default for RateLimit {
@@ -97,11 +296,42 @@ impl Default for RateLimit {
         Self {
             enabled: true,
             requests_per_second: 100.0,
-            burst: 300,
+            burst: 300.0,
             ban_seconds: 5,
+            max_ban_seconds: None,
+            escalation_window_seconds: 3600,
+            profiles: Vec::new(),
             redis: None,
         }
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RateProfile {
+    pub name: String,
+    pub path: String,
+    #[serde(default)]
+    pub methods: Vec<String>,
+    #[serde(default)]
+    pub header: String,
+    #[serde(default)]
+    pub navigation_only: bool,
+    pub requests_per_second: f64,
+    pub burst: f64,
+    pub ban_seconds: u64,
+}
+
+fn default_skip_paths() -> Vec<String> {
+    [
+        r"^/_next/static/",
+        r"^/__nextjs",
+        r"^/favicon\.ico$",
+        r"\.(?:js|mjs|css|woff2?|ttf|otf|eot|png|jpe?g|gif|svg|webp|avif|ico|bmp)$",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
 }
 
 #[derive(Deserialize)]
@@ -111,6 +341,16 @@ pub struct RedisRateLimit {
     pub namespace: String,
     #[serde(default = "default_redis_timeout")]
     pub timeout_ms: u64,
+    #[serde(default)]
+    pub on_failure: RedisFailure,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum RedisFailure {
+    #[default]
+    Unavailable,
+    Local,
 }
 
 impl RedisRateLimit {
@@ -134,19 +374,52 @@ fn default_redis_timeout() -> u64 {
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Timeouts {
-    #[serde(alias = "read_header_seconds")]
     pub request_body_seconds: u64,
+    pub read_header_seconds: u64,
+    pub read_seconds: u64,
+    pub write_seconds: u64,
     pub idle_seconds: u64,
     pub upstream_seconds: u64,
+    pub upload_seconds: u64,
     pub shutdown_seconds: u64,
+    pub tls_handshake_seconds: u64,
 }
 impl Default for Timeouts {
     fn default() -> Self {
         Self {
             request_body_seconds: 10,
+            read_header_seconds: 10,
+            read_seconds: 0,
+            write_seconds: 0,
             idle_seconds: 120,
             upstream_seconds: 30,
+            upload_seconds: 900,
             shutdown_seconds: 30,
+            tls_handshake_seconds: 10,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct UpstreamPool {
+    pub max_idle_conns: usize,
+    pub max_idle_conns_per_host: usize,
+    pub max_in_flight_per_origin: usize,
+    pub idle_conn_seconds: Option<u64>,
+    pub dial_timeout_seconds: u64,
+    pub response_header_seconds: Option<u64>,
+}
+
+impl Default for UpstreamPool {
+    fn default() -> Self {
+        Self {
+            max_idle_conns: 1024,
+            max_idle_conns_per_host: 256,
+            max_in_flight_per_origin: 0,
+            idle_conn_seconds: None,
+            dial_timeout_seconds: 5,
+            response_header_seconds: None,
         }
     }
 }
@@ -161,6 +434,22 @@ impl Config {
         Ok(cfg)
     }
     fn validate(&mut self, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+        self.postgres.url = self.postgres.url.trim().to_owned();
+        if self.reputation.enabled
+            && (self.postgres.url.is_empty()
+                || !(1..=8760).contains(&self.reputation.window_hours)
+                || self.reputation.threshold < 1
+                || !(0..=8760).contains(&self.reputation.ban_hours)
+                || !(1..=86400).contains(&self.reputation.scan_interval_seconds)
+                || !(1..=86400).contains(&self.reputation.refresh_interval_seconds))
+        {
+            return Err("invalid reputation policy or missing postgres.url".into());
+        }
+        if self.postgres.retention_days <= 0 || self.postgres.purge_interval_minutes == 0 {
+            return Err(
+                "postgres retention_days and purge_interval_minutes must be positive".into(),
+            );
+        }
         if self.sites.is_empty() {
             return Err("configuration must define at least one site".into());
         }
@@ -174,18 +463,35 @@ impl Config {
                 .listen
                 .parse()
                 .map_err(|e| format!("site {} listen address: {e}", site.name))?;
-            let upstream = url::Url::parse(&site.upstream)?;
-            if !matches!(upstream.scheme(), "http" | "https")
-                || upstream.host_str().is_none()
-                || upstream.query().is_some()
-                || upstream.fragment().is_some()
-                || !upstream.username().is_empty()
-                || upstream.password().is_some()
-            {
-                return Err(format!("site {} upstream must be an http(s) URL", site.name).into());
-            }
             site.listen = listen.to_string();
-            site.upstream = upstream.as_str().trim_end_matches('/').to_owned();
+            site.upstream = normalize_upstream(&site.upstream)
+                .map_err(|err| format!("site {} upstream: {err}", site.name))?;
+            if let Some(upstream) = &mut site.ws_upstream {
+                *upstream = normalize_upstream(upstream)
+                    .map_err(|err| format!("site {} ws_upstream: {err}", site.name))?;
+                if site.ws_routes.is_empty() {
+                    site.ws_routes.push(WsRoute {
+                        path: "/socket.io".into(),
+                        strip_prefix: String::new(),
+                    });
+                }
+                for route in &mut site.ws_routes {
+                    if !route.path.starts_with('/')
+                        || route.path.contains(['?', '#', '\\'])
+                        || route.path.chars().any(char::is_control)
+                        || !route.strip_prefix.is_empty() && !route.strip_prefix.starts_with('/')
+                    {
+                        return Err(format!(
+                            "site {}: invalid WebSocket route {:?}",
+                            site.name, route.path
+                        )
+                        .into());
+                    }
+                    route.path = route.path.trim_end_matches('/').to_owned();
+                }
+            } else if !site.ws_routes.is_empty() {
+                return Err(format!("site {}: ws_routes requires ws_upstream", site.name).into());
+            }
             if site.challenge {
                 return Err(format!("site {}: challenge is unavailable", site.name).into());
             }
@@ -229,6 +535,18 @@ impl Config {
                 }
             }
         }
+        if let Some(admin) = self.data_api.address()?
+            && admin.port() != 0
+            && self.sites.iter().any(|site| {
+                let listen: SocketAddr = site.listen.parse().expect("validated site listener");
+                admin.port() == listen.port()
+                    && (admin.ip() == listen.ip()
+                        || admin.ip().is_unspecified()
+                        || listen.ip().is_unspecified())
+            })
+        {
+            return Err("data_api.listen overlaps a proxy listener".into());
+        }
         if self.limits.max_url_length == 0
             || self.limits.max_header_bytes == 0
             || self.limits.max_body_bytes == 0
@@ -238,50 +556,70 @@ impl Config {
         {
             return Err("invalid URL/header/body/concurrency limits".into());
         }
-        if self.rate_limit.enabled
-            && (!self.rate_limit.requests_per_second.is_finite()
-                || self.rate_limit.requests_per_second <= 0.0
-                || self.rate_limit.burst == 0
-                || std::time::Instant::now()
-                    .checked_add(std::time::Duration::from_secs(self.rate_limit.ban_seconds))
-                    .is_none())
+        if self.upstream_pool.max_in_flight_per_origin > tokio::sync::Semaphore::MAX_PERMITS
+            || self.upstream_pool.dial_timeout_seconds == 0
         {
-            return Err("invalid rate-limit settings".into());
+            return Err("invalid upstream pool limits".into());
         }
-        if let Some(redis) = &self.rate_limit.redis {
-            redis.client()?;
-            if redis.namespace.is_empty()
-                || redis.namespace.len() > 64
-                || !redis
-                    .namespace
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        let now = tokio::time::Instant::now();
+        let seconds = [
+            self.timeouts.request_body_seconds,
+            self.timeouts.read_header_seconds,
+            self.timeouts.read_seconds,
+            self.timeouts.write_seconds,
+            self.timeouts.idle_seconds,
+            self.timeouts.upstream_seconds,
+            self.timeouts.upload_seconds,
+            self.timeouts.shutdown_seconds,
+            self.timeouts.tls_handshake_seconds,
+            self.upstream_pool.dial_timeout_seconds,
+            self.upstream_pool.idle_conn_seconds.unwrap_or_default(),
+            self.upstream_pool
+                .response_header_seconds
+                .unwrap_or_default(),
+        ];
+        if seconds.into_iter().any(|seconds| {
+            now.checked_add(std::time::Duration::from_secs(seconds))
+                .is_none()
+        }) {
+            return Err("configured timeout is out of range".into());
+        }
+        let config_dir = path.parent().unwrap_or_else(|| Path::new("."));
+        self.log.file = self
+            .log
+            .file
+            .take()
+            .filter(|path| !path.as_os_str().is_empty())
+            .map(|path| config_dir.join(path));
+        for dir in self.rules_dir.iter_mut().chain(
+            self.sites
+                .iter_mut()
+                .filter_map(|site| site.rules_overlay_dir.as_mut()),
+        ) {
+            if dir.as_os_str().is_empty() {
+                return Err("rule directory must not be empty".into());
+            }
+            *dir = config_dir.join(&dir);
+        }
+        if now
+            .checked_add(std::time::Duration::from_secs(
+                self.rule_reload_interval_seconds,
+            ))
+            .is_none()
+        {
+            return Err("rule reload interval is out of range".into());
+        }
+        if self.tls.enabled {
+            if self.tls.cert_file.as_os_str().is_empty()
+                || self.tls.key_file.as_os_str().is_empty()
+                || self.timeouts.tls_handshake_seconds == 0
             {
                 return Err(
-                    "rate_limit.redis.namespace must be 1–64 ASCII letters, digits, '-' or '_'"
-                        .into(),
+                    "TLS requires cert_file, key_file and a positive handshake timeout".into(),
                 );
             }
-            if !(1..=5_000).contains(&redis.timeout_ms) {
-                return Err("rate_limit.redis.timeout_ms must be between 1 and 5000".into());
-            }
-            // Leave room for the Redis epoch timestamp in Lua's exact integer range.
-            const MAX_TTL_MS: f64 = (1_u64 << 52) as f64;
-            let refill_ms =
-                (f64::from(self.rate_limit.burst) / self.rate_limit.requests_per_second * 1000.0)
-                    .ceil();
-            if !self.rate_limit.enabled
-                || refill_ms > MAX_TTL_MS
-                || self.rate_limit.ban_seconds as f64 * 1000.0 > MAX_TTL_MS
-            {
-                return Err("Redis requires an enabled rate limiter with representable refill and ban durations".into());
-            }
-        }
-        if let Some(dir) = &mut self.rules_dir {
-            if dir.as_os_str().is_empty() {
-                return Err("rules_dir must not be empty".into());
-            }
-            *dir = path.parent().unwrap_or_else(|| Path::new(".")).join(&dir);
+            self.tls.cert_file = config_dir.join(&self.tls.cert_file);
+            self.tls.key_file = config_dir.join(&self.tls.key_file);
         }
         Ok(())
     }
@@ -290,6 +628,19 @@ pub fn normalize_host(host: &str) -> String {
     host.trim().trim_end_matches('.').to_ascii_lowercase()
 }
 
+fn normalize_upstream(value: &str) -> Result<String, &'static str> {
+    let upstream = url::Url::parse(value).map_err(|_| "invalid upstream URL")?;
+    if !matches!(upstream.scheme(), "http" | "https")
+        || upstream.host_str().is_none()
+        || upstream.query().is_some()
+        || upstream.fragment().is_some()
+        || !upstream.username().is_empty()
+        || upstream.password().is_some()
+    {
+        return Err("expected an HTTP(S) upstream without credentials, query or fragment");
+    }
+    Ok(upstream.as_str().trim_end_matches('/').to_owned())
+}
 fn deserialize_networks<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Vec<IpNet>, D::Error> {
