@@ -18,7 +18,7 @@ use tracing::warn;
 
 use crate::{
     config::{Config, Limits, Site, normalize_host},
-    rate_limit::Limiter,
+    rate_limit::{RateDecision, RateLimiter},
     rules::{Rule, RuleSet},
 };
 
@@ -37,8 +37,7 @@ pub struct AppState {
     inspection_timeout: Duration,
     upstream_timeout: Duration,
     client: Client,
-    limiter: Limiter,
-    rate_enabled: bool,
+    limiter: Arc<RateLimiter>,
     rules: Arc<RuleSet>,
 }
 
@@ -47,6 +46,7 @@ impl AppState {
         cfg: &Config,
         sites: Vec<Site>,
         rules: Arc<RuleSet>,
+        limiter: Arc<RateLimiter>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let upstream_timeout = Duration::from_secs(cfg.timeouts.upstream_seconds.max(1));
         let client = Client::builder()
@@ -75,12 +75,7 @@ impl AppState {
             inspection_timeout: Duration::from_secs(cfg.timeouts.request_body_seconds.max(1)),
             upstream_timeout,
             client,
-            limiter: Limiter::new(
-                cfg.rate_limit.requests_per_second,
-                cfg.rate_limit.burst,
-                Duration::from_secs(cfg.rate_limit.ban_seconds),
-            ),
-            rate_enabled: cfg.rate_limit.enabled,
+            limiter,
             rules,
         })
     }
@@ -103,6 +98,17 @@ impl AppState {
                     .is_some_and(|host| site.site.hosts.contains(host))
             })
             .or_else(|| self.sites.iter().find(|site| site.site.hosts.is_empty()))
+    }
+}
+
+pub async fn ready(State(state): State<Arc<AppState>>) -> (StatusCode, &'static str) {
+    if state.limiter.ready().await {
+        (StatusCode::OK, "ready\n")
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "rate limiter unavailable\n",
+        )
     }
 }
 
@@ -187,12 +193,24 @@ pub async fn handle(
         if let Some(rule) = state.rules.user_agent(&ua) {
             return blocked_rule(site, rule, false);
         }
-        if state.rate_enabled
-            && !state
-                .limiter
-                .allow(&format!("{}:{}", site.site.name, rate_key(client_ip)))
+        match state
+            .limiter
+            .decide(&site.site.name, rate_key(client_ip))
+            .await
         {
-            return error(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
+            RateDecision::Allow => {}
+            RateDecision::Limited { retry_after } => {
+                let mut response = error(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
+                if let Some(seconds) = retry_after {
+                    response
+                        .headers_mut()
+                        .insert(header::RETRY_AFTER, HeaderValue::from(seconds));
+                }
+                return response;
+            }
+            RateDecision::Unavailable => {
+                return error(StatusCode::SERVICE_UNAVAILABLE, "rate limiter unavailable");
+            }
         }
         if let Some(rule) = state.rules.request_head(request.uri(), request.headers()) {
             return blocked_rule(site, rule, false);

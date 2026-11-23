@@ -90,6 +90,7 @@ pub struct RateLimit {
     pub requests_per_second: f64,
     pub burst: u32,
     pub ban_seconds: u64,
+    pub redis: Option<RedisRateLimit>,
 }
 impl Default for RateLimit {
     fn default() -> Self {
@@ -98,8 +99,36 @@ impl Default for RateLimit {
             requests_per_second: 100.0,
             burst: 300,
             ban_seconds: 5,
+            redis: None,
         }
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RedisRateLimit {
+    url: String,
+    pub namespace: String,
+    #[serde(default = "default_redis_timeout")]
+    pub timeout_ms: u64,
+}
+
+impl RedisRateLimit {
+    pub fn client(&self) -> Result<redis::Client, &'static str> {
+        let url = url::Url::parse(&self.url).map_err(|_| "invalid rate_limit.redis.url")?;
+        if !matches!(url.scheme(), "redis" | "rediss")
+            || url.host().is_none()
+            || url.fragment().is_some()
+            || url.query().is_some()
+        {
+            return Err("rate_limit.redis.url must be a redis:// or rediss:// TCP endpoint");
+        }
+        redis::Client::open(url).map_err(|_| "invalid rate_limit.redis.url")
+    }
+}
+
+fn default_redis_timeout() -> u64 {
+    200
 }
 
 #[derive(Debug, Deserialize)]
@@ -109,6 +138,7 @@ pub struct Timeouts {
     pub request_body_seconds: u64,
     pub idle_seconds: u64,
     pub upstream_seconds: u64,
+    pub shutdown_seconds: u64,
 }
 impl Default for Timeouts {
     fn default() -> Self {
@@ -116,6 +146,7 @@ impl Default for Timeouts {
             request_body_seconds: 10,
             idle_seconds: 120,
             upstream_seconds: 30,
+            shutdown_seconds: 30,
         }
     }
 }
@@ -216,6 +247,35 @@ impl Config {
                     .is_none())
         {
             return Err("invalid rate-limit settings".into());
+        }
+        if let Some(redis) = &self.rate_limit.redis {
+            redis.client()?;
+            if redis.namespace.is_empty()
+                || redis.namespace.len() > 64
+                || !redis
+                    .namespace
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+            {
+                return Err(
+                    "rate_limit.redis.namespace must be 1–64 ASCII letters, digits, '-' or '_'"
+                        .into(),
+                );
+            }
+            if !(1..=5_000).contains(&redis.timeout_ms) {
+                return Err("rate_limit.redis.timeout_ms must be between 1 and 5000".into());
+            }
+            // Leave room for the Redis epoch timestamp in Lua's exact integer range.
+            const MAX_TTL_MS: f64 = (1_u64 << 52) as f64;
+            let refill_ms =
+                (f64::from(self.rate_limit.burst) / self.rate_limit.requests_per_second * 1000.0)
+                    .ceil();
+            if !self.rate_limit.enabled
+                || refill_ms > MAX_TTL_MS
+                || self.rate_limit.ban_seconds as f64 * 1000.0 > MAX_TTL_MS
+            {
+                return Err("Redis requires an enabled rate limiter with representable refill and ban durations".into());
+            }
         }
         if let Some(dir) = &mut self.rules_dir {
             if dir.as_os_str().is_empty() {

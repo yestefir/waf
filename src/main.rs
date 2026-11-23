@@ -3,13 +3,19 @@ mod proxy;
 mod rate_limit;
 mod rules;
 
-use std::{net::SocketAddr, sync::Arc};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
-use axum::{Router, http::StatusCode, response::IntoResponse, routing::any};
+use axum::{
+    Router,
+    http::StatusCode,
+    response::IntoResponse,
+    routing::{any, get},
+};
 use config::{Config, Site};
 use proxy::AppState;
-use tokio::net::TcpListener;
-use tracing::{error, info};
+use rate_limit::RateLimiter;
+use tokio::{net::TcpListener, sync::watch, task::JoinSet, time::timeout};
+use tracing::{info, warn};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -39,31 +45,61 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     for site in cfg.sites.iter().cloned() {
         groups.entry(site.listen.clone()).or_default().push(site);
     }
-    let mut servers = Vec::new();
+    let limiter = Arc::new(RateLimiter::new(&cfg.rate_limit)?);
+    let mut listeners = Vec::new();
 
     for (listen, sites) in groups {
-        let state = Arc::new(AppState::new(&cfg, sites, rules.clone())?);
+        let state = Arc::new(AppState::new(&cfg, sites, rules.clone(), limiter.clone())?);
         let app = Router::new()
             .route("/__waf/health", any(health))
+            .route("/__waf/ready", get(proxy::ready))
             .fallback(proxy::handle)
             .with_state(state);
         let addr: SocketAddr = listen.parse()?;
         let listener = TcpListener::bind(addr).await?;
+        listeners.push((listener, app));
+    }
+
+    let (shutdown, _) = watch::channel(false);
+    let mut servers = JoinSet::new();
+    for (listener, app) in listeners {
+        let addr = listener.local_addr()?;
+        let mut stop = shutdown.subscribe();
         info!(%addr, "WAF listener ready");
-        servers.push(tokio::spawn(async move {
-            if let Err(err) = axum::serve(
+        servers.spawn(async move {
+            axum::serve(
                 listener,
                 app.into_make_service_with_connect_info::<SocketAddr>(),
             )
-            .with_graceful_shutdown(shutdown_signal())
+            .with_graceful_shutdown(async move {
+                let _ = stop.wait_for(|stopping| *stopping).await;
+            })
             .await
-            {
-                error!(%addr, error = %err, "listener stopped");
-            }
-        }));
+        });
     }
-    for server in servers {
-        let _ = server.await;
+
+    let unexpected_exit = tokio::select! {
+        () = shutdown_signal() => None,
+        result = servers.join_next() => result,
+    };
+    let _ = shutdown.send(true);
+    match timeout(Duration::from_secs(cfg.timeouts.shutdown_seconds), async {
+        while let Some(result) = servers.join_next().await {
+            result??;
+        }
+        Ok::<_, Box<dyn std::error::Error>>(())
+    })
+    .await
+    {
+        Ok(result) => result?,
+        Err(_) => {
+            warn!("shutdown deadline reached with requests still in flight");
+            servers.abort_all();
+        }
+    }
+    if let Some(result) = unexpected_exit {
+        result??;
+        return Err("listener stopped unexpectedly".into());
     }
     Ok(())
 }

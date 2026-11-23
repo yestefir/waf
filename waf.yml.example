@@ -31,8 +31,13 @@ rate_limit:
   requests_per_second: 100
   burst: 300
   ban_seconds: 5
+  # redis:
+  #   url: "redis://127.0.0.1:6379"
+  #   namespace: waf-production
+  #   timeout_ms: 200
 
 timeouts:
   request_body_seconds: 10
   idle_seconds: 120
   upstream_seconds: 30
+  shutdown_seconds: 30
