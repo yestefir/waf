@@ -1,0 +1,26 @@
+sites:
+  - name: web
+    listen: "127.0.0.1:8080"
+    hosts: ["localhost", "example.test"]
+    upstream: "http://127.0.0.1:3000"
+    max_upload_bytes: 536870912
+
+# Only list actual reverse proxies directly in front of this listener.
+trusted_proxies: []
+
+limits:
+  max_header_bytes: 65536
+  max_url_length: 16384
+  max_body_bytes: 1048576
+  max_concurrent_requests: 1024
+
+rate_limit:
+  enabled: true
+  requests_per_second: 100
+  burst: 300
+  ban_seconds: 5
+
+timeouts:
+  read_header_seconds: 10
+  idle_seconds: 120
+  upstream_seconds: 30
