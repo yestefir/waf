@@ -13,7 +13,7 @@ use super::Database;
 struct Config {
     url_env: String,
     retention_days: i32,
-    purge_interval_minutes: u32,
+    purge_interval_minutes: i32,
     migrations_run: bool,
 }
 
@@ -78,17 +78,24 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
     );
     module::run_with_args(manifest, args, |host| {
         let cfg: Config = module::load_config(host.directory())?;
-        if cfg.retention_days < 1 || cfg.retention_days > 3650 || cfg.purge_interval_minutes == 0 {
-            return Err("invalid postgres retention or purge interval".into());
-        }
+        let retention_days = if cfg.retention_days <= 0 {
+            90
+        } else {
+            cfg.retention_days
+        };
+        let purge_interval_minutes = if cfg.purge_interval_minutes <= 0 {
+            60
+        } else {
+            cfg.purge_interval_minutes
+        };
         let url = env::var(&cfg.url_env).unwrap_or_default();
         if url.is_empty() {
             return Err("PostgreSQL connection secret is missing".into());
         }
         let pg_config = crate::config::Postgres {
             url,
-            retention_days: cfg.retention_days,
-            purge_interval_minutes: cfg.purge_interval_minutes,
+            retention_days,
+            purge_interval_minutes: purge_interval_minutes as u32,
             migrations_run: cfg.migrations_run,
         };
         let options =
