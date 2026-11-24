@@ -11,7 +11,7 @@ use std::{
 
 use http::{HeaderValue, Request, Uri, header};
 use ring::rand::{SecureRandom, SystemRandom};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::{
     fs::OpenOptions,
@@ -30,7 +30,7 @@ const RING_SIZE: usize = 1000;
 const LOG_QUEUE: usize = 8192;
 const FIELD_BYTES: usize = 512;
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 pub struct Event {
     id: u64,
     time: String,
@@ -41,7 +41,7 @@ pub struct Event {
     category: String,
     rule: String,
     severity: String,
-    action: &'static str,
+    action: String,
     user_agent: String,
     detail: String,
 }
@@ -196,7 +196,7 @@ impl Store {
             category: "reputation".into(),
             rule: "auto-ban".into(),
             severity: "medium".into(),
-            action: "banned",
+            action: "banned".into(),
             user_agent: String::new(),
             detail: truncate(reason),
         });
@@ -294,7 +294,7 @@ impl<'a> Audit<'a> {
             } else {
                 severity.into()
             },
-            action,
+            action: action.into(),
             user_agent: truncate(user_agent.as_deref().unwrap_or_default()),
             detail: truncate(&tagged),
         });

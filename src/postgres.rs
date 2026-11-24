@@ -22,6 +22,8 @@ use crate::{
     visitors,
 };
 
+pub mod rpc;
+
 const MIGRATION_TABLE: &str = "waf_rust_migrations";
 const MIGRATIONS: &[(i64, &str, &str)] = &[
     (
@@ -110,6 +112,34 @@ pub struct WriteStats {
     pub db_write_errors: u64,
     pub db_request_write_errors: u64,
     pub db_request_dropped: u64,
+}
+
+#[derive(Serialize)]
+pub struct BanRecord {
+    ip: String,
+    reason: Option<String>,
+    source: Option<String>,
+    #[serde(with = "::time::serde::rfc3339")]
+    created_at: ::time::OffsetDateTime,
+    #[serde(default, with = "::time::serde::rfc3339::option")]
+    expires_at: Option<::time::OffsetDateTime>,
+}
+
+#[derive(Serialize)]
+pub struct BanCandidate {
+    ip: String,
+    count: i64,
+    categories: Vec<String>,
+    unique_rules: i64,
+    unique_categories: i64,
+}
+
+#[derive(Serialize)]
+pub struct Offender {
+    ip: String,
+    count: i64,
+    days: i64,
+    categories: Vec<String>,
 }
 
 pub struct Writer {
@@ -279,6 +309,140 @@ impl Database {
         .await
         .map_err(|_| sqlx::Error::PoolTimedOut)??;
         Ok(rows.into_iter().map(|Json(row)| row).collect())
+    }
+
+    pub async fn active_bans(&self) -> Result<Vec<BanRecord>, sqlx::Error> {
+        let pool = self.migrated_pool()?;
+        time::timeout(
+            QUERY_TIMEOUT,
+            sqlx::query_as::<
+                _,
+                (
+                    String,
+                    Option<String>,
+                    Option<String>,
+                    ::time::OffsetDateTime,
+                    Option<::time::OffsetDateTime>,
+                ),
+            >(
+                "SELECT ip, reason, source, created_at, expires_at FROM waf_ip_bans
+             WHERE expires_at IS NULL OR expires_at > now() ORDER BY created_at DESC",
+            )
+            .fetch_all(pool),
+        )
+        .await
+        .map_err(|_| sqlx::Error::PoolTimedOut)?
+        .map(|rows| {
+            rows.into_iter()
+                .map(|(ip, reason, source, created_at, expires_at)| BanRecord {
+                    ip,
+                    reason,
+                    source,
+                    created_at,
+                    expires_at,
+                })
+                .collect()
+        })
+    }
+
+    pub async fn is_banned(&self, ip: &str) -> Result<bool, sqlx::Error> {
+        let pool = self.migrated_pool()?;
+        time::timeout(QUERY_TIMEOUT, sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM waf_ip_bans WHERE ip = $1 AND (expires_at IS NULL OR expires_at > now()))"
+        ).bind(ip).fetch_one(pool)).await.map_err(|_| sqlx::Error::PoolTimedOut)?
+    }
+
+    pub async fn add_ban(
+        &self,
+        ip: &str,
+        reason: &str,
+        source: &str,
+        expires_at: Option<::time::OffsetDateTime>,
+    ) -> Result<(), sqlx::Error> {
+        let pool = self.migrated_pool()?;
+        time::timeout(
+            QUERY_TIMEOUT,
+            sqlx::query(
+                "INSERT INTO waf_ip_bans (ip, reason, source, expires_at) VALUES ($1, $2, $3, $4)
+             ON CONFLICT (ip) DO UPDATE SET reason = EXCLUDED.reason, source = EXCLUDED.source,
+             expires_at = EXCLUDED.expires_at, created_at = now()",
+            )
+            .bind(ip)
+            .bind(reason)
+            .bind(source)
+            .bind(expires_at)
+            .execute(pool),
+        )
+        .await
+        .map_err(|_| sqlx::Error::PoolTimedOut)?
+        .map(|_| ())
+    }
+
+    pub async fn remove_ban(&self, ip: &str) -> Result<(), sqlx::Error> {
+        let pool = self.migrated_pool()?;
+        time::timeout(
+            QUERY_TIMEOUT,
+            sqlx::query("DELETE FROM waf_ip_bans WHERE ip = $1")
+                .bind(ip)
+                .execute(pool),
+        )
+        .await
+        .map_err(|_| sqlx::Error::PoolTimedOut)?
+        .map(|_| ())
+    }
+
+    pub async fn ban_candidates(
+        &self,
+        hours: i32,
+        threshold: i32,
+    ) -> Result<Vec<BanCandidate>, sqlx::Error> {
+        let pool = self.migrated_pool()?;
+        time::timeout(QUERY_TIMEOUT, sqlx::query_as::<_, (String, i64, Vec<String>, i64, i64)>(
+            "SELECT e.ip, count(*) AS count, COALESCE(array_agg(DISTINCT e.category), ARRAY[]::text[]),
+             count(DISTINCT NULLIF(e.rule, '')), count(DISTINCT e.category)
+             FROM waf_events e WHERE e.ts > now() - make_interval(hours => $1) AND e.action = 'blocked'
+             AND e.category NOT IN ('reputation', 'limit', 'rate_limit', 'data_leak', 'path_shield', 'reader_shield', 'bad_user_agent', 'reconnaissance')
+             AND e.ip <> '' AND NOT EXISTS (SELECT 1 FROM waf_ip_bans b WHERE b.ip = e.ip AND (b.expires_at IS NULL OR b.expires_at > now()))
+             GROUP BY e.ip HAVING count(*) >= $2 AND count(DISTINCT NULLIF(e.rule, '')) >= 2
+             ORDER BY count DESC LIMIT 500"
+        ).bind(hours).bind(threshold).fetch_all(pool)).await.map_err(|_| sqlx::Error::PoolTimedOut)?
+            .map(|rows| rows.into_iter().map(|(ip, count, categories, unique_rules, unique_categories)| BanCandidate { ip, count, categories, unique_rules, unique_categories }).collect())
+    }
+
+    pub async fn offenders(
+        &self,
+        hours: i32,
+        threshold: i32,
+        days: i32,
+    ) -> Result<Vec<Offender>, sqlx::Error> {
+        let pool = self.migrated_pool()?;
+        time::timeout(
+            QUERY_TIMEOUT,
+            sqlx::query_as::<_, (String, i64, i64, Vec<String>)>(
+                "SELECT e.ip, count(*) AS count, count(DISTINCT date_trunc('day', e.ts)) AS days,
+             COALESCE(array_agg(DISTINCT e.category), ARRAY[]::text[])
+             FROM waf_events e WHERE e.ts > now() - make_interval(hours => $1) AND e.ip <> ''
+             AND e.category NOT IN ('reputation', 'test', 'closing') GROUP BY e.ip
+             HAVING count(*) >= $2 AND count(DISTINCT date_trunc('day', e.ts)) >= $3
+             ORDER BY count DESC LIMIT 1000",
+            )
+            .bind(hours)
+            .bind(threshold)
+            .bind(days)
+            .fetch_all(pool),
+        )
+        .await
+        .map_err(|_| sqlx::Error::PoolTimedOut)?
+        .map(|rows| {
+            rows.into_iter()
+                .map(|(ip, count, days, categories)| Offender {
+                    ip,
+                    count,
+                    days,
+                    categories,
+                })
+                .collect()
+        })
     }
 
     pub(crate) fn migrated_pool(&self) -> Result<&PgPool, sqlx::Error> {

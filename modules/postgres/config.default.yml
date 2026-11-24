@@ -1,0 +1,4 @@
+url_env: WAF_DB_URL
+retention_days: 90
+purge_interval_minutes: 60
+migrations_run: true
