@@ -1,0 +1,8 @@
+principals:
+  - id: data-backend
+    token_env: WAF_DATA_TOKEN
+    legacy_header: true
+    scopes: [data.read, bans.write]
+  - id: callback-backend
+    token_env: WAF_CALLBACK_TOKEN
+    scopes: [maintenance.write, challenge.write, identity.link]

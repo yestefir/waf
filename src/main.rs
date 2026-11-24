@@ -1,4 +1,5 @@
 mod admin;
+mod audit;
 mod challenge;
 mod config;
 mod crawler;
@@ -15,7 +16,9 @@ mod postgres_rules;
 mod proxy;
 mod rate_limit;
 mod reputation;
+mod rest_api;
 mod rule_bank;
+mod server_auth;
 mod upstream;
 mod visitors;
 mod websocket;
@@ -60,7 +63,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some("crawler") => crawler::rpc::run(args).await,
             Some("reputation") => reputation::rpc::run(args).await,
             Some("ip-share") => ip_share::rpc::run(args).await,
-            _ => Err("usage: waf --module <proxy|maintenance|challenge|challenge-agear|crawler|reputation|ip-share> [--waf-describe]".into()),
+            Some("server-auth") => server_auth::run(args).await,
+            Some("rest-api") => rest_api::run(args).await,
+            Some("audit") => audit::run(args).await,
+            _ => Err("usage: waf --module <proxy|maintenance|challenge|challenge-agear|crawler|reputation|ip-share|server-auth|rest-api|audit> [--waf-describe]".into()),
         };
     }
     if args.next_if(|arg| arg == "--migrate-settings").is_some() {

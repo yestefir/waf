@@ -1,0 +1,13 @@
+listen: 127.0.0.1:9090
+timeout: 5s
+provider: management
+tls_cert: ""
+tls_key: ""
+allow_plaintext_network: false
+backends: {}
+# routes: null enables the default management API; routes: [] disables API routes.
+# routes:
+#   - method: GET
+#     path: /api/stats
+#     provider: management
+#     scope: data.read

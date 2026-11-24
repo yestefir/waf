@@ -1,0 +1,666 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    env,
+    error::Error,
+    ffi::OsString,
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{Arc, RwLock},
+    time::Duration,
+};
+
+use axum::{
+    Json, Router,
+    body::Body,
+    extract::State,
+    http::{Request, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::{net::TcpListener, sync::Mutex, task::JoinHandle};
+use tonic::Status;
+use waf::module::{self, Client, Hooks, Manifest, Peer};
+
+const MAX_BODY: usize = 256 * 1024;
+const MAX_HEADER_BYTES: usize = 16 * 1024;
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Config {
+    listen: String,
+    tls_cert: PathBuf,
+    tls_key: PathBuf,
+    allow_plaintext_network: bool,
+    timeout: String,
+    routes: Option<Vec<Route>>,
+    provider: String,
+    #[serde(default)]
+    backends: BTreeMap<String, BackendConfig>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BackendConfig {
+    url: String,
+    #[serde(default)]
+    token_env: String,
+}
+
+struct Backend {
+    base: url::Url,
+    token: String,
+    client: reqwest::Client,
+}
+
+#[derive(Clone)]
+struct HttpState {
+    auth: Client,
+    timeout: Duration,
+    routes: BTreeMap<String, Route>,
+    providers: Providers,
+    host: module::Host,
+    default_provider: String,
+}
+
+async fn health() -> Json<Value> {
+    Json(json!({"status": "ok"}))
+}
+
+async fn dispatch(State(state): State<HttpState>, request: Request<Body>) -> Response {
+    use axum::body::to_bytes;
+    let headers = request.headers().clone();
+    let header_bytes: usize = headers
+        .iter()
+        .map(|(name, value)| name.as_str().len() + value.as_bytes().len())
+        .sum();
+    if header_bytes > MAX_HEADER_BYTES {
+        return api_error(
+            StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+            "request headers too large",
+        );
+    }
+    let uri = request.uri().clone();
+    let mut method = request.method().as_str().to_owned();
+    let head_request = method == "HEAD";
+    if method == "HEAD" {
+        method = "GET".into();
+    }
+    if uri.path().contains('%')
+        || uri.path().contains("//")
+        || uri
+            .path()
+            .split('/')
+            .any(|part| part == "." || part == "..")
+    {
+        return api_error(StatusCode::BAD_REQUEST, "invalid path");
+    }
+    if uri.path() == "/healthz" {
+        return if method == "GET" {
+            health().await.into_response()
+        } else {
+            api_error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")
+        };
+    }
+    if uri.path() == "/readyz" {
+        if method != "GET" {
+            return api_error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+        }
+        return ready(&state).await;
+    }
+    let module_status = uri.path() == "/__waf/modules" && method == "GET";
+    let route = state
+        .routes
+        .get(&format!("{} {}", method, uri.path()))
+        .cloned();
+    if route.is_none() && !module_status {
+        let mut methods: Vec<_> = state
+            .routes
+            .values()
+            .filter(|route| route.path == uri.path())
+            .map(|route| route.method.as_str())
+            .collect();
+        if uri.path() == "/__waf/modules" {
+            methods.push("GET");
+        }
+        methods.sort_unstable();
+        methods.dedup();
+        if !methods.is_empty() || uri.path() == "/__waf/modules" {
+            let mut response = api_error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+            if let Ok(value) = methods.join(", ").parse() {
+                response.headers_mut().insert(header::ALLOW, value);
+            }
+            return response;
+        }
+        return api_error(StatusCode::NOT_FOUND, "not found");
+    }
+    if headers.get_all(header::AUTHORIZATION).iter().count() > 1
+        || headers.get_all("x-waf-token").iter().count() > 1
+    {
+        return api_error(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let authorization = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let legacy_token = headers
+        .get("x-waf-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let decision: Value = match state
+        .auth
+        .call_with_timeout(
+            "server-auth.authorize",
+            json!({ "authorization": authorization, "legacy_token": legacy_token,
+                "scope": route.as_ref().map(|r| r.scope.as_str()).unwrap_or("data.read") }),
+            state.timeout,
+        )
+        .await
+    {
+        Ok(decision) => decision,
+        Err(_) => return api_error(StatusCode::SERVICE_UNAVAILABLE, "authorization unavailable"),
+    };
+    if decision["allowed"] != true {
+        return match decision["status"].as_u64() {
+            Some(401) => api_error(StatusCode::UNAUTHORIZED, "Unauthorized"),
+            Some(403) => api_error(StatusCode::FORBIDDEN, "Forbidden"),
+            _ => api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "invalid authorization response",
+            ),
+        };
+    }
+    if decision["status"] != 200 || decision["principal"].as_str().is_none() {
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "invalid authorization response",
+        );
+    }
+    if module_status {
+        return match state.host.statuses().await {
+            Ok(statuses) => Json(statuses).into_response(),
+            Err(_) => api_error(StatusCode::SERVICE_UNAVAILABLE, "module status unavailable"),
+        };
+    }
+    let route = route.expect("route checked");
+    let body = match to_bytes(request.into_body(), 64 * 1024).await {
+        Ok(body) => body,
+        Err(_) => return api_error(StatusCode::PAYLOAD_TOO_LARGE, "request body too large"),
+    };
+    let key = format!("{} {}", method, uri.path());
+    let client = match state.providers.read().ok().and_then(|registry| {
+        registry
+            .get(&route.provider)
+            .filter(|p| p.endpoints.contains(&key))
+            .map(|p| p.client.clone())
+    }) {
+        Some(client) => client,
+        None => return api_error(StatusCode::SERVICE_UNAVAILABLE, "service unavailable"),
+    };
+    let principal = decision["principal"].as_str().unwrap_or_default();
+    let mut forwarded = serde_json::Map::new();
+    for name in [header::CONTENT_TYPE, header::ACCEPT] {
+        if let Some(value) = headers.get(&name).and_then(|v| v.to_str().ok()) {
+            forwarded.insert(name.as_str().into(), json!([value]));
+        }
+    }
+    let result: Value = match client
+        .call_with_timeout(
+            "rest-api.handle",
+            json!({
+                "method": method, "uri": uri.to_string(), "header": forwarded,
+                "body": body.as_ref(), "principal": principal
+            }),
+            state.timeout,
+        )
+        .await
+    {
+        Ok(result) => result,
+        Err(_) => return api_error(StatusCode::SERVICE_UNAVAILABLE, "service unavailable"),
+    };
+    let Some(status) = result["status"]
+        .as_u64()
+        .filter(|s| (200..=599).contains(s))
+    else {
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, "service unavailable");
+    };
+    let Some(bytes) = result["body"]
+        .as_array()
+        .filter(|b| b.len() <= MAX_BODY)
+        .and_then(|b| {
+            b.iter()
+                .map(|v| v.as_u64().and_then(|n| u8::try_from(n).ok()))
+                .collect::<Option<Vec<_>>>()
+        })
+    else {
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, "service unavailable");
+    };
+    let mut response = Response::builder()
+        .status(StatusCode::from_u16(status as u16).unwrap())
+        .header(header::CACHE_CONTROL, "no-store");
+    for name in [header::CONTENT_TYPE, header::RETRY_AFTER] {
+        if let Some(values) = result["header"][name.as_str()].as_array() {
+            for value in values.iter().filter_map(Value::as_str) {
+                response = response.header(&name, value);
+            }
+        }
+    }
+    response
+        .body(Body::from(if head_request { Vec::new() } else { bytes }))
+        .unwrap_or_else(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error"))
+}
+
+async fn ready(state: &HttpState) -> Response {
+    let statuses = match state.host.statuses().await {
+        Ok(s) => s,
+        Err(_) => return api_error(StatusCode::SERVICE_UNAVAILABLE, "modules unavailable"),
+    };
+    if !statuses
+        .iter()
+        .any(|s| s.manifest.id == "server-auth" && s.ready)
+    {
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, "authorization unavailable");
+    }
+    let providers: BTreeSet<_> = state.routes.values().map(|r| r.provider.clone()).collect();
+    for (key, route) in &state.routes {
+        let ready_key = format!("{} {}", route.method, route.path);
+        let available = state
+            .providers
+            .read()
+            .ok()
+            .and_then(|p| {
+                p.get(&route.provider)
+                    .map(|p| p.endpoints.contains(&ready_key))
+            })
+            .unwrap_or(false);
+        if !available {
+            return api_error(StatusCode::SERVICE_UNAVAILABLE, "provider unavailable");
+        }
+        let _ = key;
+    }
+    for id in providers {
+        let client = state
+            .providers
+            .read()
+            .ok()
+            .and_then(|p| p.get(&id).map(|p| p.client.clone()));
+        let Some(client) = client else {
+            return api_error(StatusCode::SERVICE_UNAVAILABLE, "provider unavailable");
+        };
+        let management = id == state.default_provider;
+        let ready = if management {
+            client
+                .call_with_timeout::<_, Value>(
+                    "rest-api.handle",
+                    json!({"method":"GET","uri":"/readyz"}),
+                    state.timeout,
+                )
+                .await
+                .map(|response| response["status"].as_u64() == Some(200))
+                .unwrap_or(false)
+        } else {
+            client
+                .call_with_timeout::<_, waf::module::ModuleStatus>(
+                    "runtime.status",
+                    (),
+                    state.timeout,
+                )
+                .await
+                .map(|status| status.ready)
+                .unwrap_or(false)
+        };
+        if !ready {
+            return api_error(StatusCode::SERVICE_UNAVAILABLE, "provider unavailable");
+        }
+    }
+    Json(json!({"status":"ready", "ready":true})).into_response()
+}
+
+fn api_error(status: StatusCode, message: &str) -> Response {
+    (
+        status,
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::CONTENT_TYPE, "application/json"),
+        ],
+        Json(json!({"error": message})),
+    )
+        .into_response()
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            listen: "127.0.0.1:9090".into(),
+            tls_cert: PathBuf::new(),
+            tls_key: PathBuf::new(),
+            allow_plaintext_network: false,
+            timeout: "5s".into(),
+            routes: None,
+            provider: "management".into(),
+            backends: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Clone, Deserialize)]
+struct Route {
+    method: String,
+    path: String,
+    provider: String,
+    scope: String,
+}
+
+fn default_routes(provider: &str) -> Vec<Route> {
+    let mut routes: Vec<Route> = [
+        "stats",
+        "events",
+        "history",
+        "top-ips",
+        "rules",
+        "rules/status",
+        "runtime/status",
+        "bans",
+        "challenge",
+        "rate-limit",
+        "defense",
+        "migrations",
+        "maintenance",
+    ]
+    .into_iter()
+    .map(|path| Route {
+        method: "GET".into(),
+        path: format!("/api/{path}"),
+        provider: provider.into(),
+        scope: "data.read".into(),
+    })
+    .collect();
+    routes.extend(
+        [
+            ("POST", "/api/bans", "bans.write"),
+            ("DELETE", "/api/bans", "bans.write"),
+            ("GET", "/api/challenge/sites", "data.read"),
+            ("PUT", "/internal/challenge/sites", "challenge.write"),
+            ("PUT", "/internal/maintenance", "maintenance.write"),
+            ("POST", "/internal/identity/link", "identity.link"),
+            ("GET", "/metrics", "data.read"),
+        ]
+        .into_iter()
+        .map(|(method, path, scope)| Route {
+            method: method.into(),
+            path: path.into(),
+            provider: provider.into(),
+            scope: scope.into(),
+        }),
+    );
+    routes
+}
+
+fn valid_route(route: &Route) -> bool {
+    matches!(
+        route.method.as_str(),
+        "GET" | "POST" | "PUT" | "PATCH" | "DELETE"
+    ) && route.path.starts_with('/')
+        && !route.path.contains("//")
+        && (route.path == "/" || !route.path.ends_with('/'))
+        && !route.path.contains(['?', '#', '{', '}', ' ', '\\', '%'])
+        && !["/healthz", "/readyz", "/__waf/modules"].contains(&route.path.as_str())
+        && route
+            .path
+            .split('/')
+            .all(|part| part != "." && part != "..")
+        && waf::module::valid_id(&route.provider)
+        && !route.scope.is_empty()
+}
+
+#[derive(Deserialize, Serialize, Clone)]
+struct Endpoint {
+    method: String,
+    path: String,
+}
+
+#[derive(Deserialize)]
+struct Registration {
+    peer: Peer,
+    endpoints: Vec<Endpoint>,
+}
+
+#[derive(Deserialize)]
+struct BackendRequest {
+    target: String,
+    method: String,
+    path: String,
+    #[serde(default)]
+    body: Vec<u8>,
+}
+
+struct Provider {
+    client: Client,
+    endpoints: BTreeSet<String>,
+}
+type Providers = Arc<RwLock<BTreeMap<String, Provider>>>;
+
+fn valid_endpoint(endpoint: &Endpoint) -> bool {
+    matches!(
+        endpoint.method.as_str(),
+        "GET" | "POST" | "PUT" | "PATCH" | "DELETE"
+    ) && endpoint.path.starts_with('/')
+        && !endpoint.path.contains("//")
+        && (endpoint.path == "/" || !endpoint.path.ends_with('/'))
+        && !endpoint.path.contains(['?', '#', '{', '}', ' ', '\\', '%'])
+        && endpoint
+            .path
+            .split('/')
+            .all(|part| part != "." && part != "..")
+}
+
+pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
+    let mut manifest = Manifest::new("rest-api", "1.0.0");
+    manifest.description = "Authenticated HTTP gateway for WAF modules".into();
+    manifest
+        .requires
+        .insert("server-auth".into(), "^1.0.0".into());
+    manifest.capabilities = vec![
+        "rest-api.register".into(),
+        "rest-api.call".into(),
+        "http.rest".into(),
+    ];
+    manifest.requirements = Some(json!({
+        "module": "rest-api", "name": "REST API gateway", "provides": manifest.capabilities,
+        "dependencies": [{"module":"server-auth","version":"^1.0.0","required":true,
+          "active_when_missing":false,"fallback_behavior":"abort","capabilities_used":["server-auth.authorize"]}],
+        "consumers": ["management providers"],
+    }));
+    module::run_with_args(manifest, args, |host| {
+        let config: Config = module::load_config(host.directory())?;
+        let timeout = waf::modruntime::parse_duration(&config.timeout)
+            .filter(|duration| !duration.is_zero() && *duration <= Duration::from_secs(60))
+            .ok_or("invalid REST API timeout")?;
+        let address: SocketAddr = config.listen.parse()?;
+        if config.tls_cert.as_os_str().is_empty() != config.tls_key.as_os_str().is_empty() {
+            return Err("TLS certificate and key must be configured together".into());
+        }
+        if !address.ip().is_loopback() && config.tls_cert.as_os_str().is_empty() && !config.allow_plaintext_network {
+            return Err("non-loopback REST listeners require TLS or allow_plaintext_network".into());
+        }
+        if !module::valid_id(&config.provider) { return Err("invalid provider id".into()); }
+        let configured_routes = config.routes.clone().unwrap_or_else(|| default_routes(&config.provider));
+        let mut backend_map = BTreeMap::new();
+        for (name, backend) in &config.backends {
+            if !module::valid_id(name) { return Err("invalid backend id".into()); }
+            let base = url::Url::parse(&backend.url)?;
+            if base.host_str().is_none() || !base.username().is_empty() || base.password().is_some() || base.query().is_some() || base.fragment().is_some()
+                || !(base.scheme() == "https" || (base.scheme() == "http" && base.host_str().and_then(|h| h.parse::<std::net::IpAddr>().ok()).is_some_and(|ip| ip.is_loopback()))) {
+                return Err(format!("backend {name} requires HTTPS or numeric loopback HTTP").into());
+            }
+            let token = if backend.token_env.is_empty() { String::new() } else { env::var(&backend.token_env).unwrap_or_default() };
+            if !backend.token_env.is_empty() && (token.len() < 32 || token.contains(['\r','\n'])) { return Err(format!("backend {name} token is missing or invalid").into()); }
+            let client = reqwest::Client::builder().timeout(timeout).redirect(reqwest::redirect::Policy::none()).no_proxy().build()?;
+            backend_map.insert(name.clone(), Backend { base, token, client });
+        }
+        let mut routes = BTreeMap::new();
+        for route in configured_routes {
+            if !valid_route(&route) { return Err(format!("invalid route {} {}", route.method, route.path).into()); }
+            let key = format!("{} {}", route.method, route.path);
+            if routes.insert(key.clone(), route).is_some() { return Err(format!("duplicate route {key}").into()); }
+        }
+        let http_task: Arc<Mutex<Option<JoinHandle<()>>>> = Arc::default();
+        let providers: Providers = Arc::default();
+        let registrations = providers.clone();
+        let route_config = routes.clone();
+        let default_provider = config.provider.clone();
+        host.handle("rest-api.register", move |value| {
+            let registrations = registrations.clone();
+            let route_config = route_config.clone();
+            let default_provider = default_provider.clone();
+            async move {
+                let registration: Registration = serde_json::from_value(value)
+                    .map_err(|_| Status::invalid_argument("invalid provider registration"))?;
+                if registration.peer.manifest.validate().is_err()
+                    || !waf::module::local_address(&registration.peer.address).is_some()
+                    || registration.peer.token.len() < 32
+                    || registration.endpoints.is_empty()
+                    || registration.endpoints.len() > 128
+                    || registration.endpoints.iter().any(|endpoint| !valid_endpoint(endpoint))
+                {
+                    return Err(Status::invalid_argument("invalid provider registration"));
+                }
+                let id = registration.peer.manifest.id.clone();
+                let endpoints: BTreeSet<_> = registration.endpoints.into_iter().filter_map(|endpoint| {
+                    let key = format!("{} {}", endpoint.method, endpoint.path);
+                    if (endpoint.method == "GET" && endpoint.path == "/readyz" && id == default_provider)
+                        || route_config.get(&key).is_some_and(|route| route.provider == id) { Some(key) } else { None }
+                }).collect();
+                if endpoints.is_empty() { return Err(Status::invalid_argument("provider owns no configured endpoints")); }
+                let client = Client::dial(&registration.peer)?;
+                let status: waf::module::ModuleStatus = client.call_with_timeout(
+                    "runtime.status", (), timeout
+                ).await?;
+                if !status.ready || status.manifest.id != id {
+                    return Err(Status::failed_precondition("provider identity probe failed"));
+                }
+                registrations.write().map_err(|_| Status::internal("provider registry unavailable"))?
+                    .insert(id, Provider { client, endpoints });
+                Ok(json!({}))
+            }
+        })?;
+        let backend_map = Arc::new(backend_map);
+        host.handle("rest-api.call", move |value| {
+            let backend_map = backend_map.clone();
+            async move {
+                let request: BackendRequest = serde_json::from_value(value)
+                    .map_err(|_| Status::invalid_argument("invalid provider request"))?;
+                if request.body.len() > 64 * 1024 || !valid_backend_path(&request.path) || !matches!(request.method.as_str(), "GET" | "POST" | "PUT" | "PATCH" | "DELETE") {
+                    return Err(Status::invalid_argument("invalid provider request"));
+                }
+                let backend = backend_map.get(&request.target).ok_or_else(|| Status::not_found("unknown backend target"))?;
+                let suffix = url::Url::parse(&format!("http://local{}", request.path)).map_err(|_| Status::invalid_argument("invalid backend path"))?;
+                let mut target = backend.base.clone();
+                target.set_path(&format!("{}{}", backend.base.path().trim_end_matches('/'), suffix.path()));
+                target.set_query(suffix.query());
+                let mut outbound = backend.client.request(request.method.parse().map_err(|_| Status::invalid_argument("invalid backend method"))?, target).header(header::CONTENT_TYPE, "application/json");
+                if !backend.token.is_empty() { outbound = outbound.bearer_auth(&backend.token); }
+                let response = outbound.body(request.body).send().await.map_err(|_| Status::unavailable("backend unavailable"))?;
+                let status = response.status();
+                let content_type = response.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("application/octet-stream").to_owned();
+                let body = response.bytes().await.map_err(|_| Status::unavailable("backend unavailable"))?;
+                if body.len() > MAX_BODY { return Err(Status::resource_exhausted("backend response too large")); }
+                Ok(json!({"status":status.as_u16(),"header":{"Content-Type":[content_type]},"body":body.to_vec()}))
+            }
+        })?;
+        let starting = http_task.clone();
+        let config_tls_cert = config.tls_cert.clone();
+        let config_tls_key = config.tls_key.clone();
+        let default_provider = config.provider.clone();
+        Ok(Hooks {
+            start: Some(Arc::new(move |host| {
+                let task = starting.clone();
+                let routes = routes.clone();
+                let providers = providers.clone();
+                let config_tls_cert = config_tls_cert.clone();
+                let config_tls_key = config_tls_key.clone();
+                let default_provider = default_provider.clone();
+                Box::pin(async move {
+                    let auth = host.service("server-auth")?;
+                    let http_state = HttpState { auth, timeout, routes, providers, host: host.clone(), default_provider };
+                    let listener = TcpListener::bind(address).await
+                        .map_err(|_| Status::internal("REST API listen failed"))?;
+                    let tls = if config_tls_cert.as_os_str().is_empty() { None } else {
+                        crate::ingress::load_tls(&crate::config::Tls { enabled: true, cert_file: config_tls_cert, key_file: config_tls_key })
+                            .map_err(|_| Status::internal("REST API TLS configuration failed"))?
+                    };
+                    let app = Router::new()
+                        .fallback(dispatch)
+                        .with_state(http_state);
+                    let stop = host.context();
+                    *task.lock().await = Some(tokio::spawn(async move {
+                        tokio::select! {
+                            _ = stop.cancelled() => {}
+                            _ = serve_http(listener, app, tls) => {}
+                        }
+                    }));
+                    Ok(())
+                })
+            })),
+            stop: Some(Arc::new(move |_| {
+                let task = http_task.clone();
+                Box::pin(async move {
+                    if let Some(task) = task.lock().await.take() {
+                        task.abort();
+                        let _ = task.await;
+                    }
+                    Ok(())
+                })
+            })),
+            ..Hooks::default()
+        })
+    }).await
+}
+
+fn valid_backend_path(path: &str) -> bool {
+    path.starts_with('/')
+        && !path.starts_with("//")
+        && !path.contains(['\\', '\r', '\n', '#'])
+        && !path.contains('%')
+        && !path.contains("//")
+        && !path.split('/').any(|part| part == "..")
+}
+
+async fn serve_http(listener: TcpListener, app: Router, tls: Option<tokio_rustls::TlsAcceptor>) {
+    loop {
+        let Ok((stream, _)) = listener.accept().await else {
+            break;
+        };
+        let app = app.clone();
+        let tls = tls.clone();
+        tokio::spawn(async move {
+            if let Some(tls) = tls {
+                if let Ok(stream) = tls.accept(stream).await {
+                    serve_connection(stream, app).await;
+                }
+            } else {
+                serve_connection(stream, app).await;
+            }
+        });
+    }
+}
+
+async fn serve_connection<I>(io: I, app: Router)
+where
+    I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    use hyper_util::{
+        rt::{TokioExecutor, TokioIo, TokioTimer},
+        service::TowerToHyperService,
+    };
+    let service = TowerToHyperService::new(app);
+    let mut builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
+    builder
+        .http1()
+        .timer(TokioTimer::new())
+        .header_read_timeout(Duration::from_secs(5))
+        .max_buf_size(16 * 1024);
+    let _ = builder
+        .serve_connection_with_upgrades(TokioIo::new(io), service)
+        .await;
+}
