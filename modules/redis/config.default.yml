@@ -1,0 +1,2 @@
+url_env: WAF_REDIS_URL
+namespace: 'waf:module:'

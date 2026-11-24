@@ -5,6 +5,7 @@ sites:
     upstream: "http://127.0.0.1:3000"
     # allowed_paths: ['^/apps/', '^/status$']
     # rules_overlay_dir: "site-rules/web"
+    # identity: false
     # ws_upstream: "http://127.0.0.1:3001"
     # ws_routes:
     #   - path: /proxy/socket.io
@@ -37,6 +38,7 @@ postgres:
   url: ""
   retention_days: 90
   purge_interval_minutes: 60
+  migrations_run: true
 
 reputation:
   enabled: false
@@ -46,6 +48,73 @@ reputation:
   ban_hours: 24
   scan_interval_seconds: 30
   refresh_interval_seconds: 15
+
+ip_share:
+  mode: off
+  timeout_seconds: 5
+  pull_interval_seconds: 30
+  push:
+    enabled: false
+    interval_seconds: 30
+    batch_size: 500
+    ban_weight: 40
+    offender_weight: 30
+    offender_window_hours: 168
+    offender_min_events: 200
+    offender_min_days: 2
+    offender_scan_seconds: 600
+    offender_resend_hours: 24
+
+crawler:
+  enabled: false
+  verify_dns: true
+  dns_timeout_ms: 1500
+  cache_ttl_seconds: 3600
+  allow_ai_crawlers: false
+  refresh_ranges: true
+  refresh_interval_seconds: 21600
+
+geoip:
+  enabled: false
+  timeout_ms: 1500
+  cache_ttl_seconds: 600
+  cache_entries: 10000
+
+identity:
+  enabled: false
+  dependency_errors: omit
+  link_trust_hours: 0
+
+maintenance:
+  enabled: false
+  redis_url: ""
+  logout_path: /auth/logout
+  access_cookie: access_token
+
+challenge:
+  enabled: false
+  always_challenge: true
+  pages_dir: pages/challenge
+  difficulty: 15
+  mode: pow
+  ttl_seconds: 86400
+  sites: {}
+  site_overrides_file: site-overrides.json
+  risk:
+    enabled: true
+    risky_ttl_seconds: 900
+    reputation_url: ""
+    timeout_ms: 500
+    cache_seconds: 300
+    fail_mode: challenge
+  adaptive:
+    enabled: false
+    window_seconds: 60
+    cooldown_seconds: 180
+    blocked_thresholds: [20, 100, 500]
+    offender_thresholds: [5, 20, 100]
+    difficulties: [9, 13, 17]
+    exempt_known: true
 
 redis:
   url: ""

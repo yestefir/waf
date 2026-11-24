@@ -1,0 +1,15 @@
+pages_dir: ''
+turnstile_site_key: ''
+turnstile_site_key_env: WAF_TURNSTILE_SITE_KEY
+logout_path: /auth/logout
+redis_url: ''
+redis_url_env: WAF_REDIS_URL
+state_key: waf:maintenance:state
+version_key: waf:maintenance:version
+auth_url: ''
+auth_token_env: WAF_MAINTENANCE_AUTH_TOKEN
+proxy_token_env: WAF_MAINTENANCE_PROXY_TOKEN
+access_cookie: access_token
+login_pages: ['^/auth/login$']
+auth_paths: ['^/auth/(?:login|refresh|logout)$', '^/auth/two-factor/', '^/auth/maintenance/(?:login|refresh)$', '^/auth/maintenance/two-factor/']
+static_paths: ['^/_next/static/', '^/favicon\.ico$']

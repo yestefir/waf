@@ -69,6 +69,7 @@ struct State {
     pending: Semaphore,
     increment: Script,
     compare_set: Script,
+    rate_limit: Script,
 }
 
 impl Store {
@@ -105,6 +106,7 @@ impl Store {
                 pending: Semaphore::new(MAX_PENDING),
                 increment: Script::new(INCREMENT),
                 compare_set: Script::new(COMPARE_SET),
+                rate_limit: Script::new(include_str!("rate_limit.lua")),
             }),
         })
     }
@@ -162,6 +164,26 @@ impl Store {
             .arg(value)
             .arg(ttl_ms(ttl)?);
         self.invoke(&call).await
+    }
+
+    pub async fn take_crawler_quota(
+        &self,
+        key: &str,
+        rate: f64,
+        burst: u32,
+    ) -> Result<bool, Error> {
+        let mut call = self.state.rate_limit.prepare_invoke();
+        call.key(self.key(&format!("crawler:quota:v1:{key}"))?)
+            .key(self.key(&format!("crawler:quota:strikes:v1:{key}"))?)
+            .arg("decide")
+            .arg(rate)
+            .arg(burst)
+            .arg(30_000)
+            .arg(30_000)
+            .arg(30_000)
+            .arg(60_000);
+        let (retry, _, _, _): (u64, u64, bool, u64) = self.invoke(&call).await?;
+        Ok(retry == 0)
     }
 
     fn key(&self, key: &str) -> Result<String, Error> {

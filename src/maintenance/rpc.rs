@@ -1,0 +1,239 @@
+use std::{error::Error, ffi::OsString, sync::Arc};
+
+use axum::http::{HeaderMap, Method, Uri};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use tokio::sync::watch;
+use tonic::Status;
+use waf::module::{
+    self, Hooks, Manifest,
+    http_wire::{Gate, Headers, Page, decode_headers},
+};
+
+use super::{Config, Maintenance, SetError, State, auth};
+
+const OPERATIONS: [&str; 5] = [
+    "maintenance.check",
+    "maintenance.page",
+    "maintenance.state",
+    "maintenance.set",
+    "maintenance.authorize",
+];
+
+#[derive(Deserialize)]
+struct Settings {
+    #[serde(default)]
+    redis_url_env: String,
+    #[serde(default)]
+    turnstile_site_key_env: String,
+    #[serde(default)]
+    auth_token_env: String,
+    #[serde(default)]
+    proxy_token_env: String,
+    #[serde(default)]
+    auth_token: String,
+    #[serde(default)]
+    proxy_token: String,
+    #[serde(flatten)]
+    maintenance: Config,
+}
+
+impl Settings {
+    fn build(mut self, directory: &std::path::Path) -> Result<Arc<Maintenance>, Box<dyn Error>> {
+        let config = &mut self.maintenance;
+        if config
+            .pages_dir
+            .as_ref()
+            .is_some_and(|path| path.as_os_str().is_empty())
+        {
+            config.pages_dir = None;
+        }
+        config.resolve(directory);
+        config.auth_url = config.auth_url.take().filter(|url| !url.trim().is_empty());
+        let defaults = Config::default();
+        for (value, default) in [
+            (&mut config.state_key, defaults.state_key),
+            (&mut config.version_key, defaults.version_key),
+            (&mut config.access_cookie, defaults.access_cookie),
+            (&mut config.logout_path, defaults.logout_path),
+        ] {
+            if value.is_empty() {
+                *value = default;
+            }
+        }
+        if config.state_key == config.version_key {
+            return Err("maintenance state_key and version_key must differ".into());
+        }
+        apply_env(&self.redis_url_env, &mut config.redis_url);
+        apply_env(&self.turnstile_site_key_env, &mut config.turnstile_site_key);
+        apply_env(&self.auth_token_env, &mut self.auth_token);
+        apply_env(&self.proxy_token_env, &mut self.proxy_token);
+        if config.turnstile_site_key.contains("${") {
+            config.turnstile_site_key.clear();
+        }
+        let authorizer = if self.auth_token.trim().is_empty() || self.proxy_token.trim().is_empty()
+        {
+            None
+        } else {
+            auth::Authorizer::open(config, &self.auth_token, &self.proxy_token)?
+        };
+        Maintenance::build(config, &config.turnstile_site_key, authorizer)
+    }
+}
+
+fn apply_env(name: &str, fallback: &mut String) {
+    if let Ok(value) = std::env::var(name)
+        && !value.trim().is_empty()
+    {
+        *fallback = value.trim().into();
+    }
+}
+
+#[derive(Deserialize)]
+struct Check {
+    method: String,
+    uri: String,
+    header: Option<Headers>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct PageRequest {
+    user: Option<auth::User>,
+}
+
+#[derive(Deserialize)]
+struct Authorize {
+    access_token: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct Access<'a> {
+    allowed: bool,
+    user: Option<&'a auth::User>,
+}
+
+fn input<T: DeserializeOwned>(value: Value) -> Result<T, Status> {
+    serde_json::from_value(value)
+        .map_err(|_| Status::invalid_argument("invalid maintenance request"))
+}
+
+fn state(store: &Maintenance) -> Result<State, Status> {
+    store
+        .state()
+        .ok_or_else(|| Status::unavailable("maintenance state unavailable"))
+}
+
+async fn check(store: &Maintenance, request: Check) -> Result<Gate, Status> {
+    let uri = request
+        .uri
+        .parse::<Uri>()
+        .map_err(|_| Status::invalid_argument("invalid request URI"))?;
+    let method = request
+        .method
+        .parse::<Method>()
+        .map_err(|_| Status::invalid_argument("invalid request method"))?;
+    if !state(store)?.enabled || store.exempt(&method, uri.path()) {
+        return Ok(Gate {
+            allowed: true,
+            page: None,
+        });
+    }
+    let headers: HeaderMap = decode_headers(request.header.unwrap_or_default())?;
+    let access = store.authorize(&headers).await;
+    if access.allowed {
+        return Ok(Gate {
+            allowed: true,
+            page: None,
+        });
+    }
+    Ok(Gate {
+        allowed: false,
+        page: Some(Page::capture(store.render(access.user.as_ref())).await?),
+    })
+}
+
+pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
+    let mut manifest = Manifest::new("maintenance", "1.3.1");
+    manifest.description =
+        "Maintenance state, authorization and externally supplied static pages".into();
+    manifest.capabilities = OPERATIONS.map(str::to_owned).into();
+    manifest.requirements = Some(json!({
+        "module": "maintenance", "name": "Maintenance Mode", "provides": manifest.capabilities,
+        "dependencies": [], "consumers": ["proxy", "rest-api"],
+    }));
+    module::run_with_args(manifest, args, |host| {
+        let config: Settings = module::load_config(host.directory())?;
+        let store = config.build(host.directory())?;
+        let service = store.clone();
+        host.handle("maintenance.check", move |value| {
+            let store = service.clone();
+            async move { check(&store, input(value)?).await }
+        })?;
+        let service = store.clone();
+        host.handle("maintenance.state", move |_| {
+            let store = service.clone();
+            async move { state(&store) }
+        })?;
+        let service = store.clone();
+        host.handle("maintenance.set", move |value| {
+            let store = service.clone();
+            async move {
+                store
+                    .set(input(value)?)
+                    .await
+                    .map_err(|error| match error {
+                        SetError::Stale => Status::failed_precondition("stale maintenance version"),
+                        SetError::Unavailable => {
+                            Status::unavailable("maintenance state unavailable")
+                        }
+                    })?;
+                Ok(json!({}))
+            }
+        })?;
+        let service = store.clone();
+        host.handle("maintenance.page", move |value| {
+            let store = service.clone();
+            async move {
+                let request = input::<Option<PageRequest>>(value)?.unwrap_or_default();
+                Page::capture(store.render(request.user.as_ref())).await
+            }
+        })?;
+        let service = store.clone();
+        host.handle("maintenance.authorize", move |value| {
+            let store = service.clone();
+            async move {
+                let request: Authorize = input(value)?;
+                let result = match &store.authorizer {
+                    Some(authorizer) => authorizer.authorize_token(&request.access_token).await,
+                    None => Arc::default(),
+                };
+                serde_json::to_value(Access {
+                    allowed: result.allowed,
+                    user: result.user.as_ref(),
+                })
+                .map_err(|_| Status::internal("invalid maintenance authorization"))
+            }
+        })?;
+        Ok(Hooks {
+            start: Some(Arc::new(move |host| {
+                let store = store.clone();
+                Box::pin(async move {
+                    store.refresh().await;
+                    let cancel = host.context();
+                    tokio::spawn(async move {
+                        let (_send, stop) = watch::channel(false);
+                        tokio::select! {
+                            () = cancel.cancelled() => {}
+                            () = store.run(stop) => {}
+                        }
+                    });
+                    Ok(())
+                })
+            })),
+            ..Hooks::default()
+        })
+    })
+    .await
+}

@@ -15,6 +15,10 @@ use tokio::sync::watch;
 
 use crate::config::Mode;
 
+#[path = "ip_share_push.rs"]
+mod push;
+pub mod rpc;
+
 const PAGE_SIZE: usize = 1000;
 const MAX_PAGES: usize = 500;
 const MAX_BODY: usize = 8 << 20;
@@ -35,6 +39,7 @@ pub struct Config {
     api_url: String,
     timeout_seconds: u64,
     pull_interval_seconds: u64,
+    push: push::Config,
 }
 
 impl Default for Config {
@@ -44,7 +49,14 @@ impl Default for Config {
             api_url: "https://api.yestefir.com".into(),
             timeout_seconds: 5,
             pull_interval_seconds: 30,
+            push: push::Config::default(),
         }
+    }
+}
+
+impl Config {
+    pub fn enabled(&self) -> bool {
+        self.mode != ShareMode::Off
     }
 }
 
@@ -61,6 +73,8 @@ pub struct Lists {
     last_ok: AtomicU64,
     last_error: AtomicU64,
     failures: AtomicU64,
+    push: push::Config,
+    push_status: push::Status,
 }
 
 #[derive(Default, Clone)]
@@ -83,11 +97,17 @@ struct Page {
 impl Lists {
     pub fn open(cfg: &Config) -> Result<Option<Arc<Self>>, Box<dyn std::error::Error>> {
         if cfg.mode == ShareMode::Off {
+            if cfg.push.enabled {
+                return Err("ip_share.push.enabled requires monitor or block mode".into());
+            }
             return Ok(None);
         }
         let raw_key = std::env::var("WAF_SERVICE_API_KEY").unwrap_or_default();
         let raw_key = raw_key.trim();
         if raw_key.is_empty() {
+            if cfg.push.enabled {
+                return Err("ip_share.push.enabled requires WAF_SERVICE_API_KEY".into());
+            }
             return Ok(None);
         }
         let base = Url::parse(&cfg.api_url).map_err(|_| "invalid ip_share.api_url")?;
@@ -116,6 +136,7 @@ impl Lists {
             .timeout(Duration::from_secs(cfg.timeout_seconds))
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
+        cfg.push.validate()?;
         Ok(Some(Arc::new(Self {
             mode: cfg.mode,
             client,
@@ -129,6 +150,8 @@ impl Lists {
             last_ok: AtomicU64::new(0),
             last_error: AtomicU64::new(0),
             failures: AtomicU64::new(0),
+            push: cfg.push.clone(),
+            push_status: push::Status::default(),
         })))
     }
 
@@ -152,6 +175,7 @@ impl Lists {
             "matched": self.matched.load(Relaxed), "blocked": self.blocked.load(Relaxed),
             "pull": {"last_ok": self.last_ok.load(Relaxed), "last_error": self.last_error.load(Relaxed),
                      "failures": self.failures.load(Relaxed)},
+            "push": self.push_status.json(self.push.enabled),
         })
     }
 
@@ -235,35 +259,52 @@ impl Lists {
     }
 
     async fn fetch(&self, name: &str, cursor: u64) -> Result<Page, &'static str> {
-        let mut url = self.base.clone();
-        url.set_path(&format!(
-            "{}/v1/lists/{name}",
-            self.base.path().trim_end_matches('/')
-        ));
-        let mut response = self
-            .client
-            .get(url)
-            .header("X-API-Key", self.key.clone())
-            .header("Accept", "application/json")
-            .query(&[("cursor", cursor), ("limit", PAGE_SIZE as u64)])
-            .send()
-            .await
-            .map_err(|_| "shared list request failed")?;
-        if response.status() != reqwest::StatusCode::OK {
+        let (status, bytes) = self
+            .response(
+                self.request(reqwest::Method::GET, &format!("/v1/lists/{name}"))
+                    .query(&[("cursor", cursor), ("limit", PAGE_SIZE as u64)]),
+            )
+            .await?;
+        if status != reqwest::StatusCode::OK {
             return Err("shared list request rejected");
         }
+        serde_json::from_slice(&bytes).map_err(|_| "invalid shared list response")
+    }
+
+    fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+        let mut url = self.base.clone();
+        url.set_path(&format!(
+            "{}{}",
+            self.base.path().trim_end_matches('/'),
+            path
+        ));
+        self.client
+            .request(method, url)
+            .header("X-API-Key", self.key.clone())
+            .header("Accept", "application/json")
+    }
+
+    async fn response(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<(reqwest::StatusCode, Vec<u8>), &'static str> {
+        let mut response = request
+            .send()
+            .await
+            .map_err(|_| "IP share request failed")?;
+        let status = response.status();
         let mut bytes = Vec::new();
         while let Some(chunk) = response
             .chunk()
             .await
-            .map_err(|_| "shared list read failed")?
+            .map_err(|_| "IP share response read failed")?
         {
             if bytes.len() + chunk.len() > MAX_BODY {
-                return Err("shared list page too large");
+                return Err("IP share response too large");
             }
             bytes.extend_from_slice(&chunk);
         }
-        serde_json::from_slice(&bytes).map_err(|_| "invalid shared list response")
+        Ok((status, bytes))
     }
 }
 

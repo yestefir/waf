@@ -19,17 +19,71 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     config,
     events::{Event, Filter, Stats},
+    visitors,
 };
 
-const MIGRATIONS: &[(i64, &str)] = &[
-    (1, include_str!("../migrations/0001_event_storage.sql")),
-    (2, include_str!("../migrations/0002_rule_storage.sql")),
-    (3, include_str!("../migrations/0003_ip_bans.sql")),
+const MIGRATION_TABLE: &str = "waf_rust_migrations";
+const MIGRATIONS: &[(i64, &str, &str)] = &[
+    (
+        1,
+        "EventStorage",
+        include_str!("../migrations/0001_event_storage.sql"),
+    ),
+    (
+        2,
+        "RuleStorage",
+        include_str!("../migrations/0002_rule_storage.sql"),
+    ),
+    (3, "IpBans", include_str!("../migrations/0003_ip_bans.sql")),
+    (
+        4,
+        "IpShareReports",
+        include_str!("../migrations/0004_ip_share_reports.sql"),
+    ),
+    (
+        5,
+        "Visitors",
+        include_str!("../migrations/0005_visitors.sql"),
+    ),
+    (
+        6,
+        "VisitorObservations",
+        include_str!("../migrations/0006_visitor_observations.sql"),
+    ),
 ];
 const BATCH_SIZE: usize = 200;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(10);
 const MIGRATION_TIMEOUT: Duration = Duration::from_secs(40);
+
+#[derive(Serialize)]
+pub(crate) struct MigrationSummary {
+    table: &'static str,
+    clean: bool,
+    applied: Vec<MigrationItem>,
+    pending: Vec<MigrationItem>,
+    drifted: Vec<MigrationItem>,
+    unknown: Vec<MigrationItem>,
+}
+
+#[derive(Clone, Serialize)]
+struct MigrationItem {
+    id: i64,
+    name: &'static str,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        with = "::time::serde::rfc3339::option"
+    )]
+    applied_at: Option<::time::OffsetDateTime>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    duration_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<&'static str>,
+}
+
+fn migration_checksum(sql: &str) -> ring::digest::Digest {
+    ring::digest::digest(&ring::digest::SHA256, sql.replace("\r\n", "\n").as_bytes())
+}
 
 pub struct Database {
     pool: PgPool,
@@ -37,6 +91,7 @@ pub struct Database {
     pending_requests: AtomicU64,
     migrated: AtomicBool,
     counters: Counters,
+    pub visitors: visitors::Pending,
 }
 
 #[derive(Default)]
@@ -92,6 +147,7 @@ impl Database {
             pending_requests: AtomicU64::new(0),
             migrated: AtomicBool::new(false),
             counters: Counters::default(),
+            visitors: visitors::Pending::default(),
         });
         let stop = CancellationToken::new();
         let task = tokio::spawn(db.clone().run(
@@ -99,6 +155,7 @@ impl Database {
             stop.clone(),
             cfg.retention_days,
             Duration::from_secs(u64::from(cfg.purge_interval_minutes) * 60),
+            cfg.migrations_run,
         ));
         (db, Writer { stop, task })
     }
@@ -231,6 +288,72 @@ impl Database {
             .ok_or(sqlx::Error::PoolTimedOut)
     }
 
+    pub async fn migration_summary(&self) -> Result<MigrationSummary, sqlx::Error> {
+        time::timeout(QUERY_TIMEOUT, async {
+            let exists: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+                .bind(MIGRATION_TABLE)
+                .fetch_one(&self.pool)
+                .await?;
+            let rows = if exists {
+                sqlx::query_as::<_, (i64, Vec<u8>, Option<::time::OffsetDateTime>, Option<i64>)>(
+                    "SELECT version, checksum, (to_jsonb(m)->>'applied_at')::timestamptz,
+                            (to_jsonb(m)->>'duration_ms')::bigint
+                     FROM waf_rust_migrations AS m ORDER BY version",
+                )
+                .fetch_all(&self.pool)
+                .await?
+            } else {
+                Vec::new()
+            };
+            let pending = MIGRATIONS
+                .iter()
+                .filter(|(id, _, _)| !rows.iter().any(|row| row.0 == *id))
+                .map(|&(id, name, _)| MigrationItem {
+                    id,
+                    name,
+                    applied_at: None,
+                    duration_ms: None,
+                    note: None,
+                })
+                .collect::<Vec<_>>();
+            let mut applied = Vec::new();
+            let mut drifted = Vec::new();
+            let mut unknown = Vec::new();
+            for (id, checksum, applied_at, duration_ms) in rows {
+                let definition = MIGRATIONS.iter().find(|entry| entry.0 == id);
+                let mut item = MigrationItem {
+                    id,
+                    name: definition.map_or("", |entry| entry.1),
+                    applied_at,
+                    duration_ms,
+                    note: None,
+                };
+                applied.push(item.clone());
+                match definition {
+                    Some((_, _, sql)) if checksum != migration_checksum(sql).as_ref() => {
+                        item.note = Some("SQL changed after it was applied");
+                        drifted.push(item);
+                    }
+                    None => {
+                        item.note = Some("recorded in the database but unknown to this build");
+                        unknown.push(item);
+                    }
+                    _ => {}
+                }
+            }
+            Ok(MigrationSummary {
+                table: MIGRATION_TABLE,
+                clean: pending.is_empty() && drifted.is_empty(),
+                applied,
+                pending,
+                drifted,
+                unknown,
+            })
+        })
+        .await
+        .map_err(|_| sqlx::Error::PoolTimedOut)?
+    }
+
     async fn migrate(&self) -> Result<(), sqlx::Error> {
         let mut tx = self.pool.begin().await?;
         sqlx::raw_sql(
@@ -239,13 +362,14 @@ impl Database {
              CREATE TABLE IF NOT EXISTS waf_rust_migrations (
                  version BIGINT PRIMARY KEY,
                  checksum BYTEA NOT NULL
-             );",
+             );
+             ALTER TABLE waf_rust_migrations ADD COLUMN IF NOT EXISTS applied_at TIMESTAMPTZ,
+                 ADD COLUMN IF NOT EXISTS duration_ms BIGINT;",
         )
         .execute(&mut *tx)
         .await?;
-        for &(version, migration) in MIGRATIONS {
-            let normalized = migration.replace("\r\n", "\n");
-            let checksum = ring::digest::digest(&ring::digest::SHA256, normalized.as_bytes());
+        for &(version, _, migration) in MIGRATIONS {
+            let checksum = migration_checksum(migration);
             let applied: Option<Vec<u8>> =
                 sqlx::query_scalar("SELECT checksum FROM waf_rust_migrations WHERE version = $1")
                     .bind(version)
@@ -258,15 +382,34 @@ impl Database {
                     )));
                 }
             } else {
+                let started = std::time::Instant::now();
                 sqlx::raw_sql(migration).execute(&mut *tx).await?;
-                sqlx::query("INSERT INTO waf_rust_migrations (version, checksum) VALUES ($1, $2)")
-                    .bind(version)
-                    .bind(checksum.as_ref())
-                    .execute(&mut *tx)
-                    .await?;
+                sqlx::query(
+                    "INSERT INTO waf_rust_migrations (version, checksum, applied_at, duration_ms)
+                             VALUES ($1, $2, clock_timestamp(), $3)",
+                )
+                .bind(version)
+                .bind(checksum.as_ref())
+                .bind(started.elapsed().as_millis() as i64)
+                .execute(&mut *tx)
+                .await?;
             }
         }
         tx.commit().await
+    }
+
+    async fn prepare_schema(&self, migrations_run: bool) -> Result<(), sqlx::Error> {
+        if migrations_run {
+            return self.migrate().await;
+        }
+        if self.migration_summary().await?.clean {
+            Ok(())
+        } else {
+            Err(sqlx::Error::Protocol(
+                "migration ledger is incomplete or drifted and postgres.migrations_run is false"
+                    .into(),
+            ))
+        }
     }
 
     async fn run(
@@ -275,11 +418,12 @@ impl Database {
         stop: CancellationToken,
         retention_days: i32,
         purge_interval: Duration,
+        migrations_run: bool,
     ) {
         loop {
             tokio::select! {
                 () = stop.cancelled() => return,
-                result = time::timeout(MIGRATION_TIMEOUT, self.migrate()) => match result {
+                result = time::timeout(MIGRATION_TIMEOUT, self.prepare_schema(migrations_run)) => match result {
                     Ok(Ok(())) => break,
                     Ok(Err(err)) => tracing::warn!(%err, "PostgreSQL migration unavailable"),
                     Err(_) => tracing::warn!("PostgreSQL migration timed out"),
@@ -293,6 +437,7 @@ impl Database {
         self.migrated.store(true, Relaxed);
 
         let mut batch = Vec::with_capacity(BATCH_SIZE);
+        let mut visitors = None;
         let mut flush = time::interval(Duration::from_secs(1));
         let mut purge = time::interval(purge_interval);
         flush.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
@@ -309,11 +454,15 @@ impl Database {
                         }
                     }
                     self.flush(&mut batch).await;
+                    while self.visitors.flush(&self.pool, &mut visitors).await {}
                     let lost = self.pending_requests.swap(0, Relaxed);
                     self.counters.request_dropped.fetch_add(lost, Relaxed);
                     return;
                 }
-                _ = flush.tick() => self.flush(&mut batch).await,
+                _ = flush.tick() => {
+                    self.flush(&mut batch).await;
+                    self.visitors.flush(&self.pool, &mut visitors).await;
+                },
                 _ = purge.tick() => {
                     match time::timeout(MIGRATION_TIMEOUT, self.purge(retention_days)).await {
                         Ok(Ok(())) => {}
@@ -412,6 +561,32 @@ impl Database {
         .await?;
         sqlx::query("DELETE FROM waf_events WHERE ts < now() - make_interval(days => $1)")
             .bind(retention_days)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "DELETE FROM waf_identity_links WHERE created_at < now() - make_interval(days => $1)",
+        )
+        .bind(retention_days)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "DELETE FROM waf_rust_visitor_slots WHERE slot < floor(EXTRACT(EPOCH FROM now() - make_interval(days => $1)) / 300)",
+        )
+        .bind(retention_days)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "DELETE FROM waf_known_visitors WHERE last_seen < now() - make_interval(days => $1)",
+        )
+        .bind(retention_days)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "DELETE FROM waf_rust_visitor_batches WHERE written_at < now() - interval '30 days'",
+        )
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("DELETE FROM waf_rust_identity_trust WHERE expires_at <= now()")
             .execute(&mut *tx)
             .await?;
         tx.commit().await

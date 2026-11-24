@@ -1,4 +1,8 @@
-use std::{borrow::Cow, collections::HashSet};
+use std::{
+    borrow::Cow,
+    collections::HashSet,
+    future::{Future, ready},
+};
 
 use axum::body::{Body, Bytes};
 use bytes::{Buf, BytesMut};
@@ -31,8 +35,21 @@ pub async fn inspect_stream<E>(
     body: Body,
     length: u64,
     boundary: Option<&str>,
-    mut forward: Option<(mpsc::Sender<Bytes>, CancellationToken)>,
+    forward: Option<(mpsc::Sender<Bytes>, CancellationToken)>,
     mut inspect: impl FnMut(&[u8]) -> Result<(), E>,
+) -> Result<(), Failure<E>> {
+    inspect_stream_async(body, length, boundary, forward, |bytes| {
+        ready(inspect(&bytes))
+    })
+    .await
+}
+
+pub async fn inspect_stream_async<E, F: Future<Output = Result<(), E>>>(
+    body: Body,
+    length: u64,
+    boundary: Option<&str>,
+    mut forward: Option<(mpsc::Sender<Bytes>, CancellationToken)>,
+    mut inspect: impl FnMut(Bytes) -> F,
 ) -> Result<(), Failure<E>> {
     let mut reader = body.into_data_stream();
     let mut scanner = boundary.map_or_else(
@@ -48,7 +65,15 @@ pub async fn inspect_stream<E>(
             if received > length {
                 return Err(Failure::Invalid);
             }
-            scanner.push(&slice, received == length, &mut inspect)?;
+            let mut windows = Vec::new();
+            let scanned = scanner.push(&slice, received == length, &mut |sample| {
+                windows.push(Bytes::copy_from_slice(sample));
+                Ok::<_, E>(())
+            });
+            for window in windows {
+                inspect(window).await.map_err(Failure::Blocked)?;
+            }
+            scanned?;
             if let Some((tx, stop)) = &forward {
                 let sent = tokio::select! {
                     biased;

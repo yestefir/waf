@@ -1,11 +1,12 @@
 use ipnet::IpNet;
-use serde::{Deserialize, Deserializer, de};
+use serde::Deserialize;
 use std::{
     collections::HashMap,
     env, fs,
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
     path::{Path, PathBuf},
 };
+use waf::client_ip::deserialize_networks;
 
 use crate::{
     path_policy::{AllowedPaths, InspectionPaths},
@@ -31,6 +32,18 @@ pub struct Config {
     pub reputation: Reputation,
     #[serde(default)]
     pub ip_share: crate::ip_share::Config,
+    #[serde(default)]
+    pub crawler: crate::crawler::Config,
+    #[serde(default)]
+    pub geoip: waf::geoip::Config,
+    #[serde(default)]
+    pub identity: waf::identity::Config,
+    #[serde(default)]
+    pub maintenance: crate::maintenance::Config,
+    #[serde(default)]
+    pub challenge: crate::challenge::Config,
+    #[serde(skip)]
+    pub(crate) identity_callback: Option<crate::admin::IdentityCallback>,
     #[serde(default)]
     pub rules: HashMap<String, bool>,
     #[serde(default)]
@@ -99,6 +112,7 @@ pub struct Postgres {
     pub url: String,
     pub retention_days: i32,
     pub purge_interval_minutes: u32,
+    pub migrations_run: bool,
 }
 
 impl Default for Postgres {
@@ -107,6 +121,7 @@ impl Default for Postgres {
             url: String::new(),
             retention_days: 90,
             purge_interval_minutes: 60,
+            migrations_run: true,
         }
     }
 }
@@ -234,6 +249,7 @@ pub struct Site {
     pub max_concurrent_requests: Option<usize>,
     #[serde(default)]
     pub challenge: bool,
+    pub identity: Option<bool>,
 }
 
 fn default_rule_reload_interval() -> u64 {
@@ -433,8 +449,10 @@ impl Config {
         cfg.validate(&selected)?;
         Ok(cfg)
     }
-    fn validate(&mut self, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    pub(crate) fn validate(&mut self, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+        self.trusted_domains.append(&mut self.paths.trusted_domains);
         self.postgres.url = self.postgres.url.trim().to_owned();
+        self.identity_callback = crate::admin::callback_options(self)?;
         if self.reputation.enabled
             && (self.postgres.url.is_empty()
                 || !(1..=8760).contains(&self.reputation.window_hours)
@@ -492,8 +510,10 @@ impl Config {
             } else if !site.ws_routes.is_empty() {
                 return Err(format!("site {}: ws_routes requires ws_upstream", site.name).into());
             }
-            if site.challenge {
-                return Err(format!("site {}: challenge is unavailable", site.name).into());
+            if site.challenge && !self.challenge.enabled() {
+                return Err(
+                    format!("site {}: challenge requires challenge.enabled", site.name).into(),
+                );
             }
             if site.max_body_bytes == Some(0)
                 || site.max_action_bytes == Some(0)
@@ -585,6 +605,8 @@ impl Config {
             return Err("configured timeout is out of range".into());
         }
         let config_dir = path.parent().unwrap_or_else(|| Path::new("."));
+        self.maintenance.resolve(config_dir);
+        self.challenge.resolve(config_dir);
         self.log.file = self
             .log
             .file
@@ -640,29 +662,6 @@ fn normalize_upstream(value: &str) -> Result<String, &'static str> {
         return Err("expected an HTTP(S) upstream without credentials, query or fragment");
     }
     Ok(upstream.as_str().trim_end_matches('/').to_owned())
-}
-fn deserialize_networks<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Vec<IpNet>, D::Error> {
-    Vec::<String>::deserialize(deserializer)?
-        .into_iter()
-        .map(|value| {
-            let network = value
-                .trim()
-                .parse::<IpNet>()
-                .or_else(|_| value.trim().parse::<IpAddr>().map(IpNet::from))
-                .map_err(|_| de::Error::custom(format!("invalid IP address or CIDR {value:?}")))?;
-            if let IpNet::V6(v6) = network
-                && v6.prefix_len() >= 96
-                && let Some(ip) = v6.addr().to_ipv4_mapped()
-            {
-                return ipnet::Ipv4Net::new(ip, v6.prefix_len() - 96)
-                    .map(IpNet::V4)
-                    .map_err(de::Error::custom);
-            }
-            Ok(network)
-        })
-        .collect()
 }
 fn expand_env(raw: &str) -> Result<String, Box<dyn std::error::Error>> {
     let mut result = String::with_capacity(raw.len());

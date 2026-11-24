@@ -1,0 +1,260 @@
+mod config;
+mod host;
+pub mod http_wire;
+mod resources;
+
+use std::{collections::BTreeMap, net::SocketAddr, time::Duration};
+
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::Value;
+use tonic::{
+    Request, Status,
+    metadata::MetadataValue,
+    transport::{Channel, Endpoint},
+};
+
+pub use config::{create_config, load_config};
+pub use host::{Hooks, Host, HostBuilder, run, run_with_args, wait_for_signal};
+
+mod wire {
+    tonic::include_proto!("waf.module.v1");
+}
+
+pub const PROTOCOL_VERSION: u32 = 1;
+pub const MAX_MESSAGE: usize = 1 << 20;
+
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Manifest {
+    pub id: String,
+    pub version: String,
+    pub protocol: u32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub requires: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub optional: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subscriptions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requirements: Option<Value>,
+}
+
+impl Manifest {
+    pub fn new(id: impl Into<String>, version: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            version: version.into(),
+            protocol: PROTOCOL_VERSION,
+            description: String::new(),
+            capabilities: Vec::new(),
+            requires: BTreeMap::new(),
+            optional: BTreeMap::new(),
+            subscriptions: Vec::new(),
+            requirements: None,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if !valid_id(&self.id)
+            || parse_version(&self.version).is_none()
+            || self.protocol != PROTOCOL_VERSION
+        {
+            return Err("invalid module identity, version or protocol".into());
+        }
+        if self
+            .requirements
+            .as_ref()
+            .is_some_and(|info| info.get("module").and_then(Value::as_str) != Some(&self.id))
+        {
+            return Err("requirement contract belongs to a different module".into());
+        }
+        for (id, requirement) in self.requires.iter().chain(&self.optional) {
+            if !valid_id(id)
+                || id == &self.id
+                || parse_version(requirement.strip_prefix('^').unwrap_or(requirement)).is_none()
+                || (self.requires.contains_key(id) && self.optional.contains_key(id))
+            {
+                return Err(format!("invalid or duplicate dependency {id}"));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn valid_id(id: &str) -> bool {
+    id.len() <= 64
+        && id.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+}
+
+fn parse_version(text: &str) -> Option<[u64; 3]> {
+    let mut parts = text.split('.');
+    let mut version = [0; 3];
+    for part in &mut version {
+        let text = parts.next()?;
+        if (text.starts_with('0') && text.len() != 1)
+            || !text.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return None;
+        }
+        *part = text.parse::<i64>().ok()?.try_into().ok()?;
+    }
+    parts.next().is_none().then_some(version)
+}
+
+pub fn compatible(actual: &str, requirement: &str) -> bool {
+    let Some(actual) = parse_version(actual) else {
+        return false;
+    };
+    let caret = requirement.strip_prefix('^');
+    let Some(required) = parse_version(caret.unwrap_or(requirement)) else {
+        return false;
+    };
+    if caret.is_none() || required[..2] == [0, 0] {
+        actual == required
+    } else if required[0] == 0 {
+        actual[..2] == required[..2] && actual >= required
+    } else {
+        actual[0] == required[0] && actual >= required
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Peer {
+    pub manifest: Manifest,
+    pub address: String,
+    pub token: String,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub struct Configuration {
+    #[serde(default, deserialize_with = "nullable_map")]
+    pub peers: BTreeMap<String, Peer>,
+}
+
+fn nullable_map<'de, D: serde::Deserializer<'de>>(
+    source: D,
+) -> Result<BTreeMap<String, Peer>, D::Error> {
+    Ok(Option::<BTreeMap<String, Peer>>::deserialize(source)?.unwrap_or_default())
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Bootstrap {
+    pub id: String,
+    pub protocol: u32,
+    pub address: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ModuleStatus {
+    pub manifest: Manifest,
+    pub ready: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Event {
+    pub name: String,
+    pub source: String,
+    pub data: Value,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Envelope {
+    method: String,
+    #[serde(default)]
+    payload: Value,
+}
+
+pub fn local_address(address: &str) -> Option<SocketAddr> {
+    address
+        .parse::<SocketAddr>()
+        .ok()
+        .filter(|address| address.port() != 0 && address.ip().to_canonical().is_loopback())
+}
+
+fn bearer(token: &str) -> Result<MetadataValue<tonic::metadata::Ascii>, Status> {
+    if token.len() < 32 {
+        return Err(Status::invalid_argument(
+            "invalid local module endpoint or token",
+        ));
+    }
+    let mut value: MetadataValue<_> = format!("Bearer {token}")
+        .parse()
+        .map_err(|_| Status::invalid_argument("invalid module token"))?;
+    value.set_sensitive(true);
+    Ok(value)
+}
+
+#[derive(Clone)]
+pub struct Client {
+    inner: wire::runtime_client::RuntimeClient<Channel>,
+    authorization: MetadataValue<tonic::metadata::Ascii>,
+}
+
+impl Client {
+    pub fn dial(peer: &Peer) -> Result<Self, Status> {
+        let address = local_address(&peer.address)
+            .ok_or_else(|| Status::invalid_argument("invalid local module endpoint"))?;
+        let authorization = bearer(&peer.token)?;
+        let connection = Endpoint::from_shared(format!("http://{address}"))
+            .map_err(|_| Status::invalid_argument("invalid local module endpoint"))?
+            .connect_timeout(Duration::from_secs(5))
+            .connect_lazy();
+        let inner = wire::runtime_client::RuntimeClient::new(connection)
+            .max_decoding_message_size(MAX_MESSAGE)
+            .max_encoding_message_size(MAX_MESSAGE);
+        Ok(Self {
+            inner,
+            authorization,
+        })
+    }
+
+    pub async fn call<T: Serialize, R: DeserializeOwned>(
+        &self,
+        method: &str,
+        payload: T,
+    ) -> Result<R, Status> {
+        self.call_with_timeout(method, payload, Duration::from_secs(5))
+            .await
+    }
+
+    pub async fn call_with_timeout<T: Serialize, R: DeserializeOwned>(
+        &self,
+        method: &str,
+        payload: T,
+        deadline: Duration,
+    ) -> Result<R, Status> {
+        tokio::time::timeout(deadline, self.send(method, payload, deadline))
+            .await
+            .map_err(|_| Status::deadline_exceeded("module request timed out"))?
+    }
+
+    async fn send<T: Serialize, R: DeserializeOwned>(
+        &self,
+        method: &str,
+        payload: T,
+        deadline: Duration,
+    ) -> Result<R, Status> {
+        let message = Envelope {
+            method: method.into(),
+            payload: serde_json::to_value(payload)
+                .map_err(|_| Status::invalid_argument("invalid module payload"))?,
+        };
+        let mut request = Request::new(
+            serde_json::to_vec(&message)
+                .map_err(|_| Status::invalid_argument("invalid module envelope"))?,
+        );
+        request
+            .metadata_mut()
+            .insert("authorization", self.authorization.clone());
+        request.set_timeout(deadline);
+        let result = self.inner.clone().call(request).await?.into_inner();
+        serde_json::from_slice(&result).map_err(|_| Status::internal("invalid module response"))
+    }
+}

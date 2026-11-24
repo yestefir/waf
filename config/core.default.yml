@@ -1,0 +1,8 @@
+modules_dir: modules
+enabled: [client-ip, request-limits, ip-filter, rate-limit, rule-engine, proxy]
+process:
+  startup_timeout: 15s
+  shutdown_timeout: 5s
+  health_interval: 1s
+  restart_limit: 3
+  restart_backoff: 1s

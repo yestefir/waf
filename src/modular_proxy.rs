@@ -1,0 +1,856 @@
+use std::{
+    collections::BTreeMap,
+    error::Error,
+    ffi::OsString,
+    net::{IpAddr, SocketAddr},
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use axum::{
+    body::{Body, HttpBody, to_bytes},
+    http::{HeaderMap, HeaderValue, Method, Request, StatusCode, Uri, header},
+    response::{IntoResponse, Response},
+};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use percent_encoding::percent_decode_str;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::{Mutex, oneshot};
+use tokio_util::sync::CancellationToken;
+use tonic::Status;
+use waf::{
+    modruntime::parse_duration,
+    module::{
+        self, Client, Hooks, Host, Manifest, ModuleStatus,
+        http_wire::{Gate, Headers, encode_headers},
+    },
+};
+
+use crate::{config::Config, crawler::rpc::CheckResult, ip_share, reputation};
+
+const SERVICES: [(&str, &str); 5] = [
+    ("client-ip", "^1.0.0"),
+    ("request-limits", "^1.0.0"),
+    ("rate-limit", "^1.0.0"),
+    ("ip-filter", "^1.0.0"),
+    ("rule-engine", "^1.1.0"),
+];
+
+#[derive(Deserialize)]
+struct ModuleConfig {
+    inspect_timeout: Option<String>,
+    crawler_timeout: Option<String>,
+    #[serde(default)]
+    bots: BotPolicy,
+    read_header_timeout: Option<String>,
+    idle_timeout: Option<String>,
+    response_header_timeout: Option<String>,
+    upload_timeout: Option<String>,
+    max_buffered_body_bytes: Option<usize>,
+    response_scan_bytes: Option<i64>,
+    admin_token_env: Option<String>,
+    #[serde(flatten)]
+    config: Config,
+}
+
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct BotPolicy {
+    block_fake_crawlers: Option<bool>,
+    block_ai_crawlers: Option<bool>,
+    allow_seo_ai_crawlers: bool,
+}
+
+#[derive(Default)]
+pub struct BotVerdict {
+    pub verified: bool,
+    pub search_crawler: bool,
+    pub denial: Option<BotDenial>,
+}
+
+pub struct BotDenial {
+    pub category: &'static str,
+    pub rule: &'static str,
+    pub message: &'static str,
+}
+
+impl BotPolicy {
+    fn judge(self, result: CheckResult<'_>, public_read: bool, path: &str) -> BotVerdict {
+        let search_crawler = result.dns.verified && public_read;
+        let mut verdict = BotVerdict {
+            verified: search_crawler,
+            search_crawler,
+            denial: None,
+        };
+        if self.block_fake_crawlers.unwrap_or(true)
+            && result.claims_crawler
+            && !result.dns.verified
+            && !result.dns.inconclusive
+        {
+            verdict.denial = Some(BotDenial {
+                category: "fake_bot",
+                rule: "fake-search-bot-spoof",
+                message: "fake search crawler rejected",
+            });
+            return verdict;
+        }
+        if self.block_ai_crawlers.unwrap_or(true) {
+            let impostor = result.ranges.known && result.ranges.fresh && !result.ranges.verified;
+            if result.is_ai_bot {
+                if self.allow_seo_ai_crawlers && result.is_seo_bot && public_read && !impostor {
+                    verdict.verified |= result.ranges.verified;
+                } else {
+                    verdict.denial = Some(BotDenial {
+                        category: "ai_bot",
+                        rule: "ai-crawler-blocked",
+                        message: "ai crawlers are not permitted",
+                    });
+                }
+            } else if result.is_scraper && !matches!(path, "/health" | "/__waf/health") {
+                verdict.denial = Some(BotDenial {
+                    category: "ai_bot",
+                    rule: "automated-scraper-blocked",
+                    message: "automated scrapers are not permitted",
+                });
+            }
+        }
+        verdict.verified |= result.social_preview && result.ranges.verified && public_read;
+        verdict
+    }
+}
+
+impl ModuleConfig {
+    fn normalize(&mut self, directory: &Path) -> Result<Duration, Box<dyn Error>> {
+        for (input, seconds) in [
+            (
+                &self.read_header_timeout,
+                &mut self.config.timeouts.read_header_seconds,
+            ),
+            (&self.idle_timeout, &mut self.config.timeouts.idle_seconds),
+            (
+                &self.response_header_timeout,
+                &mut self.config.timeouts.upstream_seconds,
+            ),
+            (
+                &self.upload_timeout,
+                &mut self.config.timeouts.upload_seconds,
+            ),
+        ] {
+            if let Some(input) = input {
+                let duration = parse_duration(input).ok_or("invalid proxy timeout")?;
+                *seconds = duration.as_secs() + u64::from(duration.subsec_nanos() != 0);
+            }
+        }
+        if let Some(bytes) = self.max_buffered_body_bytes.filter(|bytes| *bytes != 0) {
+            if bytes > 16 << 20 {
+                return Err("max_buffered_body_bytes exceeds 16 MiB".into());
+            }
+            self.config.limits.request_inspection_bytes = bytes;
+        }
+        if let Some(bytes) = self.response_scan_bytes.filter(|bytes| *bytes != 0) {
+            self.config.limits.response_inspection_bytes = usize::try_from(bytes.max(0))?;
+        }
+        for site in &mut self.config.sites {
+            if site.listen.starts_with(':') {
+                site.listen.insert_str(0, "0.0.0.0");
+            }
+        }
+        self.config.validate(&directory.join("config.yml"))?;
+        self.inspect_timeout
+            .as_deref()
+            .map_or(Ok(Duration::from_secs(1)), |input| {
+                parse_duration(input).ok_or_else(|| "invalid inspect_timeout".into())
+            })
+    }
+}
+
+pub struct Serving {
+    pub clients: Arc<Clients>,
+    pub stop: CancellationToken,
+    pub ready: oneshot::Sender<()>,
+    pub host: Host,
+    pub admin_token: Option<String>,
+}
+
+pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
+    let mut manifest = Manifest::new("proxy", "1.5.0");
+    manifest.description = "Streaming HTTP/WebSocket proxy with modular request inspection".into();
+    manifest.capabilities = vec!["http.proxy".into()];
+    manifest.requires = SERVICES
+        .into_iter()
+        .map(|(id, version)| (id.into(), version.into()))
+        .collect();
+    manifest
+        .optional
+        .insert("maintenance".into(), "^1.2.0".into());
+    manifest
+        .optional
+        .insert("challenge".into(), "^1.2.0".into());
+    manifest.optional.insert("crawler".into(), "^1.1.0".into());
+    manifest
+        .optional
+        .insert("reputation".into(), "^1.0.0".into());
+    manifest.optional.insert("ip-share".into(), "^1.0.0".into());
+    let mut dependencies: Vec<_> = SERVICES
+        .into_iter()
+        .map(|(module, version)| {
+            json!({
+                "module": module, "required": true, "version": version,
+                "active_when_missing": false, "fallback_behavior": "abort",
+            })
+        })
+        .collect();
+    dependencies.push(json!({
+        "module": "maintenance", "required": false, "version": "^1.2.0",
+        "active_when_missing": true, "fallback_behavior": "bypass_maintenance",
+        "capabilities_used": ["maintenance.check"],
+    }));
+    dependencies.push(json!({
+        "module": "challenge", "required": false, "version": "^1.2.0",
+        "active_when_missing": true, "fallback_behavior": "bypass_challenge",
+        "capabilities_used": ["challenge.check", "challenge.observe"],
+    }));
+    dependencies.push(json!({
+        "module": "crawler", "required": false, "version": "^1.1.0",
+        "active_when_missing": true, "fallback_behavior": "no_bot_verification",
+        "capabilities_used": ["crawler.verify"],
+    }));
+    dependencies.push(json!({
+        "module": "reputation", "required": false, "version": "^1.0.0",
+        "active_when_missing": true, "fallback_behavior": "omit_reputation",
+        "capabilities_used": ["reputation.score", "reputation.strike"],
+    }));
+    dependencies.push(json!({
+        "module": "ip-share", "required": false, "version": "^1.0.0",
+        "active_when_missing": true, "fallback_behavior": "fail_open_for_shared_lists",
+        "capabilities_used": ["ipshare.inspect"],
+    }));
+    manifest.requirements = Some(json!({
+        "module": "proxy", "name": "Traffic Proxy", "provides": manifest.capabilities,
+        "dependencies": dependencies,
+        "emits": ["request.blocked"], "consumers": [],
+    }));
+    module::run_with_args(manifest, args, |builder| {
+        let mut config: ModuleConfig = module::load_config(builder.directory())?;
+        let timeout = config.normalize(builder.directory())?;
+        let crawler_timeout = config
+            .crawler_timeout
+            .as_deref()
+            .map_or(Ok(timeout.max(Duration::from_secs(2))), |value| {
+                parse_duration(value).ok_or("invalid crawler_timeout")
+            })?;
+        let bots = config.bots;
+        let admin_token = config
+            .admin_token_env
+            .as_deref()
+            .and_then(|name| std::env::var(name).ok())
+            .filter(|token| !token.is_empty());
+        let config = Arc::new(Mutex::new(Some(config.config)));
+        let task = Arc::new(Mutex::new(None::<tokio::task::JoinHandle<()>>));
+        let start_task = task.clone();
+        Ok(Hooks {
+            start: Some(Arc::new(move |host| {
+                let (config, task, admin_token) =
+                    (config.clone(), start_task.clone(), admin_token.clone());
+                Box::pin(async move {
+                    let clients =
+                        Arc::new(Clients::connect(&host, timeout, crawler_timeout, bots).await?);
+                    let mut config = config
+                        .lock()
+                        .await
+                        .take()
+                        .ok_or_else(|| Status::failed_precondition("proxy already started"))?;
+                    if clients.maintenance.is_some() && config.maintenance.enabled() {
+                        return Err(Status::failed_precondition(
+                            "configure maintenance in the module or the proxy",
+                        ));
+                    }
+                    if clients.challenge.is_some() && config.challenge.enabled() {
+                        return Err(Status::failed_precondition(
+                            "configure challenge in the module or the proxy",
+                        ));
+                    }
+                    config.limits.max_header_bytes = clients.max_header_bytes;
+                    if clients.crawler.is_some() && config.crawler.enabled() {
+                        return Err(Status::failed_precondition(
+                            "configure crawler in the module or the proxy",
+                        ));
+                    }
+                    if clients.reputation.is_some() && config.reputation.enabled {
+                        return Err(Status::failed_precondition(
+                            "configure reputation in the module or the proxy",
+                        ));
+                    }
+                    if clients.ip_share.is_some() && config.ip_share.enabled() {
+                        return Err(Status::failed_precondition(
+                            "configure IP share in the module or the proxy",
+                        ));
+                    }
+                    let (ready, started) = oneshot::channel();
+                    let stop = host.context();
+                    if stop.is_cancelled() {
+                        return Err(Status::unavailable("proxy stopping"));
+                    }
+                    let serving = Serving {
+                        clients,
+                        stop,
+                        ready,
+                        host: host.clone(),
+                        admin_token,
+                    };
+                    *task.lock().await = Some(tokio::spawn(async move {
+                        if let Err(error) = crate::serve(config, None, Some(serving)).await {
+                            tracing::error!(%error, "proxy failed");
+                            host.fail();
+                        }
+                    }));
+                    started
+                        .await
+                        .map_err(|_| Status::unavailable("proxy failed to start"))
+                })
+            })),
+            stop: Some(Arc::new(move |_| {
+                let task = task.clone();
+                Box::pin(async move {
+                    if let Some(task) = task.lock().await.take() {
+                        task.await
+                            .map_err(|_| Status::internal("proxy task failed"))?;
+                    }
+                    Ok(())
+                })
+            })),
+            ..Hooks::default()
+        })
+    })
+    .await
+}
+
+pub struct Clients {
+    ip: Client,
+    limits: Client,
+    rate: Client,
+    filter: Client,
+    rules: Client,
+    maintenance: Option<Client>,
+    challenge: Option<Client>,
+    crawler: Option<Client>,
+    pub reputation: Option<Arc<reputation::rpc::Peer>>,
+    pub ip_share: Option<Arc<ip_share::rpc::Peer>>,
+    crawler_timeout: Duration,
+    bots: BotPolicy,
+    timeout: Duration,
+    pub sample_bytes: usize,
+    max_header_bytes: usize,
+}
+
+#[derive(Deserialize)]
+struct RuleSettings {
+    max_inspect_bytes: usize,
+}
+
+#[derive(Deserialize)]
+struct LimitSettings {
+    max_header_bytes: usize,
+}
+
+#[derive(Deserialize)]
+pub struct Resolved {
+    pub ip: IpAddr,
+    pub trusted_peer: bool,
+}
+
+#[derive(Deserialize)]
+pub struct Decision {
+    pub allowed: bool,
+    pub status: Option<u16>,
+    pub reason: Option<String>,
+    pub retry_after: Option<u64>,
+}
+
+impl Decision {
+    pub fn status(&self) -> StatusCode {
+        self.status
+            .and_then(|code| StatusCode::from_u16(code).ok())
+            .filter(StatusCode::is_client_error)
+            .unwrap_or(StatusCode::FORBIDDEN)
+    }
+}
+
+#[derive(Deserialize)]
+pub struct RequestPolicy {
+    #[serde(flatten)]
+    pub decision: Decision,
+    pub max_body_bytes: u64,
+    pub max_concurrent_requests: usize,
+    pub upload: bool,
+}
+
+#[derive(Clone, Serialize)]
+pub struct Inspection<'a> {
+    site: &'a str,
+    client_ip: IpAddr,
+    method: String,
+    uri: String,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    header: Headers,
+}
+
+impl<'a> Inspection<'a> {
+    pub fn new(site: &'a str, ip: IpAddr, request: &Request<Body>, target: &Uri) -> Self {
+        Self {
+            site,
+            client_ip: ip,
+            method: request.method().as_str().into(),
+            uri: target
+                .path_and_query()
+                .map_or("/", |uri| uri.as_str())
+                .into(),
+            header: encode_headers(request.headers(), |_| true),
+        }
+    }
+}
+
+impl Clients {
+    async fn connect(
+        host: &Host,
+        timeout: Duration,
+        crawler_timeout: Duration,
+        bots: BotPolicy,
+    ) -> Result<Self, Status> {
+        let ip = host.service("client-ip")?;
+        let limits = host.service("request-limits")?;
+        let rate = host.service("rate-limit")?;
+        let filter = host.service("ip-filter")?;
+        let rules = host.service("rule-engine")?;
+        let maintenance = host.optional_service("maintenance")?;
+        let challenge = host.optional_service("challenge")?;
+        let crawler = host.optional_service("crawler")?;
+        let reputation = host.optional_service("reputation")?;
+        let ip_share = host.optional_service("ip-share")?;
+        for client in [&ip, &limits, &rate, &filter, &rules]
+            .into_iter()
+            .chain(maintenance.as_ref())
+            .chain(challenge.as_ref())
+            .chain(crawler.as_ref())
+            .chain(reputation.as_ref())
+            .chain(ip_share.as_ref())
+        {
+            let status: ModuleStatus = client
+                .call_with_timeout("runtime.status", (), timeout)
+                .await?;
+            if !status.ready {
+                return Err(Status::unavailable("required proxy module is not ready"));
+            }
+        }
+        let settings: RuleSettings = rules
+            .call_with_timeout("rules.settings", (), timeout)
+            .await?;
+        if !(1..=256 * 1024).contains(&settings.max_inspect_bytes) {
+            return Err(Status::failed_precondition(
+                "invalid module inspection limit",
+            ));
+        }
+        let limit: LimitSettings = limits
+            .call_with_timeout("request-limits.settings", (), timeout)
+            .await?;
+        if !(1..=256 * 1024).contains(&limit.max_header_bytes) {
+            return Err(Status::failed_precondition("invalid module header limit"));
+        }
+        Ok(Self {
+            ip,
+            limits,
+            rate,
+            filter,
+            rules,
+            maintenance,
+            challenge,
+            crawler,
+            reputation: reputation
+                .map(|client| Arc::new(reputation::rpc::Peer::new(client, timeout))),
+            ip_share: ip_share.map(|client| Arc::new(ip_share::rpc::Peer::new(client, timeout))),
+            crawler_timeout,
+            bots,
+            timeout,
+            sample_bytes: settings.max_inspect_bytes,
+            max_header_bytes: limit.max_header_bytes,
+        })
+    }
+
+    pub async fn resolve(&self, request: &HeaderMap, peer: SocketAddr) -> Result<Resolved, Status> {
+        self.ip.call_with_timeout("client-ip.resolve", json!({
+            "remote_addr": peer,
+            "header": encode_headers(request, |key| matches!(key, "x-forwarded-for" | "cf-connecting-ip")),
+        }), self.timeout).await
+    }
+
+    pub fn limit_input(
+        site: &str,
+        request: &Request<Body>,
+        content_length: Option<u64>,
+    ) -> Result<Value, Status> {
+        let body = request.body().size_hint().exact() != Some(0);
+        let length = match content_length {
+            Some(value) => i64::try_from(value)
+                .map_err(|_| Status::invalid_argument("invalid content length"))?,
+            None if body => -1,
+            None => 0,
+        };
+        let host = request
+            .uri()
+            .authority()
+            .map(|value| value.as_str())
+            .or_else(|| {
+                request
+                    .headers()
+                    .get(header::HOST)
+                    .and_then(|value| value.to_str().ok())
+            });
+        let header_bytes = 8
+            + host.map_or(0, str::len)
+            + request
+                .headers()
+                .iter()
+                .filter(|(name, _)| **name != header::HOST)
+                .map(|(name, value)| name.as_str().len() + value.as_bytes().len() + 4)
+                .sum::<usize>();
+        Ok(json!({
+            "site": site, "method": request.method().as_str(),
+            "uri": request.uri().path_and_query().map_or("/", |uri| uri.as_str()),
+            "path": percent_decode_str(request.uri().path()).decode_utf8_lossy(),
+            "content_type": request.headers().get(header::CONTENT_TYPE).and_then(|value| value.to_str().ok()).unwrap_or(""),
+            "next_action": request.headers().get("next-action").is_some_and(|value| !value.is_empty()),
+            "length": length, "has_body": body, "header_bytes": header_bytes,
+        }))
+    }
+
+    pub async fn limits(&self, input: Value) -> Result<RequestPolicy, Status> {
+        self.limits
+            .call_with_timeout("request-limits.check", input, self.timeout)
+            .await
+    }
+
+    pub async fn rate(&self, inspect: &Inspection<'_>) -> Result<Decision, Status> {
+        self.rate.call_with_timeout("request.inspect", json!({
+            "site": inspect.site, "client_ip": inspect.client_ip, "method": inspect.method, "uri": inspect.uri,
+        }), self.timeout).await
+    }
+
+    pub async fn filter(&self, inspect: &Inspection<'_>) -> Result<Decision, Status> {
+        self.filter
+            .call_with_timeout("ipfilter.inspect", inspect, self.timeout)
+            .await
+    }
+
+    pub async fn inspect(
+        &self,
+        inspect: &Inspection<'_>,
+        sample: &[u8],
+        content_type: Option<&str>,
+    ) -> Result<Decision, Status> {
+        let mut inspect = inspect.clone();
+        if let Some(value) = content_type {
+            inspect
+                .header
+                .insert("Content-Type".into(), vec![value.into()]);
+        }
+        #[derive(Serialize)]
+        struct Sample<'a> {
+            #[serde(flatten)]
+            inspect: Inspection<'a>,
+            body: String,
+        }
+        self.rules
+            .call_with_timeout(
+                "rules.inspect",
+                Sample {
+                    inspect,
+                    body: STANDARD.encode(sample),
+                },
+                self.timeout,
+            )
+            .await
+    }
+
+    pub async fn windows(
+        &self,
+        inspect: &Inspection<'_>,
+        phase: SamplePhase<'_>,
+        mut bytes: &[u8],
+    ) -> Result<Decision, Status> {
+        let overlap = 4096.min(self.sample_bytes / 2);
+        let mut input =
+            serde_json::to_value(inspect).map_err(|_| Status::internal("invalid rule payload"))?;
+        let method = match phase {
+            SamplePhase::Body => {
+                input
+                    .as_object_mut()
+                    .expect("inspection object")
+                    .remove("header");
+                "rules.inspect-body"
+            }
+            SamplePhase::Response(status, uri) => {
+                input
+                    .as_object_mut()
+                    .expect("inspection object")
+                    .remove("header");
+                input["status"] = json!(status.as_u16());
+                input["uri"] = json!(percent_decode_str(uri.path()).decode_utf8_lossy());
+                "rules.inspect-response"
+            }
+        };
+        loop {
+            let end = self.sample_bytes.min(bytes.len());
+            input["body"] = Value::String(STANDARD.encode(&bytes[..end]));
+            let decision: Decision = self
+                .rules
+                .call_with_timeout(method, &input, self.timeout)
+                .await?;
+            if !decision.allowed || end == bytes.len() {
+                return Ok(decision);
+            }
+            bytes = &bytes[end - overlap..];
+        }
+    }
+
+    pub async fn ready(&self) -> bool {
+        if let Some(reputation) = &self.reputation
+            && !reputation.ready().await
+        {
+            return false;
+        }
+        for client in [
+            &self.ip,
+            &self.limits,
+            &self.rate,
+            &self.filter,
+            &self.rules,
+        ]
+        .into_iter()
+        .chain(self.challenge.as_ref())
+        .chain(self.crawler.as_ref())
+        {
+            let result = client
+                .call_with_timeout::<_, ModuleStatus>("runtime.status", (), self.timeout)
+                .await;
+            if !result.is_ok_and(|status| status.ready) {
+                return false;
+            }
+        }
+        if let Some(client) = &self.maintenance {
+            return client
+                .call_with_timeout::<_, crate::maintenance::State>(
+                    "maintenance.state",
+                    (),
+                    self.timeout,
+                )
+                .await
+                .is_ok();
+        }
+        true
+    }
+
+    pub async fn maintenance(
+        &self,
+        request: &Inspection<'_>,
+    ) -> Result<Option<Response<Body>>, Status> {
+        let Some(client) = &self.maintenance else {
+            return Ok(None);
+        };
+        let result: Gate = client
+            .call_with_timeout(
+                "maintenance.check",
+                json!({
+                    "method": request.method, "uri": request.uri,
+                    "header": request.header.get("Cookie").map(|cookie| json!({"Cookie": cookie})),
+                }),
+                self.timeout,
+            )
+            .await?;
+        if result.allowed {
+            return Ok(None);
+        }
+        let page = result
+            .page
+            .filter(|page| page.status == 503)
+            .ok_or_else(|| Status::failed_precondition("maintenance page must return 503"))?;
+        page.into_response().map(Some)
+    }
+
+    pub fn maintenance_enabled(&self) -> bool {
+        self.maintenance.is_some()
+    }
+
+    pub fn challenge_enabled(&self) -> bool {
+        self.challenge.is_some()
+    }
+
+    pub fn crawler_enabled(&self) -> bool {
+        self.crawler.is_some()
+    }
+
+    pub async fn crawler(
+        &self,
+        ip: IpAddr,
+        ua: &str,
+        public_read: bool,
+        path: &str,
+    ) -> Result<BotVerdict, Status> {
+        let Some(client) = &self.crawler else {
+            return Ok(BotVerdict::default());
+        };
+        let result: CheckResult<'static> = client
+            .call_with_timeout(
+                "crawler.verify",
+                json!({
+                    "ip": ip, "user_agent": ua,
+                }),
+                self.crawler_timeout,
+            )
+            .await?;
+        Ok(self.bots.judge(result, public_read, path))
+    }
+
+    pub async fn observe_challenge(
+        &self,
+        site: &str,
+        ip: IpAddr,
+        kind: &str,
+    ) -> Result<(), Status> {
+        if let Some(client) = &self.challenge {
+            client
+                .call_with_timeout::<_, Value>(
+                    "challenge.observe",
+                    json!({
+                        "site": site, "client_ip": ip, "type": kind,
+                    }),
+                    self.timeout,
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn challenge(
+        &self,
+        inspect: &Inspection<'_>,
+        request: &mut Request<Body>,
+        forwarded_proto: &HeaderValue,
+        verified: bool,
+    ) -> Result<Option<Response<Body>>, Status> {
+        use crate::challenge::VERIFY_PATH;
+        let Some(client) = &self.challenge else {
+            return Ok(None);
+        };
+        let verification = request.uri().path() == VERIFY_PATH;
+        let mut content = String::new();
+        if verification {
+            if request.method() != Method::POST {
+                return Ok(Some(
+                    (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "POST")]).into_response(),
+                ));
+            }
+            if request
+                .headers()
+                .get_all(header::CONTENT_ENCODING)
+                .iter()
+                .any(|value| !value.as_bytes().eq_ignore_ascii_case(b"identity"))
+            {
+                return Ok(Some(StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response()));
+            }
+            if request.body().size_hint().lower() > 4096 {
+                return Ok(Some(StatusCode::PAYLOAD_TOO_LARGE.into_response()));
+            }
+            let body = std::mem::replace(request.body_mut(), Body::empty());
+            content = match tokio::time::timeout(self.timeout, to_bytes(body, 4096)).await {
+                Ok(Ok(body)) => match String::from_utf8(body.to_vec()) {
+                    Ok(text) => text,
+                    Err(_) => return Ok(Some(StatusCode::BAD_REQUEST.into_response())),
+                },
+                Ok(Err(_)) => return Ok(Some(StatusCode::PAYLOAD_TOO_LARGE.into_response())),
+                Err(_) => return Ok(Some(StatusCode::REQUEST_TIMEOUT.into_response())),
+            };
+        }
+        let mut headers = inspect.header.clone();
+        headers.remove("X-Forwarded-Proto");
+        if forwarded_proto == "https" {
+            headers.insert("X-Forwarded-Proto".into(), vec!["https".into()]);
+        }
+        let host = request
+            .uri()
+            .authority()
+            .map(|authority| authority.as_str())
+            .or_else(|| {
+                request
+                    .headers()
+                    .get(header::HOST)
+                    .and_then(|host| host.to_str().ok())
+            })
+            .unwrap_or_default();
+        let result: Gate = client.call_with_timeout("challenge.check", json!({
+            "site": inspect.site, "ip": inspect.client_ip, "host": host, "method": inspect.method,
+            "uri": if verification { VERIFY_PATH } else { &inspect.uri },
+            "header": headers, "body": content, "verified": verified,
+        }), self.timeout).await?;
+        if result.allowed {
+            return Ok(verification.then(|| StatusCode::NOT_FOUND.into_response()));
+        }
+        let page = result
+            .page
+            .ok_or_else(|| Status::failed_precondition("missing challenge page"))?;
+        page.into_response().map(Some)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum SamplePhase<'a> {
+    Body,
+    Response(StatusCode, &'a Uri),
+}
+
+pub struct Admission(Arc<AtomicUsize>);
+
+impl Admission {
+    pub fn acquire(active: &Arc<AtomicUsize>, limit: usize) -> Option<Self> {
+        active
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                (limit == 0 || count < limit).then_some(())?;
+                count.checked_add(1)
+            })
+            .ok()?;
+        Some(Self(active.clone()))
+    }
+}
+
+impl Drop for Admission {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+pub async fn status_response(
+    host: Host,
+    token: Option<String>,
+    headers: HeaderMap,
+) -> Response<Body> {
+    use axum::response::IntoResponse;
+    use subtle::ConstantTimeEq;
+    let Some(token) = token else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let expect = format!("Bearer {token}");
+    if !headers
+        .get(header::AUTHORIZATION)
+        .is_some_and(|value| bool::from(value.as_bytes().ct_eq(expect.as_bytes())))
+    {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    match host.statuses().await {
+        Ok(states) => axum::Json(states).into_response(),
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}

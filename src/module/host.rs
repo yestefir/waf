@@ -1,0 +1,554 @@
+use std::{
+    collections::BTreeMap,
+    future::Future,
+    io::{self, Write},
+    panic::AssertUnwindSafe,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use futures_util::{FutureExt, future::BoxFuture};
+use serde::Serialize;
+use serde_json::{Value, json};
+use subtle::ConstantTimeEq;
+use tokio::{
+    net::TcpListener,
+    sync::{mpsc, watch},
+};
+use tokio_stream::wrappers::TcpListenerStream;
+use tokio_util::sync::CancellationToken;
+use tonic::{
+    Request, Response, Status, service::interceptor::InterceptedService, transport::Server,
+};
+
+use super::{
+    Bootstrap, Client, Configuration, Envelope, Event, MAX_MESSAGE, Manifest, ModuleStatus,
+    PROTOCOL_VERSION, Peer, bearer, compatible, local_address, resources,
+    wire::runtime_server::{Runtime, RuntimeServer},
+};
+
+type Service = Arc<dyn Fn(Value) -> BoxFuture<'static, Result<Value, Status>> + Send + Sync>;
+type LifecycleHook = Arc<dyn Fn(Host) -> BoxFuture<'static, Result<(), Status>> + Send + Sync>;
+type EventHook = Arc<dyn Fn(Event) -> BoxFuture<'static, Result<(), Status>> + Send + Sync>;
+
+#[derive(Default)]
+pub struct Hooks {
+    pub start: Option<LifecycleHook>,
+    pub stop: Option<LifecycleHook>,
+    pub event: Option<EventHook>,
+}
+
+pub struct HostBuilder {
+    manifest: Manifest,
+    directory: PathBuf,
+    services: BTreeMap<String, Service>,
+}
+
+impl HostBuilder {
+    pub fn new(manifest: Manifest, directory: PathBuf) -> Result<Self, String> {
+        manifest.validate()?;
+        Ok(Self {
+            manifest,
+            directory,
+            services: BTreeMap::new(),
+        })
+    }
+
+    pub fn directory(&self) -> &Path {
+        &self.directory
+    }
+
+    pub fn handle<F, Fut, R>(&mut self, method: &str, handler: F) -> Result<(), String>
+    where
+        F: Fn(Value) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<R, Status>> + Send + 'static,
+        R: Serialize + 'static,
+    {
+        if method.is_empty()
+            || method.starts_with("runtime.")
+            || method == "event.deliver"
+            || self.services.contains_key(method)
+        {
+            return Err("invalid or duplicate module method".into());
+        }
+        self.services.insert(
+            method.into(),
+            Arc::new(move |value| {
+                let future = handler(value);
+                Box::pin(async move { encode(future.await?) })
+            }),
+        );
+        Ok(())
+    }
+
+    pub fn build(self, hooks: Hooks) -> Host {
+        let (events, inbox) = mpsc::channel(256);
+        let (stopped, _) = watch::channel(None);
+        Host(Arc::new(Inner {
+            manifest: self.manifest,
+            services: self.services,
+            hooks,
+            context: CancellationToken::new(),
+            failure: CancellationToken::new(),
+            state: Mutex::default(),
+            events,
+            inbox: Mutex::new(Some(inbox)),
+            stopping: AtomicBool::new(false),
+            stopped,
+        }))
+    }
+}
+
+#[derive(Clone)]
+pub struct Host(Arc<Inner>);
+
+struct Inner {
+    manifest: Manifest,
+    services: BTreeMap<String, Service>,
+    hooks: Hooks,
+    context: CancellationToken,
+    failure: CancellationToken,
+    state: Mutex<State>,
+    events: mpsc::Sender<Event>,
+    inbox: Mutex<Option<mpsc::Receiver<Event>>>,
+    stopping: AtomicBool,
+    stopped: watch::Sender<Option<Result<(), Status>>>,
+}
+
+#[derive(Default)]
+struct State {
+    peers: Option<BTreeMap<String, Peer>>,
+    clients: BTreeMap<String, Client>,
+    started: bool,
+    ready: bool,
+}
+
+impl Host {
+    pub fn manifest(&self) -> &Manifest {
+        &self.0.manifest
+    }
+
+    pub fn context(&self) -> CancellationToken {
+        self.0.context.clone()
+    }
+
+    pub fn fail(&self) {
+        {
+            let mut state = self.0.state.lock().expect("module state");
+            state.ready = false;
+            self.0.context.cancel();
+        }
+        self.0.failure.cancel();
+    }
+
+    pub fn service(&self, id: &str) -> Result<Client, Status> {
+        if !self.manifest().requires.contains_key(id) && !self.manifest().optional.contains_key(id)
+        {
+            return Err(Status::failed_precondition("undeclared module dependency"));
+        }
+        self.connection(id)?
+            .ok_or_else(|| Status::unavailable("module dependency unavailable"))
+    }
+
+    pub fn optional_service(&self, id: &str) -> Result<Option<Client>, Status> {
+        if !self.manifest().optional.contains_key(id) {
+            return Err(Status::failed_precondition(
+                "undeclared optional module dependency",
+            ));
+        }
+        self.connection(id)
+    }
+
+    fn connection(&self, id: &str) -> Result<Option<Client>, Status> {
+        let mut state = self.0.state.lock().expect("module state");
+        let peers = state
+            .peers
+            .as_ref()
+            .ok_or_else(|| Status::failed_precondition("module is not configured"))?;
+        if let Some(client) = state.clients.get(id) {
+            return Ok(Some(client.clone()));
+        }
+        let Some(peer) = peers.get(id) else {
+            return Ok(None);
+        };
+        let client = Client::dial(peer)?;
+        state.clients.insert(id.into(), client.clone());
+        Ok(Some(client))
+    }
+
+    pub async fn statuses(&self) -> Result<Vec<ModuleStatus>, Status> {
+        let ids: Vec<_> = self
+            .0
+            .state
+            .lock()
+            .expect("module state")
+            .peers
+            .as_ref()
+            .map(|peers| peers.keys().cloned().collect())
+            .unwrap_or_default();
+        let mut statuses = Vec::with_capacity(ids.len());
+        for id in ids {
+            let status = if id == self.manifest().id {
+                self.status()
+            } else {
+                let client = self
+                    .connection(&id)?
+                    .ok_or_else(|| Status::unavailable("module dependency unavailable"))?;
+                client.call("runtime.status", ()).await?
+            };
+            statuses.push(status);
+        }
+        Ok(statuses)
+    }
+
+    pub fn emit(&self, name: &str, data: impl Serialize) -> Result<(), Status> {
+        if name.is_empty() {
+            return Err(Status::invalid_argument("empty event name"));
+        }
+        if self.0.context.is_cancelled() {
+            return Err(Status::unavailable("module is stopping"));
+        }
+        let event = Event {
+            name: name.into(),
+            source: self.manifest().id.clone(),
+            data: encode(data)?,
+        };
+        self.0
+            .events
+            .try_send(event)
+            .map_err(|_| Status::resource_exhausted("event queue unavailable"))
+    }
+
+    async fn publish(self, mut inbox: mpsc::Receiver<Event>) {
+        loop {
+            let event = tokio::select! {
+                biased;
+                () = self.0.context.cancelled() => return,
+                event = inbox.recv() => match event { Some(event) => event, None => return },
+            };
+            let targets: Vec<_> = self
+                .0
+                .state
+                .lock()
+                .expect("module state")
+                .peers
+                .as_ref()
+                .into_iter()
+                .flat_map(|peers| peers.values())
+                .filter(|peer| {
+                    peer.manifest.id != event.source
+                        && peer.manifest.subscriptions.contains(&event.name)
+                })
+                .map(|peer| peer.manifest.id.clone())
+                .collect();
+            for id in targets {
+                if let Ok(Some(client)) = self.connection(&id) {
+                    let sending = client.call_with_timeout::<_, Value>(
+                        "event.deliver",
+                        &event,
+                        Duration::from_secs(1),
+                    );
+                    let result = tokio::select! {
+                        biased;
+                        () = self.0.context.cancelled() => return,
+                        result = sending => result,
+                    };
+                    if result.is_err() {
+                        tracing::debug!(peer = %id, "module event delivery failed");
+                    }
+                }
+            }
+        }
+    }
+
+    fn status(&self) -> ModuleStatus {
+        ModuleStatus {
+            manifest: self.manifest().clone(),
+            ready: self.0.state.lock().expect("module state").ready,
+        }
+    }
+
+    fn configure(&self, value: Value) -> Result<Value, Status> {
+        let config: Configuration = serde_json::from_value(value)
+            .map_err(|_| Status::invalid_argument("invalid module configuration"))?;
+        let mut state = self.0.state.lock().expect("module state");
+        if state.peers.is_some() || state.started || self.0.context.is_cancelled() {
+            return Err(Status::failed_precondition(
+                "module is already configured or stopping",
+            ));
+        }
+        for (id, peer) in &config.peers {
+            if id != &peer.manifest.id
+                || local_address(&peer.address).is_none()
+                || bearer(&peer.token).is_err()
+            {
+                return Err(Status::invalid_argument("invalid module peer"));
+            }
+            peer.manifest.validate().map_err(Status::invalid_argument)?;
+        }
+        for (id, requirement) in &self.manifest().requires {
+            if config
+                .peers
+                .get(id)
+                .is_none_or(|peer| !compatible(&peer.manifest.version, requirement))
+            {
+                return Err(Status::failed_precondition(format!(
+                    "dependency {id} is missing or incompatible"
+                )));
+            }
+        }
+        for (id, requirement) in &self.manifest().optional {
+            if config
+                .peers
+                .get(id)
+                .is_some_and(|peer| !compatible(&peer.manifest.version, requirement))
+            {
+                return Err(Status::failed_precondition(format!(
+                    "optional dependency {id} is incompatible"
+                )));
+            }
+        }
+        state.peers = Some(config.peers);
+        Ok(json!({}))
+    }
+
+    async fn start(&self) -> Result<Value, Status> {
+        {
+            let mut state = self.0.state.lock().expect("module state");
+            if state.peers.is_none() || state.started || self.0.context.is_cancelled() {
+                return Err(Status::failed_precondition(
+                    "module is not configured or already started or stopping",
+                ));
+            }
+            state.started = true;
+        }
+        tokio::spawn(self.clone().finish_start())
+            .await
+            .map_err(|_| Status::internal("module start handler failed"))?
+    }
+
+    async fn finish_start(self) -> Result<Value, Status> {
+        if let Some(start) = &self.0.hooks.start {
+            start(self.clone()).await?;
+        }
+        {
+            let mut state = self.0.state.lock().expect("module state");
+            if self.0.context.is_cancelled() {
+                return Err(Status::unavailable("module is stopping"));
+            }
+            state.ready = true;
+        }
+        if let Some(inbox) = self.0.inbox.lock().expect("module events").take() {
+            tokio::spawn(self.clone().publish(inbox));
+        }
+        Ok(json!({}))
+    }
+
+    pub async fn stop(&self) -> Result<(), Status> {
+        if !self.0.stopping.swap(true, Ordering::AcqRel) {
+            let host = self.clone();
+            {
+                let mut state = host.0.state.lock().expect("module state");
+                state.ready = false;
+                host.0.context.cancel();
+            }
+            tokio::spawn(async move {
+                let result = match &host.0.hooks.stop {
+                    Some(stop) => {
+                        let work =
+                            AssertUnwindSafe(async { stop(host.clone()).await }).catch_unwind();
+                        match tokio::time::timeout(Duration::from_secs(5), work).await {
+                            Ok(Ok(result)) => result,
+                            Ok(Err(_)) => Err(Status::internal("module stop handler failed")),
+                            Err(_) => Err(Status::deadline_exceeded("module stop timed out")),
+                        }
+                    }
+                    None => Ok(()),
+                };
+                host.0.state.lock().expect("module state").clients.clear();
+                host.0.stopped.send_replace(Some(result));
+            });
+        }
+        let mut stopped = self.0.stopped.subscribe();
+        let result = stopped
+            .wait_for(Option::is_some)
+            .await
+            .map_err(|_| Status::internal("module stop interrupted"))?;
+        result.as_ref().expect("stop result").clone()
+    }
+
+    async fn dispatch(&self, message: Envelope) -> Result<Value, Status> {
+        match message.method.as_str() {
+            "runtime.configure" => return self.configure(message.payload),
+            "runtime.start" => return self.start().await,
+            "runtime.status" => return encode(self.status()),
+            "runtime.resources" => return encode(resources::snapshot()),
+            "runtime.stop" => {
+                self.stop().await?;
+                return Ok(json!({}));
+            }
+            _ => {}
+        }
+        if !self.0.state.lock().expect("module state").ready {
+            return Err(Status::unavailable("module is not ready"));
+        }
+        if message.method == "event.deliver" {
+            let event: Event = serde_json::from_value(message.payload)
+                .map_err(|_| Status::invalid_argument("invalid module event"))?;
+            let callback = self
+                .0
+                .hooks
+                .event
+                .as_ref()
+                .ok_or_else(|| Status::unimplemented("no event handler"))?;
+            if !self.manifest().subscriptions.contains(&event.name) {
+                return Err(Status::invalid_argument("event not subscribed"));
+            }
+            callback(event).await?;
+            return Ok(json!({}));
+        }
+        let service = self
+            .0
+            .services
+            .get(&message.method)
+            .ok_or_else(|| Status::unimplemented("unknown module method"))?;
+        service(message.payload).await
+    }
+
+    pub async fn serve(
+        &self,
+        listener: TcpListener,
+        token: &str,
+        shutdown: CancellationToken,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if local_address(&listener.local_addr()?.to_string()).is_none() {
+            return Err("module listener must use a numeric loopback address".into());
+        }
+        let expected = bearer(token)?;
+        let authenticate = move |request: Request<()>| {
+            let mut supplied = request.metadata().get_all("authorization").iter();
+            if supplied.next().is_some_and(|value| {
+                bool::from(value.as_encoded_bytes().ct_eq(expected.as_encoded_bytes()))
+            }) && supplied.next().is_none()
+            {
+                Ok(request)
+            } else {
+                Err(Status::unauthenticated("module authentication required"))
+            }
+        };
+        let service = RuntimeServer::new(self.clone())
+            .max_decoding_message_size(MAX_MESSAGE)
+            .max_encoding_message_size(MAX_MESSAGE);
+        let result = Server::builder()
+            .add_service(InterceptedService::new(service, authenticate))
+            .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
+                tokio::select! {
+                    () = shutdown.cancelled() => {},
+                    () = self.0.failure.cancelled() => {},
+                }
+                let _ = self.stop().await;
+            })
+            .await;
+        let stop = self.stop().await;
+        result?;
+        if self.0.failure.is_cancelled() {
+            return Err("module reported a runtime failure".into());
+        }
+        stop?;
+        Ok(())
+    }
+}
+
+#[tonic::async_trait]
+impl Runtime for Host {
+    async fn call(&self, request: Request<Vec<u8>>) -> Result<Response<Vec<u8>>, Status> {
+        let message = serde_json::from_slice(&request.into_inner())
+            .map_err(|_| Status::invalid_argument("invalid API envelope"))?;
+        let response = AssertUnwindSafe(self.dispatch(message))
+            .catch_unwind()
+            .await
+            .map_err(|_| Status::internal("module handler failed"))??;
+        let data = serde_json::to_vec(&response)
+            .map_err(|_| Status::internal("module response serialization failed"))?;
+        Ok(Response::new(data))
+    }
+}
+
+fn encode(value: impl Serialize) -> Result<Value, Status> {
+    serde_json::to_value(value)
+        .map_err(|_| Status::internal("module response serialization failed"))
+}
+
+pub async fn run(
+    manifest: Manifest,
+    setup: impl FnOnce(&mut HostBuilder) -> Result<Hooks, Box<dyn std::error::Error>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    run_with_args(manifest, std::env::args_os().skip(1), setup).await
+}
+
+pub async fn run_with_args(
+    manifest: Manifest,
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+    setup: impl FnOnce(&mut HostBuilder) -> Result<Hooks, Box<dyn std::error::Error>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    manifest.validate()?;
+    if let Some(arg) = args.next() {
+        if arg != "--waf-describe" || args.next().is_some() {
+            return Err("modules are started by waf-core; use --waf-describe for metadata".into());
+        }
+        return write_line(&manifest);
+    }
+    let token =
+        std::env::var("WAF_MODULE_TOKEN").map_err(|_| "module must be launched by the core")?;
+    let directory = std::env::var_os("WAF_MODULE_DIR")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .ok_or("module must be launched by the core")?;
+    bearer(&token)?;
+    let mut builder = HostBuilder::new(manifest, directory)?;
+    let hooks = setup(&mut builder)?;
+    let host = builder.build(hooks);
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    write_line(&Bootstrap {
+        id: host.manifest().id.clone(),
+        protocol: PROTOCOL_VERSION,
+        address: listener.local_addr()?.to_string(),
+    })?;
+    let shutdown = CancellationToken::new();
+    let signal = shutdown.clone();
+    let watcher = tokio::spawn(async move {
+        wait_for_signal().await;
+        signal.cancel();
+    });
+    let result = host.serve(listener, &token, shutdown).await;
+    watcher.abort();
+    result
+}
+
+fn write_line(value: &impl Serialize) -> Result<(), Box<dyn std::error::Error>> {
+    let mut output = io::stdout().lock();
+    serde_json::to_writer(&mut output, value)?;
+    output.write_all(b"\n")?;
+    output.flush()?;
+    Ok(())
+}
+
+pub async fn wait_for_signal() {
+    #[cfg(windows)]
+    if let Ok(mut interrupt) = tokio::signal::windows::ctrl_break() {
+        tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = interrupt.recv() => {} }
+        return;
+    }
+    #[cfg(unix)]
+    if let Ok(mut terminate) =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+    {
+        tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = terminate.recv() => {} }
+        return;
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}

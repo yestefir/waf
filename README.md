@@ -193,6 +193,13 @@ adres `127.0.0.1:9090` olur. Aşağıdaki yönetim uçları için
 `GET /healthz` yönetim sürecinin sağlık kontrolüdür. Yönetim dinleyicisi
 HTTP kullanır.
 
+`data_api.token` okuma ve ban yazma yetkisi verir. İsteğe bağlı
+`WAF_READ_TOKEN` yalnızca Bearer ile okuma yetkisi verir. Bakım ve kimlik
+callback’leri `WAF_CALLBACK_TOKEN` ile çalışır. Challenge ayarları da aynı
+callback tokenını kullanabilir. `WAF_CHALLENGE_WRITE_TOKEN` tanımlanırsa
+challenge yazma yetkisi bu ayrı tokena verilir. Tanınmayan kimlik bilgisi
+`401`, tanınan fakat yetkisiz kimlik bilgisi `403` alır.
+
 ```yaml
 data_api:
   enabled: true
@@ -215,6 +222,10 @@ data_api:
 - `GET /api/rules` kategori ayarlarını verir. `GET /api/rules/status`
   etkin ve yerel dosyalardaki kural özeti, geçmiş derinliği ve kalıcı
   sürüm bilgisini verir.
+- `GET /api/runtime/status` çalışma modu, etkin kategoriler ve challenge
+  ile hız sınırı durumunu döndürür.
+- `GET /api/migrations` uygulanan, bekleyen, checksum’ı değişen ve bu
+  sürümün tanımadığı PostgreSQL migrasyonlarını gösterir.
 - `GET /readyz` yönetim dinleyicisinde token gerektirmeden kural, kota
   ve depolama durumunu verir. PostgreSQL kesintisi `database: degraded`
   olarak görünür. Proxy trafiği ve yerel JSONL kaydı devam eder.
@@ -243,6 +254,9 @@ kullanır veya boş veritabanında oluşturur. Migrasyonları kendi
 kullanır. İlk uygulama için tablo ve trigger oluşturma yetkisi gerekir.
 Saklama süresi dolan olaylar başlangıçta ve ardından periyodik olarak
 temizlenir.
+
+`postgres.migrations_run: false` şema değişikliklerini kapatır. Rust
+migrasyon kaydı eksikse veya checksum değişmişse veritabanı hazır sayılmaz.
 
 PostgreSQL bağlıyken replikalar etkin kural sürümünü ortak tablodan
 izler. Boş veritabanı yerel kurallarla başlatılır. Yeni bir kural
@@ -281,6 +295,170 @@ Otomatik ban, yapılandırılan zaman penceresinde eşiğe ulaşan ve en az
 iki farklı kuralla engellenmiş IP’leri değerlendirir. Kota, limit ve
 reputation engelleri gibi Go’nun hariç tuttuğu olaylar sayılmaz.
 Otomatik ban taraması etkin manuel banları korur.
+
+### Paylaşılan IP listeleri
+
+`ip_share.mode` ayarı `off`, `monitor` veya `block` olabilir. Etkin
+modlarda WAF, `WAF_SERVICE_API_KEY` ile saldırgan ve güvenilir IP
+listelerini çeker. İlk eşitleme tam listeyi, sonraki eşitlemeler
+cursor üzerinden değişiklikleri alır. Kesintide son başarıyla alınan
+liste kullanılır. Token korumalı `GET /api/ip-share` liste boyutlarını,
+eşleşmeleri ve son yenileme durumunu verir.
+
+Varsayılan servis Go sürümündeki `https://api.yestefir.com` adresidir.
+`ip_share.api_url` özel HTTPS servisi veya yerel test için loopback
+HTTP adresi kabul eder. `block` için hem WAF hem IP paylaşım modu
+engelleme modunda olmalıdır. Güvenilir listede bulunmak WAF
+kontrollerini atlatmaz.
+
+`ip_share.push.enabled` açıldığında WAF etkin yerel banları ve olay
+geçmişi eşiklerini karşılayan IP’leri servise toplu olarak bildirir.
+Bu seçenek PostgreSQL ve `WAF_SERVICE_API_KEY` gerektirir. Aynı proje
+anahtarını kullanan replikalar aynı PostgreSQL veritabanını kullanmalıdır.
+Bir grup gönderilmeden önce veritabanına yazılır. Yanıt kaybolursa
+aynı sıra numarası ve içerikle yeniden gönderilir. `/api/ip-share`
+gönderim durumunu da gösterir. `offender_weight: 0` geçmişe dayalı
+bildirimleri kapatır. Güvenilir ziyaretçi kanıtı, kalıcı ziyaretçi
+geçmişiyle birlikte ele alınacaktır.
+
+### Crawler doğrulaması
+
+`crawler.enabled` açıldığında arama motoru beyanları ters DNS ve
+ardından aynı istemci IP’sine dönen ileri DNS ile doğrulanır. DNS
+zaman aşımı veya servis hatasında istek diğer WAF kontrollerinden
+geçmeye devam eder. Kesin uyuşmazlık `fake_crawler` kategorisine girer.
+`monitor` modunda eşleşme denetim kaydına yazılır.
+
+`crawler.allow_ai_crawlers` yalnızca arama amaçlı AI botlarının
+genel `GET` ve `HEAD` isteklerine izin verir. `paths.private` ve
+`paths.shielded` bu iznin dışındadır. Botun adresi sağlayıcının güncel
+yayımlanmış listesi dışında kalıyorsa istek `ai_bots` politikasına
+girer. Kaynak yenilemesi tamamlanamazsa önceki adresler korunur.
+Yayımlanmış bir liste 48 saat boyunca olumsuz doğrulama için güncel
+sayılır. Crawler doğrulaması diğer WAF kurallarını etkilemez.
+
+Challenge gereken genel sayfalarda, yayımlanmış adresi doğrulanan sosyal
+önizleme botları ve izinli AI arama crawler’ları challenge muafiyeti alır.
+Adres doğrulanamıyorsa sosyal önizleme için 20 istek ve saniyede 0,5 yenileme,
+AI arama için 60 istek ve saniyede 2 yenileme uygulanır. Kota dolunca bu
+muafiyet 30 saniye durur. Kotalar site, bot türü ve istemci adresine göre
+tutulur. IPv6 adresleri `/64` üzerinden gruplanır. `redis` yapılandırılırsa
+kota replikalar arasında paylaşılır. Kota deposuna ulaşılamadığında kota
+muafiyeti bekleyen istek `503` alır. `paths.private`, `paths.shielded` ve
+bakım modu, yalnızca bot beyanı veya kota ile geçilemez.
+
+### GeoIP ve imzalı istemci kimliği
+
+`identity.enabled` açıldığında WAF çözümlenmiş istemci IP’sini
+`X-WAF-Client` başlığında Go ile uyumlu HMAC-SHA256 imzasıyla
+upstream’e iletir. İstemcinin gönderdiği aynı adlı başlık silinir.
+İmzalama için `WAF_ASSERTION_SECRET` kullanılır. Bu değer boşsa anahtar
+`WAF_CALLBACK_TOKEN` üzerinden Go ile aynı HKDF etiketiyle türetilir.
+
+`geoip.enabled` ve `WAF_SERVICE_API_KEY` ile ülke, şehir, ASN, ağ tipi
+ve varsa koordinatlar imzaya eklenir. Bu kullanımda istemci IP’si
+GeoIP servisine sorgulanır. Yanıtlar IP’ye göre sınırlı süre ve kapasiteyle
+önbelleğe alınır. Bir kesintide `identity.dependency_errors: omit`
+IP’yi bilinmeyen ağ bilgisiyle imzalar. `fail` seçeneği 503 döndürür.
+GeoIP kaydı bulunmadığında her iki ayarda da bilinmeyen ağ bilgisi imzalanır.
+
+PostgreSQL bağlıyken upstream’e iletilen istemcinin ilk görülme zamanı
+`waf_known_visitors` tablosundan alınır. `first_seen` ve varsa
+`seen_days` imzaya eklenir. Bu kayıt istek sayısını veya güven durumunu
+artırmaz. Aynı IP’nin geçmişi replikalar ve yeniden başlatmalar arasında
+korunur.
+
+`identity.link_trust_hours` pozitifse uygulama, yönetim dinleyicisinde
+`POST /internal/identity/link` ucuna `account_ref`, `new_ip` ve isteğe
+bağlı `old_ip` gönderir. Uç, yönetim tokenından ayrı
+`WAF_CALLBACK_TOKEN` ile yetkilendirilir. Aktif ban veya yakın tarihli
+engel varsa güven verilmez. Karar ve süreli güven kaydı PostgreSQL’de
+tutulur. Geçerli güven kaydı, yeni bir risk işareti yoksa tarayıcı
+challenge’ından muafiyet sağlar.
+
+### Bakım modu
+
+`maintenance.enabled` açıldığında bakım durumu başlangıçta kapalıdır.
+Yönetim dinleyicisindeki `GET /api/maintenance` veri API tokenını,
+`PUT /internal/maintenance` ise `WAF_CALLBACK_TOKEN` değerini kullanır.
+Güncelleme gövdesi `enabled` ve pozitif `version` içerir. Eski bir
+sürümle gelen güncelleme 409 alır.
+
+`maintenance.redis_url` ayarlanırsa replikalar Go ile aynı Redis durum
+ve sürüm anahtarlarını kullanır. Diğer replikalar değişikliği yaklaşık
+bir saniyede görür. Redis kesintisinde son bilinen durum uygulanır.
+İlk durum henüz alınamadıysa proxy 503 döndürür.
+
+Giriş ve oturum uçları, statik kaynaklar ile doğrulanmış crawler’ların
+genel okumaları bakım kapısından geçebilir. `maintenance.auth_url`
+tanımlanırsa oturum çerezi introspection servisine
+`WAF_MAINTENANCE_AUTH_TOKEN` ve `WAF_MAINTENANCE_PROXY_TOKEN` ile
+doğrulatılır. Geçen trafik mevcut WAF denetimlerine girer.
+
+HTML için yapılandırma dosyasına göre çözümlenen `maintenance.pages_dir`
+dizini Go biçimindeki `index.html`, `login.html` ve `profile.html`
+dosyalarını içerir. İsteğe bağlı stil ve betik yer tutucuları dış
+dosyalardan doldurulur. API istekleri bakım sürümünü içeren JSON 503 alır.
+
+### Tarayıcı challenge’ı
+
+`challenge.enabled` ve `WAF_CHALLENGE_SECRET` ile Go biçimindeki
+tarayıcı doğrulaması açılır. `challenge.pages_dir` eski `index.html`
+şablonunu ve varsa stil ve JS kaynaklarını içerir. `pow` veya
+`interactive` modu, zorluk ve clearance süresi yapılandırılabilir.
+`/__waf/challenge` proof isteğini alır ve başarılı doğrulamada
+`__waf_clearance` çerezi verir. Proof ve çerez site, host, şema, istemci
+IP’si ve User-Agent’a bağlıdır.
+
+Replikalar aynı anahtarı ve `redis` durum deposunu kullandığında proof
+yalnızca bir kez kullanılabilir. Redis ayarı boşsa tekrar denetimi
+süreç belleğinde çalışır. Yapılandırılmış depoya ulaşılamazsa proof
+reddedilir. PostgreSQL bağlıyken geçerli kimlik güven kaydı challenge
+muafiyeti sağlayabilir. Mevcut WAF kuralları ve shield başlık denetimleri
+uygulanmaya devam eder.
+
+`always_challenge` açıkken genel GET trafiği doğrulanır. Statik ve
+muaf yollar ile public sayfaları okuyan doğrulanmış crawler’lar
+challenge sayfası almaz. `allowed_paths` tanımlı API girişleri ve
+`monitor` modu challenge ile engellenmez.
+
+`challenge.sites.<site>` altında `enabled`, `always_challenge` ve
+`exempt_paths` siteye özel ayarlanabilir. Belirtilmeyen ayarlar genel
+politikadan gelir. `exempt_paths` listesi genel listeyi değiştirir ve
+`[]` muafiyet listesini boşaltır. Eski giriş ayarı `sites[].challenge: true`,
+siteye özel `always_challenge` belirtilmediğinde sürekli challenge açar.
+
+`GET /api/challenge/sites?site=web&site=api` yapılandırılan ayarı, çalışma
+anındaki değişikliği ve geçerli durumu gösterir. `PUT /internal/challenge/sites`
+callback veya yapılandırılmış challenge yazma tokenıyla `{"site":"web","enabled":false}`
+gibi bir gövde alır. `enabled: null` yapılandırmadaki değere döner. Değişiklikler
+Redis ile replikalara yayılır. Tek süreçte Redis yoksa
+`challenge.site_overrides_file` üzerinden yeniden başlatmalarda korunur.
+
+`challenge.risk` yakın tarihli engelleri, PostgreSQL’deki aktif banları ve
+isteğe bağlı HTTP itibar bilgisini değerlendirir. `unknown`, `suspicious`
+ve `malicious` düzeyleri etkileşimli proof ister ve zorluğa sırasıyla
+1, 3 ve 5 bit ekler. Riskli proof sonrası clearance süresi
+`risky_ttl_seconds` ile sınırlanır. Aktif ban ve `malicious` sınıfı
+clearance veya ziyaretçi muafiyetiyle geçişe izin vermez.
+
+`challenge.risk.reputation_url` yapılandırılırsa servise çözümlenen istemci
+IP’si `ip` sorgu parametresiyle gönderilir. `WAF_CHALLENGE_REPUTATION_URL`
+ve `WAF_CHALLENGE_REPUTATION_TOKEN` eski uygulamayla aynı amaçla kullanılır.
+Servis kesintisinde `fail_mode: challenge` istemciyi `unknown` olarak
+değerlendirir. `fail_mode: allow` yerel risk sinyallerini kullanmaya devam eder.
+
+`challenge.adaptive.enabled` açıldığında her replika site bazında hareketli
+trafik penceresini izler. Engelleme sayısı, farklı istemci sayısı, engelleme
+oranı ve öğrenilen istek hızı seviyeyi belirler. Trafik sakinleştiğinde
+seviye `cooldown_seconds` aralığıyla bir kademe düşer. `GET /api/defense`
+geçerli seviyeyi, proof zorluğunu ve sayaçları gösterir.
+
+Ziyaretçi muafiyeti temiz istek sayısı, farklı beş dakikalık etkinlik
+aralıkları, ilk görülme zamanı ve yakın tarihli engellerle belirlenir.
+PostgreSQL açıkken temiz istekler ve engeller toplu kaydedilir. Aynı IP ve
+etkinlik aralığı tüm replikalarda bir kez sayılır. PostgreSQL ayarı boşsa
+ziyaretçi geçmişi süreç belleğinde tutulur.
 
 ### Redis durum deposu
 
@@ -323,14 +501,145 @@ kapsar. Bilinçli davranış farkları ilgili aşamada belgelenir.
 | --- | --- | --- |
 | 1 | **İstemci IP’si.** Güvenilir proxy ve Cloudflare önceliği, birden çok forwarding alanı, hatalı zincir, IPv6 ve eşin güven sınırı. IP filtresi, kota ve upstream aynı adresi kullanır. | Tamamlandı |
 | 2 | **Proxy uyumluluğu.** Siteye özel `allowed_paths`, WebSocket route/upstream ve prefix davranışı, giriş TLS’i, bağlantı havuzu, okuma/yazma ve yükleme zaman aşımı. Kabulde SSE/WebSocket ve yükleme akışlarıyla eşzamanlılık sınırı korunur. | Uygulandı. Havuz, HTTP/1.1 boşta bekleme ve yazma davranışı farkları yukarıda belgeli. |
-| 3 | **Rota, kural ve gövde politikaları.** Private/shielded/static/no-inspect sınıfları, monitor/block, kategori ve hedef istisnaları, Next.js, site kural ekleri, geçersiz değişiklikte önceki seti koruyan canlı yenileme, JSON ve multipart akış denetimi. Kabulde erken upstream yanıtı, gövde sınırında bölünen metin ve büyük dosya belleği sınanır. | Monitor/block, istisnalar, no-inspect, site kural ekleri, canlı yenileme, Next.js, shield başlık denetimi ve gövde denetimi uygulandı. Private/static kullanım yerleri ve shield clearance bekliyor. |
+| 3 | **Rota, kural ve gövde politikaları.** Private/shielded/static/no-inspect sınıfları, monitor/block, kategori ve hedef istisnaları, Next.js, site kural ekleri, geçersiz değişiklikte önceki seti koruyan canlı yenileme, JSON ve multipart akış denetimi. Kabulde erken upstream yanıtı, gövde sınırında bölünen metin ve büyük dosya belleği sınanır. | Monitor/block, istisnalar, no-inspect, site kural ekleri, canlı yenileme, Next.js, shield başlık denetimi ve gövde denetimi uygulandı. Clearance sürekli challenge politikasında shield erişimine bağlandı. Private/static sınıflarının kalan kullanım yerleri incelenecek. |
 | 4 | **Hız sınırı uyumluluğu.** Path/metot/başlık profilleri, statik okuma kotası, kademeli ban ve ban görünümü. Redis ve bellek kotaları ile belgelenen kesinti politikası iki replikada doğrulanır. | Profiller, statik kota, ban artışı, isteğe bağlı yerel fallback ve yetkili aktif ban görünümü uygulandı. |
 | 5 | **Olaylar ve kalıcı durum.** Olay/audit şeması, PostgreSQL migrasyonları, saklama ve geçmiş sorguları, Redis durum sözleşmeleri, readiness ve Prometheus. Kabulde gerçek veritabanı, yeniden başlatma ve iki replika üzerinde olay görünürlüğü doğrulanır. | Olaylar, JSONL, PostgreSQL geçmişi ve saklama, paylaşılan sayaçlar, kalıcı kural sürümü, Redis durum deposu, bağımlılık readiness’i ve Prometheus uygulandı. |
-| 6 | **Güven ve ziyaretçi kimliği.** IP itibarı ve otomatik/manuel ban, paylaşılan IP listeleri, doğrulanmış crawler, GeoIP, imzalı istemci beyanı ve doğrulama callback’i. Kabulde sahte kimlik reddi ve kesinti sonrası tutarlılık doğrulanır. | PostgreSQL tabanlı otomatik ve manuel banlar ile yönetim uçları uygulandı. Paylaşılan listeler, crawler, GeoIP ve imzalı kimlik bekliyor. |
-| 7 | **Bakım, challenge ve adaptif savunma.** Harici sayfalar, bakım erişim akışı, proof/clearance, Redis nonce ve güven durumu, kalıcı ziyaretçi geçmişi. Kabulde tekrar kullanımın reddi, replika değişimi ve yetkisiz/izinli oturum davranışı sınanır. | Bekliyor |
-| 8 | **Yönetim ve eski ayarlar.** Yetkili REST uçlarının yol, durum kodu, JSON ve yetkilendirme uyumu. Eski ayarların dönüştürülmesi, bilinmeyen anahtarların raporlanması ve Go API tüketicileriyle sözleşme testleri. | Bekliyor |
-| 9 | **Bağımsız modüller ve dağıtım.** SDK/RPC sözleşmeleri, keşif, bağımlılık ve süreç gözetimi, Docker ve çoklu replika dağıtımı. Son kabulde temiz kurulum, Go/Rust trafik karşılaştırması, yük ölçümü, kademeli geçiş ve geri dönüş provası. | Bekliyor |
+| 6 | **Güven ve ziyaretçi kimliği.** IP itibarı ve otomatik/manuel ban, paylaşılan IP listeleri, doğrulanmış crawler, GeoIP, imzalı istemci beyanı ve doğrulama callback’i. Kabulde sahte kimlik reddi ve kesinti sonrası tutarlılık doğrulanır. | PostgreSQL banları, paylaşılan listeler, yerel ban/olay geçmişi kanıtı, crawler doğrulaması, GeoIP, imzalı başlık, ilk görülme kaydı, kimlik callback’i ve kimlik veya temiz ziyaretçi geçmişine dayanan challenge muafiyeti eklendi. |
+| 7 | **Bakım, challenge ve adaptif savunma.** Harici sayfalar, bakım erişim akışı, proof/clearance, Redis nonce ve güven durumu, kalıcı ziyaretçi geçmişi. Kabulde tekrar kullanımın reddi, replika değişimi ve yetkisiz/izinli oturum davranışı sınanır. | Bakım erişimi, siteye özel politika, proof/clearance, paylaşılan tekrar denetimi, adaptif seviyeler, kalıcı ziyaretçi geçmişi, istemci riskine göre proof seçimi ve paylaşılan crawler kotaları eklendi. |
+| 8 | **Yönetim ve eski ayarlar.** Yetkili REST uçlarının yol, durum kodu, JSON ve yetkilendirme uyumu. Eski ayarların dönüştürülmesi, bilinmeyen anahtarların raporlanması ve Go API tüketicileriyle sözleşme testleri. | Yönetim uçları ve yetkiler Go HTTP istemcisiyle sınandı. `--migrate-settings` legacy YAML ve ortam değerlerini dönüştürür, karşılığı olmayan ayarları raporlar. |
+| 9 | **Bağımsız modüller ve dağıtım.** SDK/RPC sözleşmeleri, keşif, bağımlılık ve süreç gözetimi, Docker ve çoklu replika dağıtımı. Son kabulde temiz kurulum, Go/Rust trafik karşılaştırması, yük ölçümü, kademeli geçiş ve geri dönüş provası. | Rust SDK, `waf-core`, modüler Rust proxy, beş zorunlu koruma modülü, bakım modu, challenge, `challenge-agear`, crawler ve reputation RPC’leri çalışıyor. Go ve Rust modülleri aynı Redis kotalarını, bakım durumunu, PostgreSQL ziyaretçi geçmişini ve ban listesini paylaşabiliyor. Kalan isteğe bağlı RPC’ler ve dağıtım doğrulaması sırada. |
 
 Mevcut farklar arasında tekrarlanan `CF-Connecting-IP` alanının yok sayılması,
 kısıtlı sitelerde hatalı yüzde kodlamasının 404 alması ve multipart sınırlarında
-CRLF zorunluluğu var. Eski Go ayarları için doğrudan YAML uyumluluğu 8. aşamadadır.
+CRLF zorunluluğu var.
+
+### Eski `settings.yml` dosyasını dönüştürme
+
+```text
+waf --migrate-settings path/to/settings.yml path/to/waf.yml
+waf --check path/to/waf.yml
+```
+
+Komutu eski WAF’in çalışma dizininden çalıştırın. Dönüştürücü süreç ortamını
+ve `WAF_ENV_FILE` veya `.env` dosyasını Go’daki öncelikle okur. Göreli
+`rules_dir` kaynak YAML’a, log ve TLS yolları eski çalışma dizinine göre
+çözümlenir. Hedef dosya mevcutsa dönüşüm durur.
+
+Tokenlar ve veritabanı bağlantı bilgileri çıktı dosyasına ortam değişkeni
+başvurusu olarak yazılır. Rust servisine bu değişkenleri sağlayın.
+Go sayfa dizinleri bulunamazsa `WAF_CHALLENGE_PAGES_DIR` ve
+`WAF_MAINTENANCE_PAGES_DIR` ile tam dizin yollarını verin. Tanınmayan ve
+karşılığı olmayan alanlar değerleri gösterilmeden hata çıktısında listelenir.
+
+### Bağımsız Rust modülleri
+
+`waf::module`, Go SDK ile aynı gRPC metodunda Protobuf `BytesValue` içinde
+JSON kullanır. Modüller sayısal loopback adresinde dinler ve süreç tokenını
+`WAF_MODULE_TOKEN` üzerinden alır. `--waf-describe` manifesti stdout’a
+yazar. Normal başlatmada modül dizini `WAF_MODULE_DIR` ile gelir ve stdout’a
+bağlantı bilgileri yazılır. Yapılandırma ve başlatma RPC’leri tamamlanınca
+hizmet uçları hazır olur.
+
+`cargo build --release --bin waf-client-ip --bin waf-request-limits --bin waf-ip-filter --bin waf-rate-limit --bin waf-redis --bin waf-rule-engine`
+bağımsız modülleri derler. Her yürütülebilir `modules` dizinine Windows’ta
+`<modül>.exe`, Linux’ta `<modül>.module` adıyla yerleştirilir. Her modülün
+`modules/<modül>/config.default.yml` dosyası yanında dağıtılır. İlk
+başlatmada SDK, `config.yml` yoksa şablonu kopyalar.
+
+- `client-ip.resolve` ana proxy ile aynı IP çözümleyiciyi kullanır.
+- `request-limits.check` URL, başlık ve bildirilen gövde boyutunu denetler.
+  `request-limits.settings` devralınan site ayarlarını döndürür. Proxy,
+  modülün verdiği eşzamanlı istek kotasını uygular.
+- `ipfilter.inspect` IP ve CIDR listelerini, User-Agent desenlerini ve
+  boş User-Agent politikasını değerlendirir. İzin listesinin önceliği vardır.
+- `rate-limit` site ve istemci IP’si başına kota uygular. `redis` etkinse Go
+  ile aynı paylaşımlı sayaçları kullanır. Redis çağrısı başarısız olduğunda
+  yerel kota devrede kalır ve `rate-limit.status` hataları sayar.
+- `redis` anahtar okuma, yazma, silme, TTL’li atomik sayaç ve koşullu yazma
+  RPC’lerini sağlar. TCP bağlantısını `WAF_REDIS_URL` ortam değişkeninden
+  alır. Aynı kotayı paylaşacak replikalarda Redis adresi, namespace ve kota
+  ayarları aynı olmalıdır.
+- `rule-engine` istek metadatasını ve sınırlı istek/yanıt gövde örneklerini
+  denetler. Modülün `rules_dir` ayarı kendi dizinine göredir.
+  `rules.reload` yeni dosyaları doğruladıktan sonra etkin kuralları değiştirir.
+
+`cargo build --release --bin waf-core --bin waf` modül gözeticisini ve HTTP
+proxy’yi derler. Modüler çalıştırma için `waf` yürütülebilirini modül
+dizininin üstüne Windows’ta `waf-modules.exe`, Linux’ta `waf-modules`
+adıyla yerleştir. `modules/proxy.module.json` tanımını ve
+`modules/proxy/config.default.yml` şablonunu dağıtıma ekle.
+`waf --module proxy --waf-describe` proxy manifestini gösterir.
+
+`waf-core -config core.yml -check` yürütülebilirleri ve bağımlılıkları inceler.
+`-config-info` seçilen yapılandırma yollarını verir. `-init` eksik
+yapılandırmaları harici şablonlardan oluşturur. `enabled`, `disabled` ve
+`process` ayarları Go core biçimini kullanır. Üst dizindeki `waf-modules`
+yürütülebilirine bağlı `.module.json` tanımları da kabul edilir.
+
+Core, modülleri bağımlılık sırasıyla hazır duruma getirir. Bir modül
+çıkarsa veya sağlık denetiminden geçemezse grubu ters sırayla kapatır ve
+yapılandırmadaki sınır içinde yeniden başlatır. Örnek `config/core.default.yml`
+Rust proxy’yi ve beş zorunlu koruma modülünü seçer. Proxy, gerekli RPC’lerden
+biri başarısız olursa isteği upstream’e iletmez. Gövde akışı başladıktan sonra
+denetim hata verirse upstream akışı kesilir. `/__waf/ready` bağımlılıkların
+hazır olduğunu denetler. İsteğe bağlı `WAF_MODULE_ADMIN_TOKEN`,
+`/__waf/modules` durum uç noktasını açar. Paylaşımlı sayaç kullanmak için
+`redis` ayrıca etkinleştirilir.
+
+Bağımsız bakım modu için `modules/maintenance.module.json` ile
+`modules/maintenance/config.default.yml` dosyalarını dağıtıma ekle ve
+`core.yml` içindeki `enabled` listesine `maintenance` ekle. Modül
+aynı `waf-modules` yürütülebilirini kullanır. Bakım durumunu Redis ile
+paylaşmak için `WAF_REDIS_URL` ayarlanır ve replikalarda aynı `state_key`
+ve `version_key` kullanılır. Redis kesilirse modül son bilinen durumu korur.
+Başlangıçta durum henüz okunamadıysa proxy `503` döndürür.
+`pages_dir` mevcut bakım HTML dosyalarını gösterir. Boş bırakıldığında
+modül düz metin bakım yanıtı döndürür. Yerleşik proxy bakım ayarı ile
+bağımsız bakım modülünden biri etkinleştirilir.
+
+Tarayıcı doğrulaması için `modules/challenge.module.json` ile
+`modules/challenge/config.default.yml` dosyalarını dağıtıma ekle ve
+`core.yml` içindeki `enabled` listesine `challenge` ekle.
+`pages_dir` ile mevcut challenge sayfasını göster ve en az 32 baytlık
+`WAF_CHALLENGE_SECRET` ayarla. Redis modülü etkin olduğunda Rust challenge
+replikaları nonce, risk, yetkilendirilmiş adresler ve site ayarlarını paylaşır.
+`challenge-agear` etkin olduğunda challenge modülü karar ve gözlemleri onunla
+RPC üzerinden paylaşır. Doğrulama çerezinin süresi `ttl_seconds` ile belirlenir.
+Go ve Rust challenge servisleri farklı doğrulama tokenı biçimleri kullanır.
+
+Rust uyarlamalı zorluk denetleyicisi için `modules/challenge-agear.module.json`
+tanımını ve `modules/challenge-agear/config.default.yml` şablonunu dağıtıma ekle.
+`core.yml` içindeki `enabled` listesine `challenge-agear` eklemek yeterlidir.
+`postgres` etkin olduğunda modül, ziyaretçi geçmişini arka planda sayfalar
+halinde yükler ve değişiklikleri replikalar arasında eşitler. PostgreSQL
+bağlantısı yoksa kararlar bellekteki gözlemlerle sürer. Sonucu belirsiz bir
+veritabanı yazımı tekrarlandığında yalnızca zaman damgaları ve etkinlik
+aralığı bilgisi yeniden gönderilir. Bu, temiz istek sayacını çift artıştan
+korur.
+
+Modüler bot doğrulaması için `modules/crawler.module.json` ile
+`modules/crawler/config.default.yml` dosyalarını dağıtıma ekle ve
+`core.yml` içinde `crawler` modülünü etkinleştir. Proxy’nin `bots` bölümü
+sahte crawler, AI crawler ve scraper politikasını seçer. DNS doğrulamasının
+sonuçsuz kalması, engelleme kararından ayrı değerlendirilir. Doğrulama RPC’si
+hata verirse proxy `503` döndürür. `crawler_timeout` varsayılan olarak en
+az iki saniyedir. Özel DNS zaman aşımı ayarlanırsa proxy bütçesini buna göre
+ayarla. Bakım ve challenge istisnaları herkese açık `GET` ve `HEAD`
+istekleriyle sınırlıdır.
+
+Modüler IP itibarı için `modules/reputation.module.json` ve
+`modules/reputation/config.default.yml` dosyalarını dağıt ve `core.yml`
+içinde `reputation` ile `postgres` modüllerini etkinleştir. Proxy ban
+durumunu kural denetiminden önce sorgular. Bu sorgu başarısız olursa
+`503` döndürür. Yerel Data API etkinse `/api/bans` aynı modül üzerinden
+listeleme, ekleme ve kaldırma yapar. Otomatik ban taraması, PostgreSQL’de
+eşik sayısına ulaşan ve en az iki farklı kuralla engellenmiş IP’leri kullanır.
+
+Modüler IP paylaşımı için `modules/ip-share.module.json` ile
+`modules/ip-share/config.default.yml` dosyalarını dağıt. `ip-share`
+modülünde `WAF_SERVICE_API_KEY` tanımlandığında proxy, reputation
+denetiminin ardından paylaşılan saldırgan listesini sorgular. `monitor`
+yalnızca sayacı artırır, `block` 403 yanıtı verir. RPC erişilemezse istek
+devam eder. Modül, PostgreSQL ve reputation servislerinden ban, olay ve
+ziyaretçi verilerini isteğe bağlı alır ve raporları sıralı, kalıcı gruplar
+halinde gönderir. `/api/ip-share` modül durumunu gösterir.

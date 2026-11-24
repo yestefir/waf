@@ -4,7 +4,7 @@ use std::{
     path::Path,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -21,7 +21,10 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::postgres::Database;
+use crate::{
+    challenge::{Challenge, Observation},
+    postgres::Database,
+};
 
 const RING_SIZE: usize = 1000;
 const LOG_QUEUE: usize = 8192;
@@ -147,6 +150,8 @@ impl Store {
             uri: request.uri().clone(),
             method: request.method().clone(),
             user_agent: request.headers().get(header::USER_AGENT).cloned(),
+            challenge: None,
+            classified: AtomicBool::new(false),
         }
     }
 
@@ -227,9 +232,28 @@ pub struct Audit<'a> {
     uri: Uri,
     method: http::Method,
     user_agent: Option<HeaderValue>,
+    challenge: Option<&'a Challenge>,
+    classified: AtomicBool,
 }
 
-impl Audit<'_> {
+impl<'a> Audit<'a> {
+    pub fn client_ip(&self) -> IpAddr {
+        self.ip
+    }
+
+    pub fn with_challenge(mut self, challenge: Option<&'a Challenge>) -> Self {
+        self.challenge = challenge;
+        self
+    }
+
+    pub fn observe(&self, kind: Observation) {
+        if let Some(challenge) = self.challenge
+            && !self.classified.swap(true, Ordering::Relaxed)
+        {
+            challenge.observe(self.site, self.ip, kind, self.store.database.as_deref());
+        }
+    }
+
     pub fn record(
         &self,
         category: &str,
@@ -238,6 +262,12 @@ impl Audit<'_> {
         action: &'static str,
         detail: &str,
     ) -> Option<String> {
+        match action {
+            "blocked" if rule != "shield-clearance-required" => self.observe(Observation::Blocked),
+            "blocked" | "challenged" => self.observe(Observation::Challenged),
+            "monitored" => self.classified.store(true, Ordering::Relaxed),
+            _ => {}
+        }
         let ray = (action == "blocked").then(ray_id);
         let tagged = match (&ray, detail.is_empty()) {
             (Some(ray), true) => format!("ray={ray}"),
@@ -272,7 +302,7 @@ impl Audit<'_> {
     }
 }
 
-fn ray_id() -> String {
+pub(crate) fn ray_id() -> String {
     let mut bytes = [0; 8];
     let _ = SystemRandom::new().fill(&mut bytes);
     let mut ray = String::with_capacity(16);

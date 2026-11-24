@@ -1,0 +1,6 @@
+window_seconds: 60
+cooldown_seconds: 180
+exempt_known: true
+difficulties: [9, 13, 17]
+min_baseline_rps: 20
+max_known_visitors: 300000

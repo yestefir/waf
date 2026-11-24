@@ -4,10 +4,10 @@ use axum::{
     Json, Router,
     body::{Bytes, to_bytes},
     extract::{RawQuery, Request, State},
-    http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post, put},
 };
 use ring::digest::{Digest, SHA256, digest};
 use serde::Deserialize;
@@ -15,9 +15,10 @@ use subtle::ConstantTimeEq;
 use waf::redis_state;
 
 use crate::{
+    challenge,
     config::{Config, Mode},
     events::{Filter, Store},
-    ip_share,
+    ip_share, maintenance,
     rate_limit::RateLimiter,
     reputation,
     rule_bank::RuleBank,
@@ -26,86 +27,419 @@ use crate::{
 #[derive(Clone)]
 struct AdminState {
     token_digest: Digest,
+    read_digest: Option<Digest>,
+    callback_digest: Option<Digest>,
     limiter: Arc<RateLimiter>,
     events: Arc<Store>,
     mode: Mode,
     rules: Arc<RuleBank>,
     redis_state: Option<redis_state::Store>,
-    reputation: Option<Arc<reputation::Store>>,
+    reputation: Option<reputation::Admin>,
     shared_ips: Option<Arc<ip_share::Lists>>,
+    ip_share_module: Option<Arc<ip_share::rpc::Peer>>,
+    callback: Option<IdentityCallback>,
+    maintenance: Option<Arc<maintenance::Maintenance>>,
+    challenge: Option<Arc<challenge::Challenge>>,
 }
 
-pub fn router(
-    cfg: &Config,
-    limiter: Arc<RateLimiter>,
-    events: Arc<Store>,
-    rules: Arc<RuleBank>,
-    redis_state: Option<redis_state::Store>,
-    reputation: Option<Arc<reputation::Store>>,
-    shared_ips: Option<Arc<ip_share::Lists>>,
-) -> Router {
+pub struct Services {
+    pub limiter: Arc<RateLimiter>,
+    pub events: Arc<Store>,
+    pub rules: Arc<RuleBank>,
+    pub redis_state: Option<redis_state::Store>,
+    pub reputation: Option<reputation::Admin>,
+    pub shared_ips: Option<Arc<ip_share::Lists>>,
+    pub ip_share_module: Option<Arc<ip_share::rpc::Peer>>,
+    pub maintenance: Option<Arc<maintenance::Maintenance>>,
+    pub challenge: Option<Arc<challenge::Challenge>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct IdentityCallback {
+    hours: i32,
+}
+
+pub(crate) fn callback_options(cfg: &Config) -> Result<Option<IdentityCallback>, &'static str> {
+    let hours = cfg.identity.link_trust_hours;
+    if hours == 0 {
+        return Ok(None);
+    }
+    if !(1..=720).contains(&hours)
+        || !cfg.identity.enabled
+        || !cfg.data_api.enabled
+        || cfg.postgres.url.is_empty()
+    {
+        return Err(
+            "identity.link_trust_hours requires identity, data_api, postgres and a duration of 1..720 hours",
+        );
+    }
+    let token = std::env::var("WAF_CALLBACK_TOKEN").unwrap_or_default();
+    if token.len() < 32 || HeaderValue::from_str(&token).is_err() || token == cfg.data_api.token {
+        return Err(
+            "identity callback requires a separate WAF_CALLBACK_TOKEN of at least 32 bytes",
+        );
+    }
+    Ok(Some(IdentityCallback { hours }))
+}
+
+pub fn router(cfg: &Config, services: Services) -> Router {
     let state = AdminState {
         token_digest: digest(&SHA256, cfg.data_api.token.as_bytes()),
-        limiter,
-        events,
+        read_digest: std::env::var("WAF_READ_TOKEN")
+            .ok()
+            .filter(|token| !token.is_empty())
+            .map(|token| digest(&SHA256, token.as_bytes())),
+        callback_digest: std::env::var("WAF_CALLBACK_TOKEN")
+            .ok()
+            .filter(|token| !token.is_empty() && token != &cfg.data_api.token)
+            .map(|token| digest(&SHA256, token.as_bytes())),
+        limiter: services.limiter,
+        events: services.events,
         mode: cfg.mode,
-        rules,
-        redis_state,
-        reputation,
-        shared_ips,
+        rules: services.rules,
+        redis_state: services.redis_state,
+        reputation: services.reputation,
+        shared_ips: services.shared_ips,
+        ip_share_module: services.ip_share_module,
+        callback: cfg.identity_callback.clone(),
+        maintenance: services.maintenance,
+        challenge: services.challenge,
     };
     Router::new()
         .route("/api/rate-limit", get(rate_limit))
         .route("/api/events", get(list_events))
         .route("/api/rules", get(rule_categories))
         .route("/api/rules/status", get(rule_status))
+        .route("/api/runtime/status", get(runtime_status))
+        .route("/api/migrations", get(migrations))
         .route("/api/history", get(history))
         .route("/api/top-ips", get(top_ips))
         .route("/api/ip-share", get(ip_share_status))
         .route("/api/bans", get(list_bans).post(add_ban).delete(remove_ban))
         .route("/api/stats", get(stats))
+        .route("/api/maintenance", get(maintenance_state))
+        .route("/api/challenge", get(challenge_status))
+        .route("/api/challenge/sites", get(challenge_sites))
+        .route("/api/defense", get(defense_status))
         .route("/metrics", get(metrics))
+        .route("/internal/identity/link", post(link_identity))
+        .route("/internal/maintenance", put(set_maintenance))
+        .route("/internal/challenge/sites", put(set_challenge_site))
         .route_layer(middleware::from_fn_with_state(state.clone(), authorize))
         .route(
             "/healthz",
             get(|| async { Json(serde_json::json!({"status": "ok"})) }),
         )
         .route("/readyz", get(ready))
+        .method_not_allowed_fallback(|| async {
+            api_error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")
+        })
+        .fallback(|| async { api_error(StatusCode::NOT_FOUND, "not found") })
+        .layer(middleware::from_fn(validate_path))
         .with_state(state)
 }
 
-async fn authorize(State(state): State<AdminState>, request: Request, next: Next) -> Response {
-    let allowed = credential(request.headers()).is_some_and(|supplied| {
-        let supplied = digest(&SHA256, supplied);
-        bool::from(supplied.as_ref().ct_eq(state.token_digest.as_ref()))
-    });
-    if allowed {
-        next.run(request).await
-    } else {
-        (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({"error": "unauthorized"})),
-        )
-            .into_response()
+async fn validate_path(request: Request, next: Next) -> Response {
+    let path = request.uri().path();
+    if path.contains('%')
+        || path.contains("//")
+        || (path != "/" && path.ends_with('/'))
+        || path.split('/').any(|segment| matches!(segment, "." | ".."))
+    {
+        return api_error(StatusCode::BAD_REQUEST, "invalid path");
+    }
+    next.run(request).await
+}
+
+async fn challenge_status(State(state): State<AdminState>) -> Response {
+    match state.challenge.as_ref() {
+        Some(challenge) => private_json(challenge.stats()),
+        None => api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "challenge yapılandırılmamış",
+        ),
     }
 }
 
-fn credential(headers: &HeaderMap) -> Option<&[u8]> {
+async fn defense_status(State(state): State<AdminState>) -> Response {
+    match state
+        .challenge
+        .as_ref()
+        .and_then(|challenge| challenge.adaptive_status(state.events.database.as_deref()))
+    {
+        Some(status) => private_json(status),
+        None => private_json(
+            serde_json::json!({"enabled": false, "known_visitors_tracked": 0, "store_enabled": false, "store_errors_total": 0, "sites": []}),
+        ),
+    }
+}
+
+async fn challenge_sites(State(state): State<AdminState>, RawQuery(query): RawQuery) -> Response {
+    let Some(challenge) = &state.challenge else {
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "challenge yapılandırılmamış",
+        );
+    };
+    let sites: Vec<_> = url::form_urlencoded::parse(query.as_deref().unwrap_or("").as_bytes())
+        .filter(|(name, _)| name == "site")
+        .map(|(_, site)| site.into_owned())
+        .take(65)
+        .collect();
+    if sites.len() > 64 || sites.iter().any(|site| !challenge::valid_site_id(site)) {
+        return api_error(StatusCode::BAD_REQUEST, "invalid challenge sites");
+    }
+    match challenge.site_states(&sites).await {
+        Some(sites) => private_json(serde_json::json!({"sites":sites})),
+        None => api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "challenge sites unavailable",
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChallengeSiteUpdate {
+    site: String,
+    enabled: serde_json::Value,
+}
+
+async fn set_challenge_site(State(state): State<AdminState>, request: Request) -> Response {
+    let Some(challenge) = &state.challenge else {
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "challenge yapılandırılmamış",
+        );
+    };
+    let invalid = || {
+        api_error(
+            StatusCode::BAD_REQUEST,
+            "site ve enabled (true, false veya null) gerekli",
+        )
+    };
+    let Ok(body) = to_bytes(request.into_body(), 4096).await else {
+        return invalid();
+    };
+    let Ok(update) = serde_json::from_slice::<ChallengeSiteUpdate>(&body) else {
+        return invalid();
+    };
+    let enabled = update.enabled.as_bool();
+    if !challenge::valid_site_id(&update.site) || (enabled.is_none() && !update.enabled.is_null()) {
+        return invalid();
+    }
+    match challenge.set_site(&update.site, enabled).await {
+        Some(site) => private_json(serde_json::json!({"sites":{(update.site):site}})),
+        None => api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "challenge site update unavailable",
+        ),
+    }
+}
+
+async fn maintenance_state(State(state): State<AdminState>) -> Response {
+    match state.maintenance.as_ref().and_then(|store| store.state()) {
+        Some(current) => private_json(current),
+        None => api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "maintenance state unavailable",
+        ),
+    }
+}
+
+async fn set_maintenance(State(state): State<AdminState>, request: Request) -> Response {
+    let Some(store) = state.maintenance.as_ref() else {
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "maintenance state unavailable",
+        );
+    };
+    let invalid = || {
+        api_error(
+            StatusCode::BAD_REQUEST,
+            "enabled ve pozitif version gerekli",
+        )
+    };
+    let Ok(body) = to_bytes(request.into_body(), 64 * 1024).await else {
+        return invalid();
+    };
+    let Ok(next) = serde_json::from_slice::<maintenance::State>(&body) else {
+        return invalid();
+    };
+    if next.version == 0 {
+        return invalid();
+    }
+    match store.set(next).await {
+        Ok(()) => private_json(next),
+        Err(maintenance::SetError::Stale) => {
+            api_error(StatusCode::CONFLICT, "stale maintenance version")
+        }
+        Err(maintenance::SetError::Unavailable) => api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "maintenance state unavailable",
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IdentityLink {
+    account_ref: String,
+    #[serde(default)]
+    old_ip: String,
+    new_ip: String,
+}
+
+async fn link_identity(State(state): State<AdminState>, request: Request) -> Response {
+    let Some(callback) = state.callback.as_ref() else {
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "identity linking is not enabled",
+        );
+    };
+    let invalid = || {
+        api_error(
+            StatusCode::BAD_REQUEST,
+            "account_ref and new_ip are required",
+        )
+    };
+    let Ok(body) = to_bytes(request.into_body(), 64 * 1024).await else {
+        return invalid();
+    };
+    let Ok(link) = serde_json::from_slice::<IdentityLink>(&body) else {
+        return invalid();
+    };
+    if !(1..=128).contains(&link.account_ref.len())
+        || !link
+            .account_ref
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b':'))
+    {
+        return invalid();
+    }
+    let Some(new_ip) = public_address(&link.new_ip) else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "new_ip must be a public IP address",
+        );
+    };
+    let old_ip = public_address(&link.old_ip);
+    if !link.old_ip.is_empty() && old_ip.is_none() {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "old_ip must be a public IP address",
+        );
+    }
+    let Some(database) = state.events.database.as_deref() else {
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "identity linking is not enabled",
+        );
+    };
+    match database
+        .vouch_for(&link.account_ref, old_ip, new_ip, callback.hours)
+        .await
+    {
+        Ok(vouched) => private_json(serde_json::json!({"vouched": vouched})),
+        Err(error) => {
+            tracing::debug!(%error, "identity link write failed");
+            api_error(StatusCode::SERVICE_UNAVAILABLE, "waf data unavailable")
+        }
+    }
+}
+
+fn public_address(text: &str) -> Option<IpAddr> {
+    let ip = text.parse::<IpAddr>().ok()?.to_canonical();
+    let eligible = match ip {
+        IpAddr::V4(ip) => {
+            !ip.is_private()
+                && !ip.is_loopback()
+                && !ip.is_link_local()
+                && !ip.is_multicast()
+                && !ip.is_unspecified()
+                && !ip.is_broadcast()
+        }
+        IpAddr::V6(ip) => {
+            !ip.is_unique_local()
+                && !ip.is_loopback()
+                && !ip.is_unicast_link_local()
+                && !ip.is_multicast()
+                && !ip.is_unspecified()
+        }
+    };
+    eligible.then_some(ip)
+}
+
+async fn authorize(State(state): State<AdminState>, request: Request, next: Next) -> Response {
+    let Some((supplied, legacy)) = credential(request.headers()) else {
+        return api_error(StatusCode::UNAUTHORIZED, "unauthorized");
+    };
+    let supplied = digest(&SHA256, supplied);
+    let data = bool::from(supplied.as_ref().ct_eq(state.token_digest.as_ref()));
+    let read = !legacy
+        && state
+            .read_digest
+            .as_ref()
+            .is_some_and(|expected| bool::from(supplied.as_ref().ct_eq(expected.as_ref())));
+    let callback = !legacy
+        && state
+            .callback_digest
+            .as_ref()
+            .is_some_and(|expected| bool::from(supplied.as_ref().ct_eq(expected.as_ref())));
+    let challenge_write = !legacy
+        && state
+            .challenge
+            .as_ref()
+            .is_some_and(|challenge| challenge.authorizes_write(&supplied));
+    let allowed = match request.uri().path() {
+        "/internal/challenge/sites" => {
+            challenge_write
+                || (callback
+                    && !state
+                        .challenge
+                        .as_ref()
+                        .is_some_and(|challenge| challenge.has_write_token()))
+        }
+        "/internal/maintenance" | "/internal/identity/link" => callback,
+        "/api/bans" if matches!(*request.method(), Method::POST | Method::DELETE) => data,
+        _ => data || read,
+    };
+    if allowed {
+        next.run(request).await
+    } else if data || read || callback || challenge_write {
+        api_error(StatusCode::FORBIDDEN, "forbidden")
+    } else {
+        api_error(StatusCode::UNAUTHORIZED, "unauthorized")
+    }
+}
+
+fn credential(headers: &HeaderMap) -> Option<(&[u8], bool)> {
     if headers.get_all(header::AUTHORIZATION).iter().count() > 1
         || headers.get_all("x-waf-token").iter().count() > 1
     {
         return None;
     }
-    headers
-        .get(header::AUTHORIZATION)
-        .map(HeaderValue::as_bytes)
-        .map(|value| value.strip_prefix(b"Bearer ").unwrap_or(value))
-        .filter(|value| !value.is_empty())
-        .or_else(|| {
+    let (token, legacy) = if let Some(value) = headers.get(header::AUTHORIZATION) {
+        let value = value.as_bytes();
+        let token = if value
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"Bearer "))
+        {
+            &value[7..]
+        } else {
+            value
+        };
+        (token, false)
+    } else {
+        (
             headers
-                .get(HeaderName::from_static("x-waf-token"))
-                .map(HeaderValue::as_bytes)
-        })
+                .get(HeaderName::from_static("x-waf-token"))?
+                .as_bytes(),
+            true,
+        )
+    };
+    (!token.is_empty() && token.len() <= 4096 && !token.iter().any(u8::is_ascii_whitespace))
+        .then_some((token, legacy))
 }
 
 async fn rate_limit(State(state): State<AdminState>) -> Response {
@@ -113,6 +447,15 @@ async fn rate_limit(State(state): State<AdminState>) -> Response {
 }
 
 async fn ip_share_status(State(state): State<AdminState>) -> Response {
+    if let Some(module) = &state.ip_share_module {
+        return match module.status().await {
+            Ok(status) => private_json(status),
+            Err(_) => api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "ip-share modülü yanıt vermiyor",
+            ),
+        };
+    }
     private_json(state.shared_ips.as_ref().map_or_else(
         || serde_json::json!({"enabled": false}),
         |lists| lists.status(),
@@ -127,6 +470,28 @@ async fn rule_status(State(state): State<AdminState>) -> Response {
     private_json(state.rules.status())
 }
 
+async fn runtime_status(State(state): State<AdminState>) -> Response {
+    private_json(serde_json::json!({
+        "available": true, "persistent": false, "version": 0, "updated_at": null,
+        "mode": state.mode, "challenge_enabled": state.challenge.is_some(),
+        "rate_limit_enabled": state.limiter.status().enabled,
+        "categories": state.rules.status().categories, "applied_version": 0,
+    }))
+}
+
+async fn migrations(State(state): State<AdminState>) -> Response {
+    let Some(database) = state.events.database.as_deref() else {
+        return private_json(serde_json::json!({"enabled": false}));
+    };
+    match database.migration_summary().await {
+        Ok(status) => private_json(serde_json::json!({"enabled": true, "status": status})),
+        Err(_) => api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "migration status unavailable",
+        ),
+    }
+}
+
 async fn stats(State(state): State<AdminState>) -> Response {
     let database = state.events.database.as_deref();
     let Some(stats) = event_stats(&state).await else {
@@ -137,7 +502,7 @@ async fn stats(State(state): State<AdminState>) -> Response {
         "stats": stats,
         "mode": state.mode,
         "db": database.is_some(),
-        "capabilities": {"database": database.is_some(), "reputation": state.reputation.is_some(), "challenge": false, "maintenance": false},
+        "capabilities": {"database": database.is_some(), "reputation": state.reputation.is_some(), "challenge": state.challenge.is_some(), "maintenance": state.maintenance.is_some()},
         "rate_limit": state.limiter.status(),
         "rules": state.rules.status(),
         "log_dropped": log_dropped,
@@ -181,7 +546,11 @@ async fn ready(State(state): State<AdminState>) -> Response {
     let rate_degraded = state.limiter.status().fallback;
     let rules = state.rules.status();
     let rules_ready = rules.version != 0 && !rules.digest.is_empty();
-    let ready = rate_ready && rules_ready;
+    let maintenance = state
+        .maintenance
+        .as_ref()
+        .map_or("disabled", |store| store.status());
+    let ready = rate_ready && rules_ready && maintenance != "unavailable";
     let status = if ready {
         StatusCode::OK
     } else {
@@ -196,6 +565,7 @@ async fn ready(State(state): State<AdminState>) -> Response {
                 "rules": if rules_ready { "ok" } else { "not_ready" },
                 "database": database,
                 "redis": redis,
+                "maintenance": maintenance,
                 "rate_limit": if rate_degraded { "degraded" } else if rate_ready { "ok" } else { "unavailable" },
             },
             "rules": {"version": rules.version, "digest": rules.digest},
@@ -392,17 +762,17 @@ struct BanRequest {
 }
 
 async fn list_bans(State(state): State<AdminState>) -> Response {
-    let Some(store) = state.reputation.as_deref() else {
+    let Some(store) = &state.reputation else {
         return api_error(StatusCode::SERVICE_UNAVAILABLE, "reputation kapalı");
     };
     match store.list().await {
-        Ok(bans) => private_json(bans),
-        Err(_) => api_error(StatusCode::SERVICE_UNAVAILABLE, "waf data unavailable"),
+        Some(bans) => private_json(bans),
+        None => api_error(StatusCode::SERVICE_UNAVAILABLE, "waf data unavailable"),
     }
 }
 
 async fn add_ban(State(state): State<AdminState>, request: Request) -> Response {
-    let Some(store) = state.reputation.as_deref() else {
+    let Some(store) = &state.reputation else {
         return api_error(StatusCode::SERVICE_UNAVAILABLE, "reputation kapalı");
     };
     let body: Bytes = match to_bytes(request.into_body(), 64 * 1024).await {
@@ -430,14 +800,15 @@ async fn add_ban(State(state): State<AdminState>, request: Request) -> Response 
         &ban.reason
     };
     let ip = ip.to_canonical();
-    match store.add(ip, reason, ban.hours).await {
-        Ok(()) => private_json(serde_json::json!({"status": "banned", "ip": ip})),
-        Err(_) => api_error(StatusCode::SERVICE_UNAVAILABLE, "waf data unavailable"),
+    if store.add(ip, reason, ban.hours).await {
+        private_json(serde_json::json!({"status": "banned", "ip": ip}))
+    } else {
+        api_error(StatusCode::SERVICE_UNAVAILABLE, "waf data unavailable")
     }
 }
 
 async fn remove_ban(State(state): State<AdminState>, RawQuery(query): RawQuery) -> Response {
-    let Some(store) = state.reputation.as_deref() else {
+    let Some(store) = &state.reputation else {
         return api_error(StatusCode::SERVICE_UNAVAILABLE, "reputation kapalı");
     };
     let ip = url::form_urlencoded::parse(query.as_deref().unwrap_or_default().as_bytes())
@@ -447,9 +818,10 @@ async fn remove_ban(State(state): State<AdminState>, RawQuery(query): RawQuery) 
     let Some(ip) = ip else {
         return api_error(StatusCode::BAD_REQUEST, "ip gerekli");
     };
-    match store.remove(ip).await {
-        Ok(()) => private_json(serde_json::json!({"status": "unbanned", "ip": ip})),
-        Err(_) => api_error(StatusCode::SERVICE_UNAVAILABLE, "waf data unavailable"),
+    if store.remove(ip).await {
+        private_json(serde_json::json!({"status": "unbanned", "ip": ip}))
+    } else {
+        api_error(StatusCode::SERVICE_UNAVAILABLE, "waf data unavailable")
     }
 }
 

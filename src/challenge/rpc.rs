@@ -1,0 +1,498 @@
+use std::{
+    error::Error,
+    ffi::OsString,
+    net::IpAddr,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
+
+use axum::{
+    body::Body,
+    http::{Method, Request, Uri},
+    response::Response,
+};
+use ring::hkdf;
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use tonic::Status;
+use waf::module::{
+    self, Client, Hooks, Manifest, ModuleStatus,
+    http_wire::{Gate, Headers, Page, decode_headers},
+};
+
+use super::grants::Grants;
+use super::{
+    Challenge, Config, Observation, Scope, Storage, VERIFY_PATH, hex, now_ms, share_risk,
+    valid_site_id,
+};
+
+const TIMEOUT: Duration = Duration::from_millis(500);
+const OPERATIONS: [&str; 9] = [
+    "challenge.check",
+    "challenge.observe",
+    "challenge.status",
+    "challenge.sites",
+    "challenge.site.set",
+    "challenge.page",
+    "challenge.verify",
+    "challenge.clearance",
+    "challenge.vouch",
+];
+
+#[derive(Deserialize)]
+struct Settings {
+    #[serde(default)]
+    secret: String,
+    #[serde(default)]
+    adaptive: bool,
+    trust_seconds: Option<i64>,
+    #[serde(flatten)]
+    config: Config,
+}
+
+impl Settings {
+    fn secret(&self) -> Result<String, Box<dyn Error>> {
+        for name in ["WAF_CHALLENGE_SECRET", "WAF_JS_CHALLENGE_SECRET"] {
+            if let Ok(secret) = std::env::var(name)
+                && !secret.is_empty()
+            {
+                return Ok(secret);
+            }
+        }
+        if !self.secret.trim().is_empty() {
+            return Ok(self.secret.clone());
+        }
+        if let Ok(secret) = std::env::var("WAF_SECRET")
+            && !secret.is_empty()
+        {
+            let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, &[]);
+            let prk = salt.extract(secret.as_bytes());
+            let mut bytes = [0; 32];
+            prk.expand(&[b"waf-challenge-secret/v1"], hkdf::HKDF_SHA256)
+                .and_then(|key| key.fill(&mut bytes))
+                .map_err(|_| "cannot derive challenge secret")?;
+            return Ok(hex(&bytes));
+        }
+        Err("challenge secret is required".into())
+    }
+}
+
+struct Service {
+    challenge: Arc<Challenge>,
+    gear: Option<Client>,
+    redis: Option<Client>,
+    grants: Grants,
+}
+
+#[derive(Deserialize)]
+struct Call {
+    #[serde(default)]
+    site: String,
+    method: Option<String>,
+    uri: Option<String>,
+    ip: IpAddr,
+    #[serde(default)]
+    host: String,
+    header: Option<Headers>,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    verified: bool,
+}
+
+#[derive(Deserialize)]
+struct Event {
+    site: String,
+    client_ip: IpAddr,
+    #[serde(rename = "type")]
+    kind: String,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Sites {
+    sites: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct Change {
+    site: String,
+    enabled: Option<bool>,
+}
+
+fn decode<T: DeserializeOwned>(value: Value) -> Result<T, Status> {
+    serde_json::from_value(value).map_err(|_| Status::invalid_argument("invalid challenge request"))
+}
+
+async fn check_redis(redis: &Client) -> Result<(), Status> {
+    #[derive(Deserialize)]
+    struct Reply {
+        ready: bool,
+    }
+    let reply: Reply = redis.call_with_timeout("redis.status", (), TIMEOUT).await?;
+    if !reply.ready {
+        return Err(Status::unavailable("challenge Redis storage is not ready"));
+    }
+    Ok(())
+}
+
+impl Service {
+    async fn observe(&self, site: &str, ip: IpAddr, kind: &str) -> Result<(), Status> {
+        if site.is_empty() {
+            return Err(Status::invalid_argument("challenge site required"));
+        }
+        let observation = match kind {
+            "clean" => Observation::Clean,
+            "blocked" => Observation::Blocked,
+            "challenged" => Observation::Challenged,
+            _ => return Err(Status::invalid_argument("invalid challenge observation")),
+        };
+        if matches!(observation, Observation::Blocked) {
+            let now = now_ms();
+            self.challenge.record_risk(ip, now);
+            if let Some(store) = &self.challenge.redis {
+                share_risk(
+                    store,
+                    &self.challenge.risk_key(ip),
+                    now,
+                    self.challenge.risk_retention(),
+                )
+                .await
+                .map_err(|_| Status::unavailable("challenge risk state unavailable"))?;
+            }
+        }
+        if let Some(adaptive) = &self.challenge.adaptive {
+            adaptive.observe(site, ip, observation);
+        }
+        if let Some(gear) = &self.gear {
+            gear.call_with_timeout::<_, Value>(
+                "challenge.observe",
+                json!({
+                    "site": site, "client_ip": ip, "type": kind,
+                }),
+                TIMEOUT,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn decision(
+        &self,
+        site: &str,
+        ip: IpAddr,
+        gateway: bool,
+    ) -> Result<super::Decision, Status> {
+        let mut decision = self.challenge.decision(site);
+        if gateway && let Some(gear) = &self.gear {
+            #[derive(Deserialize)]
+            struct Reply {
+                required: bool,
+                difficulty: u32,
+            }
+            let always = self.challenge.always_for(site);
+            decision = super::Decision::fixed(always, self.challenge.difficulty);
+            let reply: Reply = gear
+                .call_with_timeout(
+                    "challenge.gear",
+                    json!({
+                        "site": site, "client_ip": ip, "always_challenge": always,
+                    }),
+                    TIMEOUT,
+                )
+                .await?;
+            if reply.difficulty > 20 {
+                return Err(Status::failed_precondition(
+                    "invalid adaptive challenge difficulty",
+                ));
+            }
+            decision.required = reply.required;
+            if always {
+                decision.floor = reply.difficulty;
+            } else if reply.difficulty > 0 {
+                decision.risk_base = reply.difficulty;
+            }
+        } else if gateway
+            && !self.challenge.always_for(site)
+            && !self.challenge.sites.contains_key(site)
+        {
+            return Err(Status::failed_precondition(
+                "adaptive-only site not configured",
+            ));
+        }
+        Ok(decision)
+    }
+
+    async fn dispatch(&self, operation: &str, value: Value) -> Result<Value, Status> {
+        match operation {
+            "challenge.status" => return Ok(self.challenge.stats()),
+            "challenge.sites" => {
+                let requested = decode::<Option<Sites>>(value)?.unwrap_or_default();
+                if requested.sites.len() > 256
+                    || requested.sites.iter().any(|id| !valid_site_id(id))
+                {
+                    return Err(Status::invalid_argument("invalid challenge sites"));
+                }
+                let sites = self
+                    .challenge
+                    .site_states(&requested.sites)
+                    .await
+                    .ok_or_else(|| Status::unavailable("challenge site state unavailable"))?;
+                return Ok(json!({"sites": sites}));
+            }
+            "challenge.site.set" => {
+                let change: Change = decode(value)?;
+                if !valid_site_id(&change.site) {
+                    return Err(Status::invalid_argument("invalid challenge site"));
+                }
+                let updated = if self.gear.is_some() {
+                    self.challenge
+                        .update_site(&change.site, change.enabled)
+                        .await
+                } else {
+                    self.challenge.set_site(&change.site, change.enabled).await
+                };
+                let state = updated
+                    .ok_or_else(|| Status::failed_precondition("challenge site update refused"))?;
+                return Ok(json!({"sites": {(change.site): state}}));
+            }
+            "challenge.observe" => {
+                let event: Event = decode(value)?;
+                self.observe(&event.site, event.client_ip.to_canonical(), &event.kind)
+                    .await?;
+                return Ok(json!({}));
+            }
+            "challenge.vouch" => {
+                let vouched = self.grants.issue(&self.challenge, decode(value)?).await?;
+                return Ok(json!({"vouched": vouched}));
+            }
+            _ => {}
+        }
+        if let Some(redis) = &self.redis {
+            check_redis(redis).await?;
+        }
+        let mut input: Call = decode(value)?;
+        input.ip = input.ip.to_canonical();
+        let gateway = operation == "challenge.check";
+        let (method, uri) = if gateway {
+            if input.site.is_empty() {
+                return Err(Status::invalid_argument("challenge site required"));
+            }
+            let method = input
+                .method
+                .as_deref()
+                .and_then(|method| method.parse::<Method>().ok())
+                .ok_or_else(|| Status::invalid_argument("invalid challenge method"))?;
+            let uri: Uri = input
+                .uri
+                .as_deref()
+                .and_then(|uri| uri.parse().ok())
+                .ok_or_else(|| Status::invalid_argument("invalid challenge URI"))?;
+            (method, uri)
+        } else if operation == "challenge.verify" {
+            (Method::POST, Uri::from_static(VERIFY_PATH))
+        } else {
+            (Method::GET, Uri::from_static("/"))
+        };
+        if input.body.len() > 4096 {
+            return Err(Status::invalid_argument(
+                "verification body exceeds 4096 bytes",
+            ));
+        }
+        let verified = input.verified && matches!(method, Method::GET | Method::HEAD);
+        let verification = uri.path() == VERIFY_PATH;
+        if gateway && !self.challenge.enabled_for(&input.site).await {
+            return Ok(json!({"allowed": true}));
+        }
+        let decision = self.decision(&input.site, input.ip, gateway).await?;
+        if gateway
+            && !verification
+            && (verified
+                || self.challenge.exempt(&input.site, uri.path(), false)
+                || !decision.required)
+        {
+            return Ok(json!({"allowed": true}));
+        }
+        let headers = decode_headers(input.header.unwrap_or_default())?;
+        let scheme = if headers
+            .get("x-forwarded-proto")
+            .is_some_and(|value| value == "https")
+        {
+            "https"
+        } else {
+            "http"
+        };
+        let scope = Scope::new(&input.site, scheme, &input.host, &headers, input.ip);
+        let response = if verification {
+            let mut request = Request::new(Body::from(input.body));
+            *request.method_mut() = method;
+            *request.uri_mut() = uri;
+            *request.headers_mut() = headers;
+            let response = self
+                .challenge
+                .verify(&scope, request, None, &decision)
+                .await;
+            if gateway {
+                let blocked = response
+                    .headers()
+                    .get("x-waf-challenge-failure")
+                    .is_some_and(|reason| {
+                        matches!(
+                            reason.to_str(),
+                            Ok("automation" | "interaction" | "solution")
+                        )
+                    });
+                self.observe(
+                    &input.site,
+                    input.ip,
+                    if blocked { "blocked" } else { "challenged" },
+                )
+                .await?;
+            }
+            response
+        } else {
+            let assessment = self
+                .challenge
+                .assess(input.ip, None, &decision)
+                .await
+                .map_err(|_| Status::unavailable("challenge state unavailable"))?;
+            let cleared = self.challenge.can_pass(&scope, &headers, &assessment)
+                || (gateway
+                    && self
+                        .challenge
+                        .known(input.ip, &decision, None, &assessment)
+                        .await)
+                || (operation != "challenge.page"
+                    && self.challenge.adaptive.is_some()
+                    && assessment.level != super::risk::Level::Malicious
+                    && self
+                        .grants
+                        .active(&self.challenge, input.ip, &assessment.signal)
+                        .await?);
+            if operation == "challenge.clearance" || (gateway && cleared) {
+                return Ok(json!({"allowed": cleared}));
+            }
+            if gateway {
+                self.observe(&input.site, input.ip, "challenged").await?;
+            }
+            self.challenge
+                .page(&scope, &crate::events::ray_id(), &assessment)
+        };
+        page_result(gateway, response).await
+    }
+}
+
+async fn page_result(gateway: bool, response: Response<Body>) -> Result<Value, Status> {
+    let page = Page::capture(response).await?;
+    if gateway {
+        Ok(json!(Gate {
+            allowed: false,
+            page: Some(page)
+        }))
+    } else {
+        Ok(json!(page))
+    }
+}
+
+pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
+    let mut manifest = Manifest::new("challenge", "1.4.0");
+    manifest.description = "Scoped browser proof and proxy challenge gate".into();
+    manifest.capabilities = OPERATIONS.map(str::to_owned).into();
+    for id in ["challenge-agear", "redis"] {
+        manifest.optional.insert(id.into(), "^1.0.0".into());
+    }
+    manifest.requirements = Some(json!({
+        "module": "challenge", "name": "Browser Challenge", "provides": manifest.capabilities,
+        "dependencies": [
+            {"module": "challenge-agear", "required": false, "version": "^1.0.0",
+             "active_when_missing": true, "fallback_behavior": "configured_difficulty",
+             "capabilities_used": ["challenge.gear", "challenge.observe"]},
+            {"module": "redis", "required": false, "version": "^1.0.0",
+             "active_when_missing": true, "fallback_behavior": "local_state",
+             "capabilities_used": ["redis.get", "redis.compare-set", "redis.status"]},
+        ], "consumers": ["proxy"],
+    }));
+    module::run_with_args(manifest, args, |host| {
+        let mut settings: Settings = module::load_config(host.directory())?;
+        let secret = settings.secret()?;
+        if secret.trim().len() < 32 {
+            return Err("challenge requires a secret of at least 32 bytes".into());
+        }
+        if settings.config.max_replay_entries == 0 {
+            settings.config.max_replay_entries = Config::default().max_replay_entries;
+        }
+        if !(1..=2_591_940).contains(&settings.trust_seconds.unwrap_or(1800)) {
+            return Err("invalid challenge trust_seconds".into());
+        }
+        settings.config.resolve(host.directory());
+        settings.config.adaptive.enabled = settings.adaptive;
+        if settings.adaptive {
+            settings.config.risk.clean_difficulty_cap.get_or_insert(10);
+        }
+        let service = Arc::new(OnceLock::<Service>::new());
+        for method in OPERATIONS {
+            let service = service.clone();
+            host.handle(method, move |value| {
+                let service = service.clone();
+                async move {
+                    service
+                        .get()
+                        .ok_or_else(|| Status::unavailable("challenge unavailable"))?
+                        .dispatch(method, value)
+                        .await
+                }
+            })?;
+        }
+        let config = Arc::new(settings.config);
+        let secret = Arc::new(secret);
+        Ok(Hooks {
+            start: Some(Arc::new(move |host| {
+                let (service, config, secret) = (service.clone(), config.clone(), secret.clone());
+                Box::pin(async move {
+                    let redis = host.optional_service("redis")?;
+                    if let Some(redis) = &redis {
+                        check_redis(redis).await?;
+                    }
+                    let gear = host.optional_service("challenge-agear")?;
+                    if let Some(gear) = &gear {
+                        let status: ModuleStatus = gear
+                            .call_with_timeout("runtime.status", (), TIMEOUT)
+                            .await?;
+                        if !status.ready {
+                            return Err(Status::unavailable(
+                                "adaptive challenge module is not ready",
+                            ));
+                        }
+                    } else if !config.adaptive.enabled
+                        && (!config.always_challenge
+                            || config.sites.values().any(|site| {
+                                site.enabled != Some(false) && site.always_challenge == Some(false)
+                            }))
+                    {
+                        return Err(Status::failed_precondition(
+                            "adaptive-only challenge requires adaptive policy or challenge-agear",
+                        ));
+                    }
+                    let challenge = Challenge::build(
+                        &config,
+                        &[],
+                        &secret,
+                        None,
+                        redis.clone().map(Storage::Module),
+                    )
+                    .map_err(|error| Status::failed_precondition(error.to_string()))?;
+                    service
+                        .set(Service {
+                            challenge,
+                            gear,
+                            redis,
+                            grants: Grants::default(),
+                        })
+                        .map_err(|_| Status::failed_precondition("challenge already started"))
+                })
+            })),
+            ..Hooks::default()
+        })
+    })
+    .await
+}

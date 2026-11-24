@@ -1,2 +1,6 @@
 /target/
 /waf.yml
+/core.yml
+/modules/*/config.yml
+/modules/*.exe
+/modules/*.module

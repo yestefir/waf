@@ -1,0 +1,406 @@
+use std::{
+    collections::HashMap,
+    hash::{DefaultHasher, Hash, Hasher},
+    net::{IpAddr, SocketAddr},
+    sync::{Arc, LazyLock},
+    time::{Duration, Instant},
+};
+
+use hickory_resolver::{
+    TokioResolver,
+    config::{NameServerConfig, ResolveHosts, ResolverConfig},
+    net::{DnsError, NetError, runtime::TokioRuntimeProvider},
+    proto::{
+        op::ResponseCode,
+        rr::{Name, RData, RecordType},
+    },
+};
+use ipnet::IpNet;
+use regex::Regex;
+use serde::Deserialize;
+use tokio::sync::Mutex;
+
+use crate::rate_limit::{CrawlerBudget, CrawlerKind};
+
+#[path = "crawler_ranges.rs"]
+mod ranges;
+pub mod rpc;
+
+pub const FAKE: &str = "fake_crawler";
+pub const AI: &str = "ai_bots";
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    enabled: bool,
+    verify_dns: bool,
+    cache_ttl_seconds: u64,
+    dns_timeout_ms: u64,
+    dns_server: Option<SocketAddr>,
+    crawlers: Vec<Rule>,
+    verified_ranges: Vec<IpNet>,
+    pub allow_ai_crawlers: bool,
+    refresh_ranges: bool,
+    refresh_interval_seconds: u64,
+    published: Option<Vec<ranges::Spec>>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            verify_dns: true,
+            cache_ttl_seconds: 3600,
+            dns_timeout_ms: 1500,
+            dns_server: None,
+            crawlers: Vec::new(),
+            verified_ranges: Vec::new(),
+            allow_ai_crawlers: false,
+            refresh_ranges: true,
+            refresh_interval_seconds: 21600,
+            published: None,
+        }
+    }
+}
+
+impl Config {
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Rule {
+    name: String,
+    #[serde(deserialize_with = "regex_from_str")]
+    ua: Regex,
+    domains: Vec<String>,
+}
+
+pub struct Verifier {
+    dns: Option<TokioResolver>,
+    rules: Vec<Rule>,
+    ranges: Vec<IpNet>,
+    timeout: Duration,
+    ttl: Duration,
+    cache: [CacheShard; 64],
+    pub published: ranges::Registry,
+    budget: CrawlerBudget,
+    pub allow_ai_crawlers: bool,
+}
+
+type CacheShard = Mutex<HashMap<(IpAddr, usize), Cached>>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    Verified,
+    Mismatch,
+    Unavailable,
+}
+
+struct Cached {
+    outcome: Outcome,
+    expiry: Instant,
+}
+
+pub enum Claim<'a> {
+    Verified { name: &'a str, fresh: bool },
+    Mismatch { fresh: bool },
+    Unverified { fresh: bool, inconclusive: bool },
+}
+
+impl Verifier {
+    pub fn open(
+        config: &Config,
+        redis: Option<waf::redis_state::Store>,
+    ) -> Result<Option<Arc<Self>>, Box<dyn std::error::Error>> {
+        if !config.enabled {
+            return Ok(None);
+        }
+        if !(1..=86400).contains(&config.cache_ttl_seconds)
+            || !(1..=5000).contains(&config.dns_timeout_ms)
+            || !(1..=604800).contains(&config.refresh_interval_seconds)
+        {
+            return Err("invalid crawler time settings".into());
+        }
+        let mut rules = if config.crawlers.is_empty() {
+            default_rules()
+        } else {
+            config.crawlers.clone()
+        };
+        for rule in &mut rules {
+            for domain in &mut rule.domains {
+                *domain = domain.trim_matches('.').to_ascii_lowercase();
+            }
+            if rule.name.is_empty()
+                || rule.domains.is_empty()
+                || rule
+                    .domains
+                    .iter()
+                    .any(|domain| !domain.contains('.') || Name::from_ascii(domain).is_err())
+            {
+                return Err("invalid crawler verification rule".into());
+            }
+        }
+        let timeout = Duration::from_millis(config.dns_timeout_ms);
+        let dns = if config.verify_dns {
+            let mut builder = match config.dns_server {
+                None => TokioResolver::builder_tokio()?,
+                Some(socket) => {
+                    let mut server = NameServerConfig::udp_and_tcp(socket.ip());
+                    for connection in &mut server.connections {
+                        connection.port = socket.port();
+                    }
+                    TokioResolver::builder_with_config(
+                        ResolverConfig::from_parts(None, vec![], vec![server]),
+                        TokioRuntimeProvider::default(),
+                    )
+                }
+            };
+            let options = builder.options_mut();
+            options.timeout = timeout;
+            options.use_hosts_file = ResolveHosts::Never;
+            options.cache_size = 0;
+            Some(builder.build()?)
+        } else {
+            None
+        };
+        Ok(Some(Arc::new(Self {
+            dns,
+            rules,
+            ranges: config.verified_ranges.clone(),
+            timeout,
+            ttl: Duration::from_secs(config.cache_ttl_seconds),
+            cache: std::array::from_fn(|_| Mutex::default()),
+            published: ranges::Registry::new(config)?,
+            budget: CrawlerBudget::new(redis),
+            allow_ai_crawlers: config.allow_ai_crawlers,
+        })))
+    }
+
+    pub async fn challenge_exempt(
+        &self,
+        ua: &str,
+        ip: IpAddr,
+        site: &str,
+    ) -> Result<bool, waf::redis_state::Error> {
+        let kind = if scraper(ua).is_some() {
+            return Ok(false);
+        } else if ai_crawler(ua).is_some() {
+            if !self.allow_ai_crawlers || !search_crawler(ua) {
+                return Ok(false);
+            }
+            CrawlerKind::AiSearch
+        } else if social_preview(ua) {
+            CrawlerKind::Preview
+        } else {
+            return Ok(matches!(self.check(ua, ip).await, Claim::Verified { .. }));
+        };
+        match self.published.finding(ua, ip) {
+            ranges::Finding::Verified => Ok(true),
+            ranges::Finding::Impostor => Ok(false),
+            ranges::Finding::Unverified
+                if matches!(self.check(ua, ip).await, Claim::Verified { .. }) =>
+            {
+                Ok(true)
+            }
+            ranges::Finding::Unverified => self.budget.allow(kind, site, ip).await,
+        }
+    }
+
+    pub async fn verified_seo(&self, ua: &str, ip: IpAddr) -> bool {
+        matches!(self.check(ua, ip).await, Claim::Verified { .. })
+            || (search_crawler(ua)
+                && matches!(self.published.finding(ua, ip), ranges::Finding::Verified))
+    }
+
+    pub async fn check(&self, ua: &str, ip: IpAddr) -> Claim<'_> {
+        if crate::client_ip::contains(&self.ranges, ip) {
+            return Claim::Verified {
+                name: "verified-range",
+                fresh: false,
+            };
+        }
+        let Some(dns) = &self.dns else {
+            return Claim::Unverified {
+                fresh: false,
+                inconclusive: true,
+            };
+        };
+        let Some((index, rule)) = self
+            .rules
+            .iter()
+            .enumerate()
+            .find(|(_, rule)| rule.ua.is_match(ua))
+        else {
+            return Claim::Unverified {
+                fresh: false,
+                inconclusive: false,
+            };
+        };
+        let key = (ip, index);
+        let deadline = tokio::time::Instant::now() + self.timeout;
+        let mut hasher = DefaultHasher::new();
+        key.hash(&mut hasher);
+        let shard = &self.cache[hasher.finish() as usize % self.cache.len()];
+        let Ok(mut cache) = tokio::time::timeout_at(deadline, shard.lock()).await else {
+            return Claim::Unverified {
+                fresh: false,
+                inconclusive: true,
+            };
+        };
+        if let Some(hit) = cache.get(&key).filter(|hit| hit.expiry > Instant::now()) {
+            return claim(hit.outcome, &rule.name, false);
+        }
+        let outcome = tokio::time::timeout_at(deadline, Self::confirm(dns, rule, ip))
+            .await
+            .unwrap_or(Outcome::Unavailable);
+        if cache.len() >= 128
+            && let Some(old) = cache
+                .iter()
+                .min_by_key(|(_, value)| value.expiry)
+                .map(|(key, _)| *key)
+        {
+            cache.remove(&old);
+        }
+        let ttl = if outcome == Outcome::Unavailable {
+            self.ttl.min(Duration::from_secs(30))
+        } else {
+            self.ttl
+        };
+        cache.insert(
+            key,
+            Cached {
+                outcome,
+                expiry: Instant::now() + ttl,
+            },
+        );
+        claim(outcome, &rule.name, true)
+    }
+
+    async fn confirm(dns: &TokioResolver, rule: &Rule, ip: IpAddr) -> Outcome {
+        let records = match dns.reverse_lookup(Name::from(ip)).await {
+            Ok(records) => records,
+            Err(error) => return dns_failure(&error),
+        };
+        let mut outcome = Outcome::Mismatch;
+        let address_type = if ip.is_ipv4() {
+            RecordType::A
+        } else {
+            RecordType::AAAA
+        };
+        for record in records.answers() {
+            let RData::PTR(ptr) = &record.data else {
+                continue;
+            };
+            let mut name = ptr.0.clone();
+            if !domain_matches(&name.to_utf8(), &rule.domains) {
+                continue;
+            }
+            name.set_fqdn(true);
+            match dns.lookup(name, address_type).await {
+                Ok(confirmed) => {
+                    if confirmed.answers().iter().any(|answer| match &answer.data {
+                        RData::A(addr) => ip == IpAddr::V4(addr.0),
+                        RData::AAAA(addr) => ip == IpAddr::V6(addr.0).to_canonical(),
+                        _ => false,
+                    }) {
+                        return Outcome::Verified;
+                    }
+                }
+                Err(error) if dns_failure(&error) == Outcome::Unavailable => {
+                    outcome = Outcome::Unavailable
+                }
+                Err(_) => {}
+            }
+        }
+        outcome
+    }
+}
+
+fn claim(outcome: Outcome, name: &str, fresh: bool) -> Claim<'_> {
+    match outcome {
+        Outcome::Verified => Claim::Verified { name, fresh },
+        Outcome::Mismatch => Claim::Mismatch { fresh },
+        Outcome::Unavailable => Claim::Unverified {
+            fresh,
+            inconclusive: true,
+        },
+    }
+}
+
+fn dns_failure(error: &NetError) -> Outcome {
+    match error {
+        NetError::Dns(DnsError::NoRecordsFound(records))
+            if matches!(
+                records.response_code,
+                ResponseCode::NXDomain | ResponseCode::NoError
+            ) =>
+        {
+            Outcome::Mismatch
+        }
+        _ => Outcome::Unavailable,
+    }
+}
+
+fn domain_matches(host: &str, domains: &[String]) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    domains.iter().any(|domain| {
+        host == *domain
+            || host
+                .strip_suffix(domain)
+                .is_some_and(|prefix| prefix.ends_with('.'))
+    })
+}
+
+pub fn ai_crawler(ua: &str) -> Option<&str> {
+    static AI: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(gptbot|chatgpt-user|oai-searchbot|claudebot|claude-web|claude-user|claude-searchbot|anthropic-ai|deepseek(?:-bot)?|perplexity(?:bot|-ai|-user)|bytespider|ccbot|diffbot|facebookbot|meta-externalagent|cohere(?:-ai|-training-data-crawler)?|mistralai|amazonbot|omgilibot|imagesiftbot|webzio-extended|kangaroobot|timpibot|youbot|google-extended|duckassistbot|crawl4ai|scrapegraph|scrapesmith|brightdata)").expect("valid crawler pattern")
+    });
+    AI.find(ua).map(|found| found.as_str())
+}
+
+pub fn search_crawler(ua: &str) -> bool {
+    static SEARCH: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(oai-searchbot|chatgpt-user|claude-searchbot|claude-user|claude-web|perplexity(?:bot|-user)|duckassistbot|youbot|mistralai-user)").expect("valid search crawler pattern")
+    });
+    SEARCH.is_match(ua)
+}
+
+fn social_preview(ua: &str) -> bool {
+    static PREVIEW: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(discordbot|twitterbot|facebookexternalhit|facebot|telegrambot|whatsapp|linkedinbot|slackbot|slack-imgproxy|embedly|quora link preview|rogerbot|vkshare|w3c_validator|redditbot|skypeuripreview|viber|applebot)").expect("valid social preview pattern")
+    });
+    PREVIEW.is_match(ua)
+}
+
+pub fn scraper(ua: &str) -> Option<&str> {
+    static SCRAPER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(python-requests|python-httpx|aiohttp|scrapy|colly|headlesschrome|phantomjs|selenium|puppeteer|playwright|postmanruntime|cloudscraper|curl-impersonate|splash|cypress|nightwatch)").expect("valid scraper pattern")
+    });
+    SCRAPER.find(ua).map(|found| found.as_str())
+}
+
+fn regex_from_str<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Regex, D::Error> {
+    Regex::new(&String::deserialize(decoder)?).map_err(serde::de::Error::custom)
+}
+
+fn default_rules() -> Vec<Rule> {
+    [
+        ("Googlebot", r"(?i)googlebot|google-inspectiontool|storebot-google|googleother|apis-google|mediapartners-google|feedfetcher-google", &["googlebot.com", "google.com"][..]),
+        ("Bingbot", r"(?i)bingbot|adidxbot|msnbot|bingpreview", &["search.msn.com"]),
+        ("DuckDuckBot", r"(?i)duckduckbot|duckduckgo-favicons-bot", &["duckduckgo.com"]),
+        ("YandexBot", r"(?i)yandex(bot|images|video|media|blogs|webmaster)", &["yandex.com", "yandex.net", "yandex.ru"]),
+        ("Applebot", r"(?i)applebot", &["applebot.apple.com", "apple.com"]),
+        ("Baiduspider", r"(?i)baiduspider", &["baidu.com", "baidu.jp"]),
+        ("SeznamBot", r"(?i)seznambot|seznam-?ssp", &["seznam.cz"]),
+        ("PetalBot", r"(?i)petalbot", &["aspiegel.com", "petalbot.com"]),
+        ("Pinterestbot", r"(?i)pinterestbot|pinterest/[\d.]+\s*\(\+https?://", &["pinterest.com"]),
+        ("Qwantify", r"(?i)qwantify", &["qwant.com"]),
+        ("YahooSlurp", r"(?i)slurp", &["crawl.yahoo.net", "search.msn.com"]),
+    ].into_iter().map(|(name, ua, domains)| Rule {
+        name: name.into(), ua: Regex::new(ua).expect("valid crawler pattern"),
+        domains: domains.iter().map(|domain| (*domain).to_owned()).collect(),
+    }).collect()
+}

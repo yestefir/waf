@@ -1,0 +1,1228 @@
+use std::{
+    collections::{BTreeMap, HashMap, VecDeque},
+    fmt::Write,
+    net::IpAddr,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
+    time::Duration,
+};
+
+use axum::{
+    Json,
+    body::{Body, to_bytes},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use ring::{
+    digest::{Context, Digest, SHA256, digest},
+    hmac,
+    rand::{SecureRandom, SystemRandom},
+};
+use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
+use tokio::sync::Semaphore;
+use waf::redis_state;
+
+use crate::{page_assets, path_policy::AllowedPaths, postgres::Database};
+
+pub(crate) mod adaptive;
+mod grants;
+mod risk;
+pub mod rpc;
+mod sites;
+mod storage;
+use adaptive::Decision;
+pub(crate) use adaptive::Observation;
+pub(crate) use sites::valid_site_id;
+use sites::{SiteOverrides, SitePolicy, SiteState};
+use storage::Storage;
+
+pub const VERIFY_PATH: &str = "/__waf/challenge";
+const COOKIE: &str = "__waf_clearance";
+const FRESH_MS: i64 = 300_000;
+const SKEW_MS: i64 = 60_000;
+const REPLAY_TTL: Duration = Duration::from_secs(360);
+const MAX_LOCAL_RISK: usize = 10_000;
+const BUCKETS: [u64; 9] = [100, 500, 1000, 2000, 5000, 10_000, 30_000, 60_000, 300_000];
+
+#[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum ProofMode {
+    #[default]
+    Pow,
+    Interactive,
+}
+
+impl ProofMode {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Pow => "pow",
+            Self::Interactive => "interactive",
+        }
+    }
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "pow" => Some(Self::Pow),
+            "interactive" => Some(Self::Interactive),
+            _ => None,
+        }
+    }
+    fn satisfies(self, required: Self) -> bool {
+        self == required || self == Self::Interactive
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    enabled: bool,
+    always_challenge: bool,
+    pages_dir: PathBuf,
+    difficulty: u32,
+    mode: ProofMode,
+    ttl_seconds: i64,
+    max_replay_entries: usize,
+    exempt_paths: Option<AllowedPaths>,
+    sites: BTreeMap<String, SitePolicy>,
+    site_overrides_file: PathBuf,
+    adaptive: adaptive::Config,
+    risk: risk::Config,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            always_challenge: true,
+            pages_dir: "pages/challenge".into(),
+            difficulty: 15,
+            mode: ProofMode::Pow,
+            ttl_seconds: 86_400,
+            max_replay_entries: 100_000,
+            exempt_paths: None,
+            sites: BTreeMap::new(),
+            site_overrides_file: "site-overrides.json".into(),
+            adaptive: adaptive::Config::default(),
+            risk: risk::Config::default(),
+        }
+    }
+}
+
+impl Config {
+    pub fn resolve(&mut self, base: &Path) {
+        if self.pages_dir.is_relative() {
+            self.pages_dir = base.join(&self.pages_dir);
+        }
+        if self.site_overrides_file.is_relative() {
+            self.site_overrides_file = base.join(&self.site_overrides_file);
+        }
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+}
+
+pub struct Challenge {
+    key: hmac::Key,
+    prefix: String,
+    template: String,
+    difficulty: u32,
+    mode: ProofMode,
+    ttl: i64,
+    always: bool,
+    exempt_paths: AllowedPaths,
+    use_static_paths: bool,
+    sites: BTreeMap<String, SitePolicy>,
+    overrides: SiteOverrides,
+    write_token: Option<Digest>,
+    adaptive: Option<adaptive::Controller>,
+    risk_based: bool,
+    risky_ttl: i64,
+    clean_difficulty_cap: Option<u32>,
+    reputation: Option<risk::Provider>,
+    max_entries: usize,
+    redis: Option<Storage>,
+    pending_risk: Arc<Semaphore>,
+    local: Mutex<Local>,
+    pages: AtomicU64,
+    attempts: AtomicU64,
+    verified: AtomicU64,
+    rejected: Mutex<BTreeMap<String, u64>>,
+    solve_sum_ms: AtomicU64,
+    solve_buckets: [AtomicU64; 9],
+}
+
+#[derive(Default)]
+struct Local {
+    used: HashMap<String, i64>,
+    risk: HashMap<IpAddr, i64>,
+    risk_order: VecDeque<IpAddr>,
+    revoked_before: i64,
+}
+
+impl Local {
+    fn record_risk(&mut self, ip: IpAddr, now: i64) {
+        if let Some(previous) = self.risk.get_mut(&ip) {
+            *previous = (*previous).max(now);
+            return;
+        }
+        if self.risk.len() >= MAX_LOCAL_RISK
+            && let Some(evicted) = self.risk_order.pop_front()
+            && let Some(risk) = self.risk.remove(&evicted)
+        {
+            self.revoked_before = self.revoked_before.max(risk);
+        }
+        self.risk_order.push_back(ip);
+        self.risk.insert(ip, now);
+    }
+}
+
+pub struct Scope {
+    fingerprint: String,
+    origin: Option<url::Url>,
+    secure: bool,
+    ip: IpAddr,
+}
+
+pub(crate) struct Assessment {
+    signal: RiskSignal,
+    level: risk::Level,
+    difficulty: u32,
+    mode: ProofMode,
+}
+
+struct RiskSignal {
+    observed_at: i64,
+    revoked_before: i64,
+    vouched_at: i64,
+    banned: bool,
+}
+
+impl RiskSignal {
+    fn cutoff(&self) -> i64 {
+        self.observed_at.max(self.revoked_before)
+    }
+}
+
+impl Scope {
+    pub fn new(site: &str, scheme: &str, authority: &str, headers: &HeaderMap, ip: IpAddr) -> Self {
+        let origin = url::Url::parse(&format!("{scheme}://{authority}")).ok();
+        let host = authority
+            .parse::<http::uri::Authority>()
+            .ok()
+            .map(|authority| {
+                let host = authority.host().trim_end_matches('.').to_ascii_lowercase();
+                match authority.port_u16() {
+                    Some(port)
+                        if !(port == 80 && scheme == "http"
+                            || port == 443 && scheme == "https") =>
+                    {
+                        format!("{host}:{port}")
+                    }
+                    _ => host,
+                }
+            })
+            .unwrap_or_default();
+        let ua = headers
+            .get(header::USER_AGENT)
+            .map_or(&[][..], HeaderValue::as_bytes);
+        let mut hash = Context::new(&SHA256);
+        for value in [site, scheme, &host] {
+            hash.update(value.as_bytes());
+            hash.update(b"\0");
+        }
+        hash.update(ua);
+        Self {
+            fingerprint: hex(hash.finish().as_ref()),
+            origin,
+            secure: scheme == "https",
+            ip,
+        }
+    }
+
+    fn allows_origin(&self, headers: &HeaderMap) -> bool {
+        if headers
+            .get_all("sec-fetch-site")
+            .iter()
+            .any(|value| value.as_bytes().eq_ignore_ascii_case(b"cross-site"))
+        {
+            return false;
+        }
+        let mut origins = headers.get_all(header::ORIGIN).iter();
+        let Some(origin) = origins.next() else {
+            return true;
+        };
+        origins.next().is_none()
+            && origin
+                .to_str()
+                .ok()
+                .and_then(|text| url::Url::parse(text).ok())
+                .is_some_and(|origin| {
+                    origin.path() == "/"
+                        && origin.query().is_none()
+                        && origin.fragment().is_none()
+                        && origin.username().is_empty()
+                        && origin.password().is_none()
+                        && self
+                            .origin
+                            .as_ref()
+                            .is_some_and(|expected| origin.origin() == expected.origin())
+                })
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Behavior {
+    elapsed_ms: i64,
+    visible_ms: i64,
+    pointer_events: i64,
+    pointer_travel: i64,
+    touch_events: i64,
+    target_hits: i64,
+    focus_changes: i64,
+    viewport: String,
+    interaction_mode: String,
+    webdriver: bool,
+    screen_w: i64,
+    screen_h: i64,
+    #[serde(rename = "plugins_len")]
+    _plugins: i64,
+    #[serde(rename = "languages")]
+    _languages: i64,
+    #[serde(rename = "hardware_concurrency")]
+    _concurrency: i64,
+}
+
+impl Behavior {
+    fn valid(&self) -> bool {
+        [self.screen_w, self.screen_h]
+            .iter()
+            .all(|value| *value == 0 || *value >= 200)
+            && (500..=FRESH_MS).contains(&self.elapsed_ms)
+            && (250..=FRESH_MS).contains(&self.visible_ms)
+            && self.visible_ms <= self.elapsed_ms + 100
+            && self.visible_ms * 3 >= self.elapsed_ms
+            && (1..=2).contains(&self.target_hits)
+            && (0..=5).contains(&self.pointer_travel)
+            && (0..=10000).contains(&self.pointer_events)
+            && (0..=100).contains(&self.touch_events)
+            && (0..=100).contains(&self.focus_changes)
+            && matches!(self.viewport.as_str(), "small" | "large")
+            && match self.interaction_mode.as_str() {
+                "pointer" => self.pointer_events > 0,
+                "touch" => self.touch_events > 0 || self.pointer_events > 0,
+                "keyboard" => true,
+                _ => false,
+            }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Submission {
+    token: String,
+    nonce: String,
+    target_id: String,
+    #[serde(default)]
+    behavior: Behavior,
+}
+
+impl Challenge {
+    pub fn open(
+        cfg: &crate::config::Config,
+        redis: Option<redis_state::Store>,
+    ) -> Result<Option<Arc<Self>>, Box<dyn std::error::Error>> {
+        let config = &cfg.challenge;
+        if !config.enabled {
+            return Ok(None);
+        }
+        let secret = std::env::var("WAF_CHALLENGE_SECRET")
+            .ok()
+            .filter(|key| !key.is_empty())
+            .or_else(|| std::env::var("WAF_JS_CHALLENGE_SECRET").ok())
+            .unwrap_or_default();
+        if secret.len() < 32 {
+            return Err("challenge requires WAF_CHALLENGE_SECRET of at least 32 bytes".into());
+        }
+        let write_token = match std::env::var("WAF_CHALLENGE_WRITE_TOKEN") {
+            Ok(token) if token.len() >= 32 && token != cfg.data_api.token && HeaderValue::from_str(&token).is_ok() => {
+                Some(digest(&SHA256, token.as_bytes()))
+            }
+            Ok(token) if token.is_empty() => None,
+            Err(std::env::VarError::NotPresent) => None,
+            _ => return Err("challenge writes require a separate WAF_CHALLENGE_WRITE_TOKEN of at least 32 bytes".into()),
+        };
+        Self::build(
+            config,
+            &cfg.sites,
+            &secret,
+            write_token,
+            redis.map(Storage::Direct),
+        )
+        .map(Some)
+    }
+
+    fn build(
+        config: &Config,
+        ingress_sites: &[crate::config::Site],
+        secret: &str,
+        write_token: Option<Digest>,
+        redis: Option<Storage>,
+    ) -> Result<Arc<Self>, Box<dyn std::error::Error>> {
+        if !(1..=20).contains(&config.difficulty)
+            || !(1..=2_592_000).contains(&config.ttl_seconds)
+            || !(1..=1_000_000).contains(&config.max_replay_entries)
+        {
+            return Err("invalid challenge difficulty, TTL or replay limit".into());
+        }
+        config.adaptive.validate()?;
+        let reputation = risk::Provider::open(&config.risk)?;
+        let mut sites = config.sites.clone();
+        if let Some(site) = sites.keys().find(|site| !valid_site_id(site)) {
+            return Err(format!("invalid challenge site id: {site}").into());
+        }
+        for site in ingress_sites {
+            if site.challenge {
+                sites
+                    .entry(site.name.clone())
+                    .or_default()
+                    .always_challenge
+                    .get_or_insert(true);
+            }
+        }
+        let overrides = SiteOverrides::open(redis.clone(), config.site_overrides_file.clone())
+            .map_err(|error| format!("challenge site overrides: {error}"))?;
+        let template = page_assets::assemble(
+            &config.pages_dir,
+            &["src/runtime.js", "src/pow.js", "src/app.js"],
+        )?;
+        for marker in [
+            "__WAF_TOKEN__",
+            "__WAF_DIFFICULTY__",
+            "__WAF_MODE__",
+            "__WAF_TARGET__",
+        ] {
+            if !template.contains(marker) {
+                return Err(format!("challenge page missing {marker}").into());
+            }
+        }
+        Ok(Arc::new(Self {
+            key: hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes()),
+            prefix: format!(
+                "challenge:v1:{}",
+                hex(digest(&SHA256, secret.as_bytes()).as_ref())
+            ),
+            template,
+            difficulty: config.difficulty,
+            mode: config.mode,
+            ttl: config.ttl_seconds,
+            always: config.always_challenge,
+            exempt_paths: config.exempt_paths.clone().unwrap_or_else(|| AllowedPaths::patterns([
+                r"^/_next/static/",
+                r"\.(?:js|mjs|css|woff2?|ttf|otf|eot|png|jpe?g|gif|svg|webp|avif|ico|bmp|webmanifest)$",
+                r"^/robots\.txt$", r"^/sitemap", r"^/\.well-known/", r"^/health$",
+                r"^/(?:api/)?(?:auth/|search)",
+            ])),
+            use_static_paths: config.exempt_paths.is_none(),
+            sites,
+            overrides,
+            write_token,
+            adaptive: config.adaptive.enabled.then(|| adaptive::Controller::new(
+                config.adaptive.clone(), ingress_sites.iter().map(|site| site.name.as_str()).chain(config.sites.keys().map(String::as_str)),
+            )),
+            risk_based: config.risk.enabled,
+            risky_ttl: config.risk.risky_ttl_seconds,
+            clean_difficulty_cap: config.risk.clean_difficulty_cap,
+            reputation,
+            max_entries: config.max_replay_entries,
+            redis,
+            pending_risk: Arc::new(Semaphore::new(64)),
+            local: Mutex::default(),
+            pages: AtomicU64::new(0),
+            attempts: AtomicU64::new(0),
+            verified: AtomicU64::new(0),
+            rejected: Mutex::default(),
+            solve_sum_ms: AtomicU64::new(0),
+            solve_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
+        }))
+    }
+
+    pub async fn enabled_for(&self, site: &str) -> bool {
+        self.overrides
+            .snapshot()
+            .await
+            .ok()
+            .and_then(|values| values.get(site).copied())
+            .unwrap_or_else(|| self.configured_enabled(site).unwrap_or(true))
+    }
+
+    fn always_for(&self, site: &str) -> bool {
+        self.sites
+            .get(site)
+            .and_then(|policy| policy.always_challenge)
+            .unwrap_or(self.always)
+    }
+
+    pub fn decision(&self, site: &str) -> Decision {
+        let always = self.always_for(site);
+        match &self.adaptive {
+            Some(adaptive) => adaptive.decide(site, always, self.difficulty),
+            None => Decision::fixed(always, self.difficulty),
+        }
+    }
+
+    pub fn observe(&self, site: &str, ip: IpAddr, kind: Observation, database: Option<&Database>) {
+        let now = now_ms();
+        if matches!(kind, Observation::Blocked) {
+            let ttl = self.risk_retention();
+            self.record_risk(ip, now);
+            if let Some(store) = self.redis.clone()
+                && let Ok(permit) = self.pending_risk.clone().try_acquire_owned()
+            {
+                let key = self.risk_key(ip);
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let _ = share_risk(&store, &key, now, ttl).await;
+                });
+            }
+        }
+        if let Some(adaptive) = &self.adaptive {
+            adaptive.observe(site, ip, kind);
+            if let Some(database) = database
+                && !matches!(kind, Observation::Challenged)
+            {
+                database
+                    .visitors
+                    .observe(ip, now, matches!(kind, Observation::Blocked));
+            }
+        }
+    }
+
+    pub fn adaptive_status(&self, database: Option<&Database>) -> Option<serde_json::Value> {
+        self.adaptive
+            .as_ref()
+            .map(|adaptive| adaptive.status(database.map(|db| db.visitors.errors())))
+    }
+
+    pub async fn known(
+        &self,
+        ip: IpAddr,
+        decision: &Decision,
+        database: Option<&Database>,
+        assessment: &Assessment,
+    ) -> bool {
+        let Some(adaptive) = self.adaptive.as_ref().filter(|_| decision.may_exempt) else {
+            return false;
+        };
+        let now = now_ms();
+        let cutoff = now - decision.strike_ttl_ms;
+        if assessment.level == risk::Level::Malicious || assessment.signal.observed_at > cutoff {
+            return false;
+        }
+        let mut known = adaptive.known(ip, decision);
+        if !known && let Some(database) = database {
+            known = database
+                .known_visitor(ip, adaptive.known_policy(decision, now))
+                .await
+                .unwrap_or(false);
+        }
+        known
+    }
+
+    pub fn exempt(&self, site: &str, path: &str, static_path: bool) -> bool {
+        if path.starts_with("/__waf/") {
+            return true;
+        }
+        match self
+            .sites
+            .get(site)
+            .and_then(|policy| policy.exempt_paths.as_ref())
+        {
+            Some(paths) => paths.matches_decoded(path),
+            None => {
+                self.exempt_paths.matches_decoded(path) || (self.use_static_paths && static_path)
+            }
+        }
+    }
+
+    fn configured_enabled(&self, site: &str) -> Option<bool> {
+        self.sites.get(site).and_then(|policy| policy.enabled)
+    }
+
+    pub async fn site_states(&self, requested: &[String]) -> Option<BTreeMap<String, SiteState>> {
+        let overrides = self.overrides.snapshot().await.ok()?;
+        Some(
+            self.sites
+                .keys()
+                .chain(overrides.keys())
+                .chain(requested)
+                .map(|site| {
+                    (
+                        site.clone(),
+                        self.site_state(site, overrides.get(site).copied()),
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    pub async fn set_site(&self, site: &str, enabled: Option<bool>) -> Option<SiteState> {
+        if enabled == Some(true) && self.adaptive.is_none() && !self.always_for(site) {
+            return None;
+        }
+        self.update_site(site, enabled).await
+    }
+
+    async fn update_site(&self, site: &str, enabled: Option<bool>) -> Option<SiteState> {
+        if let Err(error) = self.overrides.set(site, enabled).await {
+            tracing::debug!(%error, %site, "challenge site update failed");
+            return None;
+        }
+        Some(self.site_state(site, enabled))
+    }
+
+    pub fn has_write_token(&self) -> bool {
+        self.write_token.is_some()
+    }
+
+    pub fn authorizes_write(&self, supplied: &Digest) -> bool {
+        use subtle::ConstantTimeEq;
+
+        self.write_token
+            .as_ref()
+            .is_some_and(|expected| bool::from(expected.as_ref().ct_eq(supplied.as_ref())))
+    }
+
+    fn site_state(&self, site: &str, overridden: Option<bool>) -> SiteState {
+        let configured = self.configured_enabled(site);
+        SiteState {
+            configured,
+            overridden,
+            enabled: overridden.or(configured).unwrap_or(true),
+        }
+    }
+
+    pub fn stats(&self) -> serde_json::Value {
+        let rejected = self.rejected.lock().expect("challenge stats");
+        let verified = self.verified.load(Relaxed);
+        serde_json::json!({
+            "enabled": true, "pages_issued_total": self.pages.load(Relaxed),
+            "verification_attempts_total": self.attempts.load(Relaxed), "verified_total": verified,
+            "storage_errors_total": rejected.get("storage").copied().unwrap_or_default(),
+            "rejected_total": &*rejected, "replay_entries": self.local.lock().expect("challenge state").used.len(),
+            "replay_capacity": self.max_entries, "solve_duration_count": verified,
+            "solve_duration_sum_seconds": self.solve_sum_ms.load(Relaxed) as f64 / 1000.0,
+            "solve_duration_buckets": BUCKETS.iter().zip(&self.solve_buckets).map(|(upper, count)|
+                serde_json::json!({"le": *upper as f64 / 1000.0, "count": count.load(Relaxed)})).collect::<Vec<_>>(),
+        })
+    }
+
+    pub fn page(&self, scope: &Scope, ray: &str, assessment: &Assessment) -> Response<Body> {
+        let Ok(target) = random_hex() else {
+            return reject(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "entropy",
+                "challenge unavailable",
+            );
+        };
+        let mode = assessment.mode.label();
+        let difficulty = assessment.difficulty;
+        let level = assessment.level.label();
+        let token = self.sign(&format!(
+            "challenge2|{}|{}|{}|{mode}|{target}|{}",
+            now_ms(),
+            scope.ip,
+            difficulty,
+            scope.fingerprint
+        ));
+        let mut html = self.template.clone();
+        for (marker, value) in [
+            ("__WAF_TOKEN__", token.as_str()),
+            ("__WAF_DIFFICULTY__", &difficulty.to_string()),
+            ("__WAF_MODE__", mode),
+            ("__WAF_TARGET__", &target),
+            ("__WAF_RAY__", ray),
+            ("__WAF_RISK__", level),
+        ] {
+            let Some(next) = page_assets::replace(&html, marker, value, 512 * 1024) else {
+                return reject(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "page",
+                    "challenge unavailable",
+                );
+            };
+            html = next;
+        }
+        self.pages.fetch_add(1, Relaxed);
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [
+                ("content-type", "text/html; charset=utf-8"),
+                ("cache-control", "no-store"),
+                ("x-content-type-options", "nosniff"),
+                ("referrer-policy", "same-origin"),
+                ("x-waf-challenge", "1"),
+                ("x-waf-challenge-level", level),
+                ("x-waf-ray", ray),
+            ],
+            html,
+        )
+            .into_response()
+    }
+
+    pub fn can_pass(&self, scope: &Scope, headers: &HeaderMap, assessment: &Assessment) -> bool {
+        if assessment.level == risk::Level::Malicious {
+            return false;
+        }
+        let risk = assessment.signal.cutoff();
+        let now = now_ms();
+        if assessment.signal.vouched_at > risk
+            && assessment.signal.observed_at <= now - self.risky_ttl * 1_000
+        {
+            return true;
+        }
+        headers
+            .get_all(header::COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|header| header.split(';'))
+            .filter_map(|pair| pair.trim().split_once('='))
+            .filter(|(key, value)| *key == COOKIE && value.len() <= 2048)
+            .any(|(_, token)| {
+                let Some(payload) = self.decode(token) else {
+                    return false;
+                };
+                let fields: Vec<_> = payload.split('|').collect();
+                let ["clearance2", expires, issued, ip, binding, difficulty, mode] =
+                    fields.as_slice()
+                else {
+                    return false;
+                };
+                matches_ip(ip, scope.ip)
+                    && *binding == scope.fingerprint
+                    && expires
+                        .parse::<i64>()
+                        .is_ok_and(|expiry| expiry > now / 1000)
+                    && issued
+                        .parse::<i64>()
+                        .is_ok_and(|ts| ts > risk && ts <= now + SKEW_MS)
+                    && difficulty
+                        .parse::<u32>()
+                        .is_ok_and(|diff| (assessment.difficulty..=20).contains(&diff))
+                    && ProofMode::parse(mode).is_some_and(|mode| mode.satisfies(assessment.mode))
+            })
+    }
+
+    pub async fn verify(
+        &self,
+        scope: &Scope,
+        request: http::Request<Body>,
+        database: Option<&Database>,
+        decision: &Decision,
+    ) -> Response<Body> {
+        self.attempts.fetch_add(1, Relaxed);
+        let response = self.handle_proof(scope, request, database, decision).await;
+        if let Some(reason) = response
+            .headers()
+            .get("x-waf-challenge-failure")
+            .and_then(|value| value.to_str().ok())
+        {
+            *self
+                .rejected
+                .lock()
+                .expect("challenge stats")
+                .entry(reason.into())
+                .or_default() += 1;
+        }
+        response
+    }
+
+    async fn handle_proof(
+        &self,
+        scope: &Scope,
+        request: http::Request<Body>,
+        database: Option<&Database>,
+        decision: &Decision,
+    ) -> Response<Body> {
+        if request.method() != Method::POST {
+            let mut response = reject(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "method",
+                "method not allowed",
+            );
+            response
+                .headers_mut()
+                .insert(header::ALLOW, HeaderValue::from_static("POST"));
+            return response;
+        }
+        if !scope.allows_origin(request.headers()) {
+            return reject(
+                StatusCode::FORBIDDEN,
+                "origin",
+                "cross-origin verification forbidden",
+            );
+        }
+        if request
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .is_some_and(|value| {
+                !value
+                    .to_str()
+                    .ok()
+                    .and_then(|text| text.parse::<mime::Mime>().ok())
+                    .is_some_and(|media| {
+                        media.type_() == mime::APPLICATION && media.subtype() == mime::JSON
+                    })
+            })
+        {
+            return reject(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "content_type",
+                "JSON body required",
+            );
+        }
+        if request
+            .headers()
+            .get_all(header::CONTENT_ENCODING)
+            .iter()
+            .any(|value| !value.as_bytes().eq_ignore_ascii_case(b"identity"))
+        {
+            return reject(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "content_encoding",
+                "encoded request bodies are not supported",
+            );
+        }
+        let body =
+            match tokio::time::timeout(Duration::from_secs(5), to_bytes(request.into_body(), 4096))
+                .await
+            {
+                Ok(Ok(body)) => body,
+                Ok(Err(_)) => {
+                    return reject(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "body_size",
+                        "verification body too large",
+                    );
+                }
+                Err(_) => {
+                    return reject(
+                        StatusCode::REQUEST_TIMEOUT,
+                        "body",
+                        "verification body timed out",
+                    );
+                }
+            };
+        let Ok(proof) = serde_json::from_slice::<Submission>(&body) else {
+            return reject(StatusCode::BAD_REQUEST, "body", "bad request");
+        };
+        match self.verify_proof(scope, proof, database, decision).await {
+            Ok(cookie) => {
+                self.verified.fetch_add(1, Relaxed);
+                (
+                    StatusCode::OK,
+                    [
+                        ("cache-control", "no-store"),
+                        ("x-content-type-options", "nosniff"),
+                        ("set-cookie", &cookie),
+                    ],
+                    Json(serde_json::json!({"ok":true})),
+                )
+                    .into_response()
+            }
+            Err(error) => error.into_response(),
+        }
+    }
+
+    async fn verify_proof(
+        &self,
+        scope: &Scope,
+        proof: Submission,
+        database: Option<&Database>,
+        decision: &Decision,
+    ) -> Result<String, Rejection> {
+        let forbidden = |reason, message| rejection(StatusCode::FORBIDDEN, reason, message);
+        let payload = self
+            .decode(&proof.token)
+            .ok_or_else(|| forbidden("token", "invalid token"))?;
+        let fields: Vec<_> = payload.split('|').collect();
+        let [
+            "challenge2",
+            timestamp,
+            ip,
+            difficulty,
+            mode,
+            target,
+            binding,
+        ] = fields.as_slice()
+        else {
+            return Err(forbidden("token_type", "invalid token type"));
+        };
+        let timestamp = timestamp
+            .parse::<i64>()
+            .map_err(|_| forbidden("token", "invalid token"))?;
+        let difficulty = difficulty
+            .parse::<u32>()
+            .ok()
+            .filter(|n| (1..=20).contains(n))
+            .ok_or_else(|| forbidden("token", "invalid token"))?;
+        let mode = ProofMode::parse(mode).ok_or_else(|| forbidden("token", "invalid token"))?;
+        if !matches_ip(ip, scope.ip) {
+            return Err(forbidden("ip", "ip mismatch"));
+        }
+        if *binding != scope.fingerprint {
+            return Err(forbidden("scope", "challenge scope mismatch"));
+        }
+        let age = now_ms().saturating_sub(timestamp);
+        if !(-SKEW_MS..=FRESH_MS).contains(&age) {
+            return Err(forbidden("expired", "token expired"));
+        }
+        let assessment = self
+            .assess(scope.ip, database, decision)
+            .await
+            .map_err(|_| storage_error())?;
+        if timestamp <= assessment.signal.cutoff() {
+            return Err(forbidden("risk", "risk elevated"));
+        }
+        if !mode.satisfies(assessment.mode) || difficulty < assessment.difficulty {
+            return Err(forbidden("difficulty", "difficulty mismatch"));
+        }
+        if proof.target_id != *target {
+            return Err(forbidden("target", "challenge target mismatch"));
+        }
+        if proof.behavior.webdriver {
+            self.mark_risk(scope.ip).await;
+            return Err(forbidden("automation", "automated browser detected"));
+        }
+        if mode == ProofMode::Interactive {
+            if !proof.behavior.valid() {
+                self.mark_risk(scope.ip).await;
+                return Err(forbidden("interaction", "interaction verification failed"));
+            }
+            if age < 500 || proof.behavior.elapsed_ms > age + 250 {
+                return Err(forbidden("interaction_time", "interaction timing mismatch"));
+            }
+        }
+        if !valid_pow(&proof.token, &proof.nonce, difficulty) {
+            self.mark_risk(scope.ip).await;
+            return Err(forbidden("solution", "invalid solution"));
+        }
+        self.consume(&proof.token).await?;
+        let risk = self
+            .risk(scope.ip, database)
+            .await
+            .map_err(|_| storage_error())?;
+        if timestamp <= risk.cutoff() {
+            return Err(forbidden("risk", "new risk detected"));
+        }
+        let issued = now_ms();
+        let ttl = if assessment.level != risk::Level::Clean
+            || risk.observed_at > issued - self.risky_ttl * 1000
+        {
+            self.ttl.min(self.risky_ttl)
+        } else {
+            self.ttl
+        };
+        let token = self.sign(&format!(
+            "clearance2|{}|{issued}|{}|{}|{difficulty}|{}",
+            issued / 1000 + ttl,
+            scope.ip,
+            scope.fingerprint,
+            mode.label()
+        ));
+        let secure = if scope.secure { "; Secure" } else { "" };
+        let solve_ms = issued.saturating_sub(timestamp).max(0) as u64;
+        self.solve_sum_ms.fetch_add(solve_ms, Relaxed);
+        for (upper, count) in BUCKETS.iter().zip(&self.solve_buckets) {
+            if solve_ms <= *upper {
+                count.fetch_add(1, Relaxed);
+            }
+        }
+        Ok(format!(
+            "{COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={ttl}{secure}"
+        ))
+    }
+
+    async fn consume(&self, token: &str) -> Result<(), Rejection> {
+        let hash = hex(digest(&SHA256, token.as_bytes()).as_ref());
+        let replay = || rejection(StatusCode::FORBIDDEN, "replay", "token replay detected");
+        if let Some(redis) = &self.redis {
+            let consumed = redis
+                .compare_and_swap(
+                    &format!("{}:nonce:{hash}", self.prefix),
+                    None,
+                    "used",
+                    REPLAY_TTL,
+                )
+                .await
+                .map_err(|_| storage_error())?;
+            return if consumed { Ok(()) } else { Err(replay()) };
+        }
+        let now = now_ms();
+        let mut local = self.local.lock().expect("challenge state");
+        if local.used.get(&hash).is_some_and(|expiry| *expiry > now) {
+            return Err(replay());
+        }
+        if local.used.len() >= self.max_entries {
+            local.used.retain(|_, expiry| *expiry > now);
+            if local.used.len() >= self.max_entries {
+                return Err(rejection(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "capacity",
+                    "verification capacity exhausted",
+                ));
+            }
+        }
+        local.used.insert(hash, now + FRESH_MS + SKEW_MS);
+        Ok(())
+    }
+
+    pub async fn assess(
+        &self,
+        ip: IpAddr,
+        database: Option<&Database>,
+        decision: &Decision,
+    ) -> Result<Assessment, ()> {
+        let external = async {
+            match &self.reputation {
+                Some(provider) => provider.lookup(ip).await,
+                None => risk::Level::Clean,
+            }
+        };
+        let (local, external) = tokio::join!(self.risk(ip, database), external);
+        let signal = local?;
+        let level = if !self.risk_based {
+            risk::Level::Clean
+        } else if signal.banned {
+            risk::Level::Malicious
+        } else if signal.observed_at > now_ms() - self.risky_ttl * 1_000 {
+            external.max(risk::Level::Suspicious)
+        } else {
+            external
+        };
+        let base = if level == risk::Level::Clean {
+            decision
+                .risk_base
+                .min(self.clean_difficulty_cap.unwrap_or(20))
+        } else {
+            decision.risk_base
+        };
+        Ok(Assessment {
+            signal,
+            level,
+            difficulty: decision.floor.max(base + level.extra_bits()).min(20),
+            mode: if level == risk::Level::Clean {
+                self.mode
+            } else {
+                ProofMode::Interactive
+            },
+        })
+    }
+
+    async fn risk(&self, ip: IpAddr, database: Option<&Database>) -> Result<RiskSignal, ()> {
+        let persistent = async {
+            match database {
+                Some(db) => db.challenge_identity(ip).await.map_err(|_| ()),
+                None => Ok((0, 0, false)),
+            }
+        };
+        let backend = async {
+            match &self.redis {
+                Some(store) => store
+                    .get(&self.risk_key(ip))
+                    .await
+                    .map_err(|_| ())?
+                    .map_or(Ok(0), |value| value.parse::<i64>().map_err(|_| ())),
+                None => Ok(0),
+            }
+        };
+        let ((observed, vouched, banned), shared) = tokio::try_join!(persistent, backend)?;
+        let local = self.local.lock().expect("challenge state");
+        let revoked_before = local.revoked_before;
+        let recent = local.risk.get(&ip).copied().unwrap_or_default();
+        drop(local);
+        let strike = self
+            .adaptive
+            .as_ref()
+            .map_or(0, |adaptive| adaptive.strike(ip));
+        Ok(RiskSignal {
+            observed_at: observed.max(shared).max(recent).max(strike),
+            revoked_before,
+            vouched_at: vouched,
+            banned,
+        })
+    }
+
+    fn risk_key(&self, ip: IpAddr) -> String {
+        format!(
+            "{}:risk:{}",
+            self.prefix,
+            hex(digest(&SHA256, ip.to_string().as_bytes()).as_ref())
+        )
+    }
+
+    async fn mark_risk(&self, ip: IpAddr) {
+        let now = now_ms();
+        let ttl = self.risk_retention();
+        self.record_risk(ip, now);
+        if let Some(store) = &self.redis {
+            let _ = share_risk(store, &self.risk_key(ip), now, ttl).await;
+        }
+    }
+
+    fn risk_retention(&self) -> Duration {
+        Duration::from_secs((self.ttl.max(self.risky_ttl) + SKEW_MS / 1000).min(2_592_000) as u64)
+    }
+
+    fn record_risk(&self, ip: IpAddr, now: i64) {
+        self.local
+            .lock()
+            .expect("challenge state")
+            .record_risk(ip, now);
+    }
+
+    fn sign(&self, raw: &str) -> String {
+        let signature = hmac::sign(&self.key, raw.as_bytes());
+        format!(
+            "{}.{}",
+            URL_SAFE_NO_PAD.encode(raw),
+            URL_SAFE_NO_PAD.encode(signature.as_ref())
+        )
+    }
+
+    fn decode(&self, token: &str) -> Option<String> {
+        let (body, signature) = token.split_once('.')?;
+        let body = URL_SAFE_NO_PAD.decode(body).ok()?;
+        let signature = URL_SAFE_NO_PAD.decode(signature).ok()?;
+        hmac::verify(&self.key, &body, &signature).ok()?;
+        String::from_utf8(body).ok()
+    }
+}
+
+async fn share_risk(store: &Storage, key: &str, now: i64, ttl: Duration) -> Result<(), ()> {
+    let value = now.to_string();
+    for _ in 0..6 {
+        let previous = store.get(key).await.map_err(|_| ())?;
+        if previous
+            .as_ref()
+            .is_some_and(|previous| previous.parse::<i64>().is_ok_and(|time| time >= now))
+        {
+            return Ok(());
+        }
+        if store
+            .compare_and_swap(key, previous.as_deref(), &value, ttl)
+            .await
+            .map_err(|_| ())?
+        {
+            return Ok(());
+        }
+    }
+    Err(())
+}
+
+fn valid_pow(token: &str, nonce: &str, difficulty: u32) -> bool {
+    if nonce.parse::<u64>().is_err() {
+        return false;
+    }
+    let mut hash = Context::new(&SHA256);
+    hash.update(token.as_bytes());
+    hash.update(b":");
+    hash.update(nonce.as_bytes());
+    let sum = hash.finish();
+    let bytes = sum.as_ref();
+    let full = (difficulty / 8) as usize;
+    bytes[..full].iter().all(|byte| *byte == 0) && bytes[full].leading_zeros() >= difficulty % 8
+}
+
+fn matches_ip(value: &str, ip: IpAddr) -> bool {
+    value
+        .parse::<IpAddr>()
+        .is_ok_and(|parsed| parsed.to_canonical() == ip || parsed.is_loopback() && ip.is_loopback())
+}
+
+fn reject(status: StatusCode, reason: &'static str, error: &'static str) -> Response<Body> {
+    (
+        status,
+        [
+            ("cache-control", "no-store"),
+            ("x-content-type-options", "nosniff"),
+            ("x-waf-challenge-failure", reason),
+        ],
+        Json(serde_json::json!({"ok": false, "error": error})),
+    )
+        .into_response()
+}
+
+struct Rejection(StatusCode, &'static str, &'static str);
+
+impl IntoResponse for Rejection {
+    fn into_response(self) -> Response<Body> {
+        let mut response = reject(self.0, self.1, self.2);
+        if let Some(seconds) = match self.1 {
+            "storage" => Some("5"),
+            "capacity" => Some("60"),
+            _ => None,
+        } {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static(seconds));
+        }
+        response
+    }
+}
+
+fn rejection(status: StatusCode, reason: &'static str, error: &'static str) -> Rejection {
+    Rejection(status, reason, error)
+}
+
+fn storage_error() -> Rejection {
+    rejection(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "storage",
+        "verification storage unavailable",
+    )
+}
+
+fn now_ms() -> i64 {
+    (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
+}
+
+fn random_hex() -> Result<String, ring::error::Unspecified> {
+    let mut bytes = [0; 16];
+    SystemRandom::new().fill(&mut bytes)?;
+    Ok(hex(&bytes))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(text, "{byte:02x}");
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn evicted_risk_preserves_local_credential_revocation() {
+        let mut local = Local::default();
+        let ip = |n| IpAddr::V4(Ipv4Addr::from(0xc000_0000 + n));
+        for n in 0..MAX_LOCAL_RISK as u32 {
+            local.record_risk(ip(n), i64::from(n));
+        }
+        local.record_risk(ip(0), 20_000);
+        local.record_risk(ip(MAX_LOCAL_RISK as u32), 20_001);
+        assert_eq!(local.risk.len(), MAX_LOCAL_RISK);
+        assert!(!local.risk.contains_key(&ip(0)));
+        assert_eq!(local.revoked_before, 20_000);
+    }
+}

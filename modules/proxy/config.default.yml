@@ -1,0 +1,11 @@
+sites:
+  - name: web
+    listen: "127.0.0.1:8080"
+    upstream: "http://127.0.0.1:3000"
+inspect_timeout: 1s
+read_header_timeout: 10s
+idle_timeout: 120s
+response_header_timeout: 30s
+upload_timeout: 15m
+max_buffered_body_bytes: 1048576
+admin_token_env: WAF_MODULE_ADMIN_TOKEN

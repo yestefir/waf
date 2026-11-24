@@ -1,0 +1,5 @@
+rules_dir: ../../rules
+max_inspect_bytes: 262144
+categories: {}
+exclusions: []
+skip_paths: []

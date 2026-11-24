@@ -8,7 +8,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use hyper::upgrade::OnUpgrade;
 use hyper_util::rt::TokioIo;
 use sha1_smol::Sha1;
-use tokio::{io, sync::OwnedSemaphorePermit, time::timeout};
+use tokio::{io, time::timeout};
 use tokio_util::task::TaskTracker;
 
 use crate::{config::Site, path_policy::canonical_path};
@@ -57,7 +57,7 @@ impl Handshake {
     pub fn tunnel(
         self,
         upstream: reqwest::Upgraded,
-        permits: (OwnedSemaphorePermit, Option<OwnedSemaphorePermit>),
+        permits: impl Send + 'static,
         tracker: &TaskTracker,
         deadline: Duration,
     ) {

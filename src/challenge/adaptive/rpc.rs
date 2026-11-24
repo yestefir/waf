@@ -1,0 +1,239 @@
+use std::{
+    error::Error,
+    ffi::OsString,
+    net::IpAddr,
+    sync::{Arc, OnceLock, atomic::Ordering},
+};
+
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use tokio::sync::Mutex;
+use tonic::Status;
+use waf::module::{self, Hooks, Manifest};
+
+use super::{Config, Controller, LABELS, Observation, now_ms, persistence::History};
+
+const METHODS: [&str; 3] = ["challenge.gear", "challenge.observe", "challenge.status"];
+
+struct Service {
+    controller: Arc<Controller>,
+    history: Option<Arc<History>>,
+    task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+#[derive(Deserialize)]
+struct Request {
+    site: String,
+    #[serde(default)]
+    client_ip: String,
+    #[serde(default)]
+    always_challenge: bool,
+    #[serde(rename = "type")]
+    kind: Option<String>,
+}
+
+impl Request {
+    fn ip(&self) -> Result<Option<IpAddr>, Status> {
+        if self.client_ip.is_empty() {
+            return Ok(None);
+        }
+        self.client_ip
+            .parse::<IpAddr>()
+            .map(|ip| Some(ip.to_canonical()))
+            .map_err(|_| Status::invalid_argument("invalid client_ip"))
+    }
+}
+
+#[derive(Serialize)]
+struct Gear {
+    gear: usize,
+    difficulty: u32,
+    required: bool,
+    known_visitor: bool,
+    reason: String,
+}
+
+impl Service {
+    fn monitor(&self, site: &str) -> Result<Arc<std::sync::Mutex<super::Monitor>>, Status> {
+        if site.is_empty() || site.len() > 256 {
+            return Err(Status::invalid_argument("invalid adaptive challenge site"));
+        }
+        self.controller
+            .register_site(site)
+            .ok_or_else(|| Status::resource_exhausted("adaptive site capacity exhausted"))
+    }
+
+    fn decide(&self, request: Request) -> Result<Gear, Status> {
+        let ip = request.ip()?;
+        let monitor = self.monitor(&request.site)?;
+        let (gear, decision) = {
+            let mut monitor = monitor.lock().expect("adaptive site");
+            monitor.evaluate(now_ms(), &self.controller.config);
+            let decision = self
+                .controller
+                .decision_for(&monitor, request.always_challenge, 0);
+            (monitor.gear, decision)
+        };
+        let known = ip.is_some_and(|ip| self.controller.known(ip, &decision));
+        let exempt = decision.may_exempt && known;
+        let reason = match (decision.required, exempt, gear) {
+            (false, _, _) => "traffic_normal".into(),
+            (true, true, 0) => "known_visitor_static_exempt".into(),
+            (true, true, _) => "known_visitor_exempt".into(),
+            (true, false, 0) => "static_challenge".into(),
+            (true, false, gear) => format!("gear_{}", LABELS[gear]),
+        };
+        Ok(Gear {
+            gear,
+            difficulty: decision.floor,
+            required: decision.required && !exempt,
+            known_visitor: known,
+            reason,
+        })
+    }
+
+    fn observe(&self, request: Request, kind: Observation) -> Result<(), Status> {
+        let ip = request.ip()?;
+        let monitor = self.monitor(&request.site)?;
+        self.controller.observe_on(&monitor, ip, kind);
+        if matches!(kind, Observation::Blocked)
+            && ip.is_some()
+            && let Some(history) = &self.history
+        {
+            history.strikes.notify_one();
+        }
+        Ok(())
+    }
+
+    fn dispatch(&self, method: &str, value: Value) -> Result<Value, Status> {
+        match method {
+            "challenge.gear" => serde_json::to_value(self.decide(input(value)?)?)
+                .map_err(|_| Status::internal("invalid gear response")),
+            "challenge.observe" => {
+                let request: Request = input(value)?;
+                let kind = match request.kind.as_deref() {
+                    Some("clean") => Observation::Clean,
+                    Some("blocked") => Observation::Blocked,
+                    Some("challenged") => Observation::Challenged,
+                    _ => return Err(Status::invalid_argument("invalid challenge observation")),
+                };
+                self.observe(request, kind)?;
+                Ok(json!({"recorded": true}))
+            }
+            "challenge.status" => {
+                let errors = self
+                    .history
+                    .as_ref()
+                    .map(|history| history.errors.load(Ordering::Relaxed));
+                let mut status = self.controller.status(errors);
+                let fields = status.as_object_mut().expect("adaptive status");
+                fields.remove("enabled");
+                if let Some(sites) = fields.get_mut("sites").and_then(Value::as_array_mut) {
+                    for site in sites {
+                        let fields = site.as_object_mut().expect("adaptive site status");
+                        let gear = fields.remove("level").expect("adaptive level");
+                        let number = fields.remove("level_num").expect("adaptive level number");
+                        fields.insert("gear".into(), gear);
+                        fields.insert("gear_num".into(), number);
+                    }
+                }
+                Ok(status)
+            }
+            _ => Err(Status::unimplemented("unknown adaptive challenge RPC")),
+        }
+    }
+}
+
+fn input<T: DeserializeOwned>(value: Value) -> Result<T, Status> {
+    serde_json::from_value(value)
+        .map_err(|_| Status::invalid_argument("invalid adaptive challenge request"))
+}
+
+pub(crate) async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
+    let mut manifest = Manifest::new("challenge-agear", "1.1.0");
+    manifest.description = "Adaptive challenge difficulty and visitor history".into();
+    manifest.capabilities = METHODS.map(str::to_owned).into();
+    manifest.subscriptions = vec!["request.blocked".into()];
+    manifest.optional.insert("postgres".into(), "^1.0.0".into());
+    manifest.requirements = Some(json!({
+        "module": "challenge-agear", "name": "Challenge Adaptive Gear", "provides": manifest.capabilities,
+        "dependencies": [{"module": "postgres", "required": false, "version": "^1.0.0",
+            "active_when_missing": true, "fallback_behavior": "memory_only_history",
+            "capabilities_used": ["postgres.visitors.cursor", "postgres.visitors.load-page",
+                "postgres.visitors.changes-page", "postgres.visitors.save", "postgres.visitors.purge"]}],
+        "subscribes": manifest.subscriptions, "consumers": ["challenge", "proxy", "rest-api"],
+    }));
+    module::run_with_args(manifest, args, |host| {
+        let config: Config = module::load_config(host.directory())?;
+        config.validate()?;
+        let service = Arc::new(OnceLock::<Service>::new());
+        for method in METHODS {
+            let service = service.clone();
+            host.handle(method, move |value| {
+                let service = service.clone();
+                async move {
+                    service
+                        .get()
+                        .ok_or_else(|| Status::unavailable("adaptive challenge unavailable"))?
+                        .dispatch(method, value)
+                }
+            })?;
+        }
+        let for_start = service.clone();
+        let for_stop = service.clone();
+        Ok(Hooks {
+            start: Some(Arc::new(move |host| {
+                let service = for_start.clone();
+                let config = config.clone();
+                Box::pin(async move {
+                    let history = host
+                        .optional_service("postgres")?
+                        .map(|client| Arc::new(History::new(client)));
+                    let mut controller = Controller::new(config, []);
+                    controller.persistence = history.is_some();
+                    let controller = Arc::new(controller);
+                    let task = history.as_ref().map(|history| {
+                        let (history, controller, cancel) =
+                            (history.clone(), controller.clone(), host.context());
+                        tokio::spawn(async move { history.run(controller, cancel).await })
+                    });
+                    service
+                        .set(Service {
+                            controller,
+                            history,
+                            task: Mutex::new(task),
+                        })
+                        .map_err(|_| {
+                            Status::failed_precondition("adaptive challenge already started")
+                        })
+                })
+            })),
+            stop: Some(Arc::new(move |_| {
+                let service = for_stop.clone();
+                Box::pin(async move {
+                    if let Some(service) = service.get()
+                        && let Some(task) = service.task.lock().await.take()
+                    {
+                        task.await
+                            .map_err(|_| Status::internal("visitor history task failed"))?;
+                    }
+                    Ok(())
+                })
+            })),
+            event: Some(Arc::new(move |event| {
+                let service = service.clone();
+                Box::pin(async move {
+                    if event.name == "request.blocked"
+                        && event.source != "proxy"
+                        && let Some(service) = service.get()
+                        && let Ok(request) = input(event.data)
+                    {
+                        service.observe(request, Observation::Blocked)?;
+                    }
+                    Ok(())
+                })
+            })),
+        })
+    })
+    .await
+}

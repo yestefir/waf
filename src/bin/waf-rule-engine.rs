@@ -1,0 +1,461 @@
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    error::Error,
+    net::IpAddr,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+
+use arc_swap::ArcSwap;
+use axum::body::Body;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, Uri, header};
+use percent_encoding::percent_decode_str;
+use regex::RegexSet;
+use ring::digest::{Context, SHA256};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use time::{OffsetDateTime, serde::rfc3339};
+use tonic::Status;
+use waf::{
+    body_inspect,
+    module::{self, Hooks, Manifest},
+    nextjs,
+    rules::{Exclusion, Rule, RuleSet, Scope, read_files},
+};
+
+const HISTORY_LIMIT: usize = 5;
+type RuleError = Box<dyn Error + Send + Sync>;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    rules_dir: PathBuf,
+    max_inspect_bytes: usize,
+    #[serde(default)]
+    categories: Option<HashMap<String, bool>>,
+    #[serde(default)]
+    exclusions: Option<Vec<Exclusion>>,
+    #[serde(default)]
+    skip_paths: Option<Vec<String>>,
+}
+
+struct Snapshot {
+    rules: RuleSet,
+    categories: HashMap<String, bool>,
+    digest: String,
+    loaded_at: OffsetDateTime,
+    version: u64,
+}
+
+impl Snapshot {
+    fn load(
+        directory: &Path,
+        previous: &HashMap<String, bool>,
+        version: u64,
+    ) -> Result<Self, RuleError> {
+        let files = read_files(directory, false)?;
+        if files.is_empty() {
+            return Err(format!("no YAML rule files in {}", directory.display()).into());
+        }
+        let mut rules = RuleSet::default();
+        rules.extend(&files, &mut HashSet::new(), false)?;
+        let categories = rules
+            .categories()
+            .chain(["nextjs", "ai_bots", "fake_crawler", "path_shield"])
+            .map(|name| (name.to_owned(), previous.get(name).copied().unwrap_or(true)))
+            .collect();
+        let mut digest = Context::new(&SHA256);
+        for (path, contents) in &files {
+            digest.update(path.file_name().expect("rule filename").as_encoded_bytes());
+            digest.update(contents);
+        }
+        let digest = digest
+            .finish()
+            .as_ref()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        Ok(Self {
+            rules,
+            categories,
+            digest,
+            loaded_at: OffsetDateTime::now_utc(),
+            version,
+        })
+    }
+}
+
+#[derive(Default)]
+struct Reloads {
+    history: VecDeque<Arc<Snapshot>>,
+    attempts: u64,
+    failures: u64,
+}
+
+struct RuleEngine {
+    directory: PathBuf,
+    max_inspect_bytes: usize,
+    exclusions: Vec<Exclusion>,
+    skip_paths: RegexSet,
+    snapshot: ArcSwap<Snapshot>,
+    reloads: Mutex<Reloads>,
+}
+
+impl RuleEngine {
+    fn new(config: Config, module_dir: &Path) -> Result<Self, RuleError> {
+        if !(1..=256 * 1024).contains(&config.max_inspect_bytes) {
+            return Err("max_inspect_bytes must be 1..262144".into());
+        }
+        let directory = module_dir.join(config.rules_dir);
+        let snapshot = Snapshot::load(&directory, &config.categories.unwrap_or_default(), 1)?;
+        Ok(Self {
+            directory,
+            max_inspect_bytes: config.max_inspect_bytes,
+            exclusions: config.exclusions.unwrap_or_default(),
+            skip_paths: RegexSet::new(config.skip_paths.unwrap_or_default())?,
+            snapshot: ArcSwap::from_pointee(snapshot),
+            reloads: Mutex::default(),
+        })
+    }
+
+    fn reload(&self) -> Result<RuleStatus, Status> {
+        let mut reloads = self.reloads.lock().expect("rule reload");
+        reloads.attempts += 1;
+        let old = self.snapshot.load_full();
+        let next = match Snapshot::load(&self.directory, &old.categories, old.version + 1) {
+            Ok(next) => next,
+            Err(error) => {
+                reloads.failures += 1;
+                return Err(Status::failed_precondition(error.to_string()));
+            }
+        };
+        if reloads.history.len() == HISTORY_LIMIT {
+            reloads.history.pop_front();
+        }
+        reloads.history.push_back(old);
+        self.snapshot.store(Arc::new(next));
+        Ok(self.status_with(&reloads))
+    }
+
+    fn status_with(&self, reloads: &Reloads) -> RuleStatus {
+        let current = self.snapshot.load();
+        let (request_rules, response_rules) = current.rules.counts();
+        RuleStatus {
+            directory: self.directory.clone(),
+            version: current.version,
+            loaded_at: current.loaded_at,
+            request_rules,
+            response_rules,
+            digest: current.digest.clone(),
+            source_digest: current.digest.clone(),
+            source_changed: false,
+            categories: current.categories.clone(),
+            reload_attempts: reloads.attempts,
+            reload_successes: reloads.attempts - reloads.failures,
+            reload_failures: reloads.failures,
+            rollback_available: !reloads.history.is_empty(),
+            history_depth: reloads.history.len(),
+            history_persistent: false,
+            persistent_version: 0,
+        }
+    }
+
+    async fn inspect(&self, phase: Phase, input: serde_json::Value) -> Result<Decision, Status> {
+        let request: Inspection = serde_json::from_value(input)
+            .map_err(|_| Status::invalid_argument("invalid rule inspection request"))?;
+        let body = request.body.as_deref().unwrap_or_default();
+        if body.len() > self.max_inspect_bytes.div_ceil(3) * 4 {
+            return Err(Status::invalid_argument("inspection sample exceeds limit"));
+        }
+        let body = STANDARD
+            .decode(body)
+            .map_err(|_| Status::invalid_argument("invalid base64 sample"))?;
+        if body.len() > self.max_inspect_bytes {
+            return Err(Status::invalid_argument("inspection sample exceeds limit"));
+        }
+        let current = self.snapshot.load_full();
+        let method = request
+            .method
+            .as_deref()
+            .filter(|method| !method.is_empty())
+            .unwrap_or("GET")
+            .parse::<Method>()
+            .map_err(|_| Status::invalid_argument("invalid request method"))?;
+        if matches!(phase, Phase::Response) {
+            let scope =
+                Scope::decoded(&current.categories, &self.exclusions, &method, &request.uri);
+            let status = request
+                .status
+                .filter(|status| *status > 0)
+                .unwrap_or(u16::MAX);
+            return Ok(Decision::from_rule(
+                current.rules.response_body(status, &body, &scope),
+            ));
+        }
+        let uri: Uri = request
+            .uri
+            .parse()
+            .map_err(|_| Status::invalid_argument("invalid request URI"))?;
+        let path = percent_decode_str(uri.path()).decode_utf8_lossy();
+        let scope = Scope::decoded(&current.categories, &self.exclusions, &method, &path);
+        if matches!(phase, Phase::Body) {
+            return Ok(Decision::from_rule(
+                (!body.is_empty() && !self.skip_paths.is_match(&path))
+                    .then(|| current.rules.request_body(&body, "", &scope))
+                    .flatten(),
+            ));
+        }
+        let mut headers = request.headers()?;
+        if !body.is_empty()
+            && headers
+                .get(header::CONTENT_TYPE)
+                .is_none_or(HeaderValue::is_empty)
+        {
+            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        }
+        if let Some(rule) = headers
+            .get(header::USER_AGENT)
+            .map(|value| String::from_utf8_lossy(value.as_bytes()))
+            .filter(|value| !value.is_empty())
+            .and_then(|value| current.rules.user_agent(&value, &scope))
+        {
+            return Ok(Decision::from_rule(Some(rule)));
+        }
+        let normalized = nextjs::path(&uri);
+        let next_scope =
+            Scope::decoded(&current.categories, &self.exclusions, &method, &normalized);
+        if let Some(rule) = nextjs::inspect(
+            &uri,
+            &normalized,
+            &method,
+            &headers,
+            body.len() as u64,
+            self.max_inspect_bytes as u64,
+            &next_scope,
+        ) {
+            return Ok(Decision::deny(nextjs::CATEGORY, rule));
+        }
+        let content_type = headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .filter(|value| !value.is_empty())
+            .unwrap_or("text/plain");
+        let media = content_type.to_ascii_lowercase();
+        if !body.is_empty() && media.contains("multipart/form-data") {
+            let Some(boundary) = body_inspect::multipart_boundary(content_type) else {
+                return Ok(Decision::from_rule(
+                    current.rules.request_head(&uri, &headers, &scope),
+                ));
+            };
+            let mut text = Vec::new();
+            let length = body.len() as u64;
+            let scan = body_inspect::inspect_stream(
+                Body::from(body),
+                length,
+                Some(&boundary),
+                None,
+                |part| {
+                    if !text.is_empty() {
+                        text.push(b'\n');
+                    }
+                    text.extend_from_slice(part);
+                    Ok::<_, std::convert::Infallible>(())
+                },
+            )
+            .await;
+            if scan.is_err() {
+                text.clear();
+            }
+            return Ok(Decision::from_rule(
+                current
+                    .rules
+                    .request_sample(&uri, &headers, &text, "", &scope),
+            ));
+        }
+        let body = if [
+            "application/x-www-form-urlencoded",
+            "application/json",
+            "application/xml",
+            "text/",
+        ]
+        .into_iter()
+        .any(|kind| media.contains(kind))
+        {
+            &body
+        } else {
+            &[][..]
+        };
+        Ok(Decision::from_rule(
+            current
+                .rules
+                .request_sample(&uri, &headers, body, &media, &scope),
+        ))
+    }
+}
+
+#[derive(Deserialize)]
+struct Inspection {
+    #[serde(rename = "client_ip")]
+    _client_ip: IpAddr,
+    method: Option<String>,
+    uri: String,
+    header: Option<HashMap<String, Option<Vec<String>>>>,
+    body: Option<String>,
+    status: Option<u16>,
+}
+
+impl Inspection {
+    fn headers(&self) -> Result<HeaderMap, Status> {
+        let mut result = HeaderMap::new();
+        for (name, values) in self.header.iter().flatten() {
+            let name = HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_| Status::invalid_argument("invalid header name"))?;
+            for value in values.iter().flatten() {
+                result.append(
+                    name.clone(),
+                    HeaderValue::from_str(value)
+                        .map_err(|_| Status::invalid_argument("invalid header value"))?,
+                );
+            }
+        }
+        Ok(result)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Phase {
+    Request,
+    Body,
+    Response,
+}
+
+#[derive(Serialize)]
+struct Decision {
+    allowed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+}
+
+impl Decision {
+    fn deny(category: &str, rule: &str) -> Self {
+        Self {
+            allowed: false,
+            status: Some(403),
+            reason: Some(format!("{category}:{rule}")),
+        }
+    }
+
+    fn from_rule(rule: Option<&Rule>) -> Self {
+        match rule {
+            Some(rule) => Self::deny(&rule.category, &rule.name),
+            None => Self {
+                allowed: true,
+                status: None,
+                reason: None,
+            },
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct RuleStatus {
+    directory: PathBuf,
+    version: u64,
+    #[serde(with = "rfc3339")]
+    loaded_at: OffsetDateTime,
+    request_rules: usize,
+    response_rules: usize,
+    digest: String,
+    source_digest: String,
+    source_changed: bool,
+    categories: HashMap<String, bool>,
+    reload_attempts: u64,
+    reload_successes: u64,
+    reload_failures: u64,
+    rollback_available: bool,
+    history_depth: usize,
+    history_persistent: bool,
+    persistent_version: u64,
+}
+
+const INSPECTIONS: [(&str, Phase); 3] = [
+    ("rules.inspect", Phase::Request),
+    ("rules.inspect-body", Phase::Body),
+    ("rules.inspect-response", Phase::Response),
+];
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn Error>> {
+    let mut manifest = Manifest::new("rule-engine", "1.1.0");
+    manifest.capabilities = INSPECTIONS
+        .iter()
+        .map(|(method, _)| *method)
+        .chain([
+            "rules.settings",
+            "rules.status",
+            "rules.categories",
+            "rules.runtime",
+            "rules.reload",
+        ])
+        .map(str::to_owned)
+        .collect();
+    manifest.requirements = Some(json!({
+        "module": "rule-engine",
+        "name": "Security Rule Engine",
+        "description": "L7 inspection engine evaluating request and response rules",
+        "provides": ["rules.inspect", "rules.inspect-body", "rules.inspect-response", "rules.settings", "rules.status", "rules.reload"],
+        "dependencies": [],
+        "emits": ["request.blocked", "security.event"],
+        "consumers": ["proxy"],
+    }));
+    module::run(manifest, |host| {
+        let config = module::load_config(host.directory())?;
+        let engine = Arc::new(
+            RuleEngine::new(config, host.directory())
+                .map_err(|error| -> Box<dyn Error> { error })?,
+        );
+        for (method, phase) in INSPECTIONS {
+            let engine = engine.clone();
+            host.handle(method, move |input| {
+                let engine = engine.clone();
+                async move { engine.inspect(phase, input).await }
+            })?;
+        }
+        let limit = engine.max_inspect_bytes;
+        host.handle("rules.settings", move |_| async move {
+            Ok(json!({"max_inspect_bytes": limit}))
+        })?;
+        let status = engine.clone();
+        host.handle("rules.status", move |_| {
+            let status = status.clone();
+            blocking(move || Ok(status.status_with(&status.reloads.lock().expect("rule reload"))))
+        })?;
+        let categories = engine.clone();
+        host.handle("rules.categories", move |_| {
+            let categories = categories.snapshot.load().categories.clone();
+            async move { Ok(categories) }
+        })?;
+        let runtime = engine.clone();
+        host.handle("rules.runtime", move |_| {
+            let runtime = runtime.snapshot.load().categories.clone();
+            async move { Ok(json!({"mode": "block", "applied_version": 0, "categories": runtime})) }
+        })?;
+        host.handle("rules.reload", move |_| {
+            let engine = engine.clone();
+            blocking(move || engine.reload())
+        })?;
+        Ok(Hooks::default())
+    })
+    .await
+}
+
+async fn blocking<T: Send + 'static>(
+    task: impl FnOnce() -> Result<T, Status> + Send + 'static,
+) -> Result<T, Status> {
+    tokio::task::spawn_blocking(task)
+        .await
+        .map_err(|_| Status::internal("rule engine task failed"))?
+}

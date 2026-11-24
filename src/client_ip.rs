@@ -2,6 +2,7 @@ use std::net::IpAddr;
 
 use http::HeaderMap;
 use ipnet::IpNet;
+use serde::{Deserialize, Deserializer, de};
 
 pub struct Resolver {
     trusted: Vec<IpNet>,
@@ -62,6 +63,30 @@ impl Resolver {
 
 pub fn contains(networks: &[IpNet], ip: IpAddr) -> bool {
     networks.iter().any(|network| network.contains(&ip))
+}
+
+pub fn deserialize_networks<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<IpNet>, D::Error> {
+    Vec::<String>::deserialize(deserializer)?
+        .into_iter()
+        .map(|value| {
+            let network = value
+                .trim()
+                .parse::<IpNet>()
+                .or_else(|_| value.trim().parse::<IpAddr>().map(IpNet::from))
+                .map_err(|_| de::Error::custom(format!("invalid IP address or CIDR {value:?}")))?;
+            if let IpNet::V6(v6) = network
+                && v6.prefix_len() >= 96
+                && let Some(ip) = v6.addr().to_ipv4_mapped()
+            {
+                return ipnet::Ipv4Net::new(ip, v6.prefix_len() - 96)
+                    .map(IpNet::V4)
+                    .map_err(de::Error::custom);
+            }
+            Ok(network)
+        })
+        .collect()
 }
 
 fn parse_ip(value: &[u8]) -> Option<IpAddr> {

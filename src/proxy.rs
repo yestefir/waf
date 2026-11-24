@@ -1,4 +1,9 @@
-use std::{collections::HashMap, net::IpAddr, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    net::IpAddr,
+    sync::{Arc, atomic::AtomicUsize},
+    time::Duration,
+};
 
 use axum::{
     body::{Body, Bytes, HttpBody, to_bytes},
@@ -13,26 +18,32 @@ use tokio::{sync::Semaphore, time::timeout};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::warn;
+use waf::identity;
 
 use crate::{
-    body_inspect,
+    body_inspect, challenge,
     client_ip::{Resolver, contains},
     config::{Config, Limits, Mode, Site, normalize_host},
+    crawler,
     events::{Audit, Store},
     ingress::Peer,
-    ip_share, nextjs,
+    ip_share, maintenance,
+    modular_proxy::{self, Admission, Clients, Inspection, SamplePhase},
+    nextjs,
     path_policy::{InspectionPaths, ShieldViolation},
-    rate_limit::{Limit, RateDecision, RateLimiter},
+    rate_limit::{Limit, RateDecision, RateLimiter, client_key},
     reputation,
     rule_bank::RuleBank,
     rules::{Exclusion, Rule, Scope},
     upstream::{self, SendError, Upstreams, duration},
+    visitors,
     websocket::{self, Handshake},
 };
 
 struct SiteRuntime {
     site: Site,
     permits: Arc<Semaphore>,
+    modular_active: Arc<AtomicUsize>,
 }
 
 pub struct AppState {
@@ -58,6 +69,12 @@ pub struct AppState {
     events: Arc<Store>,
     reputation: Option<Arc<reputation::Store>>,
     shared_ips: Option<Arc<ip_share::Lists>>,
+    crawler: Option<Arc<crawler::Verifier>>,
+    identity: Option<Arc<identity::Service>>,
+    visitor_history: Option<Arc<visitors::History>>,
+    maintenance: Option<Arc<maintenance::Maintenance>>,
+    challenge: Option<Arc<challenge::Challenge>>,
+    modules: Option<Arc<Clients>>,
 }
 
 impl AppState {
@@ -77,6 +94,7 @@ impl AppState {
                     site.max_concurrent_requests
                         .unwrap_or(cfg.limits.max_concurrent_requests),
                 )),
+                modular_active: Arc::default(),
                 site,
             })
             .collect();
@@ -108,17 +126,193 @@ impl AppState {
             events,
             reputation: None,
             shared_ips: None,
+            crawler: None,
+            identity: None,
+            visitor_history: None,
+            maintenance: None,
+            challenge: None,
+            modules: None,
         }
+    }
+
+    pub fn with_modules(mut self, clients: Option<Arc<Clients>>) -> Self {
+        self.modules = clients;
+        self
+    }
+
+    pub fn with_identity(
+        mut self,
+        identity: Option<Arc<identity::Service>>,
+        history: Option<Arc<visitors::History>>,
+    ) -> Self {
+        self.identity = identity;
+        self.visitor_history = history;
+        self
+    }
+
+    pub fn with_maintenance(mut self, maintenance: Option<Arc<maintenance::Maintenance>>) -> Self {
+        self.maintenance = maintenance;
+        self
+    }
+
+    pub fn with_challenge(mut self, challenge: Option<Arc<challenge::Challenge>>) -> Self {
+        self.challenge = challenge;
+        self
+    }
+
+    async fn verified_seo_bot(&self, headers: &HeaderMap, ip: IpAddr) -> bool {
+        let Some(verifier) = self.crawler.as_ref() else {
+            return false;
+        };
+        verifier.verified_seo(user_agent(headers), ip).await
+    }
+
+    async fn local_maintenance(
+        &self,
+        method: &Method,
+        headers: &HeaderMap,
+        path: &str,
+        bypass: impl std::future::Future<Output = bool>,
+    ) -> Option<Response<Body>> {
+        let store = self.maintenance.as_ref()?;
+        let Some(current) = store.state() else {
+            return Some(
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    [(header::CACHE_CONTROL, "no-store")],
+                    axum::Json(serde_json::json!({"error": "maintenance state unavailable"})),
+                )
+                    .into_response(),
+            );
+        };
+        if current.enabled
+            && !store.exempt(method, path)
+            && let Some(response) = store.gate(method, headers, current.version).await
+            && !bypass.await
+        {
+            return Some(response);
+        }
+        None
     }
 
     pub fn with_ip_policy(
         mut self,
         reputation: Option<Arc<reputation::Store>>,
         shared_ips: Option<Arc<ip_share::Lists>>,
+        crawler: Option<Arc<crawler::Verifier>>,
     ) -> Self {
         self.reputation = reputation;
         self.shared_ips = shared_ips;
+        self.crawler = crawler;
         self
+    }
+
+    async fn check_crawler(
+        &self,
+        ua: &str,
+        ip: IpAddr,
+        public_read: bool,
+        path: &str,
+        audit: &Audit<'_>,
+    ) -> Option<Response<Body>> {
+        let verifier = self.crawler.as_deref()?;
+        if self.categories.get(crawler::FAKE).copied().unwrap_or(true) {
+            match verifier.check(ua, ip).await {
+                crawler::Claim::Verified { name, fresh: true } => {
+                    audit.record("verified_crawler", name, "medium", "allowed", "");
+                }
+                crawler::Claim::Mismatch { .. } => {
+                    if let Some(response) = self.crawler_denial(
+                        audit,
+                        crawler::FAKE,
+                        "fake-search-bot-spoof",
+                        "impersonation: IP failed reverse DNS verification",
+                        "fake search crawler rejected",
+                    ) {
+                        return Some(response);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !self.categories.get(crawler::AI).copied().unwrap_or(true) {
+            return None;
+        }
+        if let Some(bot) = crawler::ai_crawler(ua) {
+            let impostor = verifier.published.impostor(ua, ip);
+            if verifier.allow_ai_crawlers && crawler::search_crawler(ua) && public_read && !impostor
+            {
+                return None;
+            }
+            let detail = if impostor {
+                format!("bot={bot}; address is outside the operator's published ranges")
+            } else {
+                format!("bot={bot}")
+            };
+            return self.crawler_denial(
+                audit,
+                crawler::AI,
+                "ai-crawler-blocked",
+                &detail,
+                "ai crawlers are not permitted",
+            );
+        }
+        if path != "/health"
+            && let Some(scraper) = crawler::scraper(ua)
+        {
+            return self.crawler_denial(
+                audit,
+                crawler::AI,
+                "automated-scraper-blocked",
+                &format!("scraper={scraper}"),
+                "automated scrapers are not permitted",
+            );
+        }
+        None
+    }
+
+    fn crawler_denial(
+        &self,
+        audit: &Audit<'_>,
+        category: &str,
+        rule: &str,
+        detail: &str,
+        message: &str,
+    ) -> Option<Response<Body>> {
+        let blocking = self.mode == Mode::Block;
+        let action = if blocking { "blocked" } else { "monitored" };
+        let ray = audit.record(category, rule, "medium", action, detail);
+        blocking.then(|| {
+            with_ray(
+                (
+                    StatusCode::FORBIDDEN,
+                    axum::Json(serde_json::json!({"error": message, "reason": category})),
+                )
+                    .into_response(),
+                ray,
+            )
+        })
+    }
+
+    fn shield_response(
+        &self,
+        audit: &Audit<'_>,
+        target: &axum::http::Uri,
+        method: &Method,
+        headers: &HeaderMap,
+        authority: Option<&HeaderValue>,
+    ) -> Option<Response<Body>> {
+        let authority = authority.and_then(|value| {
+            value
+                .to_str()
+                .ok()?
+                .parse::<axum::http::uri::Authority>()
+                .ok()
+        });
+        let host = authority.as_ref().map_or("", |authority| authority.host());
+        self.paths
+            .shield(target, method, headers, host, &self.trusted_domains)
+            .and_then(|violation| Detection::Shield(violation).apply(audit, self.mode, false))
     }
 
     fn site(&self, request: &Request<Body>) -> Option<&SiteRuntime> {
@@ -143,6 +337,24 @@ impl AppState {
 }
 
 pub async fn ready(State(state): State<Arc<AppState>>) -> (StatusCode, &'static str) {
+    if let Some(modules) = &state.modules
+        && !modules.ready().await
+    {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "protection module unavailable\n",
+        );
+    }
+    if state
+        .maintenance
+        .as_ref()
+        .is_some_and(|store| store.state().is_none())
+    {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "maintenance state unavailable\n",
+        );
+    }
     if state.limiter.ready().await {
         (StatusCode::OK, "ready\n")
     } else {
@@ -164,12 +376,25 @@ pub async fn handle(
     let Some(site) = state.site(&request) else {
         return error(StatusCode::MISDIRECTED_REQUEST, "unknown host");
     };
-    let client_ip = state.client_ips.resolve(request.headers(), peer.ip());
-    let audit = state.events.audit(&site.site.name, client_ip, &request);
+    let modules = state.modules.as_deref();
+    let (client_ip, trusted_peer) = match modules {
+        Some(clients) => match clients.resolve(request.headers(), peer).await {
+            Ok(value) => (value.ip, value.trusted_peer),
+            Err(error) => return module_unavailable("client-ip", error),
+        },
+        None => (
+            state.client_ips.resolve(request.headers(), peer.ip()),
+            state.client_ips.trusts(peer.ip()),
+        ),
+    };
+    let audit = state
+        .events
+        .audit(&site.site.name, client_ip, &request)
+        .with_challenge(state.challenge.as_deref());
     if request.method() == Method::CONNECT {
         return error(StatusCode::NOT_IMPLEMENTED, "protocol upgrade unavailable");
     }
-    if request.uri().to_string().len() > state.limits.max_url_length {
+    if modules.is_none() && request.uri().to_string().len() > state.limits.max_url_length {
         return blocked(
             &audit,
             "limit",
@@ -185,7 +410,7 @@ pub async fn handle(
         .iter()
         .map(|(name, value)| name.as_str().len() + value.as_bytes().len() + 4)
         .sum();
-    if header_size > state.limits.max_header_bytes {
+    if modules.is_none() && header_size > state.limits.max_header_bytes {
         return blocked(
             &audit,
             "limit",
@@ -213,12 +438,36 @@ pub async fn handle(
                 .into_response(),
         );
     }
+    let remote_crawler = modules.filter(|clients| clients.crawler_enabled());
+    let public_crawler_read = (state.crawler.is_some() || remote_crawler.is_some())
+        && state
+            .paths
+            .seo_readable(target_uri.path(), request.method())
+        && (request.uri().path() == target_uri.path()
+            || state
+                .paths
+                .seo_readable(request.uri().path(), request.method()));
+    let request_headers = request.headers();
+    if remote_crawler.is_none()
+        && let Some(response) = state
+            .local_maintenance(
+                request.method(),
+                request_headers,
+                target_uri.path(),
+                async {
+                    public_crawler_read && state.verified_seo_bot(request_headers, client_ip).await
+                },
+            )
+            .await
+    {
+        return response;
+    }
     let handshake = match Handshake::read(&mut request) {
         Ok(handshake) => handshake,
         Err(message) => return error(StatusCode::BAD_REQUEST, message),
     };
     let forwarded_proto = if state.ingress_tls
-        || (state.client_ips.trusts(peer.ip())
+        || (trusted_peer
             && request
                 .headers()
                 .get("x-forwarded-proto")
@@ -229,18 +478,43 @@ pub async fn handle(
         HeaderValue::from_static("http")
     };
     let media = media_type(request.headers());
-    let (body_limit, upload_body) = body_limit(
-        &site.site,
-        &state.limits,
-        request.headers(),
-        target_uri.path(),
-        &media,
-    );
-    let upload = upload_body || is_upload_operation(request.method(), target_uri.path());
     let content_length = request
         .headers()
         .get(header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok()?.parse::<u64>().ok());
+    let policy = if let Some(clients) = modules {
+        let input = match Clients::limit_input(&site.site.name, &request, content_length) {
+            Ok(input) => input,
+            Err(_) => return error(StatusCode::BAD_REQUEST, "invalid content length"),
+        };
+        let policy = match clients.limits(input).await {
+            Ok(policy) => policy,
+            Err(error) => return module_unavailable("request-limits", error),
+        };
+        if !policy.decision.allowed {
+            return module_rejection(&audit, "request-limits", &policy.decision, false);
+        }
+        if policy.max_body_bytes == 0 {
+            return module_unavailable(
+                "request-limits",
+                tonic::Status::failed_precondition("invalid body limit"),
+            );
+        }
+        Some(policy)
+    } else {
+        None
+    };
+    let (body_limit, upload_body) = match &policy {
+        Some(policy) => (policy.max_body_bytes, policy.upload),
+        None => body_limit(
+            &site.site,
+            &state.limits,
+            request.headers(),
+            target_uri.path(),
+            &media,
+        ),
+    };
+    let upload = upload_body || is_upload_operation(request.method(), target_uri.path());
     if content_length.is_some_and(|length| length > body_limit) {
         return blocked(&audit, "limit", "body-too-large", body_too_large());
     }
@@ -260,18 +534,103 @@ pub async fn handle(
         );
     }
 
-    let Ok(permit) = site.permits.clone().try_acquire_owned() else {
-        return blocked(
-            &audit,
-            "limit",
-            "concurrency-limit",
-            error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "site concurrency limit reached",
-            ),
-        );
+    let admission = match &policy {
+        Some(policy) => Admission::acquire(&site.modular_active, policy.max_concurrent_requests)
+            .map(|permit| (None, Some(permit))),
+        None => site
+            .permits
+            .clone()
+            .try_acquire_owned()
+            .ok()
+            .map(|permit| (Some(permit), None)),
     };
-    let allowed_ip = contains(&state.allow, client_ip);
+    let Some(permit) = admission else {
+        let mut response = error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "site concurrency limit reached",
+        );
+        if modules.is_some() {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("2"));
+        }
+        return blocked(&audit, "limit", "concurrency-limit", response);
+    };
+    let modular_inspection =
+        modules.map(|_| Inspection::new(&site.site.name, client_ip, &request, &target_uri));
+    if let (Some(clients), Some(inspection)) = (modules, modular_inspection.as_ref()) {
+        let rate = clients.rate(inspection).await;
+        if let Some(response) = module_gate(clients, &audit, "rate-limit", rate, false).await {
+            return response;
+        }
+        if let Some(response) = module_gate(
+            clients,
+            &audit,
+            "ip-filter",
+            clients.filter(inspection).await,
+            false,
+        )
+        .await
+        {
+            return response;
+        }
+        if let Some(reputation) = &clients.reputation {
+            match reputation.score(client_ip).await {
+                Ok(true) => return blocked(
+                    &audit, "reputation", "ip-ban",
+                    (StatusCode::FORBIDDEN, axum::Json(serde_json::json!({"error": "request blocked by waf", "reason": "reputation"}))).into_response(),
+                ),
+                Ok(false) => {}
+                Err(error) => return module_unavailable("reputation", error),
+            }
+        }
+        if let Some(shared) = &clients.ip_share {
+            match shared.inspect(&site.site.name, client_ip).await {
+                Ok(verdict) if !verdict.allowed && verdict.status == Some(403) => {
+                    return blocked(
+                        &audit,
+                        "ip_share",
+                        "ip-share:attacker",
+                        (
+                            StatusCode::FORBIDDEN,
+                            axum::Json(serde_json::json!({
+                                "error": "request blocked by waf", "reason": "ip-share"
+                            })),
+                        )
+                            .into_response(),
+                    );
+                }
+                Ok(_) => {}
+                Err(error) => tracing::debug!(code = %error.code(), "IP share check failed open"),
+            }
+        }
+        if &target_uri != request.uri() {
+            let original = Inspection::new(&site.site.name, client_ip, &request, request.uri());
+            if let Some(response) = module_gate(
+                clients,
+                &audit,
+                "rule-engine",
+                clients.inspect(&original, &[], None).await,
+                false,
+            )
+            .await
+            {
+                return response;
+            }
+        }
+        if let Some(response) = module_gate(
+            clients,
+            &audit,
+            "rule-engine",
+            clients.inspect(inspection, &[], None).await,
+            false,
+        )
+        .await
+        {
+            return response;
+        }
+    }
+    let allowed_ip = modules.is_none() && contains(&state.allow, client_ip);
     let snapshot = state.rules.snapshot();
     let rules = snapshot.for_site(&site.site.name);
     let method = request.method().clone();
@@ -285,7 +644,7 @@ pub async fn handle(
         if allowed_ip {
             break 'checks None;
         }
-        if contains(&state.block, client_ip) {
+        if modules.is_none() && contains(&state.block, client_ip) {
             break 'checks Some(Detection::Ip);
         }
         if state
@@ -300,6 +659,29 @@ pub async fn handle(
             .get(header::USER_AGENT)
             .map(|value| String::from_utf8_lossy(value.as_bytes()))
             .unwrap_or_default();
+        if let Some(response) = state
+            .check_crawler(
+                &ua,
+                client_ip,
+                public_crawler_read,
+                target_uri.path(),
+                &audit,
+            )
+            .await
+        {
+            return response;
+        }
+        if modules.is_some() {
+            if state
+                .shared_ips
+                .as_ref()
+                .and_then(|lists| lists.attacker(client_ip, state.mode))
+                == Some(Mode::Block)
+            {
+                break 'checks Some(Detection::SharedIp);
+            }
+            break 'checks None;
+        }
         if ua.is_empty() && state.block_empty_user_agent {
             break 'checks Some(Detection::MissingUserAgent);
         }
@@ -328,7 +710,7 @@ pub async fn handle(
             .limiter
             .decide(
                 &site.site.name,
-                rate_key(client_ip),
+                client_key(client_ip),
                 target_uri.path(),
                 &method,
                 request.headers(),
@@ -374,6 +756,217 @@ pub async fn handle(
         return response;
     }
 
+    let crawler_verdict = if let Some(clients) = remote_crawler {
+        let verdict = match clients
+            .crawler(
+                client_ip,
+                user_agent(request.headers()),
+                public_crawler_read,
+                target_uri.path(),
+            )
+            .await
+        {
+            Ok(verdict) => verdict,
+            Err(status) => return module_unavailable("crawler", status),
+        };
+        if let Some(denial) = &verdict.denial
+            && let Some(response) =
+                state.crawler_denial(&audit, denial.category, denial.rule, "", denial.message)
+        {
+            return response;
+        }
+        Some(verdict)
+    } else {
+        None
+    };
+
+    if modules.is_some()
+        && scope.category_enabled("path_shield")
+        && let Some(response) = state.shield_response(
+            &audit,
+            &target_uri,
+            &method,
+            request.headers(),
+            original_authority(request.uri(), request.headers()).as_ref(),
+        )
+    {
+        return response;
+    }
+
+    if let Some(verdict) = &crawler_verdict
+        && let Some(response) = state
+            .local_maintenance(
+                request.method(),
+                request.headers(),
+                target_uri.path(),
+                std::future::ready(verdict.search_crawler),
+            )
+            .await
+    {
+        return response;
+    }
+
+    if let (Some(clients), Some(inspection)) = (modules, modular_inspection.as_ref())
+        && clients.maintenance_enabled()
+    {
+        let suspend_maintenance = match &crawler_verdict {
+            Some(verdict) => verdict.search_crawler,
+            None => {
+                public_crawler_read && state.verified_seo_bot(request.headers(), client_ip).await
+            }
+        };
+        if !suspend_maintenance {
+            match clients.maintenance(inspection).await {
+                Ok(Some(response)) => return response,
+                Ok(None) => {}
+                Err(error) => return module_unavailable("maintenance", error),
+            }
+        }
+    }
+
+    if let (Some(clients), Some(inspection)) = (modules, modular_inspection.as_ref())
+        && clients.challenge_enabled()
+    {
+        let verified = if let Some(verdict) = &crawler_verdict {
+            verdict.verified
+        } else if public_crawler_read && let Some(crawler) = &state.crawler {
+            match crawler
+                .challenge_exempt(user_agent(request.headers()), client_ip, &site.site.name)
+                .await
+            {
+                Ok(verified) => verified,
+                Err(_) => {
+                    return error(StatusCode::SERVICE_UNAVAILABLE, "crawler quota unavailable");
+                }
+            }
+        } else {
+            false
+        };
+        match clients
+            .challenge(inspection, &mut request, &forwarded_proto, verified)
+            .await
+        {
+            Ok(Some(response)) => return response,
+            Ok(None) => {}
+            Err(error) => return module_unavailable("challenge", error),
+        }
+    }
+
+    if let Some(challenge) = &state.challenge
+        && !site.site.allowed_paths.restricted()
+    {
+        let is_verify = request.uri().path() == challenge::VERIFY_PATH;
+        let shielded =
+            scope.category_enabled("path_shield") && state.paths.is_shielded(target_uri.path());
+        let requires_page = method == Method::GET
+            && !challenge.exempt(
+                &site.site.name,
+                target_uri.path(),
+                state.paths.is_static(target_uri.path()),
+            );
+        let eligible = state.mode == Mode::Block && !allowed_ip && (shielded || requires_page);
+        if (is_verify || eligible) && challenge.enabled_for(&site.site.name).await {
+            let decision = challenge.decision(&site.site.name);
+            let authority = request
+                .uri()
+                .authority()
+                .map(|value| value.as_str())
+                .or_else(|| {
+                    request
+                        .headers()
+                        .get(header::HOST)
+                        .and_then(|host| host.to_str().ok())
+                })
+                .unwrap_or_default();
+            let binding = challenge::Scope::new(
+                &site.site.name,
+                forwarded_proto.to_str().expect("proxy scheme"),
+                authority,
+                request.headers(),
+                client_ip,
+            );
+            let database = state.events.database.as_deref();
+            if is_verify {
+                let response = challenge
+                    .verify(&binding, request, database, &decision)
+                    .await;
+                let reason = response
+                    .headers()
+                    .get("x-waf-challenge-failure")
+                    .and_then(|v| v.to_str().ok());
+                if let Some(reason @ ("automation" | "interaction" | "solution")) = reason {
+                    audit.record(
+                        "js_challenge",
+                        "proof-rejected",
+                        "medium",
+                        "blocked",
+                        reason,
+                    );
+                } else {
+                    audit.observe(challenge::Observation::Challenged);
+                }
+                return response;
+            }
+            let crawler_exempt = if let Some(verdict) = &crawler_verdict {
+                verdict.verified
+            } else if decision.required
+                && public_crawler_read
+                && let Some(crawler) = &state.crawler
+            {
+                match crawler
+                    .challenge_exempt(user_agent(request.headers()), client_ip, &site.site.name)
+                    .await
+                {
+                    Ok(exempt) => exempt,
+                    Err(err) => {
+                        tracing::debug!(%err, "crawler quota unavailable");
+                        return error(StatusCode::SERVICE_UNAVAILABLE, "crawler quota unavailable");
+                    }
+                }
+            } else {
+                false
+            };
+            if decision.required && !crawler_exempt {
+                let Ok(assessment) = challenge.assess(client_ip, database, &decision).await else {
+                    return error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "challenge state unavailable",
+                    );
+                };
+                let cleared = challenge.can_pass(&binding, request.headers(), &assessment)
+                    || (!shielded
+                        && challenge
+                            .known(client_ip, &decision, database, &assessment)
+                            .await);
+                if !cleared {
+                    if shielded {
+                        let ray = audit.record(
+                            "path_shield",
+                            "shield-clearance-required",
+                            "medium",
+                            "blocked",
+                            "",
+                        );
+                        return with_ray((StatusCode::FORBIDDEN, axum::Json(serde_json::json!({
+                        "error": "access requires browser verification", "reason": "path_shield",
+                    }))).into_response(), ray);
+                    }
+                    let ray = crate::events::ray_id();
+                    audit.record(
+                        "js_challenge",
+                        "challenge-issued",
+                        "medium",
+                        "challenged",
+                        &format!("ray={ray}"),
+                    );
+                    return challenge.page(&binding, &ray, &assessment);
+                }
+            }
+        } else if is_verify {
+            return error(StatusCode::NOT_FOUND, "not found");
+        }
+    }
+
     let (mut parts, incoming_body) = request.into_parts();
     let path_and_query = target_uri
         .path_and_query()
@@ -398,8 +991,10 @@ pub async fn handle(
         || ["image/", "audio/", "video/"]
             .iter()
             .any(|prefix| media.starts_with(prefix));
-    let inspect_body =
-        inspect_requests && length > 0 && rules.has_request_body_rules(&scope) && !binary;
+    let inspect_body = inspect_requests
+        && length > 0
+        && (modules.is_some() || rules.has_request_body_rules(&scope))
+        && !binary;
     let mut boundary = None;
     if inspect_body {
         if parts
@@ -452,14 +1047,30 @@ pub async fn handle(
     let buffer_body = inspect_body && length <= limit as u64;
     let stream_body = inspect_body && !buffer_body;
     let mut observed = false;
-    let mut inspect_window = |bytes: &[u8]| {
-        if !observed && let Some(rule) = rules.request_body(bytes, "text/plain", &scope) {
+    let inspect = modular_inspection.as_ref();
+    let audit_ref = &audit;
+    let mut inspect_window = |bytes: Bytes| {
+        let mut local = Ok(());
+        if modules.is_none()
+            && !observed
+            && let Some(rule) = rules.request_body(&bytes, "text/plain", &scope)
+        {
             observed = true;
             if let Some(response) = Detection::Rule(rule).apply(&audit, state.mode, false) {
-                return Err(Box::new(response));
+                local = Err(Box::new(response));
             }
         }
-        Ok(())
+        async move {
+            if let (Some(clients), Some(inspection)) = (modules, inspect) {
+                let result = clients.windows(inspection, SamplePhase::Body, &bytes).await;
+                if let Some(response) =
+                    module_gate(clients, audit_ref, "rule-engine", result, false).await
+                {
+                    return Err(Box::new(response));
+                }
+            }
+            local
+        }
     };
     let outgoing_body = if buffer_body {
         let inspection_deadline = tokio::time::Instant::now() + state.inspection_timeout;
@@ -475,7 +1086,7 @@ pub async fn handle(
             }
         };
         if boundary.is_some() {
-            if let Err(failure) = body_inspect::inspect_stream(
+            if let Err(failure) = body_inspect::inspect_stream_async(
                 Body::from(bytes.clone()),
                 length,
                 boundary.as_deref(),
@@ -486,6 +1097,26 @@ pub async fn handle(
             {
                 return inspection_failure(failure);
             }
+        } else if let (Some(clients), Some(inspection)) = (modules, inspect) {
+            let result = if structured && bytes.len() <= clients.sample_bytes {
+                let content_type = if media.contains("json") {
+                    Some("application/json")
+                } else if media.contains("xml") {
+                    Some("application/xml")
+                } else {
+                    None
+                };
+                clients.inspect(inspection, &bytes, content_type).await
+            } else {
+                let text = crate::rules::inspectable_text(&bytes, &media);
+                clients
+                    .windows(inspection, SamplePhase::Body, text.as_bytes())
+                    .await
+            };
+            if let Some(response) = module_gate(clients, &audit, "rule-engine", result, false).await
+            {
+                return response;
+            }
         } else if let Some(rule) = rules.request_body(&bytes, &media, &scope)
             && let Some(response) = Detection::Rule(rule).apply(&audit, state.mode, false)
         {
@@ -495,27 +1126,46 @@ pub async fn handle(
     } else {
         incoming_body
     };
-    let original_host = parts
-        .uri
-        .authority()
-        .and_then(|authority| HeaderValue::from_str(authority.as_str()).ok())
-        .or_else(|| parts.headers.get(header::HOST).cloned());
-    if scope.category_enabled("path_shield") {
-        let authority = original_host
-            .as_ref()
-            .and_then(|value| value.to_str().ok()?.parse::<http::uri::Authority>().ok());
-        let host = authority.as_ref().map_or("", |authority| authority.host());
-        if let Some(violation) = state.paths.shield(
+    let original_host = original_authority(&parts.uri, &parts.headers);
+    if modules.is_none()
+        && scope.category_enabled("path_shield")
+        && let Some(response) = state.shield_response(
+            &audit,
             &target_uri,
             &method,
             &parts.headers,
-            host,
-            &state.trusted_domains,
-        ) && let Some(response) = Detection::Shield(violation).apply(&audit, state.mode, false)
-        {
-            return response;
-        }
+            original_host.as_ref(),
+        )
+    {
+        return response;
     }
+    if let Some(clients) = modules
+        && let Err(status) = clients
+            .observe_challenge(&site.site.name, client_ip, "clean")
+            .await
+    {
+        return module_unavailable("challenge", status);
+    }
+    let assertion = if site.site.identity != Some(false)
+        && let Some(identity) = &state.identity
+    {
+        let history = match &state.visitor_history {
+            Some(store) => store.touch(client_ip).await.map(Some),
+            None => Ok(None),
+        };
+        match identity.assertion_with_history(client_ip, history).await {
+            Ok(value) => Some(HeaderValue::from_str(&value).expect("base64 identity assertion")),
+            Err(reason) => {
+                tracing::debug!(reason, "WAF identity unavailable");
+                return error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "client identity unavailable",
+                );
+            }
+        }
+    } else {
+        None
+    };
     let Ok(upstream_permit) = state.upstreams.acquire(&target) else {
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -544,7 +1194,7 @@ pub async fn handle(
         "x-forwarded-host",
         "x-forwarded-proto",
         "x-forwarded-port",
-        "x-waf-client",
+        identity::HEADER,
         "cf-connecting-ip",
         "true-client-ip",
     ] {
@@ -560,6 +1210,9 @@ pub async fn handle(
         .insert("x-forwarded-for", forwarded_ip.clone());
     parts.headers.insert("x-real-ip", forwarded_ip);
     parts.headers.insert("x-forwarded-proto", forwarded_proto);
+    if let Some(assertion) = assertion {
+        parts.headers.insert(identity::HEADER, assertion);
+    }
     parts.headers.insert(
         header::ACCEPT_ENCODING,
         HeaderValue::from_static("identity"),
@@ -582,7 +1235,7 @@ pub async fn handle(
     let header_timeout = state.upstreams.header_timeout(upload);
     let result = if let Some((body, sender, skip)) = inspection {
         let scanning = async {
-            let scan = body_inspect::inspect_stream(
+            let scan = body_inspect::inspect_stream_async(
                 body,
                 length,
                 boundary.as_deref(),
@@ -683,12 +1336,13 @@ pub async fn handle(
         let mut out = Response::new(Body::empty());
         *out.status_mut() = status;
         *out.headers_mut() = headers;
+        audit.observe(challenge::Observation::Clean);
         return out;
     }
     let inspect_response = !is_head
         && state.limits.response_inspection_bytes > 0
         && !state.paths.skip_response(target_uri.path())
-        && rules.has_response_rules(status.as_u16(), &scope)
+        && (modules.is_some() || rules.has_response_rules(status.as_u16(), &scope))
         && response_inspectable(&headers)
         && response.content_length() != Some(0);
     let mut upstream_stream = response.bytes_stream();
@@ -700,7 +1354,20 @@ pub async fn handle(
         .await
         {
             Ok(Ok((prefix, remainder))) => {
-                if let Some(rule) = rules.response_body(status.as_u16(), &prefix, &scope)
+                if let (Some(clients), Some(inspection)) = (modules, inspect) {
+                    let result = clients
+                        .windows(
+                            inspection,
+                            SamplePhase::Response(status, &target_uri),
+                            &prefix,
+                        )
+                        .await;
+                    if let Some(response) =
+                        module_gate(clients, &audit, "rule-engine", result, true).await
+                    {
+                        return response;
+                    }
+                } else if let Some(rule) = rules.response_body(status.as_u16(), &prefix, &scope)
                     && let Some(response) = Detection::Rule(rule).apply(&audit, state.mode, true)
                 {
                     return response;
@@ -740,6 +1407,7 @@ pub async fn handle(
     strip_hop_headers(&mut headers);
     headers.insert("x-waf-site", site_header(site));
     *out.headers_mut() = headers;
+    audit.observe(challenge::Observation::Clean);
     out
 }
 
@@ -750,8 +1418,84 @@ fn inspection_failure(failure: body_inspect::Failure<Box<Response<Body>>>) -> Re
     }
 }
 
+async fn module_gate(
+    clients: &Clients,
+    audit: &Audit<'_>,
+    stage: &str,
+    result: Result<modular_proxy::Decision, tonic::Status>,
+    response_body: bool,
+) -> Option<Response<Body>> {
+    match result {
+        Ok(decision) if decision.allowed => None,
+        Ok(decision) => {
+            if decision.status() == StatusCode::FORBIDDEN
+                && let Err(status) = clients
+                    .observe_challenge(audit.site, audit.client_ip(), "blocked")
+                    .await
+            {
+                warn!(code = %status.code(), "challenge observation failed");
+            }
+            if stage == "rule-engine"
+                && !response_body
+                && decision.status() == StatusCode::FORBIDDEN
+                && let Some((category, rule)) = decision
+                    .reason
+                    .as_deref()
+                    .and_then(|reason| reason.split_once(':'))
+                && let Some(reputation) = &clients.reputation
+                && let Err(status) = reputation
+                    .strike(audit.client_ip(), audit.site, category, rule)
+                    .await
+            {
+                warn!(code = %status.code(), "reputation strike failed");
+            }
+            Some(module_rejection(audit, stage, &decision, response_body))
+        }
+        Err(error) => Some(module_unavailable(stage, error)),
+    }
+}
+
+fn module_rejection(
+    audit: &Audit<'_>,
+    stage: &str,
+    decision: &modular_proxy::Decision,
+    response_body: bool,
+) -> Response<Body> {
+    let reason = decision.reason.as_deref().unwrap_or("rejected");
+    let (category, rule) = reason.split_once(':').unwrap_or((stage, reason));
+    let ray = audit.record(category, rule, "medium", "blocked", "");
+    if response_body {
+        return withheld_response(ray.as_deref());
+    }
+    let mut response = (
+        decision.status(),
+        axum::Json(serde_json::json!({"error": "request blocked by waf", "reason": reason})),
+    )
+        .into_response();
+    if let Some(retry) = decision.retry_after.filter(|retry| *retry != 0) {
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from(retry));
+    }
+    with_ray(response, ray)
+}
+
+fn module_unavailable(stage: &str, status: tonic::Status) -> Response<Body> {
+    warn!(stage, code = %status.code(), "WAF protection module unavailable");
+    error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "protection module unavailable",
+    )
+}
+
 fn site_header(site: &SiteRuntime) -> HeaderValue {
     HeaderValue::from_str(&site.site.name).unwrap_or(HeaderValue::from_static("unknown"))
+}
+
+fn original_authority(uri: &axum::http::Uri, headers: &HeaderMap) -> Option<HeaderValue> {
+    uri.authority()
+        .and_then(|authority| HeaderValue::from_str(authority.as_str()).ok())
+        .or_else(|| headers.get(header::HOST).cloned())
 }
 
 async fn read_prefix(
@@ -885,11 +1629,11 @@ fn strip_hop_headers(headers: &mut HeaderMap) {
     }
 }
 
-fn rate_key(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V4(_) => ip,
-        IpAddr::V6(ip) => IpAddr::V6(ipnet::Ipv6Net::new(ip, 64).unwrap().network()),
-    }
+fn user_agent(headers: &HeaderMap) -> &str {
+    headers
+        .get(header::USER_AGENT)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
 }
 
 enum Detection<'a> {

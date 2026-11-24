@@ -1,0 +1,204 @@
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use http::{HeaderMap, HeaderValue, StatusCode, header};
+use moka::{Expiry, future::Cache};
+use reqwest::{Client, Url};
+use ring::digest::{SHA256, digest};
+use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
+
+use super::Config;
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct User {
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub avatar_url: String,
+}
+
+#[derive(Default, Deserialize)]
+pub(super) struct Access {
+    #[serde(default)]
+    pub allowed: bool,
+    pub user: Option<User>,
+}
+
+#[derive(Deserialize)]
+struct WireResponse {
+    #[serde(flatten)]
+    direct: Access,
+    response: Option<Access>,
+}
+
+struct Expiration;
+
+impl Expiry<[u8; 32], Arc<Access>> for Expiration {
+    fn expire_after_create(
+        &self,
+        _: &[u8; 32],
+        access: &Arc<Access>,
+        _: Instant,
+    ) -> Option<Duration> {
+        Some(Duration::from_secs(
+            if access.allowed || access.user.is_some() {
+                5
+            } else {
+                2
+            },
+        ))
+    }
+}
+
+pub(super) struct Authorizer {
+    client: Client,
+    endpoint: Url,
+    token: HeaderValue,
+    proxy_token: HeaderValue,
+    origin: Option<HeaderValue>,
+    cookie: String,
+    cache: Cache<[u8; 32], Arc<Access>>,
+    permits: Semaphore,
+}
+
+impl Authorizer {
+    pub fn open(
+        config: &Config,
+        auth_token: &str,
+        proxy_token: &str,
+    ) -> Result<Option<Self>, Box<dyn std::error::Error>> {
+        let Some(url) = config.auth_url.as_deref() else {
+            return Ok(None);
+        };
+        let endpoint = Url::parse(url).map_err(|_| "invalid maintenance.auth_url")?;
+        if endpoint.host().is_none()
+            || !endpoint.username().is_empty()
+            || endpoint.password().is_some()
+            || endpoint.fragment().is_some()
+            || !(endpoint.scheme() == "https"
+                || endpoint.scheme() == "http"
+                    && matches!(
+                        endpoint.host_str(),
+                        Some("localhost" | "127.0.0.1" | "[::1]")
+                    ))
+        {
+            return Err("maintenance.auth_url requires HTTPS or a loopback HTTP endpoint".into());
+        }
+        if config.access_cookie.is_empty()
+            || !config
+                .access_cookie
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+        {
+            return Err("invalid maintenance.access_cookie".into());
+        }
+        let secret = |name: &str,
+                      secret: &str|
+         -> Result<HeaderValue, Box<dyn std::error::Error>> {
+            if secret.trim().is_empty() {
+                return Err(format!("maintenance.auth_url requires {name}").into());
+            }
+            let mut value = HeaderValue::from_str(secret).map_err(|_| format!("invalid {name}"))?;
+            value.set_sensitive(true);
+            Ok(value)
+        };
+        Ok(Some(Self {
+            client: Client::builder()
+                .timeout(Duration::from_millis(800))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()?,
+            endpoint,
+            token: secret("WAF_MAINTENANCE_AUTH_TOKEN", auth_token)?,
+            proxy_token: secret("WAF_MAINTENANCE_PROXY_TOKEN", proxy_token)?,
+            origin: config
+                .auth_origin
+                .as_ref()
+                .map(|value| HeaderValue::from_str(value))
+                .transpose()?,
+            cookie: config.access_cookie.clone(),
+            cache: Cache::builder()
+                .max_capacity(4096)
+                .expire_after(Expiration)
+                .build(),
+            permits: Semaphore::new(64),
+        }))
+    }
+
+    pub async fn authorize(&self, headers: &HeaderMap) -> Arc<Access> {
+        let mut tokens = headers
+            .get_all(header::COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|value| value.split(';'))
+            .filter_map(|part| part.trim().split_once('='))
+            .filter_map(|(name, value)| (name == self.cookie).then_some(value));
+        let Some(token) = tokens.next() else {
+            return Arc::default();
+        };
+        let token = token
+            .strip_prefix('"')
+            .and_then(|value| value.strip_suffix('"'))
+            .unwrap_or(token);
+        if tokens.next().is_some() {
+            return Arc::default();
+        }
+        self.authorize_token(token).await
+    }
+
+    pub async fn authorize_token(&self, token: &str) -> Arc<Access> {
+        if token.is_empty()
+            || token.len() > 4096
+            || !token
+                .bytes()
+                .all(|byte| byte.is_ascii_graphic() && !matches!(byte, b',' | b'"' | b'\\'))
+        {
+            return Arc::default();
+        }
+        let key: [u8; 32] = digest(&SHA256, token.as_bytes())
+            .as_ref()
+            .try_into()
+            .expect("SHA256 size");
+        self.cache
+            .try_get_with(key, async {
+                let _permit = self.permits.try_acquire().map_err(|_| ())?;
+                Ok::<_, ()>(Arc::new(self.fetch(token).await.unwrap_or_default()))
+            })
+            .await
+            .unwrap_or_default()
+    }
+
+    async fn fetch(&self, token: &str) -> Option<Access> {
+        let mut authorization = HeaderValue::from_str(&format!("Bearer {token}")).ok()?;
+        authorization.set_sensitive(true);
+        let mut cookie = HeaderValue::from_str(&format!("{}={token}", self.cookie)).ok()?;
+        cookie.set_sensitive(true);
+        let mut request = self
+            .client
+            .get(self.endpoint.clone())
+            .header("X-WAF-Introspection-Token", self.token.clone())
+            .header("X-WAF-Proxy-Token", self.proxy_token.clone())
+            .header(header::AUTHORIZATION, authorization)
+            .header(header::COOKIE, cookie)
+            .header(header::ACCEPT, "application/json");
+        if let Some(origin) = &self.origin {
+            request = request.header(header::ORIGIN, origin.clone());
+        }
+        let mut response = request.send().await.ok()?;
+        if response.status() != StatusCode::OK {
+            return None;
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.ok()? {
+            if body.len() + chunk.len() > 65536 {
+                return None;
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let data: WireResponse = serde_json::from_slice(&body).ok()?;
+        Some(data.response.unwrap_or(data.direct))
+    }
+}

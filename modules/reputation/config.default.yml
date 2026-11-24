@@ -1,0 +1,6 @@
+window_hours: 24
+threshold: 20
+auto_ban: true
+ban_hours: 24
+scan_interval: 30s
+refresh_interval: 15s

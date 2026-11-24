@@ -11,8 +11,12 @@ pub struct AllowedPaths(Option<RegexSet>);
 #[derive(Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct InspectionPaths {
+    private: AllowedPaths,
+    #[serde(alias = "static")]
+    static_paths: AllowedPaths,
     no_inspect: AllowedPaths,
     shielded: AllowedPaths,
+    pub(crate) trusted_domains: Vec<String>,
 }
 
 impl Default for InspectionPaths {
@@ -20,13 +24,33 @@ impl Default for InspectionPaths {
         let no_inspect = RegexSet::new([r"^/_next/static/", r"^/_next/image"])
             .expect("valid default no_inspect patterns");
         Self {
+            private: AllowedPaths(Some(
+                RegexSet::new([r"^/api/"]).expect("valid default private path"),
+            )),
             no_inspect: AllowedPaths(Some(no_inspect)),
+            static_paths: AllowedPaths::patterns([r"^/_next/static/", r"^/favicon\.ico$"]),
             shielded: AllowedPaths::default(),
+            trusted_domains: Vec::new(),
         }
     }
 }
 
 impl InspectionPaths {
+    pub fn is_static(&self, path: &str) -> bool {
+        self.static_paths.matches_decoded(path)
+    }
+
+    pub fn is_shielded(&self, path: &str) -> bool {
+        self.shielded.matches_decoded(path)
+    }
+
+    pub fn seo_readable(&self, path: &str, method: &Method) -> bool {
+        matches!(*method, Method::GET | Method::HEAD)
+            && canonical_path(path).is_some()
+            && !self.private.matches_decoded(path)
+            && !self.shielded.matches_decoded(path)
+    }
+
     pub fn skip_response(&self, raw: &str) -> bool {
         self.no_inspect.matches_decoded(raw)
     }
@@ -111,7 +135,16 @@ fn under_domain(host: &str, domain: &str) -> bool {
 }
 
 impl AllowedPaths {
-    fn matches_decoded(&self, raw: &str) -> bool {
+    pub fn restricted(&self) -> bool {
+        self.0.is_some()
+    }
+    pub(crate) fn patterns<const N: usize>(patterns: [&str; N]) -> Self {
+        Self(Some(
+            RegexSet::new(patterns).expect("valid default path patterns"),
+        ))
+    }
+
+    pub(crate) fn matches_decoded(&self, raw: &str) -> bool {
         self.0.as_ref().is_some_and(|patterns| {
             let path = percent_decode_str(raw).decode_utf8_lossy();
             patterns.is_match(path.as_bytes())

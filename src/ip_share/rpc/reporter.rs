@@ -1,0 +1,475 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    net::IpAddr,
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
+
+use reqwest::{Method, StatusCode};
+use ring::{digest, rand};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use tokio_util::sync::CancellationToken;
+use waf::module::Client;
+
+use super::{Lists, Policy, reputation};
+use crate::ip_share::push::{
+    Entry, Kind, ReportResult, ReportState, SequenceGap, Status, ban_reason, classify,
+};
+
+type Error = Box<dyn std::error::Error + Send + Sync>;
+type Marks = BTreeMap<IpAddr, Stamp>;
+const MAX_STATE: u64 = 16 * 1024 * 1024;
+const RPC_TIMEOUT: Duration = Duration::from_secs(2);
+const VISITOR_PAGE: usize = 1000;
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+struct Stamp(#[serde(with = "time::serde::rfc3339")] OffsetDateTime);
+
+#[derive(Clone, Deserialize, Serialize)]
+struct Batch {
+    seq: i64,
+    entries: Vec<Entry>,
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+struct State {
+    stream: String,
+    next_seq: i64,
+    pending: Option<Batch>,
+    #[serde(deserialize_with = "read_marks")]
+    ban_marks: Marks,
+    #[serde(deserialize_with = "read_marks")]
+    offender_marks: Marks,
+    #[serde(deserialize_with = "read_marks")]
+    trust_marks: Marks,
+}
+
+fn read_marks<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Marks, D::Error> {
+    Ok(Option::<Marks>::deserialize(input)?.unwrap_or_default())
+}
+
+#[derive(Deserialize)]
+struct Offender {
+    ip: String,
+    categories: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Visitor {
+    #[serde(rename = "IP")]
+    ip: String,
+    first: Stamp,
+    last: Stamp,
+    strike: Stamp,
+    clean: i64,
+}
+
+#[derive(Deserialize)]
+struct Page {
+    records: Option<Vec<Visitor>>,
+}
+
+struct Scan<T> {
+    rows: Vec<T>,
+    due: OffsetDateTime,
+}
+
+impl<T> Default for Scan<T> {
+    fn default() -> Self {
+        Self {
+            rows: Vec::new(),
+            due: OffsetDateTime::UNIX_EPOCH,
+        }
+    }
+}
+
+pub(super) struct Reporter {
+    path: PathBuf,
+    _lock: File,
+    lists: Arc<Lists>,
+    policy: Arc<Policy>,
+    reputation: Option<reputation::rpc::Peer>,
+    postgres: Option<Client>,
+    state: State,
+    offenders: Scan<Offender>,
+    visitors: Scan<IpAddr>,
+}
+
+impl Reporter {
+    pub(super) fn new(
+        path: PathBuf,
+        lists: Arc<Lists>,
+        policy: Arc<Policy>,
+        reputation: Option<reputation::rpc::Peer>,
+        postgres: Option<Client>,
+    ) -> Result<Self, Error> {
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path.with_extension("lock"))?;
+        lock.try_lock()
+            .map_err(|_| "IP share state is already locked")?;
+        let mut state: State = match File::open(&path) {
+            Ok(file) => {
+                let mut data = Vec::new();
+                file.take(MAX_STATE + 1).read_to_end(&mut data)?;
+                if data.len() as u64 > MAX_STATE {
+                    return Err("IP share state exceeds size limit".into());
+                }
+                serde_json::from_slice(&data).map_err(|_| "invalid IP share state file")?
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => State::default(),
+            Err(error) => return Err(error.into()),
+        };
+        if state.next_seq < 0
+            || state.pending.as_ref().is_some_and(|batch| {
+                batch.seq <= 0
+                    || batch.seq != state.next_seq
+                    || !(1..=1000).contains(&batch.entries.len())
+            })
+        {
+            return Err("invalid IP share state sequence or pending batch".into());
+        }
+        let mut digest = digest::Context::new(&digest::SHA256);
+        digest.update(lists.base.as_str().trim_end_matches('/').as_bytes());
+        digest.update(b"\0");
+        digest.update(lists.key.as_bytes());
+        let stream: String = digest
+            .finish()
+            .as_ref()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        if !state.stream.is_empty() && state.stream != stream {
+            return Err(
+                "IP share state belongs to a different endpoint or project credential".into(),
+            );
+        }
+        state.stream = stream;
+        Ok(Self {
+            path,
+            _lock: lock,
+            lists,
+            policy,
+            reputation,
+            postgres,
+            state,
+            offenders: Scan::default(),
+            visitors: Scan::default(),
+        })
+    }
+
+    pub(super) async fn run(mut self, status: &Status, stop: CancellationToken) {
+        let mut ticker = tokio::time::interval(self.policy.interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                biased;
+                () = stop.cancelled() => return,
+                _ = ticker.tick() => {}
+            }
+            tokio::select! {
+                biased;
+                () = stop.cancelled() => return,
+                result = tokio::time::timeout(Duration::from_secs(120), self.tick()) => {
+                    status.record(result.unwrap_or_else(|error| Err(error.into())));
+                }
+            }
+        }
+    }
+
+    async fn tick(&mut self) -> Result<(), Error> {
+        let mut budget = 10;
+        if self.state.pending.is_some() {
+            self.send().await?;
+            budget -= 1;
+        }
+        let now = OffsetDateTime::now_utc();
+        let bans = match &self.reputation {
+            Some(peer) => Some(peer.list().await),
+            None => None,
+        };
+        let scans = self.refresh_scans(now).await;
+        let mut active = BTreeSet::new();
+        let new_bans: Vec<_> = bans
+            .as_ref()
+            .and_then(|result| result.as_ref().ok())
+            .into_iter()
+            .flatten()
+            .filter_map(|ban| {
+                let ip = canonical_ip(&ban.ip)?;
+                if ban.expires_at.is_some_and(|expires| expires <= now) {
+                    return None;
+                }
+                active.insert(ip);
+                Some((ip, ban))
+            })
+            .collect();
+        for _ in 0..budget {
+            let mut state = self.state.clone();
+            if bans.as_ref().is_some_and(Result::is_ok) {
+                state.ban_marks.retain(|ip, _| active.contains(ip));
+            }
+            state
+                .offender_marks
+                .retain(|_, at| now - at.0 <= self.policy.offender_resend.saturating_mul(2));
+            state
+                .trust_marks
+                .retain(|_, at| now - at.0 <= self.policy.trust_refresh.saturating_mul(2));
+            let entries = self.collect(&mut state, &new_bans, now);
+            if entries.is_empty() {
+                break;
+            }
+            if state.next_seq == 0 {
+                let (status, body) = self
+                    .lists
+                    .response(self.lists.request(Method::GET, "/v1/reports/state"))
+                    .await?;
+                if status != StatusCode::OK {
+                    return Err("IP report state request rejected".into());
+                }
+                let remote: ReportState = serde_json::from_slice(&body)?;
+                state.next_seq = next_seq(remote.last_seq.unwrap_or(0))?;
+            }
+            state.pending = Some(Batch {
+                seq: state.next_seq,
+                entries,
+            });
+            self.save(state)?;
+            self.send().await?;
+        }
+        if let Some(Err(error)) = bans {
+            return Err(error.into());
+        }
+        scans
+    }
+
+    fn collect(
+        &self,
+        state: &mut State,
+        bans: &[(IpAddr, &reputation::Ban)],
+        now: OffsetDateTime,
+    ) -> Vec<Entry> {
+        let limit = self.policy.batch_size;
+        let mut entries = Vec::with_capacity(limit);
+        for &(ip, ban) in bans {
+            if entries.len() == limit {
+                return entries;
+            }
+            if state
+                .ban_marks
+                .get(&ip)
+                .is_none_or(|at| at.0 < ban.created_at)
+            {
+                state.ban_marks.insert(ip, Stamp(ban.created_at));
+                entries.push(Entry {
+                    ip,
+                    kind: Kind::Attack,
+                    weight: self.policy.ban_weight,
+                    reason: ban_reason(&ban.reason),
+                    observed_at: ban.created_at,
+                });
+            }
+        }
+        for row in &self.offenders.rows {
+            if entries.len() == limit {
+                return entries;
+            }
+            if let Some(ip) = canonical_ip(&row.ip)
+                && state
+                    .offender_marks
+                    .get(&ip)
+                    .is_none_or(|at| now - at.0 >= self.policy.offender_resend)
+            {
+                state.offender_marks.insert(ip, Stamp(now));
+                entries.push(Entry {
+                    ip,
+                    kind: Kind::Attack,
+                    weight: self.policy.offender_weight,
+                    reason: classify(&row.categories).into(),
+                    observed_at: now,
+                });
+            }
+        }
+        for &ip in &self.visitors.rows {
+            if entries.len() == limit {
+                break;
+            }
+            if state
+                .trust_marks
+                .get(&ip)
+                .is_none_or(|at| now - at.0 >= self.policy.trust_refresh)
+            {
+                state.trust_marks.insert(ip, Stamp(now));
+                entries.push(Entry {
+                    ip,
+                    kind: Kind::Trust,
+                    weight: self.policy.trust_weight,
+                    reason: "waf:known-visitor".into(),
+                    observed_at: now,
+                });
+            }
+        }
+        entries
+    }
+
+    async fn refresh_scans(&mut self, now: OffsetDateTime) -> Result<(), Error> {
+        let Some(client) = &self.postgres else {
+            return Ok(());
+        };
+        let mut failure: Option<Error> = None;
+        if self.policy.offender_weight > 0 && now >= self.offenders.due {
+            self.offenders.due = now.saturating_add(self.policy.offender_scan);
+            let rows: Result<Option<Vec<Offender>>, _> = client.call_with_timeout("postgres.events.offenders", json!({
+                "hours": self.policy.offender_window_hours, "threshold": self.policy.offender_min_events,
+                "days": self.policy.offender_min_days,
+            }), RPC_TIMEOUT).await;
+            match rows {
+                Ok(rows) => self.offenders.rows = rows.unwrap_or_default(),
+                Err(error) => failure = Some(error.into()),
+            }
+        }
+        if now >= self.visitors.due {
+            self.visitors.due = now.saturating_add(self.policy.trust_scan);
+            match trusted_visitors(client, &self.policy, now).await {
+                Ok(rows) => self.visitors.rows = rows,
+                Err(error) => failure = Some(error),
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
+    async fn send(&mut self) -> Result<(), Error> {
+        let mut state = self.state.clone();
+        let batch = state
+            .pending
+            .as_mut()
+            .ok_or("missing pending IP report batch")?;
+        let (status, body) = self
+            .lists
+            .response(
+                self.lists
+                    .request(Method::POST, "/v1/reports/batches")
+                    .header("Content-Type", "application/json")
+                    .body(serde_json::to_vec(&batch)?),
+            )
+            .await?;
+        match status {
+            StatusCode::OK => {
+                let result: ReportResult = serde_json::from_slice(&body)?;
+                if !matches!(result.status.as_str(), "accepted" | "duplicate") {
+                    return Err("invalid IP report acknowledgement".into());
+                }
+                state.next_seq = next_seq(batch.seq)?;
+                state.pending = None;
+                self.save(state)
+            }
+            StatusCode::CONFLICT => {
+                let gap: SequenceGap = serde_json::from_slice(&body)?;
+                if gap.expected_seq <= 0 || gap.expected_seq == batch.seq {
+                    return Err("invalid IP report sequence correction".into());
+                }
+                batch.seq = gap.expected_seq;
+                state.next_seq = gap.expected_seq;
+                self.save(state)?;
+                Err("IP report sequence corrected for retry".into())
+            }
+            _ => Err("IP report submission rejected".into()),
+        }
+    }
+
+    fn save(&mut self, state: State) -> Result<(), Error> {
+        let data = serde_json::to_vec(&state)?;
+        if data.len() as u64 > MAX_STATE {
+            return Err("IP share state exceeds size limit".into());
+        }
+        let random: [u8; 8] = rand::generate(&rand::SystemRandom::new())
+            .map_err(|_| "cannot generate IP share state temporary filename")?
+            .expose();
+        let temp = self
+            .path
+            .with_extension(format!("{:016x}.tmp", u64::from_ne_bytes(random)));
+        let mut options = OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temp)?;
+        let result = file.write_all(&data).and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(error) = result.and_then(|()| fs::rename(&temp, &self.path)) {
+            let _ = fs::remove_file(&temp);
+            return Err(error.into());
+        }
+        self.state = state;
+        #[cfg(unix)]
+        File::open(
+            self.path
+                .parent()
+                .ok_or("invalid IP share state directory")?,
+        )?
+        .sync_all()?;
+        Ok(())
+    }
+}
+
+fn canonical_ip(raw: &str) -> Option<IpAddr> {
+    raw.parse::<IpAddr>().ok().map(|ip| ip.to_canonical())
+}
+
+fn next_seq(seq: i64) -> Result<i64, Error> {
+    seq.checked_add(1)
+        .filter(|seq| *seq > 0)
+        .ok_or_else(|| "invalid IP report sequence".into())
+}
+
+async fn trusted_visitors(
+    client: &Client,
+    policy: &Policy,
+    now: OffsetDateTime,
+) -> Result<Vec<IpAddr>, Error> {
+    let since = (now - time::Duration::days(7)).format(&Rfc3339)?;
+    let mut before: Option<(OffsetDateTime, String)> = None;
+    let mut trusted = Vec::new();
+    for _ in 0..100 {
+        let page: Page = client.call_with_timeout("postgres.visitors.load-page", json!({
+            "since": since, "before": before.as_ref().map(|(at, _)| at.format(&Rfc3339)).transpose()?,
+            "before_ip": before.as_ref().map(|(_, ip)| ip), "limit": VISITOR_PAGE,
+        }), RPC_TIMEOUT).await?;
+        let rows = page.records.unwrap_or_default();
+        if rows.len() > VISITOR_PAGE {
+            return Err("IP share visitor page exceeds requested size".into());
+        }
+        for row in &rows {
+            if row.first.0.year() != 1
+                && now - row.first.0 >= policy.trust_min_age
+                && row.clean >= policy.trust_min_clean
+                && (row.strike.0.year() == 1 || now - row.strike.0 > time::Duration::days(30))
+                && let Some(ip) = canonical_ip(&row.ip)
+            {
+                trusted.push(ip);
+            }
+        }
+        if rows.len() < VISITOR_PAGE {
+            return Ok(trusted);
+        }
+        let last = &rows[VISITOR_PAGE - 1];
+        let next = (last.last.0, last.ip.clone());
+        if last.ip.is_empty() || before.as_ref().is_some_and(|prev| next >= *prev) {
+            return Err("IP share visitor cursor did not advance".into());
+        }
+        before = Some(next);
+    }
+    Err("IP share visitor scan exceeded page limit".into())
+}

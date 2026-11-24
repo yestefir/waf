@@ -1,0 +1,9 @@
+pages_dir: pages
+secret: ''
+difficulty: 15
+ttl_seconds: 86400
+adaptive: false
+trust_seconds: 1800
+max_replay_entries: 100000
+always_challenge: true
+sites: {}

@@ -33,6 +33,62 @@ pub enum RateDecision<'a> {
     Unavailable,
 }
 
+pub(crate) fn client_key(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V4(ip) => IpAddr::V4(ip),
+        IpAddr::V6(ip) => IpAddr::V6(ipnet::Ipv6Net::new(ip, 64).expect("IPv6 /64").network()),
+    }
+}
+
+pub(crate) enum CrawlerKind {
+    Preview,
+    AiSearch,
+}
+
+pub(crate) struct CrawlerBudget {
+    local: Limiter,
+    shared: Option<waf::redis_state::Store>,
+}
+
+impl CrawlerBudget {
+    pub fn new(shared: Option<waf::redis_state::Store>) -> Self {
+        Self {
+            local: Limiter::new(),
+            shared,
+        }
+    }
+
+    pub async fn allow(
+        &self,
+        kind: CrawlerKind,
+        site: &str,
+        ip: IpAddr,
+    ) -> Result<bool, waf::redis_state::Error> {
+        let (class, rate, burst) = match kind {
+            CrawlerKind::Preview => ("preview", 0.5, 20),
+            CrawlerKind::AiSearch => ("ai-search", 2.0, 60),
+        };
+        let key = format!("{class}:{}:{site}:{}", site.len(), client_key(ip));
+        match &self.shared {
+            Some(shared) => shared.take_crawler_quota(&key, rate, burst).await,
+            None => Ok(self
+                .local
+                .decide_at(
+                    &key,
+                    Quota {
+                        rate,
+                        burst: f64::from(burst),
+                        ban: 30,
+                        max_ban: 30,
+                        window: 30,
+                    },
+                    Instant::now(),
+                )
+                .is_none()),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Quota {
     rate: f64,

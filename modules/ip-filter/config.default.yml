@@ -1,0 +1,4 @@
+allow: []
+block: []
+blocked_user_agents: []
+block_empty_user_agent: false

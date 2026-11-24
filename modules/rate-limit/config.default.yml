@@ -1,0 +1,3 @@
+requests_per_second: 100
+burst: 300
+ban_seconds: 5

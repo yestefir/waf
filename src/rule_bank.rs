@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     error::Error,
-    fs, io,
+    io,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, RwLock,
@@ -16,10 +16,14 @@ use serde::Serialize;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::watch;
 
-use crate::{config::Config, postgres::Database, postgres_rules::StoredRules, rules::RuleSet};
+use crate::{
+    config::Config,
+    postgres::Database,
+    postgres_rules::StoredRules,
+    rules::{Files, RuleSet, read_files},
+};
 
 type RuleError = Box<dyn Error + Send + Sync>;
-type Files = Vec<(PathBuf, Vec<u8>)>;
 
 #[derive(Clone)]
 pub struct RuleSnapshot {
@@ -425,45 +429,4 @@ impl RuleSources {
 fn hash_field(digest: &mut Context, data: &[u8]) {
     digest.update(&(data.len() as u64).to_be_bytes());
     digest.update(data);
-}
-
-fn read_files(dir: &Path, optional: bool) -> io::Result<Files> {
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(err) if optional && err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(err) => {
-            return Err(io::Error::new(
-                err.kind(),
-                format!("rule directory {}: {err}", dir.display()),
-            ));
-        }
-    };
-    let mut paths = entries
-        .map(|entry| entry.map(|entry| entry.path()))
-        .collect::<Result<Vec<_>, _>>()?;
-    paths.retain(|path| {
-        path.extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml"))
-    });
-    paths.sort_unstable();
-    let mut files = Vec::new();
-    for path in paths {
-        let context = |err: io::Error| {
-            io::Error::new(err.kind(), format!("rule file {}: {err}", path.display()))
-        };
-        let metadata = fs::metadata(&path).map_err(context)?;
-        if metadata.is_dir() {
-            continue;
-        }
-        if !metadata.is_file() {
-            return Err(io::Error::other(format!(
-                "rule file {} is not a regular file",
-                path.display()
-            )));
-        }
-        let data = fs::read(&path).map_err(context)?;
-        files.push((path, data));
-    }
-    Ok(files)
 }

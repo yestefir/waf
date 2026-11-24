@@ -1,7 +1,7 @@
 use std::{collections::HashMap, net::IpAddr, sync::Arc, time::Duration};
 
 use arc_swap::ArcSwap;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use tokio::{
     sync::{Mutex, watch},
@@ -9,6 +9,8 @@ use tokio::{
 };
 
 use crate::{config::Reputation, events, postgres::Database};
+
+pub mod rpc;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 type BanRow = (
@@ -20,15 +22,44 @@ type BanRow = (
 );
 type Candidate = (String, i64, i64, Vec<String>);
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 pub struct Ban {
-    ip: String,
-    reason: String,
-    source: String,
+    pub(crate) ip: String,
+    pub(crate) reason: String,
+    pub(crate) source: String,
     #[serde(with = "time::serde::rfc3339")]
-    created_at: OffsetDateTime,
+    pub(crate) created_at: OffsetDateTime,
     #[serde(with = "time::serde::rfc3339::option")]
-    expires_at: Option<OffsetDateTime>,
+    pub(crate) expires_at: Option<OffsetDateTime>,
+}
+
+#[derive(Clone)]
+pub enum Admin {
+    Local(Arc<Store>),
+    Module(Arc<rpc::Peer>),
+}
+
+impl Admin {
+    pub async fn list(&self) -> Option<Vec<Ban>> {
+        match self {
+            Self::Local(store) => store.list().await.ok(),
+            Self::Module(peer) => peer.list().await.ok(),
+        }
+    }
+
+    pub async fn add(&self, ip: IpAddr, reason: &str, hours: i32) -> bool {
+        match self {
+            Self::Local(store) => store.add(ip, reason, hours).await.is_ok(),
+            Self::Module(peer) => peer.add(ip, reason, hours).await.is_ok(),
+        }
+    }
+
+    pub async fn remove(&self, ip: IpAddr) -> bool {
+        match self {
+            Self::Local(store) => store.remove(ip).await.is_ok(),
+            Self::Module(peer) => peer.remove(ip).await.is_ok(),
+        }
+    }
 }
 
 pub struct Store {
@@ -138,7 +169,7 @@ impl Store {
              WHERE e.ts > now() - make_interval(hours => $1)
                AND e.action = 'blocked' AND e.ip <> ''
                AND e.category NOT IN ('reputation', 'limit', 'rate_limit', 'data_leak',
-                   'path_shield', 'reader_shield', 'bad_user_agent', 'reconnaissance')
+                   'path_shield', 'reader_shield', 'bad_user_agent', 'reconnaissance', 'ip_share')
                AND NOT EXISTS (
                    SELECT 1 FROM waf_ip_bans AS b WHERE b.ip = e.ip
                      AND (b.expires_at IS NULL OR b.expires_at > now())
@@ -155,12 +186,9 @@ impl Store {
         let mut unique = HashMap::new();
         for (ip, count, rules, categories) in candidates {
             if let Ok(ip) = ip.parse::<IpAddr>() {
-                let categories = categories[..categories.len().min(4)].join(", ");
                 unique
                     .entry(ip.to_canonical().to_string())
-                    .or_insert_with(|| {
-                        format!("otomatik: {count} engel, {rules} farklı rule ({categories})")
-                    });
+                    .or_insert_with(|| automatic_reason(count, rules, &categories));
             }
         }
         if unique.is_empty() {
@@ -218,6 +246,15 @@ impl Store {
             }
         }
     }
+}
+
+fn automatic_reason(count: i64, rules: i64, categories: &[String]) -> String {
+    let categories = if categories.is_empty() {
+        "saldırı".to_owned()
+    } else {
+        categories[..categories.len().min(4)].join(", ")
+    };
+    format!("otomatik: {count} engel, {rules} farklı rule ({categories})")
 }
 
 async fn bounded<T>(query: impl Future<Output = Result<T, sqlx::Error>>) -> Result<T, sqlx::Error> {

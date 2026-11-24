@@ -1,14 +1,57 @@
 use std::{
     collections::{HashMap, HashSet},
     error::Error,
-    fmt,
-    path::PathBuf,
+    fmt, fs, io,
+    path::{Path, PathBuf},
 };
 
 use http::{HeaderMap, Method, Uri};
 use percent_encoding::{percent_decode, percent_decode_str};
 use regex::bytes::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize, de};
+
+pub type Files = Vec<(PathBuf, Vec<u8>)>;
+
+pub fn read_files(dir: &Path, optional: bool) -> io::Result<Files> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if optional && err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => {
+            return Err(io::Error::new(
+                err.kind(),
+                format!("rule directory {}: {err}", dir.display()),
+            ));
+        }
+    };
+    let mut paths = entries
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<Result<Vec<_>, _>>()?;
+    paths.retain(|path| {
+        path.extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml"))
+    });
+    paths.sort_unstable();
+    let mut files = Vec::new();
+    for path in paths {
+        let context = |err: io::Error| {
+            io::Error::new(err.kind(), format!("rule file {}: {err}", path.display()))
+        };
+        let metadata = fs::metadata(&path).map_err(context)?;
+        if metadata.is_dir() {
+            continue;
+        }
+        if !metadata.is_file() {
+            return Err(io::Error::other(format!(
+                "rule file {} is not a regular file",
+                path.display()
+            )));
+        }
+        let data = fs::read(&path).map_err(context)?;
+        files.push((path, data));
+    }
+    Ok(files)
+}
 
 #[derive(Clone, Copy, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -350,8 +393,22 @@ impl RuleSet {
     }
 
     pub fn request_head(&self, uri: &Uri, headers: &HeaderMap, scope: &Scope<'_>) -> Option<&Rule> {
+        self.request_sample(uri, headers, &[], "", scope)
+    }
+
+    pub fn request_sample(
+        &self,
+        uri: &Uri,
+        headers: &HeaderMap,
+        body: &[u8],
+        media: &str,
+        scope: &Scope<'_>,
+    ) -> Option<&Rule> {
+        let body = (!body.is_empty()).then(|| inspectable_text(body, media));
         if self.requests.is_empty() {
-            return None;
+            return body
+                .as_deref()
+                .and_then(|body| self.stored_leak(body, scope));
         }
         let mut inputs = vec![(Target::Path, decode(uri.path()))];
         if let Some(query) = uri.query() {
@@ -365,11 +422,22 @@ impl RuleSet {
                 inputs.push((Target::Headers, decode(&format!("{name}: {value}"))));
             }
         }
-        self.requests.iter().find(|rule| {
-            inputs.iter().any(|(target, value)| {
-                rule.targets(*target) && scope.permits(rule, Some(*target)) && rule.matches(value)
+        if let Some(body) = &body {
+            inputs.push((Target::Body, decode(body)));
+        }
+        self.requests
+            .iter()
+            .find(|rule| {
+                inputs.iter().any(|(target, value)| {
+                    rule.targets(*target)
+                        && scope.permits(rule, Some(*target))
+                        && rule.matches(value)
+                })
             })
-        })
+            .or_else(|| {
+                body.as_deref()
+                    .and_then(|body| self.stored_leak(body, scope))
+            })
     }
 
     pub fn user_agent(&self, value: &str, scope: &Scope<'_>) -> Option<&Rule> {
@@ -389,15 +457,8 @@ impl RuleSet {
     }
 
     pub fn request_body(&self, body: &[u8], media: &str, scope: &Scope<'_>) -> Option<&Rule> {
-        let raw = String::from_utf8_lossy(body);
-        let parsed = media
-            .contains("json")
-            .then(|| serde_json::from_slice::<JsonText>(body).ok())
-            .flatten();
-        let text = parsed
-            .as_ref()
-            .map_or(raw.as_ref(), |parsed| parsed.0.as_str());
-        let decoded = decode(text);
+        let text = inspectable_text(body, media);
+        let decoded = decode(&text);
         self.requests
             .iter()
             .find(|rule| {
@@ -405,11 +466,13 @@ impl RuleSet {
                     && scope.permits(rule, Some(Target::Body))
                     && rule.matches(&decoded)
             })
-            .or_else(|| {
-                self.responses.iter().find(|rule| {
-                    rule.min_status == 0 && scope.permits(rule, None) && rule.matches(text)
-                })
-            })
+            .or_else(|| self.stored_leak(&text, scope))
+    }
+
+    fn stored_leak(&self, text: &str, scope: &Scope<'_>) -> Option<&Rule> {
+        self.responses
+            .iter()
+            .find(|rule| rule.min_status == 0 && scope.permits(rule, None) && rule.matches(text))
     }
 
     pub fn has_response_rules(&self, status: u16, scope: &Scope<'_>) -> bool {
@@ -424,6 +487,15 @@ impl RuleSet {
             status >= rule.min_status && scope.permits(rule, None) && rule.matches(&text)
         })
     }
+}
+
+pub fn inspectable_text<'a>(body: &'a [u8], media: &str) -> std::borrow::Cow<'a, str> {
+    if media.contains("json")
+        && let Ok(parsed) = serde_json::from_slice::<JsonText>(body)
+    {
+        return parsed.0.into();
+    }
+    String::from_utf8_lossy(body)
 }
 
 pub fn decode(input: &str) -> String {

@@ -1,0 +1,6 @@
+cache_ttl: 1h
+dns_timeout: 1500ms
+refresh_ranges: true
+refresh_interval: 6h
+crawlers: []
+verified_ranges: []
