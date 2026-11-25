@@ -25,6 +25,23 @@ use crate::{
 pub mod rpc;
 
 const MIGRATION_TABLE: &str = "waf_rust_migrations";
+const GO_MIGRATIONS: &[(i64, &str, &str)] = &[
+    (
+        1791326328638,
+        "InitialState",
+        "a53259b19628e1a3b2fc8b35593d52eab481cbbc9ebef2d05c6241d8b0aeef38",
+    ),
+    (
+        1791326641545,
+        "KnownVisitors",
+        "391b97d60adcc162ad786f98daabb66a1b4c7aa7e432c41cb9fd09e882d2ad25",
+    ),
+    (
+        1791450000000,
+        "IdentityLinks",
+        "b9e8ad757511a04154e75f984016ef7e134eb36b50ac3dd54c4781bfc4fecb25",
+    ),
+];
 const MIGRATIONS: &[(i64, &str, &str)] = &[
     (
         1,
@@ -51,6 +68,11 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
         6,
         "VisitorObservations",
         include_str!("../migrations/0006_visitor_observations.sql"),
+    ),
+    (
+        7,
+        "DropLegacyRuntimeState",
+        "DROP TABLE IF EXISTS waf_runtime_state;",
     ),
 ];
 const BATCH_SIZE: usize = 200;
@@ -589,6 +611,44 @@ impl Database {
                 .bind(started.elapsed().as_millis() as i64)
                 .execute(&mut *tx)
                 .await?;
+            }
+        }
+        sqlx::raw_sql(
+            "CREATE TABLE IF NOT EXISTS waf_migrations (
+                id BIGINT PRIMARY KEY,
+                name TEXT NOT NULL,
+                checksum TEXT NOT NULL,
+                applied_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                duration_ms INTEGER NOT NULL DEFAULT 0
+            );",
+        )
+        .execute(&mut *tx)
+        .await?;
+        for &(id, name, checksum) in GO_MIGRATIONS {
+            let applied: Option<(String, String)> =
+                sqlx::query_as("SELECT name, checksum FROM waf_migrations WHERE id = $1")
+                    .bind(id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            match applied {
+                Some((applied_name, applied_checksum))
+                    if applied_name != name || applied_checksum != checksum =>
+                {
+                    return Err(sqlx::Error::Protocol(format!(
+                        "Go migration {id} {name} differs from the applied migration"
+                    )));
+                }
+                Some(_) => {}
+                None => {
+                    sqlx::query(
+                        "INSERT INTO waf_migrations (id, name, checksum, duration_ms) VALUES ($1, $2, $3, 0)",
+                    )
+                    .bind(id)
+                    .bind(name)
+                    .bind(checksum)
+                    .execute(&mut *tx)
+                    .await?;
+                }
             }
         }
         tx.commit().await
