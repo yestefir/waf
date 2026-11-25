@@ -24,7 +24,6 @@ use crate::{
 
 pub mod rpc;
 
-const MIGRATION_TABLE: &str = "waf_rust_migrations";
 const GO_MIGRATIONS: &[(i64, &str, &str)] = &[
     (
         1791326328638,
@@ -93,7 +92,7 @@ pub(crate) struct MigrationSummary {
 #[derive(Clone, Serialize)]
 struct MigrationItem {
     id: i64,
-    name: &'static str,
+    name: String,
     #[serde(
         skip_serializing_if = "Option::is_none",
         with = "::time::serde::rfc3339::option"
@@ -509,26 +508,25 @@ impl Database {
     pub async fn migration_summary(&self) -> Result<MigrationSummary, sqlx::Error> {
         time::timeout(QUERY_TIMEOUT, async {
             let exists: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
-                .bind(MIGRATION_TABLE)
+                .bind("waf_migrations")
                 .fetch_one(&self.pool)
                 .await?;
             let rows = if exists {
-                sqlx::query_as::<_, (i64, Vec<u8>, Option<::time::OffsetDateTime>, Option<i64>)>(
-                    "SELECT version, checksum, (to_jsonb(m)->>'applied_at')::timestamptz,
-                            (to_jsonb(m)->>'duration_ms')::bigint
-                     FROM waf_rust_migrations AS m ORDER BY version",
+                sqlx::query_as::<_, (i64, String, String, ::time::OffsetDateTime, i32)>(
+                    "SELECT id, name, checksum, applied_at, duration_ms
+                     FROM waf_migrations ORDER BY id",
                 )
                 .fetch_all(&self.pool)
                 .await?
             } else {
                 Vec::new()
             };
-            let pending = MIGRATIONS
+            let pending = GO_MIGRATIONS
                 .iter()
                 .filter(|(id, _, _)| !rows.iter().any(|row| row.0 == *id))
                 .map(|&(id, name, _)| MigrationItem {
                     id,
-                    name,
+                    name: name.to_owned(),
                     applied_at: None,
                     duration_ms: None,
                     note: None,
@@ -537,18 +535,22 @@ impl Database {
             let mut applied = Vec::new();
             let mut drifted = Vec::new();
             let mut unknown = Vec::new();
-            for (id, checksum, applied_at, duration_ms) in rows {
-                let definition = MIGRATIONS.iter().find(|entry| entry.0 == id);
+            for (id, name, checksum, applied_at, duration_ms) in rows {
+                let definition = GO_MIGRATIONS.iter().find(|entry| entry.0 == id);
                 let mut item = MigrationItem {
                     id,
-                    name: definition.map_or("", |entry| entry.1),
-                    applied_at,
-                    duration_ms,
+                    name: name.clone(),
+                    applied_at: Some(applied_at),
+                    duration_ms: Some(i64::from(duration_ms)),
                     note: None,
                 };
                 applied.push(item.clone());
                 match definition {
-                    Some((_, _, sql)) if checksum != migration_checksum(sql).as_ref() => {
+                    Some((_, expected_name, _)) if !name.eq_ignore_ascii_case(expected_name) => {
+                        item.note = Some("migration name differs from the applied migration");
+                        drifted.push(item);
+                    }
+                    Some((_, _, expected_checksum)) if checksum != *expected_checksum => {
                         item.note = Some("SQL changed after it was applied");
                         drifted.push(item);
                     }
@@ -560,7 +562,7 @@ impl Database {
                 }
             }
             Ok(MigrationSummary {
-                table: MIGRATION_TABLE,
+                table: "waf_migrations",
                 clean: pending.is_empty() && drifted.is_empty(),
                 applied,
                 pending,
