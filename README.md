@@ -248,15 +248,17 @@ postgres:
 ```
 
 `postgres.url` boş bırakıldığında WAF bellekte çalışır. `--check` adresi
-bağlantı açmadan doğrular. İlk bağlantıda Rust, Go’nun olay tablolarını
-kullanır veya boş veritabanında oluşturur. Migrasyonları kendi
-`waf_rust_migrations` tablosunda izler ve Go ile aynı migrasyon kilidini
-kullanır. İlk uygulama için tablo ve trigger oluşturma yetkisi gerekir.
+bağlantı açmadan doğrular. İlk bağlantıda Rust, Go’nun ortak tablolarını
+kullanır veya boş veritabanında oluşturur. Rust kendi uygulama adımlarını
+`waf_rust_migrations` tablosunda izler; Go ile uyumlu üç migration kaydını
+`waf_migrations` tablosunda da korur. Migration durum uçları bu Go tablosunu
+raporlar. İlk uygulama için tablo ve trigger oluşturma yetkisi gerekir.
 Saklama süresi dolan olaylar başlangıçta ve ardından periyodik olarak
 temizlenir.
 
-`postgres.migrations_run: false` şema değişikliklerini kapatır. Rust
-migrasyon kaydı eksikse veya checksum değişmişse veritabanı hazır sayılmaz.
+`postgres.migrations_run: false` migration adımlarını çalıştırmaz; bu ayarda
+şemanın önceden hazırlanmış olması gerekir. Bekleyen veya drift eden kayıtlar
+durum uçlarında ayrıca görünür.
 
 PostgreSQL bağlıyken replikalar etkin kural sürümünü ortak tablodan
 izler. Boş veritabanı yerel kurallarla başlatılır. Yeni bir kural
@@ -507,7 +509,7 @@ kapsar. Bilinçli davranış farkları ilgili aşamada belgelenir.
 | 6 | **Güven ve ziyaretçi kimliği.** IP itibarı ve otomatik/manuel ban, paylaşılan IP listeleri, doğrulanmış crawler, GeoIP, imzalı istemci beyanı ve doğrulama callback’i. Kabulde sahte kimlik reddi ve kesinti sonrası tutarlılık doğrulanır. | PostgreSQL banları, paylaşılan listeler, yerel ban/olay geçmişi kanıtı, crawler doğrulaması, GeoIP, imzalı başlık, ilk görülme kaydı, kimlik callback’i ve kimlik veya temiz ziyaretçi geçmişine dayanan challenge muafiyeti eklendi. |
 | 7 | **Bakım, challenge ve adaptif savunma.** Harici sayfalar, bakım erişim akışı, proof/clearance, Redis nonce ve güven durumu, kalıcı ziyaretçi geçmişi. Kabulde tekrar kullanımın reddi, replika değişimi ve yetkisiz/izinli oturum davranışı sınanır. | Bakım erişimi, siteye özel politika, proof/clearance, paylaşılan tekrar denetimi, adaptif seviyeler, kalıcı ziyaretçi geçmişi, istemci riskine göre proof seçimi ve paylaşılan crawler kotaları eklendi. |
 | 8 | **Yönetim ve eski ayarlar.** Yetkili REST uçlarının yol, durum kodu, JSON ve yetkilendirme uyumu. Eski ayarların dönüştürülmesi, bilinmeyen anahtarların raporlanması ve Go API tüketicileriyle sözleşme testleri. | Yönetim uçları ve yetkiler Go HTTP istemcisiyle sınandı. `--migrate-settings` legacy YAML ve ortam değerlerini dönüştürür, karşılığı olmayan ayarları raporlar. |
-| 9 | **Bağımsız modüller ve dağıtım.** SDK/RPC sözleşmeleri, keşif, bağımlılık ve süreç gözetimi, Docker ve çoklu replika dağıtımı. Son kabulde temiz kurulum, Go/Rust trafik karşılaştırması, yük ölçümü, kademeli geçiş ve geri dönüş provası. | Rust’ta bağımsız modül olarak `proxy`, `maintenance`, `challenge`, `challenge-agear`, `crawler`, `reputation`, `ip-share`, `audit`, `server-auth`, `rest-api` ve `postgres` var. `admin`, `events`, `geoip`, `identity`, `rate-limit`, `redis` ve `rule-engine` davranışlarının çekirdek Rust karşılıkları bulunuyor; bağımsız RPC modülü ve süreçler arası eşdeğerlikleri tamamlanmadı. `client-ip`, `ip-filter`, `request-limits` ve SDK modül dağıtım biçiminin ayrıca karşılaştırılması gerekiyor. PostgreSQL provider’ı Go’daki 26 RPC adını sunuyor: event/request, ban, visitor sayfalı eşitleme, identity link ve rule snapshot işlemleri eklendi; `--waf-describe`, `cargo check` ve Clippy doğrulandı. Go veritabanıyla canlı sözleşme/migration uyumu henüz doğrulanmadı; Rust migration ledger’ı ve migration kimlikleri Go’dan farklı. Önce migration uyumu ve gerçek PostgreSQL karşılaştırması, sonra `rule-engine` ve `admin` provider tamamlanacak. Dağıtım, temiz kurulum, trafik ve çoklu replika doğrulamaları da açık. |
+| 9 | **Bağımsız modüller ve dağıtım.** SDK/RPC sözleşmeleri, keşif, bağımlılık ve süreç gözetimi, Docker ve çoklu replika dağıtımı. Son kabulde temiz kurulum, Go/Rust trafik karşılaştırması, yük ölçümü, kademeli geçiş ve geri dönüş provası. | Rust’ta bağımsız modül olarak `proxy`, `maintenance`, `challenge`, `challenge-agear`, `crawler`, `reputation`, `ip-share`, `audit`, `server-auth`, `rest-api` ve `postgres` var. `admin`, `events`, `geoip`, `identity`, `rate-limit`, `redis` ve `rule-engine` davranışlarının çekirdek Rust karşılıkları bulunuyor; bağımsız RPC modülü ve süreçler arası eşdeğerlikleri tamamlanmadı. `client-ip`, `ip-filter`, `request-limits` ve SDK modül dağıtım biçiminin ayrıca karşılaştırılması gerekiyor. PostgreSQL provider’ı Go’daki 26 RPC adını sunuyor. Go migration kayıtları ve durum raporu Rust’a taşındı; canlı PostgreSQL şema/veri uyumu henüz doğrulanmadı. Sonraki modüller `rule-engine` ve `admin`; dağıtım, temiz kurulum, trafik ve çoklu replika doğrulamaları da açık. |
 
 Mevcut farklar arasında tekrarlanan `CF-Connecting-IP` alanının yok sayılması,
 kısıtlı sitelerde hatalı yüzde kodlamasının 404 alması ve multipart sınırlarında

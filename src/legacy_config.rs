@@ -124,7 +124,7 @@ fn convert(
     let mut postgres = Mapping::new();
     if database_enabled {
         secret(&mut postgres, "url", database_url, "WAF_DB_URL", notices);
-        notices.insert("database: Rust uses its own migration ledger; verify the schema on a database copy before cutover".into());
+        notices.insert("database: Rust maintains an internal migration ledger and Go-compatible migration records; verify PostgreSQL schema and data on a database copy before cutover".into());
     }
     positive(&mut database, &mut postgres, "retention_days", 90)?;
     positive(&mut database, &mut postgres, "purge_interval_minutes", 60)?;

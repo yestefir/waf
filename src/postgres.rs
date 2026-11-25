@@ -660,14 +660,7 @@ impl Database {
         if migrations_run {
             return self.migrate().await;
         }
-        if self.migration_summary().await?.clean {
-            Ok(())
-        } else {
-            Err(sqlx::Error::Protocol(
-                "migration ledger is incomplete or drifted and postgres.migrations_run is false"
-                    .into(),
-            ))
-        }
+        Ok(())
     }
 
     async fn run(
