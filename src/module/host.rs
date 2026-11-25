@@ -95,6 +95,7 @@ impl HostBuilder {
             context: CancellationToken::new(),
             failure: CancellationToken::new(),
             state: Mutex::default(),
+            self_peer: Mutex::new(None),
             events,
             inbox: Mutex::new(Some(inbox)),
             stopping: AtomicBool::new(false),
@@ -113,6 +114,7 @@ struct Inner {
     context: CancellationToken,
     failure: CancellationToken,
     state: Mutex<State>,
+    self_peer: Mutex<Option<super::Peer>>,
     events: mpsc::Sender<Event>,
     inbox: Mutex<Option<mpsc::Receiver<Event>>>,
     stopping: AtomicBool,
@@ -134,6 +136,23 @@ impl Host {
 
     pub fn context(&self) -> CancellationToken {
         self.0.context.clone()
+    }
+
+    pub fn self_peer(&self) -> Result<super::Peer, Status> {
+        self.0
+            .self_peer
+            .lock()
+            .map_err(|_| Status::internal("module identity unavailable"))?
+            .clone()
+            .ok_or_else(|| Status::failed_precondition("module listener is not bound"))
+    }
+
+    fn set_self_peer(&self, address: String, token: String) {
+        *self.0.self_peer.lock().expect("module identity") = Some(super::Peer {
+            manifest: self.manifest().clone(),
+            address,
+            token,
+        });
     }
 
     pub fn fail(&self) {
@@ -513,6 +532,7 @@ pub async fn run_with_args(
     let hooks = setup(&mut builder)?;
     let host = builder.build(hooks);
     let listener = TcpListener::bind("127.0.0.1:0").await?;
+    host.set_self_peer(listener.local_addr()?.to_string(), token.clone());
     write_line(&Bootstrap {
         id: host.manifest().id.clone(),
         protocol: PROTOCOL_VERSION,
