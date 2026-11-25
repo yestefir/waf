@@ -46,6 +46,22 @@ struct Request {
     severity: String,
     ray: String,
     event: Option<crate::events::Event>,
+    #[serde(default)]
+    records: Vec<crate::visitors::ReplicatedRecord>,
+    #[serde(default, with = "::time::serde::rfc3339::option")]
+    since: Option<::time::OffsetDateTime>,
+    #[serde(default, with = "::time::serde::rfc3339::option")]
+    cursor: Option<::time::OffsetDateTime>,
+    cursor_ip: String,
+    #[serde(default, with = "::time::serde::rfc3339::option")]
+    before: Option<::time::OffsetDateTime>,
+    before_ip: String,
+    account_ref: String,
+    old_ip: String,
+    new_ip: String,
+    vouched: bool,
+    set: Value,
+    directory: String,
 }
 
 pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
@@ -67,6 +83,17 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
         "postgres.bans.candidates",
         "postgres.events.offenders",
         "postgres.visitors.touch",
+        "postgres.visitors.load",
+        "postgres.visitors.changes",
+        "postgres.visitors.save",
+        "postgres.visitors.purge",
+        "postgres.visitors.cursor",
+        "postgres.visitors.load-page",
+        "postgres.visitors.changes-page",
+        "postgres.identity.link",
+        "postgres.rules.state",
+        "postgres.rules.snapshots",
+        "postgres.rules.activate",
         "postgres.migrations",
     ]
     .into_iter()
@@ -122,6 +149,17 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
             "postgres.bans.candidates",
             "postgres.events.offenders",
             "postgres.visitors.touch",
+            "postgres.visitors.load",
+            "postgres.visitors.changes",
+            "postgres.visitors.save",
+            "postgres.visitors.purge",
+            "postgres.visitors.cursor",
+            "postgres.visitors.load-page",
+            "postgres.visitors.changes-page",
+            "postgres.identity.link",
+            "postgres.rules.state",
+            "postgres.rules.snapshots",
+            "postgres.rules.activate",
             "postgres.migrations",
         ] {
             let db = database.clone();
@@ -194,9 +232,12 @@ async fn call(
     };
     match op {
         "postgres.events.add" => {
-            let event = input
+            let mut event = input
                 .event
                 .ok_or_else(|| Status::invalid_argument("event is required"))?;
+            event
+                .normalize_module_time()
+                .map_err(Status::invalid_argument)?;
             db.enqueue(Arc::new(event));
             Ok(json!({}))
         }
@@ -204,18 +245,10 @@ async fn call(
             db.count_request();
             Ok(json!({}))
         }
-        "postgres.requests.stats" => {
-            let pool = db.migrated_pool().map_err(internal)?;
-            let count: i64 =
-                sqlx::query_scalar("SELECT total_requests FROM waf_request_stats WHERE id")
-                    .fetch_one(pool)
-                    .await
-                    .map_err(internal)?;
-            Ok(json!(count.max(0)))
-        }
+        "postgres.requests.stats" => Ok(json!(db.request_stats().await.map_err(internal)?)),
         "postgres.events.stats" => {
             let stats = db.stats().await.map_err(internal)?;
-            Ok(json!({"total_events":stats.total_events,"by_category":stats.by_category}))
+            Ok(json!({"TotalEvents":stats.total_events,"ByCategory":stats.by_category}))
         }
         "postgres.events.history" => {
             let filter = crate::events::Filter {
@@ -290,6 +323,134 @@ async fn call(
                 json!({"first_seen":first_seen.format(&time::format_description::well_known::Rfc3339).map_err(internal)?}),
             )
         }
+        "postgres.visitors.load" => {
+            let since = input.since.unwrap_or_else(zero_time);
+            let (records, cursor) = visitors.load_module(since, limit).await.map_err(internal)?;
+            Ok(
+                json!({"records":records,"cursor":cursor.format(&time::format_description::well_known::Rfc3339).map_err(internal)?}),
+            )
+        }
+        "postgres.visitors.changes" => {
+            let (records, cursor) = visitors
+                .changes_module(input.cursor.unwrap_or_else(zero_time))
+                .await
+                .map_err(internal)?;
+            Ok(
+                json!({"records":records,"cursor":cursor.format(&time::format_description::well_known::Rfc3339).map_err(internal)?}),
+            )
+        }
+        "postgres.visitors.save" => {
+            if input.records.len() > 2000 {
+                return Err(Status::invalid_argument("visitor batch too large"));
+            }
+            if input.records.iter().any(|r| r.clean < 0 || r.slots < 0) {
+                return Err(Status::invalid_argument("invalid visitor record"));
+            }
+            visitors
+                .save_module(&input.records)
+                .await
+                .map_err(internal)?;
+            Ok(json!({}))
+        }
+        "postgres.visitors.purge" => {
+            let before = input.since.unwrap_or_else(zero_time);
+            Ok(json!(
+                visitors.purge_module(before).await.map_err(internal)?
+            ))
+        }
+        "postgres.visitors.cursor" => {
+            let cursor = visitors.module_cursor().await.map_err(internal)?;
+            Ok(
+                json!({"cursor":cursor.format(&time::format_description::well_known::Rfc3339).map_err(internal)?}),
+            )
+        }
+        "postgres.visitors.load-page" => {
+            let records = visitors
+                .load_page_module(
+                    input.since.unwrap_or_else(zero_time),
+                    input.before.unwrap_or_else(zero_time),
+                    &input.before_ip,
+                    limit,
+                )
+                .await
+                .map_err(internal)?;
+            Ok(json!({"records":records}))
+        }
+        "postgres.visitors.changes-page" => {
+            let (records, cursor, cursor_ip) = visitors
+                .changes_page_module(
+                    input.cursor.unwrap_or_else(zero_time),
+                    &input.cursor_ip,
+                    limit,
+                )
+                .await
+                .map_err(internal)?;
+            Ok(
+                json!({"records":records,"cursor":cursor.format(&time::format_description::well_known::Rfc3339).map_err(internal)?,"cursor_ip":cursor_ip}),
+            )
+        }
+        "postgres.identity.link" => {
+            db.record_identity_link(
+                &input.account_ref,
+                &input.old_ip,
+                &input.new_ip,
+                input.vouched,
+            )
+            .await
+            .map_err(internal)?;
+            Ok(json!({}))
+        }
+        "postgres.rules.state" => {
+            let state = db.rule_state().await.map_err(internal)?;
+            Ok(state.map_or(Value::Null, |state| json!({"Digest":state.digest,"Version":state.version,"UpdatedAt":state.updated_at})))
+        }
+        "postgres.rules.snapshots" => {
+            let pool = db.migrated_pool().map_err(internal)?;
+            let rows = sqlx::query_as::<_, (i64, String, String, sqlx::types::Json<Value>, sqlx::types::Json<Value>, sqlx::types::Json<Value>, ::time::OffsetDateTime)>(
+                "SELECT id, directory, digest, requests, responses, user_agents, created_at FROM waf_rule_snapshots ORDER BY created_at ASC, id ASC LIMIT 6"
+            ).fetch_all(pool).await.map_err(internal)?;
+            let mut snapshots = Vec::with_capacity(rows.len());
+            for (id, directory, digest, requests, responses, user_agents, created_at) in rows {
+                let created_at = created_at
+                    .format(&time::format_description::well_known::Rfc3339)
+                    .map_err(internal)?;
+                snapshots.push(json!({"ID":id,"Directory":directory,"Set":{"Digest":digest,"Requests":requests.0,"Responses":responses.0,"UserAgents":user_agents.0},"CreatedAt":created_at}));
+            }
+            Ok(json!(snapshots))
+        }
+        "postgres.rules.activate" => {
+            let get_set_value =
+                |lower: &str, upper: &str| input.set.get(lower).or_else(|| input.set.get(upper));
+            let digest = get_set_value("digest", "Digest")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| Status::invalid_argument("rule digest required"))?;
+            let core: crate::rules::RulePatterns = serde_json::from_value(json!({
+                "requests":get_set_value("requests", "Requests").cloned().unwrap_or(Value::Null),
+                "responses":get_set_value("responses", "Responses").cloned().unwrap_or(Value::Null),
+                "user_agents":get_set_value("user_agents", "UserAgents").cloned().unwrap_or(Value::Null)
+            }))
+            .map_err(|_| Status::invalid_argument("invalid rule set"))?;
+            let current = db
+                .rule_state()
+                .await
+                .map_err(internal)?
+                .map_or(0, |state| state.version);
+            let rules = crate::postgres_rules::StoredRules {
+                directory: input.directory,
+                core,
+                sites: None,
+            };
+            db.activate_rules(digest, &rules, current)
+                .await
+                .map_err(internal)?;
+            let state = db
+                .rule_state()
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| Status::unavailable("rule state unavailable"))?;
+            Ok(json!({"Digest":state.digest,"Version":state.version,"UpdatedAt":state.updated_at}))
+        }
         "postgres.migrations" => Ok(serde_json::to_value(
             db.migration_summary().await.map_err(internal)?,
         )
@@ -302,4 +463,8 @@ async fn call(
 
 fn internal(error: impl std::fmt::Display) -> Status {
     Status::unavailable(error.to_string())
+}
+
+fn zero_time() -> ::time::OffsetDateTime {
+    ::time::OffsetDateTime::from_unix_timestamp(-62_135_596_800).expect("year 1 timestamp")
 }

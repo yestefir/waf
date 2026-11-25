@@ -1,5 +1,6 @@
 use std::{collections::BTreeMap, time::Duration};
 
+use serde::Serialize;
 use sqlx::types::Json;
 use tokio::time::timeout;
 
@@ -10,10 +11,13 @@ use crate::{
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 
+#[derive(Serialize)]
 pub struct RuleState {
     pub digest: String,
     pub version: i64,
     pub history_depth: i64,
+    #[serde(with = "::time::serde::rfc3339")]
+    pub updated_at: ::time::OffsetDateTime,
 }
 
 pub struct StoredRules {
@@ -35,21 +39,24 @@ impl Database {
         let pool = self.migrated_pool()?;
         let row = timeout(
             TIMEOUT,
-            sqlx::query_as::<_, (String, i64, i64)>(
+            sqlx::query_as::<_, (String, i64, i64, ::time::OffsetDateTime)>(
                 "SELECT digest, version,
                         (SELECT count(*) FROM waf_rule_snapshots AS snapshots
-                         WHERE snapshots.digest <> state.digest)
+                         WHERE snapshots.digest <> state.digest), updated_at
                  FROM waf_rule_state AS state WHERE id",
             )
             .fetch_optional(pool),
         )
         .await
         .map_err(|_| sqlx::Error::PoolTimedOut)??;
-        Ok(row.map(|(digest, version, history_depth)| RuleState {
-            digest,
-            version,
-            history_depth,
-        }))
+        Ok(
+            row.map(|(digest, version, history_depth, updated_at)| RuleState {
+                digest,
+                version,
+                history_depth,
+                updated_at,
+            }),
+        )
     }
 
     pub async fn rule_snapshot(&self, digest: &str) -> Result<StoredRules, sqlx::Error> {
@@ -93,8 +100,7 @@ impl Database {
                 sqlx::query_as("SELECT digest, version FROM waf_rule_state WHERE id")
                     .fetch_optional(&mut *tx)
                     .await?;
-            if current.as_ref().is_some_and(|(current, _)| current == digest)
-                || current.as_ref().map_or(0, |(_, version)| *version) != expected_version
+            if current.as_ref().map_or(0, |(_, version)| *version) != expected_version
             {
                 return Ok(());
             }

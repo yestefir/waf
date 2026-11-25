@@ -127,10 +127,15 @@ pub struct BanRecord {
 
 #[derive(Serialize)]
 pub struct BanCandidate {
+    #[serde(rename = "IP")]
     ip: String,
+    #[serde(rename = "Count")]
     count: i64,
+    #[serde(rename = "Categories")]
     categories: Vec<String>,
+    #[serde(rename = "UniqueRules")]
     unique_rules: i64,
+    #[serde(rename = "UniqueCategories")]
     unique_categories: i64,
 }
 
@@ -192,6 +197,18 @@ impl Database {
 
     pub fn count_request(&self) {
         self.pending_requests.fetch_add(1, Relaxed);
+    }
+
+    pub async fn request_stats(&self) -> Result<u64, sqlx::Error> {
+        let pool = self.migrated_pool()?;
+        let persisted: i64 = time::timeout(
+            QUERY_TIMEOUT,
+            sqlx::query_scalar("SELECT total_requests FROM waf_request_stats WHERE id")
+                .fetch_one(pool),
+        )
+        .await
+        .map_err(|_| sqlx::Error::PoolTimedOut)??;
+        Ok(persisted.max(0) as u64 + self.pending_requests.load(Relaxed))
     }
 
     pub fn enqueue(&self, event: Arc<Event>) {
@@ -389,6 +406,21 @@ impl Database {
         .await
         .map_err(|_| sqlx::Error::PoolTimedOut)?
         .map(|_| ())
+    }
+
+    pub async fn record_identity_link(
+        &self,
+        account_ref: &str,
+        old_ip: &str,
+        new_ip: &str,
+        vouched: bool,
+    ) -> Result<(), sqlx::Error> {
+        let pool = self.migrated_pool()?;
+        let old_ip = (!old_ip.is_empty()).then_some(old_ip);
+        time::timeout(QUERY_TIMEOUT, sqlx::query(
+            "INSERT INTO waf_identity_links (account_ref, old_ip, new_ip, vouched) VALUES ($1, $2, $3, $4)"
+        ).bind(account_ref).bind(old_ip).bind(new_ip).bind(vouched).execute(pool)).await
+            .map_err(|_| sqlx::Error::PoolTimedOut)?.map(|_| ())
     }
 
     pub async fn ban_candidates(

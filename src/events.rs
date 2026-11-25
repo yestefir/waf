@@ -46,6 +46,21 @@ pub struct Event {
     detail: String,
 }
 
+impl Event {
+    pub(crate) fn normalize_module_time(&mut self) -> Result<(), &'static str> {
+        let mut parsed =
+            OffsetDateTime::parse(&self.time, &Rfc3339).map_err(|_| "invalid event time")?;
+        if parsed
+            == OffsetDateTime::from_unix_timestamp(-62_135_596_800)
+                .map_err(|_| "invalid event time")?
+        {
+            parsed = OffsetDateTime::now_utc();
+        }
+        self.time = parsed.format(&Rfc3339).map_err(|_| "invalid event time")?;
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 pub struct Filter {
     pub limit: usize,

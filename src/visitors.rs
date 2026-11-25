@@ -9,7 +9,7 @@ use std::{
 };
 
 use moka::future::Cache;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, types::Json};
 use time::OffsetDateTime;
 use tokio::time::timeout;
@@ -168,6 +168,22 @@ pub struct History {
     first_seen: Cache<IpAddr, OffsetDateTime>,
 }
 
+#[derive(Clone, Deserialize, Serialize)]
+pub struct ReplicatedRecord {
+    #[serde(rename = "IP")]
+    pub ip: String,
+    #[serde(rename = "First", with = "::time::serde::rfc3339")]
+    pub first: OffsetDateTime,
+    #[serde(rename = "Last", with = "::time::serde::rfc3339")]
+    pub last: OffsetDateTime,
+    #[serde(rename = "Strike", with = "::time::serde::rfc3339")]
+    pub strike: OffsetDateTime,
+    #[serde(rename = "Clean")]
+    pub clean: i64,
+    #[serde(rename = "Slots")]
+    pub slots: i32,
+}
+
 impl History {
     pub fn new(database: Arc<Database>) -> Self {
         Self {
@@ -194,6 +210,227 @@ impl History {
                 .map_err(|_| "visitor history unavailable")
         }).await.map_err(|error| *error)
     }
+
+    pub async fn load_module(
+        &self,
+        since: OffsetDateTime,
+        limit: i32,
+    ) -> Result<(Vec<ReplicatedRecord>, OffsetDateTime), sqlx::Error> {
+        let pool = self.database.migrated_pool()?;
+        let cursor = timeout(
+            Duration::from_secs(5),
+            sqlx::query_scalar::<_, Option<OffsetDateTime>>(
+                "SELECT max(updated_at) FROM waf_known_visitors",
+            )
+            .fetch_one(pool),
+        )
+        .await
+        .map_err(|_| sqlx::Error::PoolTimedOut)??
+        .unwrap_or(zero_time());
+        let rows = timeout(Duration::from_secs(5), sqlx::query_as::<_, ReplicatedRow>(
+            "SELECT ip, first_seen, last_seen, COALESCE(strike_at, '0001-01-01 00:00:00+00'::timestamptz), clean_count, active_slots
+             FROM waf_known_visitors WHERE last_seen >= $1 ORDER BY last_seen DESC LIMIT $2"
+        ).bind(since).bind(limit).fetch_all(pool)).await.map_err(|_| sqlx::Error::PoolTimedOut)??;
+        Ok((
+            rows.into_iter().map(ReplicatedRecord::from).collect(),
+            cursor,
+        ))
+    }
+
+    pub async fn changes_module(
+        &self,
+        cursor: OffsetDateTime,
+    ) -> Result<(Vec<ReplicatedRecord>, OffsetDateTime), sqlx::Error> {
+        let pool = self.database.migrated_pool()?;
+        let rows = timeout(Duration::from_secs(5), sqlx::query_as::<_, ReplicatedRowWithCursor>(
+            "SELECT ip, first_seen, last_seen, COALESCE(strike_at, '0001-01-01 00:00:00+00'::timestamptz), clean_count, active_slots, updated_at
+             FROM waf_known_visitors WHERE updated_at >= $1 ORDER BY updated_at LIMIT 50000"
+        ).bind(cursor - Duration::from_secs(5)).fetch_all(pool)).await.map_err(|_| sqlx::Error::PoolTimedOut)??;
+        let mut next = cursor;
+        let records: Vec<_> = rows
+            .into_iter()
+            .map(|(ip, first, last, strike, clean, slots, updated_at)| {
+                next = next.max(updated_at);
+                ReplicatedRecord {
+                    ip,
+                    first,
+                    last,
+                    strike,
+                    clean,
+                    slots,
+                }
+            })
+            .collect();
+        Ok((records, next))
+    }
+
+    pub async fn module_cursor(&self) -> Result<OffsetDateTime, sqlx::Error> {
+        let pool = self.database.migrated_pool()?;
+        Ok(timeout(
+            Duration::from_secs(5),
+            sqlx::query_scalar::<_, Option<OffsetDateTime>>(
+                "SELECT max(updated_at) FROM waf_known_visitors",
+            )
+            .fetch_one(pool),
+        )
+        .await
+        .map_err(|_| sqlx::Error::PoolTimedOut)??
+        .unwrap_or(zero_time()))
+    }
+
+    pub async fn load_page_module(
+        &self,
+        since: OffsetDateTime,
+        before: OffsetDateTime,
+        before_ip: &str,
+        limit: i32,
+    ) -> Result<Vec<ReplicatedRecord>, sqlx::Error> {
+        let pool = self.database.migrated_pool()?;
+        let query = if before == zero_time() {
+            sqlx::query_as::<_, ReplicatedRow>("SELECT ip, first_seen, last_seen, COALESCE(strike_at, '0001-01-01 00:00:00+00'::timestamptz), clean_count, active_slots FROM waf_known_visitors WHERE last_seen >= $1 ORDER BY last_seen DESC, ip DESC LIMIT $2").bind(since).bind(limit)
+        } else {
+            sqlx::query_as::<_, ReplicatedRow>("SELECT ip, first_seen, last_seen, COALESCE(strike_at, '0001-01-01 00:00:00+00'::timestamptz), clean_count, active_slots FROM waf_known_visitors WHERE last_seen >= $1 AND (last_seen, ip) < ($2, $3) ORDER BY last_seen DESC, ip DESC LIMIT $4").bind(since).bind(before).bind(before_ip).bind(limit)
+        };
+        let rows = timeout(Duration::from_secs(5), query.fetch_all(pool))
+            .await
+            .map_err(|_| sqlx::Error::PoolTimedOut)??;
+        Ok(rows.into_iter().map(ReplicatedRecord::from).collect())
+    }
+
+    pub async fn changes_page_module(
+        &self,
+        cursor: OffsetDateTime,
+        cursor_ip: &str,
+        limit: i32,
+    ) -> Result<(Vec<ReplicatedRecord>, OffsetDateTime, String), sqlx::Error> {
+        let pool = self.database.migrated_pool()?;
+        let query = if cursor_ip.is_empty() {
+            sqlx::query_as::<_, ReplicatedRowWithCursor>("SELECT ip, first_seen, last_seen, COALESCE(strike_at, '0001-01-01 00:00:00+00'::timestamptz), clean_count, active_slots, updated_at FROM waf_known_visitors WHERE updated_at >= $1 ORDER BY updated_at, ip LIMIT $2").bind(cursor - Duration::from_secs(5)).bind(limit)
+        } else {
+            sqlx::query_as::<_, ReplicatedRowWithCursor>("SELECT ip, first_seen, last_seen, COALESCE(strike_at, '0001-01-01 00:00:00+00'::timestamptz), clean_count, active_slots, updated_at FROM waf_known_visitors WHERE (updated_at, ip) > ($1, $2) ORDER BY updated_at, ip LIMIT $3").bind(cursor).bind(cursor_ip).bind(limit)
+        };
+        let rows = timeout(Duration::from_secs(5), query.fetch_all(pool))
+            .await
+            .map_err(|_| sqlx::Error::PoolTimedOut)??;
+        let mut records = Vec::with_capacity(rows.len());
+        let (mut next, mut ip) = (cursor, cursor_ip.to_owned());
+        for (row_ip, first, last, strike, clean, slots, updated_at) in rows {
+            records.push(ReplicatedRecord {
+                ip: row_ip.clone(),
+                first,
+                last,
+                strike,
+                clean,
+                slots,
+            });
+            next = updated_at;
+            ip = row_ip;
+        }
+        Ok((records, next, ip))
+    }
+
+    pub async fn save_module(&self, records: &[ReplicatedRecord]) -> Result<(), sqlx::Error> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let pool = self.database.migrated_pool()?;
+        let (ips, first, last, strikes, clean, slots): (
+            Vec<_>,
+            Vec<_>,
+            Vec<_>,
+            Vec<_>,
+            Vec<_>,
+            Vec<_>,
+        ) = records
+            .iter()
+            .map(|r| {
+                (
+                    r.ip.clone(),
+                    r.first,
+                    r.last,
+                    (r.strike != zero_time()).then_some(r.strike),
+                    r.clean,
+                    r.slots,
+                )
+            })
+            .fold(
+                (
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                ),
+                |mut acc, row| {
+                    acc.0.push(row.0);
+                    acc.1.push(row.1);
+                    acc.2.push(row.2);
+                    acc.3.push(row.3);
+                    acc.4.push(row.4);
+                    acc.5.push(row.5);
+                    acc
+                },
+            );
+        timeout(Duration::from_secs(5), sqlx::query(
+            "INSERT INTO waf_known_visitors AS v (ip, first_seen, last_seen, strike_at, clean_count, active_slots, updated_at)
+             SELECT ip, first_seen, last_seen, strike_at, clean_count, active_slots, clock_timestamp()
+             FROM unnest($1::text[], $2::timestamptz[], $3::timestamptz[], $4::timestamptz[], $5::bigint[], $6::int[])
+             AS t(ip, first_seen, last_seen, strike_at, clean_count, active_slots)
+             ON CONFLICT (ip) DO UPDATE SET first_seen=LEAST(v.first_seen, EXCLUDED.first_seen), last_seen=GREATEST(v.last_seen, EXCLUDED.last_seen),
+             strike_at=GREATEST(v.strike_at, EXCLUDED.strike_at), clean_count=v.clean_count+EXCLUDED.clean_count,
+             active_slots=GREATEST(v.active_slots, EXCLUDED.active_slots), updated_at=clock_timestamp()"
+        ).bind(ips).bind(first).bind(last).bind(strikes).bind(clean).bind(slots).execute(pool)).await.map_err(|_| sqlx::Error::PoolTimedOut)??;
+        Ok(())
+    }
+
+    pub async fn purge_module(&self, before: OffsetDateTime) -> Result<u64, sqlx::Error> {
+        let pool = self.database.migrated_pool()?;
+        let result = timeout(
+            Duration::from_secs(5),
+            sqlx::query("DELETE FROM waf_known_visitors WHERE last_seen < $1")
+                .bind(before)
+                .execute(pool),
+        )
+        .await
+        .map_err(|_| sqlx::Error::PoolTimedOut)??;
+        Ok(result.rows_affected())
+    }
+}
+
+type ReplicatedRow = (
+    String,
+    OffsetDateTime,
+    OffsetDateTime,
+    OffsetDateTime,
+    i64,
+    i32,
+);
+type ReplicatedRowWithCursor = (
+    String,
+    OffsetDateTime,
+    OffsetDateTime,
+    OffsetDateTime,
+    i64,
+    i32,
+    OffsetDateTime,
+);
+
+impl From<ReplicatedRow> for ReplicatedRecord {
+    fn from(row: ReplicatedRow) -> Self {
+        Self {
+            ip: row.0,
+            first: row.1,
+            last: row.2,
+            strike: row.3,
+            clean: row.4,
+            slots: row.5,
+        }
+    }
+}
+
+fn zero_time() -> OffsetDateTime {
+    OffsetDateTime::from_unix_timestamp(-62_135_596_800).expect("year 1 timestamp")
 }
 
 impl Database {
