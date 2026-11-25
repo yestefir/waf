@@ -406,7 +406,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         "module": "rule-engine",
         "name": "Security Rule Engine",
         "description": "L7 inspection engine evaluating request and response rules",
-        "provides": ["rules.inspect", "rules.inspect-body", "rules.inspect-response", "rules.settings", "rules.status", "rules.reload"],
+        "provides": ["rules.inspect", "rules.inspect-body", "rules.inspect-response", "rules.settings", "rules.status", "rules.categories", "rules.runtime", "rules.reload"],
         "dependencies": [],
         "emits": ["request.blocked", "security.event"],
         "consumers": ["proxy"],
