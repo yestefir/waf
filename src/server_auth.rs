@@ -1,7 +1,7 @@
 use std::{collections::BTreeSet, env, error::Error, ffi::OsString, sync::Arc};
 
 use ring::digest::{SHA256, digest};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::json;
 use subtle::ConstantTimeEq;
 use tonic::Status;
@@ -18,6 +18,7 @@ struct Config {
 struct Principal {
     id: String,
     token_env: String,
+    #[serde(default, deserialize_with = "null_default")]
     scopes: Vec<String>,
     #[serde(default)]
     legacy_header: bool,
@@ -30,14 +31,23 @@ struct Identity {
     legacy: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct AuthRequest {
-    #[serde(default)]
+    #[serde(deserialize_with = "null_default")]
     authorization: String,
-    #[serde(default)]
+    #[serde(deserialize_with = "null_default")]
     legacy_token: String,
-    #[serde(default)]
+    #[serde(deserialize_with = "null_default")]
     scope: String,
+}
+
+fn null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned + Default,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 #[derive(Serialize)]
@@ -88,7 +98,9 @@ fn authorize(identities: &[Identity], request: AuthRequest) -> AuthDecision {
         };
         if !scheme.eq_ignore_ascii_case("Bearer")
             || value.is_empty()
-            || value.bytes().any(|byte| byte.is_ascii_whitespace())
+            || value
+                .bytes()
+                .any(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
         {
             return denied(401);
         }
@@ -130,7 +142,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
     let mut manifest = Manifest::new("server-auth", "1.0.0");
     manifest.capabilities = vec!["server-auth.authorize".into()];
     manifest.requirements = Some(json!({
-        "module": "server-auth", "name": "Server authorization",
+        "module": "server-auth", "name": "Server Authentication",
         "provides": manifest.capabilities, "dependencies": [], "consumers": ["rest-api"],
     }));
     module::run_with_args(manifest, args, |host| {
@@ -139,8 +151,9 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
         host.handle("server-auth.authorize", move |value| {
             let identities = identities.clone();
             async move {
-                let request: AuthRequest = serde_json::from_value(value)
-                    .map_err(|_| Status::invalid_argument("invalid authorization request"))?;
+                let request = serde_json::from_value::<Option<AuthRequest>>(value)
+                    .map_err(|_| Status::invalid_argument("invalid authorization request"))?
+                    .unwrap_or_default();
                 Ok(authorize(&identities, request))
             }
         })?;
