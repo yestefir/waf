@@ -39,17 +39,53 @@ const OPERATIONS: [&str; 9] = [
     "challenge.vouch",
 ];
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 struct Settings {
-    #[serde(default)]
+    #[serde(deserialize_with = "super::default_on_null")]
+    pages_dir: String,
+    #[serde(deserialize_with = "super::default_on_null")]
     secret: String,
-    #[serde(default)]
+    #[serde(deserialize_with = "super::default_on_null")]
+    difficulty: i64,
+    #[serde(deserialize_with = "super::default_on_null")]
+    ttl_seconds: i64,
+    #[serde(deserialize_with = "super::default_on_null")]
     adaptive: bool,
-    #[serde(flatten)]
-    config: Config,
+    #[serde(deserialize_with = "super::default_on_null")]
+    trust_seconds: i64,
+    #[serde(deserialize_with = "super::default_on_null")]
+    max_replay_entries: i64,
+    always_challenge: Option<bool>,
+    exempt_paths: Option<crate::path_policy::AllowedPaths>,
+    #[serde(deserialize_with = "super::default_on_null")]
+    sites: std::collections::BTreeMap<String, Option<super::sites::SitePolicy>>,
 }
 
 impl Settings {
+    fn into_config(self) -> Config {
+        let mut config = Config {
+            pages_dir: self.pages_dir.into(),
+            difficulty: u32::try_from(self.difficulty).unwrap_or(0),
+            ttl_seconds: self.ttl_seconds,
+            trust_seconds: self.trust_seconds,
+            max_replay_entries: usize::try_from(self.max_replay_entries).unwrap_or(0),
+            always_challenge: self.always_challenge.unwrap_or(true),
+            exempt_paths: self.exempt_paths,
+            sites: self
+                .sites
+                .into_iter()
+                .map(|(site, policy)| (site, policy.unwrap_or_default()))
+                .collect(),
+            ..Config::default()
+        };
+        config.adaptive.enabled = self.adaptive;
+        if self.adaptive {
+            config.risk.clean_difficulty_cap.get_or_insert(10);
+        }
+        config
+    }
+
     fn secret(&self) -> Result<String, Box<dyn Error>> {
         for name in ["WAF_CHALLENGE_SECRET", "WAF_JS_CHALLENGE_SECRET"] {
             if let Ok(secret) = std::env::var(name)
@@ -471,16 +507,22 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
         ], "consumers": ["proxy"],
     }));
     module::run_with_args(manifest, args, |host| {
-        let mut settings: Settings = module::load_config(host.directory())?;
+        let settings: Settings = module::load_config(host.directory())?;
         let secret = settings.secret()?;
-        if settings.config.max_replay_entries == 0 {
-            settings.config.max_replay_entries = Config::default().max_replay_entries;
+        if !(1..=20).contains(&settings.difficulty)
+            || !(1..=2_591_940).contains(&settings.ttl_seconds)
+            || !(1..=2_591_940).contains(&settings.trust_seconds)
+        {
+            return Err("invalid challenge difficulty or TTL".into());
         }
-        settings.config.resolve(host.directory());
-        settings.config.adaptive.enabled = settings.adaptive;
-        if settings.adaptive {
-            settings.config.risk.clean_difficulty_cap.get_or_insert(10);
+        if settings.max_replay_entries < 0 || settings.max_replay_entries > 1_000_000 {
+            return Err("max_replay_entries must be 1..1000000 (0 uses default)".into());
         }
+        let mut config = settings.into_config();
+        if config.max_replay_entries == 0 {
+            config.max_replay_entries = Config::default().max_replay_entries;
+        }
+        config.resolve(host.directory());
         let service = Arc::new(OnceLock::<Service>::new());
         for method in OPERATIONS {
             let service = service.clone();
@@ -495,7 +537,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                 }
             })?;
         }
-        let config = Arc::new(settings.config);
+        let config = Arc::new(config);
         let secret = Arc::new(secret);
         Ok(Hooks {
             start: Some(Arc::new(move |host| {

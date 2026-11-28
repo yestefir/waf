@@ -16,11 +16,100 @@ use super::{Config, Controller, LABELS, Observation, now_ms, persistence::Histor
 const METHODS: [&str; 3] = ["challenge.gear", "challenge.observe", "challenge.status"];
 
 #[derive(Default, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 struct ModuleConfig {
+    #[serde(deserialize_with = "super::super::default_on_null")]
     exempt_known: bool,
-    #[serde(flatten)]
-    config: Config,
+    #[serde(deserialize_with = "super::super::default_on_null")]
+    window_seconds: i64,
+    #[serde(deserialize_with = "super::super::default_on_null")]
+    cooldown_seconds: i64,
+    difficulties: Option<Vec<i64>>,
+    #[serde(deserialize_with = "super::super::default_on_null")]
+    min_baseline_rps: f64,
+    #[serde(deserialize_with = "super::super::default_on_null")]
+    max_known_visitors: i64,
+    blocked_thresholds: Option<Vec<i64>>,
+    offender_thresholds: Option<Vec<i64>>,
+    #[serde(deserialize_with = "super::super::default_on_null")]
+    eval_interval_ms: i64,
+}
+
+impl ModuleConfig {
+    fn into_config(self) -> Config {
+        let defaults = Config::default();
+        let difficulties = self
+            .difficulties
+            .filter(|values| values.len() == 3)
+            .map(|values| {
+                std::array::from_fn(|index| {
+                    if values[index] <= 0 {
+                        [9, 13, 17][index]
+                    } else {
+                        values[index].min(20) as u32
+                    }
+                })
+            })
+            .unwrap_or(defaults.difficulties);
+        let blocked_thresholds = self
+            .blocked_thresholds
+            .filter(|values| values.len() == 3)
+            .map(|values| {
+                std::array::from_fn(|index| {
+                    if values[index] <= 0 {
+                        [20, 100, 500][index]
+                    } else {
+                        values[index] as u64
+                    }
+                })
+            })
+            .unwrap_or(defaults.blocked_thresholds);
+        let offender_thresholds = self
+            .offender_thresholds
+            .filter(|values| values.len() == 3)
+            .map(|values| {
+                std::array::from_fn(|index| {
+                    if values[index] <= 0 {
+                        [5, 20, 100][index]
+                    } else {
+                        values[index] as usize
+                    }
+                })
+            })
+            .unwrap_or(defaults.offender_thresholds);
+        Config {
+            exempt_known: self.exempt_known,
+            window_seconds: if self.window_seconds > 0 {
+                self.window_seconds
+            } else {
+                defaults.window_seconds
+            },
+            cooldown_seconds: if self.cooldown_seconds > 0 {
+                self.cooldown_seconds
+            } else {
+                defaults.cooldown_seconds
+            },
+            difficulties,
+            blocked_thresholds,
+            offender_thresholds,
+            min_baseline_rps: if self.min_baseline_rps > 0.0 {
+                self.min_baseline_rps
+            } else {
+                defaults.min_baseline_rps
+            },
+            max_known_visitors: if self.max_known_visitors > 0 {
+                self.max_known_visitors
+            } else {
+                defaults.max_known_visitors
+            },
+            eval_interval_ms: if self.eval_interval_ms > 0 {
+                self.eval_interval_ms
+            } else {
+                defaults.eval_interval_ms
+            },
+            ..defaults
+        }
+    }
 }
 
 struct Service {
@@ -184,8 +273,7 @@ pub(crate) async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<
     }));
     module::run_with_args(manifest, args, |host| {
         let settings: ModuleConfig = module::load_config(host.directory())?;
-        let mut config = settings.config;
-        config.exempt_known = settings.exempt_known;
+        let mut config = settings.into_config();
         config.normalize();
         config.validate()?;
         let service = Arc::new(OnceLock::<Service>::new());

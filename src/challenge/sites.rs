@@ -23,7 +23,7 @@ type Overrides = BTreeMap<String, bool>;
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
 #[derive(Clone, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub(super) struct SitePolicy {
     pub enabled: Option<bool>,
     pub always_challenge: Option<bool>,
