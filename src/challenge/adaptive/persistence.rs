@@ -313,9 +313,11 @@ impl Controller {
         for record in records {
             if let Some(visitor) = self.visitors(&record.ip).get_mut(&record.ip) {
                 visitor.dirty = true;
-                visitor.delta = visitor
-                    .delta
-                    .saturating_add(u32::try_from(record.clean).unwrap_or(u32::MAX));
+                if let Ok(delta) = u32::try_from(record.clean)
+                    && let Some(total) = visitor.delta.checked_add(delta)
+                {
+                    visitor.delta = total;
+                }
             }
         }
     }
