@@ -802,28 +802,61 @@ async fn dispatch(
             let Some(client) = services.challenge.as_ref() else {
                 return make_response(503, json!({"error":"identity linking is not enabled"}));
             };
-            let input: Value = serde_json::from_slice(&request.body)
-                .map_err(|_| Status::invalid_argument("invalid identity link"))?;
+            let input = match strict_json(&request.body, &["account_ref", "old_ip", "new_ip"]) {
+                Ok(v) => v,
+                Err(_) => {
+                    return make_response(
+                        400,
+                        json!({"error":"account_ref and new_ip are required"}),
+                    );
+                }
+            };
             let account = input["account_ref"]
                 .as_str()
-                .filter(|v| !v.is_empty() && v.len() <= 128)
-                .ok_or_else(|| Status::invalid_argument("account_ref and new_ip are required"))?;
+                .filter(|v| valid_account_ref(v))
+                .ok_or_else(|| Status::invalid_argument("account_ref and new_ip are required"));
+            let account = match account {
+                Ok(value) => value,
+                Err(_) => {
+                    return make_response(
+                        400,
+                        json!({"error":"account_ref and new_ip are required"}),
+                    );
+                }
+            };
             let new_ip = input["new_ip"]
                 .as_str()
                 .filter(|v| is_public_ip(v))
-                .ok_or_else(|| Status::invalid_argument("new_ip must be a public IP address"))?;
-            let old_ip = input["old_ip"].as_str().unwrap_or("");
-            if !old_ip.is_empty() && !is_public_ip(old_ip) {
+                .ok_or_else(|| Status::invalid_argument("new_ip must be a public IP address"));
+            let new_ip = match new_ip {
+                Ok(value) => canonical_ip(value.parse().expect("validated public IP")),
+                Err(_) => {
+                    return make_response(
+                        400,
+                        json!({"error":"new_ip must be a public IP address"}),
+                    );
+                }
+            };
+            let raw_old_ip = input["old_ip"].as_str().unwrap_or("");
+            if !raw_old_ip.is_empty() && !is_public_ip(raw_old_ip) {
                 return make_response(400, json!({"error":"old_ip must be a public IP address"}));
             }
+            let old_ip = if raw_old_ip.is_empty() {
+                String::new()
+            } else {
+                canonical_ip(raw_old_ip.parse().expect("validated public IP"))
+            };
             let result = client
                 .call_with_timeout::<_, Value>(
                     "challenge.vouch",
                     json!({"old_ip":old_ip,"new_ip":new_ip,"ttl_seconds":identity_ttl}),
                     timeout,
                 )
-                .await
-                .map_err(|_| Status::unavailable("waf data unavailable"))?;
+                .await;
+            let result = match result {
+                Ok(value) => value,
+                Err(_) => return make_response(503, json!({"error":"waf data unavailable"})),
+            };
             let vouched = result["vouched"].as_bool().unwrap_or(false);
             if let Some(db) = services.postgres.as_ref() {
                 let _=db.call_with_timeout::<_,Value>("postgres.identity.link",json!({"account_ref":account,"old_ip":old_ip,"new_ip":new_ip,"vouched":vouched}),Duration::from_secs(2)).await;
@@ -922,6 +955,14 @@ fn valid_site(site: &str) -> bool {
         && site
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+fn valid_account_ref(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
 }
 
 fn is_public_ip(value: &str) -> bool {
