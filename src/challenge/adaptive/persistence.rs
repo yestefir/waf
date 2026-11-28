@@ -17,7 +17,8 @@ use waf::module::Client;
 
 use super::{Controller, SLOT_MS, now_ms};
 
-const PAGE: usize = 512;
+const PAGE: usize = 1_000;
+const MAX_STRIKE_ONLY_PER_FLUSH: usize = 5_000;
 const RPC_TIMEOUT: Duration = Duration::from_millis(900);
 
 #[derive(Serialize, Deserialize)]
@@ -88,9 +89,9 @@ impl History {
                 () = cancel.cancelled() => break,
                 () = wait_strike(strike_at) => {
                     strike_at = None;
-                    self.flush(&controller, Some(&cancel), 8).await;
+                    self.flush(&controller, Some(&cancel)).await;
                 }
-                _ = flush.tick() => self.flush(&controller, Some(&cancel), 8).await,
+                _ = flush.tick() => self.flush(&controller, Some(&cancel)).await,
                 _ = sync.tick() => {
                     let result = tokio::select! {
                         () = cancel.cancelled() => break,
@@ -115,7 +116,7 @@ impl History {
                 }
             }
         }
-        self.flush(&controller, None, 3).await;
+        self.flush(&controller, None).await;
     }
 
     async fn refresh(
@@ -217,17 +218,13 @@ impl History {
         Ok(false)
     }
 
-    async fn flush(
-        &self,
-        controller: &Controller,
-        cancel: Option<&CancellationToken>,
-        pages: usize,
-    ) {
-        for _ in 0..pages {
+    async fn flush(&self, controller: &Controller, cancel: Option<&CancellationToken>) {
+        let mut strike_only = MAX_STRIKE_ONLY_PER_FLUSH;
+        loop {
             if cancel.is_some_and(CancellationToken::is_cancelled) {
                 return;
             }
-            let records = controller.pending_records();
+            let records = controller.pending_records(&mut strike_only);
             if records.is_empty() {
                 return;
             }
@@ -259,11 +256,20 @@ impl History {
 }
 
 impl Controller {
-    fn pending_records(&self) -> Vec<Record> {
+    fn pending_records(&self, strike_only: &mut usize) -> Vec<Record> {
         let mut batch = Vec::new();
         for shard in &self.visitors {
             let mut visitors = shard.lock().expect("adaptive visitors");
-            for (&ip, visitor) in visitors.iter_mut().filter(|(_, visitor)| visitor.dirty) {
+            for (&ip, visitor) in visitors.iter_mut() {
+                if !visitor.dirty {
+                    continue;
+                }
+                if visitor.clean == 0 && visitor.slots == 0 {
+                    if *strike_only == 0 {
+                        continue;
+                    }
+                    *strike_only -= 1;
+                }
                 batch.push(Record {
                     ip,
                     first: stamp(visitor.first),
@@ -286,6 +292,7 @@ impl Controller {
         for record in records {
             if let Some(visitor) = self.visitors(record.ip).get_mut(&record.ip) {
                 visitor.dirty = true;
+                visitor.delta = visitor.delta.saturating_add(record.clean);
             }
         }
     }
