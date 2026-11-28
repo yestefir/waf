@@ -1,0 +1,7 @@
+{
+  "id": "geoip",
+  "version": "1.2.0",
+  "binary": "waf --module geoip",
+  "config": "geoip/config.default.yml",
+  "capabilities": ["geo.lookup"]
+}
