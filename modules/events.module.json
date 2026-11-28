@@ -3,9 +3,6 @@
   "version": "1.1.0",
   "binary": "waf --module events",
   "config": "events/config.default.yml",
-  "capabilities": ["events.store", "events.recent", "events.stats"],
-  "optional": {
-    "postgres": "^1.0.0"
-  },
+  "capabilities": ["events.store"],
   "subscriptions": ["security.event"]
 }

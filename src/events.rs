@@ -12,6 +12,7 @@ use std::{
 use http::{HeaderValue, Request, Uri, header};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Value, json};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::{
     fs::OpenOptions,
@@ -312,6 +313,35 @@ pub struct Audit<'a> {
 impl<'a> Audit<'a> {
     pub fn client_ip(&self) -> IpAddr {
         self.ip
+    }
+
+    pub(crate) fn module_event(&self, stage: &str, category: &str, rule: &str) -> Value {
+        let category = match stage {
+            "request-limits" => "limit",
+            "rate-limit" => "rate_limit",
+            "ip-filter" => "bad_user_agent",
+            _ => category,
+        };
+        let user_agent = self
+            .user_agent
+            .as_ref()
+            .map(|value| String::from_utf8_lossy(value.as_bytes()));
+        let time = OffsetDateTime::now_utc()
+            .format(&Rfc3339)
+            .unwrap_or_default();
+        json!({
+            "time":time,
+            "site":self.site,
+            "ip":self.ip.to_string(),
+            "method":self.method.as_str(),
+            "path":self.uri.path(),
+            "category":category,
+            "rule":rule,
+            "severity":"high",
+            "action":"blocked",
+            "user_agent":truncate(user_agent.as_deref().unwrap_or_default()),
+            "detail":truncate(&format!("stage={stage}"))
+        })
     }
 
     pub fn with_challenge(mut self, challenge: Option<&'a Challenge>) -> Self {

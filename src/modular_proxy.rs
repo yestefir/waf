@@ -196,6 +196,9 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
         .optional
         .insert("reputation".into(), "^1.0.0".into());
     manifest.optional.insert("ip-share".into(), "^1.0.0".into());
+    manifest.optional.insert("identity".into(), "^1.1.0".into());
+    manifest.optional.insert("events".into(), "^1.0.0".into());
+    manifest.optional.insert("postgres".into(), "^1.0.0".into());
     let mut dependencies: Vec<_> = SERVICES
         .into_iter()
         .map(|(module, version)| {
@@ -230,6 +233,27 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
         "active_when_missing": true, "fallback_behavior": "fail_open_for_shared_lists",
         "capabilities_used": ["ipshare.inspect"],
     }));
+    for (module, version, capability, fallback) in [
+        (
+            "identity",
+            "^1.1.0",
+            "identity.assert",
+            "omit_identity_assertion",
+        ),
+        ("events", "^1.0.0", "events.add", "local_event_store"),
+        (
+            "postgres",
+            "^1.0.0",
+            "postgres.events.add",
+            "local_database",
+        ),
+    ] {
+        dependencies.push(json!({
+            "module":module,"required":false,"version":version,
+            "active_when_missing":true,"fallback_behavior":fallback,
+            "capabilities_used":[capability],
+        }));
+    }
     manifest.requirements = Some(json!({
         "module": "proxy", "name": "Traffic Proxy", "provides": manifest.capabilities,
         "dependencies": dependencies,
@@ -331,6 +355,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
 }
 
 pub struct Clients {
+    host: Host,
     ip: Client,
     limits: Client,
     rate: Client,
@@ -341,6 +366,9 @@ pub struct Clients {
     crawler: Option<Client>,
     pub reputation: Option<Arc<reputation::rpc::Peer>>,
     pub ip_share: Option<Arc<ip_share::rpc::Peer>>,
+    identity: Option<Client>,
+    events: Option<Client>,
+    postgres: Option<Client>,
     crawler_timeout: Duration,
     bots: BotPolicy,
     timeout: Duration,
@@ -356,6 +384,11 @@ struct RuleSettings {
 #[derive(Deserialize)]
 struct LimitSettings {
     max_header_bytes: usize,
+}
+
+#[derive(Deserialize)]
+struct Assertion {
+    assertion: String,
 }
 
 #[derive(Deserialize)]
@@ -432,6 +465,9 @@ impl Clients {
         let crawler = host.optional_service("crawler")?;
         let reputation = host.optional_service("reputation")?;
         let ip_share = host.optional_service("ip-share")?;
+        let identity = host.optional_service("identity")?;
+        let events = host.optional_service("events")?;
+        let postgres = host.optional_service("postgres")?;
         for client in [&ip, &limits, &rate, &filter, &rules]
             .into_iter()
             .chain(maintenance.as_ref())
@@ -439,6 +475,9 @@ impl Clients {
             .chain(crawler.as_ref())
             .chain(reputation.as_ref())
             .chain(ip_share.as_ref())
+            .chain(identity.as_ref())
+            .chain(events.as_ref())
+            .chain(postgres.as_ref())
         {
             let status: ModuleStatus = client
                 .call_with_timeout("runtime.status", (), timeout)
@@ -462,6 +501,7 @@ impl Clients {
             return Err(Status::failed_precondition("invalid module header limit"));
         }
         Ok(Self {
+            host: host.clone(),
             ip,
             limits,
             rate,
@@ -473,6 +513,9 @@ impl Clients {
             reputation: reputation
                 .map(|client| Arc::new(reputation::rpc::Peer::new(client, timeout))),
             ip_share: ip_share.map(|client| Arc::new(ip_share::rpc::Peer::new(client, timeout))),
+            identity,
+            events,
+            postgres,
             crawler_timeout,
             bots,
             timeout,
@@ -486,6 +529,78 @@ impl Clients {
             "remote_addr": peer,
             "header": encode_headers(request, |key| matches!(key, "x-forwarded-for" | "cf-connecting-ip")),
         }), self.timeout).await
+    }
+
+    pub async fn identity_assertion(&self, ip: IpAddr) -> Result<Option<String>, Status> {
+        let Some(identity) = &self.identity else {
+            return Ok(None);
+        };
+        let result: Assertion = identity
+            .call_with_timeout("identity.assert", json!({"ip":ip}), self.timeout)
+            .await?;
+        if result.assertion.len() > 8192
+            || !result.assertion.starts_with("v1.")
+            || result.assertion.contains(['\r', '\n'])
+        {
+            return Err(Status::invalid_argument("invalid identity assertion"));
+        }
+        Ok(Some(result.assertion))
+    }
+
+    pub async fn record_request(&self) {
+        if let Some(events) = &self.events
+            && let Err(error) = events
+                .call_with_timeout::<_, Value>("events.count-request", json!({}), self.timeout)
+                .await
+        {
+            tracing::warn!(code = %error.code(), "event request count failed");
+        }
+        if let Some(postgres) = &self.postgres
+            && let Err(error) = postgres
+                .call_with_timeout::<_, Value>("postgres.requests.add", json!({}), self.timeout)
+                .await
+        {
+            tracing::warn!(code = %error.code(), "PostgreSQL request count failed");
+        }
+    }
+
+    pub async fn record_blocked(
+        &self,
+        event: Value,
+        site: &str,
+        ip: IpAddr,
+        reason: &str,
+        stage: &str,
+        emit: bool,
+    ) {
+        if let Some(events) = &self.events
+            && let Err(error) = events
+                .call_with_timeout::<_, Value>("events.add", event.clone(), self.timeout)
+                .await
+        {
+            tracing::warn!(code = %error.code(), "event write failed");
+        }
+        if let Some(postgres) = &self.postgres
+            && let Err(error) = postgres
+                .call_with_timeout::<_, Value>(
+                    "postgres.events.add",
+                    json!({"event":event}),
+                    self.timeout,
+                )
+                .await
+        {
+            tracing::warn!(code = %error.code(), "PostgreSQL event write failed");
+        }
+        if emit
+            && let Err(error) = self.host.emit(
+                "request.blocked",
+                json!({
+                    "site":site,"ip":ip,"client_ip":ip,"reason":reason,"stage":stage
+                }),
+            )
+        {
+            tracing::warn!(code = %error.code(), "blocked event delivery failed");
+        }
     }
 
     pub fn limit_input(

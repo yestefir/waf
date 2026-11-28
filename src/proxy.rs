@@ -438,6 +438,9 @@ pub async fn handle(
                 .into_response(),
         );
     }
+    if let Some(clients) = modules {
+        clients.record_request().await;
+    }
     let remote_crawler = modules.filter(|clients| clients.crawler_enabled());
     let public_crawler_read = (state.crawler.is_some() || remote_crawler.is_some())
         && state
@@ -492,7 +495,8 @@ pub async fn handle(
             Err(error) => return module_unavailable("request-limits", error),
         };
         if !policy.decision.allowed {
-            return module_rejection(&audit, "request-limits", &policy.decision, false);
+            return module_rejection(&audit, "request-limits", &policy.decision, false, modules)
+                .await;
         }
         if policy.max_body_bytes == 0 {
             return module_unavailable(
@@ -773,6 +777,15 @@ pub async fn handle(
             && let Some(response) =
                 state.crawler_denial(&audit, denial.category, denial.rule, "", denial.message)
         {
+            record_module_blocked(
+                clients,
+                &audit,
+                "crawler",
+                denial.category,
+                denial.rule,
+                true,
+            )
+            .await;
             return response;
         }
         Some(verdict)
@@ -780,7 +793,7 @@ pub async fn handle(
         None
     };
 
-    if modules.is_some()
+    if let Some(clients) = modules
         && scope.category_enabled("path_shield")
         && let Some(response) = state.shield_response(
             &audit,
@@ -790,6 +803,15 @@ pub async fn handle(
             original_authority(request.uri(), request.headers()).as_ref(),
         )
     {
+        record_module_blocked(
+            clients,
+            &audit,
+            "path-shield",
+            "path_shield",
+            "shielded-path",
+            true,
+        )
+        .await;
         return response;
     }
 
@@ -1146,23 +1168,37 @@ pub async fn handle(
     {
         return module_unavailable("challenge", status);
     }
-    let assertion = if site.site.identity != Some(false)
-        && let Some(identity) = &state.identity
-    {
-        let history = match &state.visitor_history {
-            Some(store) => store.touch(client_ip).await.map(Some),
-            None => Ok(None),
-        };
-        match identity.assertion_with_history(client_ip, history).await {
-            Ok(value) => Some(HeaderValue::from_str(&value).expect("base64 identity assertion")),
-            Err(reason) => {
-                tracing::debug!(reason, "WAF identity unavailable");
-                return error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "client identity unavailable",
-                );
+    let assertion = if site.site.identity != Some(false) {
+        let value = if let Some(clients) = modules {
+            match clients.identity_assertion(client_ip).await {
+                Ok(value) => value,
+                Err(status) => {
+                    tracing::debug!(code = %status.code(), "WAF identity unavailable");
+                    return error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "client identity unavailable",
+                    );
+                }
             }
-        }
+        } else if let Some(identity) = &state.identity {
+            let history = match &state.visitor_history {
+                Some(store) => store.touch(client_ip).await.map(Some),
+                None => Ok(None),
+            };
+            match identity.assertion_with_history(client_ip, history).await {
+                Ok(value) => Some(value),
+                Err(reason) => {
+                    tracing::debug!(reason, "WAF identity unavailable");
+                    return error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "client identity unavailable",
+                    );
+                }
+            }
+        } else {
+            None
+        };
+        value.map(|value| HeaderValue::from_str(&value).expect("base64 identity assertion"))
     } else {
         None
     };
@@ -1449,21 +1485,30 @@ async fn module_gate(
             {
                 warn!(code = %status.code(), "reputation strike failed");
             }
-            Some(module_rejection(audit, stage, &decision, response_body))
+            Some(module_rejection(audit, stage, &decision, response_body, Some(clients)).await)
         }
         Err(error) => Some(module_unavailable(stage, error)),
     }
 }
 
-fn module_rejection(
+async fn module_rejection(
     audit: &Audit<'_>,
     stage: &str,
     decision: &modular_proxy::Decision,
     response_body: bool,
+    clients: Option<&Clients>,
 ) -> Response<Body> {
     let reason = decision.reason.as_deref().unwrap_or("rejected");
     let (category, rule) = reason.split_once(':').unwrap_or((stage, reason));
     let ray = audit.record(category, rule, "medium", "blocked", "");
+    if let Some(clients) = clients {
+        let emit = !response_body
+            && matches!(
+                stage,
+                "request-limits" | "rate-limit" | "ip-filter" | "rule-engine"
+            );
+        record_module_blocked(clients, audit, stage, category, rule, emit).await;
+    }
     if response_body {
         return withheld_response(ray.as_deref());
     }
@@ -1478,6 +1523,21 @@ fn module_rejection(
             .insert(header::RETRY_AFTER, HeaderValue::from(retry));
     }
     with_ray(response, ray)
+}
+
+async fn record_module_blocked(
+    clients: &Clients,
+    audit: &Audit<'_>,
+    stage: &str,
+    category: &str,
+    rule: &str,
+    emit: bool,
+) {
+    let event = audit.module_event(stage, category, rule);
+    let reason = format!("{category}:{rule}");
+    clients
+        .record_blocked(event, audit.site, audit.client_ip(), &reason, stage, emit)
+        .await;
 }
 
 fn module_unavailable(stage: &str, status: tonic::Status) -> Response<Body> {

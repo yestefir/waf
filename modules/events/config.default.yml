@@ -1,2 +1,1 @@
 log_file: data/events.jsonl
-call_timeout_seconds: 5
