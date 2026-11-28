@@ -1,0 +1,5 @@
+secret_env: WAF_ASSERTION_SECRET
+callback_env: WAF_CALLBACK_TOKEN
+max_skew: 1m
+dependency_errors: fail
+call_timeout_seconds: 5
