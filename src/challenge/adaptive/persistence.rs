@@ -310,10 +310,15 @@ impl Controller {
             }
             let ip = record.ip.clone();
             let mut visitors = self.visitors(&ip);
+            let existed = visitors.contains_key(&ip);
             let visitor = self.entry(&mut visitors, &ip, now);
             let first = millis(record.first).div_euclid(1_000) * 1_000;
             if first > 0 {
-                visitor.first = visitor.first.min(first);
+                visitor.first = if existed {
+                    visitor.first.min(first)
+                } else {
+                    first
+                };
             }
             visitor.last = visitor.last.max(last);
             visitor.strike = visitor
