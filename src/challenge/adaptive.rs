@@ -378,7 +378,7 @@ impl Controller {
     pub fn known_policy(&self, decision: &Decision, now: i64) -> KnownPolicy {
         let mut first_before = now - self.config.known_min_age_seconds * 1_000;
         if decision.attack_start != 0 {
-            first_before = first_before.min(decision.attack_start - 1);
+            first_before = first_before.min(decision.attack_start.div_euclid(1_000) * 1_000 - 1);
         }
         KnownPolicy {
             first_before,
