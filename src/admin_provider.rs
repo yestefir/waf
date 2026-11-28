@@ -337,21 +337,25 @@ async fn dispatch(
             }
         }
         ("GET", "/api/runtime/status") => {
-            let runtime = optional_call(
-                services.rules.as_ref(),
-                "rules.runtime",
-                json!({"mode":"block","categories":{},"applied_version":0}),
-                timeout,
-            )
-            .await?
-            .unwrap_or(json!({"mode":"block","categories":{},"applied_version":0}));
+            let runtime = match services.rules.as_ref() {
+                None => json!({"mode":"block","categories":{},"applied_version":0}),
+                Some(client) => match client
+                    .call_with_timeout::<_, Value>("rules.runtime", json!({}), timeout)
+                    .await
+                {
+                    Ok(value) => value,
+                    Err(_) => return make_response(503, json!({"error":"waf data unavailable"})),
+                },
+            };
             let challenge = optional_call(
                 services.challenge.as_ref(),
                 "challenge.status",
                 json!({}),
                 timeout,
             )
-            .await?
+            .await
+            .ok()
+            .flatten()
             .unwrap_or(json!({}));
             let rate = optional_call(
                 services.rate.as_ref(),
@@ -359,7 +363,9 @@ async fn dispatch(
                 json!({}),
                 timeout,
             )
-            .await?
+            .await
+            .ok()
+            .flatten()
             .unwrap_or(json!({}));
             (
                 200,
