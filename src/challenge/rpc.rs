@@ -83,27 +83,33 @@ struct Service {
     grants: Grants,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct Call {
-    #[serde(default)]
+    #[serde(deserialize_with = "super::default_on_null")]
     site: String,
     method: Option<String>,
     uri: Option<String>,
-    ip: IpAddr,
-    #[serde(default)]
+    #[serde(deserialize_with = "super::default_on_null")]
+    ip: String,
+    #[serde(deserialize_with = "super::default_on_null")]
     host: String,
     header: Option<Headers>,
-    #[serde(default)]
+    #[serde(deserialize_with = "super::default_on_null")]
     body: String,
-    #[serde(default)]
+    #[serde(deserialize_with = "super::default_on_null")]
     verified: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct Event {
+    #[serde(deserialize_with = "super::default_on_null")]
     site: String,
-    client_ip: IpAddr,
+    #[serde(deserialize_with = "super::default_on_null")]
+    client_ip: String,
     #[serde(rename = "type")]
+    #[serde(deserialize_with = "super::default_on_null")]
     kind: String,
 }
 
@@ -113,8 +119,10 @@ struct Sites {
     sites: Option<Vec<String>>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct Change {
+    #[serde(deserialize_with = "super::default_on_null")]
     site: String,
     enabled: Option<bool>,
 }
@@ -257,7 +265,7 @@ impl Service {
                 return Ok(json!({"sites": sites}));
             }
             "challenge.site.set" => {
-                let change: Change = decode(value)?;
+                let change = decode::<Option<Change>>(value)?.unwrap_or_default();
                 if !valid_site_id(&change.site) {
                     return Err(Status::invalid_argument("invalid challenge site"));
                 }
@@ -273,13 +281,23 @@ impl Service {
                 return Ok(json!({"sites": {(change.site): state}}));
             }
             "challenge.observe" => {
-                let event: Event = decode(value)?;
-                self.observe(&event.site, event.client_ip.to_canonical(), &event.kind)
+                let event = decode::<Option<Event>>(value)?.unwrap_or_default();
+                let ip = event
+                    .client_ip
+                    .parse::<IpAddr>()
+                    .map_err(|_| Status::invalid_argument("site and valid client_ip required"))?;
+                if event.site.is_empty() {
+                    return Err(Status::invalid_argument(
+                        "site and valid client_ip required",
+                    ));
+                }
+                self.observe(&event.site, ip.to_canonical(), &event.kind)
                     .await?;
                 return Ok(json!({}));
             }
             "challenge.vouch" => {
-                let vouched = self.grants.issue(&self.challenge, decode(value)?).await?;
+                let request = decode::<Option<super::grants::Vouch>>(value)?.unwrap_or_default();
+                let vouched = self.grants.issue(&self.challenge, request).await?;
                 return Ok(json!({"vouched": vouched}));
             }
             _ => {}
@@ -291,23 +309,32 @@ impl Service {
             self.challenge.record_storage_error();
             return Err(error);
         }
-        let mut input: Call = decode(value)?;
-        input.ip = input.ip.to_canonical();
+        let input = decode::<Option<Call>>(value)?.unwrap_or_default();
         let gateway = operation == "challenge.check";
+        let ip = input.ip.parse::<IpAddr>().map_err(|_| {
+            Status::invalid_argument(if gateway {
+                "site and valid resolved IP required"
+            } else {
+                "invalid client IP"
+            })
+        })?;
+        if gateway && input.site.is_empty() {
+            return Err(Status::invalid_argument(
+                "site and valid resolved IP required",
+            ));
+        }
+        let ip = ip.to_canonical();
         let (method, uri) = if gateway {
-            if input.site.is_empty() {
-                return Err(Status::invalid_argument("challenge site required"));
-            }
-            let method = input
-                .method
-                .as_deref()
-                .and_then(|method| method.parse::<Method>().ok())
-                .ok_or_else(|| Status::invalid_argument("invalid challenge method"))?;
             let uri: Uri = input
                 .uri
                 .as_deref()
                 .and_then(|uri| uri.parse().ok())
                 .ok_or_else(|| Status::invalid_argument("invalid challenge URI"))?;
+            let method = input
+                .method
+                .as_deref()
+                .and_then(|method| method.parse::<Method>().ok())
+                .ok_or_else(|| Status::invalid_argument("invalid challenge method"))?;
             (method, uri)
         } else if operation == "challenge.verify" {
             (Method::POST, Uri::from_static(VERIFY_PATH))
@@ -332,7 +359,7 @@ impl Service {
         if gateway && !self.challenge.enabled_for(&input.site).await {
             return Ok(json!({"allowed": true}));
         }
-        let decision = self.decision(&input.site, input.ip, gateway).await?;
+        let decision = self.decision(&input.site, ip, gateway).await?;
         if gateway
             && !verification
             && (verified
@@ -350,7 +377,7 @@ impl Service {
         } else {
             "http"
         };
-        let scope = Scope::new(&input.site, scheme, &input.host, &headers, input.ip);
+        let scope = Scope::new(&input.site, scheme, &input.host, &headers, ip);
         let response = if verification {
             let mut request = Request::new(Body::from(input.body));
             *request.method_mut() = method;
@@ -372,7 +399,7 @@ impl Service {
                     });
                 self.observe(
                     &input.site,
-                    input.ip,
+                    ip,
                     if blocked { "blocked" } else { "challenged" },
                 )
                 .await?;
@@ -381,27 +408,23 @@ impl Service {
         } else {
             let assessment = self
                 .challenge
-                .assess(input.ip, None, &decision)
+                .assess(ip, None, &decision)
                 .await
                 .map_err(|_| Status::unavailable("challenge state unavailable"))?;
             let cleared = self.challenge.can_pass(&scope, &headers, &assessment)
-                || (gateway
-                    && self
-                        .challenge
-                        .known(input.ip, &decision, None, &assessment)
-                        .await)
+                || (gateway && self.challenge.known(ip, &decision, None, &assessment).await)
                 || (operation != "challenge.page"
                     && self.challenge.adaptive.is_some()
                     && assessment.level != super::risk::Level::Malicious
                     && self
                         .grants
-                        .active(&self.challenge, input.ip, &assessment.signal)
+                        .active(&self.challenge, ip, &assessment.signal)
                         .await?);
             if operation == "challenge.clearance" || (gateway && cleared) {
                 return Ok(json!({"allowed": cleared}));
             }
             if gateway {
-                self.observe(&input.site, input.ip, "challenged").await?;
+                self.observe(&input.site, ip, "challenged").await?;
             }
             self.challenge
                 .page(&scope, &crate::events::ray_id(), &assessment)

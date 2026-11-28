@@ -54,12 +54,15 @@ impl TrustState {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 pub(super) struct Vouch {
-    #[serde(default)]
+    #[serde(deserialize_with = "super::default_on_null")]
     old_ip: String,
-    new_ip: IpAddr,
-    ttl_seconds: u64,
+    #[serde(deserialize_with = "super::default_on_null")]
+    new_ip: String,
+    #[serde(deserialize_with = "super::default_on_null")]
+    ttl_seconds: i64,
 }
 
 #[derive(Default)]
@@ -108,6 +111,16 @@ impl Grants {
     }
 
     pub async fn issue(&self, challenge: &Challenge, request: Vouch) -> Result<bool, Status> {
+        let invalid = || {
+            Status::invalid_argument(
+                "valid new_ip, optional old_ip and ttl_seconds (1..604800) required",
+            )
+        };
+        let ip = request
+            .new_ip
+            .parse::<IpAddr>()
+            .map_err(|_| invalid())?
+            .to_canonical();
         let old = if request.old_ip.is_empty() {
             None
         } else {
@@ -115,14 +128,13 @@ impl Grants {
                 request
                     .old_ip
                     .parse::<IpAddr>()
-                    .map_err(|_| Status::invalid_argument("invalid previous IP"))?
+                    .map_err(|_| invalid())?
                     .to_canonical(),
             )
         };
         if !(1..=604800).contains(&request.ttl_seconds) {
-            return Err(Status::invalid_argument("invalid vouch lifetime"));
+            return Err(invalid());
         }
-        let ip = request.new_ip.to_canonical();
         if old == Some(ip) {
             return Ok(false);
         }
@@ -143,7 +155,7 @@ impl Grants {
         }
         let grant = Grant {
             issued: now,
-            expires: now + request.ttl_seconds as i64 * 1_000,
+            expires: now + request.ttl_seconds * 1_000,
             risk_at: new_risk_at,
         };
         if let Some(store) = &challenge.redis {
@@ -163,14 +175,14 @@ impl Grants {
                 if risk_at > now || (risk_at > 0 && risk_at + challenge.risky_ttl * 1_000 > now) {
                     return Ok(false);
                 }
-                let until = from_ms(now + request.ttl_seconds as i64 * 1_000);
+                let until = from_ms(now + request.ttl_seconds * 1_000);
                 state.until = until;
                 state.risk_at = from_ms(max(risk_at, new_risk_at));
                 state.expires = max_time(state.expires, until);
                 state.vouched = true;
                 let value = serde_json::to_string(&state).map_err(|_| unavailable())?;
                 let remaining = max(
-                    request.ttl_seconds as i64,
+                    request.ttl_seconds,
                     state.expires.unix_timestamp() - OffsetDateTime::now_utc().unix_timestamp(),
                 );
                 if remaining > 30 * 24 * 3600 {
