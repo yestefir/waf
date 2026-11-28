@@ -294,13 +294,21 @@ impl Service {
         } else {
             (Method::GET, Uri::from_static("/"))
         };
-        if input.body.len() > 4096 {
+        let verified = input.verified && matches!(method, Method::GET | Method::HEAD);
+        let verification = uri.path() == VERIFY_PATH;
+        if operation == "challenge.verify" && input.body.len() > 64 * 1024 {
+            return Err(Status::invalid_argument("verification body exceeds 64 KiB"));
+        }
+        if gateway && verification && input.body.len() > 4096 {
             return Err(Status::invalid_argument(
                 "verification body exceeds 4096 bytes",
             ));
         }
-        let verified = input.verified && matches!(method, Method::GET | Method::HEAD);
-        let verification = uri.path() == VERIFY_PATH;
+        if matches!(operation, "challenge.page" | "challenge.clearance")
+            && input.body.len() > 64 * 1024
+        {
+            return Err(Status::invalid_argument("request body exceeds 64 KiB"));
+        }
         if gateway && !self.challenge.enabled_for(&input.site).await {
             return Ok(json!({"allowed": true}));
         }
