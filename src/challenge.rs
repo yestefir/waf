@@ -376,7 +376,7 @@ impl Challenge {
         redis: Option<Storage>,
     ) -> Result<Arc<Self>, Box<dyn std::error::Error>> {
         if !(1..=20).contains(&config.difficulty)
-            || !(1..=2_592_000).contains(&config.ttl_seconds)
+            || !(1..=2_591_940).contains(&config.ttl_seconds)
             || !(1..=1_000_000).contains(&config.max_replay_entries)
         {
             return Err("invalid challenge difficulty, TTL or replay limit".into());
