@@ -367,11 +367,7 @@ async fn call(
                 .offenders(hours, input.threshold, input.days)
                 .await
                 .map_err(internal)?;
-            Ok(if offenders.is_empty() {
-                Value::Null
-            } else {
-                json!(offenders)
-            })
+            Ok(json!(offenders))
         }
         "postgres.visitors.touch" => {
             let ip = input
