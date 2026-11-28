@@ -7,7 +7,7 @@ use std::{
 };
 
 use ipnet::IpNet;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::json;
 use tokio::sync::watch;
 use tonic::Status;
@@ -65,11 +65,21 @@ impl Settings {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct Request {
-    ip: IpAddr,
-    #[serde(default)]
+    #[serde(deserialize_with = "null_default")]
+    ip: String,
+    #[serde(deserialize_with = "null_default")]
     user_agent: String,
+}
+
+fn null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned + Default,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -121,12 +131,19 @@ pub(crate) struct CheckResult<'a> {
     pub social_preview: bool,
 }
 
-async fn verify<'a>(verifier: &'a Verifier, request: &'a Request) -> CheckResult<'a> {
+async fn verify<'a>(
+    verifier: &'a Verifier,
+    request: &'a Request,
+) -> Result<CheckResult<'a>, Status> {
     let ua = &request.user_agent;
-    let ip = request.ip.to_canonical();
+    let ip = request
+        .ip
+        .parse::<IpAddr>()
+        .map_err(|_| Status::invalid_argument("invalid IP address"))?
+        .to_canonical();
     let ai = ai_crawler(ua);
     let scrape = scraper(ua);
-    CheckResult {
+    Ok(CheckResult {
         dns: verifier.check(ua, ip).await.into(),
         ranges: verifier.published.report(ua, ip),
         claims_crawler: verifier.rules.iter().any(|rule| rule.ua.is_match(ua)),
@@ -136,7 +153,7 @@ async fn verify<'a>(verifier: &'a Verifier, request: &'a Request) -> CheckResult
         scraper: scrape.map(Into::into),
         is_scraper: scrape.is_some(),
         social_preview: social_preview(ua),
-    }
+    })
 }
 
 pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
@@ -146,6 +163,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
     manifest.capabilities = vec!["crawler.verify".into()];
     manifest.requirements = Some(json!({
         "module": "crawler", "name": "Bot & Crawler Verification", "provides": manifest.capabilities,
+        "description": "DNS crawler verification, published bot IP ranges and search engine crawler bypass",
         "dependencies": [], "consumers": ["rule-engine", "ip-filter", "proxy"],
     }));
     module::run_with_args(manifest, args, |host| {
@@ -156,10 +174,10 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
         host.handle("crawler.verify", move |value| {
             let verifier = inspection.clone();
             async move {
-                let request: Request = serde_json::from_value(value).map_err(|_| {
-                    Status::invalid_argument("invalid crawler verification request")
-                })?;
-                serde_json::to_value(verify(&verifier, &request).await)
+                let request = serde_json::from_value::<Option<Request>>(value)
+                    .map_err(|_| Status::invalid_argument("invalid crawler verification request"))?
+                    .unwrap_or_default();
+                serde_json::to_value(verify(&verifier, &request).await?)
                     .map_err(|_| Status::internal("invalid crawler result"))
             }
         })?;
