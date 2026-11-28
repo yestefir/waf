@@ -93,11 +93,11 @@ impl Service {
     }
 
     fn observe(&self, request: Request, kind: Observation) -> Result<(), Status> {
-        let ip = request.ip()?;
         let monitor = self.monitor(&request.site)?;
+        let ip = (!request.client_ip.is_empty()).then(|| request.client_ip.clone());
         self.controller.observe_on(&monitor, ip, kind);
         if matches!(kind, Observation::Blocked)
-            && ip.is_some()
+            && !request.client_ip.is_empty()
             && let Some(history) = &self.history
         {
             history.strikes.notify_one();
@@ -123,19 +123,7 @@ impl Service {
                     "challenged" => Observation::Challenged,
                     _ => return Err(Status::invalid_argument("invalid challenge observation")),
                 };
-                let monitor = self.monitor(&request.site)?;
-                let ip = request
-                    .client_ip
-                    .parse::<IpAddr>()
-                    .ok()
-                    .map(|ip| ip.to_canonical());
-                self.controller.observe_on(&monitor, ip, kind);
-                if matches!(kind, Observation::Blocked)
-                    && ip.is_some()
-                    && let Some(history) = &self.history
-                {
-                    history.strikes.notify_one();
-                }
+                self.observe(request, kind)?;
                 Ok(json!({"recorded": true}))
             }
             "challenge.status" => {

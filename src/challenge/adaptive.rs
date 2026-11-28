@@ -191,7 +191,7 @@ pub(crate) enum Observation {
 pub(super) struct Controller {
     config: Config,
     monitors: RwLock<BTreeMap<String, Arc<Mutex<Monitor>>>>,
-    visitors: [Mutex<HashMap<IpAddr, Visitor>>; 64],
+    visitors: [Mutex<HashMap<String, Visitor>>; 64],
     persistence: bool,
 }
 
@@ -245,9 +245,9 @@ impl Controller {
             .clone()
     }
 
-    fn visitors(&self, ip: IpAddr) -> std::sync::MutexGuard<'_, HashMap<IpAddr, Visitor>> {
+    fn visitors(&self, ip: &str) -> std::sync::MutexGuard<'_, HashMap<String, Visitor>> {
         let mut hash = 2_166_136_261u32;
-        for byte in ip.to_string().bytes() {
+        for byte in ip.bytes() {
             hash ^= u32::from(byte);
             hash = hash.wrapping_mul(16_777_619);
         }
@@ -258,14 +258,14 @@ impl Controller {
 
     pub fn observe(&self, site: &str, ip: IpAddr, kind: Observation) {
         let monitor = self.monitor(site);
-        self.observe_on(&monitor, Some(ip), kind);
+        self.observe_on(&monitor, Some(ip.to_string()), kind);
     }
 
-    fn observe_on(&self, monitor: &Mutex<Monitor>, ip: Option<IpAddr>, kind: Observation) {
+    fn observe_on(&self, monitor: &Mutex<Monitor>, ip: Option<String>, kind: Observation) {
         let now = now_ms();
         let blocked = matches!(kind, Observation::Blocked);
         let mut monitor = monitor.lock().expect("adaptive site");
-        monitor.record(now, blocked, ip, &self.config);
+        monitor.record(now, blocked, ip.as_deref(), &self.config);
         drop(monitor);
         let now = now.div_euclid(1_000) * 1_000;
         if matches!(kind, Observation::Challenged) {
@@ -274,8 +274,8 @@ impl Controller {
         let Some(ip) = ip else {
             return;
         };
-        let mut visitors = self.visitors(ip);
-        let visitor = self.entry(&mut visitors, ip, now);
+        let mut visitors = self.visitors(&ip);
+        let visitor = self.entry(&mut visitors, &ip, now);
         visitor.last = visitor.last.max(now);
         if blocked {
             visitor.strike = visitor.strike.max(now);
@@ -296,11 +296,11 @@ impl Controller {
 
     fn entry<'a>(
         &self,
-        visitors: &'a mut HashMap<IpAddr, Visitor>,
-        ip: IpAddr,
+        visitors: &'a mut HashMap<String, Visitor>,
+        ip: &str,
         now: i64,
     ) -> &'a mut Visitor {
-        if !visitors.contains_key(&ip)
+        if !visitors.contains_key(ip)
             && visitors.len()
                 >= (self.config.max_known_visitors as usize).div_ceil(self.visitors.len())
         {
@@ -308,7 +308,7 @@ impl Controller {
                 .iter()
                 .filter(|(_, visitor)| now - visitor.last > 3_600_000 && visitor.clean < 10)
                 .take(32)
-                .map(|(ip, _)| *ip)
+                .map(|(ip, _)| ip.clone())
                 .collect();
             if !stale.is_empty() {
                 for victim in stale {
@@ -319,18 +319,18 @@ impl Controller {
                     .iter()
                     .filter(|(_, visitor)| visitor.clean < 10 || visitor.slots < 2)
                     .take(16)
-                    .map(|(ip, _)| *ip)
+                    .map(|(ip, _)| ip.clone())
                     .collect();
                 if !unproven.is_empty() {
                     for victim in unproven {
                         visitors.remove(&victim);
                     }
-                } else if let Some(victim) = visitors.keys().next().copied() {
+                } else if let Some(victim) = visitors.keys().next().cloned() {
                     visitors.remove(&victim);
                 }
             }
         }
-        visitors.entry(ip).or_insert_with(|| Visitor {
+        visitors.entry(ip.to_owned()).or_insert_with(|| Visitor {
             first: now,
             last_slot: -1,
             ..Visitor::default()
@@ -361,7 +361,8 @@ impl Controller {
     pub fn known(&self, ip: IpAddr, decision: &Decision) -> bool {
         let now = now_ms().div_euclid(1_000) * 1_000;
         let policy = self.known_policy(decision, now);
-        self.visitors(ip).get(&ip).is_some_and(|visitor| {
+        let ip = ip.to_string();
+        self.visitors(&ip).get(&ip).is_some_and(|visitor| {
             visitor.strike <= now - decision.strike_ttl_ms
                 && visitor.last >= policy.active_after
                 && visitor.first <= policy.first_before
@@ -371,7 +372,8 @@ impl Controller {
     }
 
     pub fn strike(&self, ip: IpAddr) -> i64 {
-        self.visitors(ip)
+        let ip = ip.to_string();
+        self.visitors(&ip)
             .get(&ip)
             .map_or(0, |visitor| visitor.strike)
     }
@@ -450,7 +452,7 @@ struct Bucket {
     epoch: i64,
     total: u64,
     blocked: u64,
-    offenders: HashSet<IpAddr>,
+    offenders: HashSet<String>,
 }
 
 #[derive(Default)]
@@ -492,7 +494,7 @@ impl Monitor {
         }
     }
 
-    fn record(&mut self, now: i64, blocked: bool, offender: Option<IpAddr>, config: &Config) {
+    fn record(&mut self, now: i64, blocked: bool, offender: Option<&str>, config: &Config) {
         let epoch = now / BUCKET_MS;
         self.trim(epoch, config);
         if self
@@ -512,7 +514,7 @@ impl Monitor {
             if let Some(ip) = offender
                 && bucket.offenders.len() < MAX_OFFENDERS
             {
-                bucket.offenders.insert(ip);
+                bucket.offenders.insert(ip.to_owned());
             }
         }
         self.evaluate(now, config);
@@ -540,7 +542,7 @@ impl Monitor {
         for bucket in &self.buckets {
             window.total += bucket.total;
             window.blocked += bucket.blocked;
-            offenders.extend(bucket.offenders.iter().copied());
+            offenders.extend(bucket.offenders.iter().cloned());
         }
         window.offenders = offenders.len();
         let elapsed = (now - self.started).clamp(1_000, config.window_seconds * 1_000);

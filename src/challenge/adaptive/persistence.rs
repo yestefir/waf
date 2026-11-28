@@ -1,5 +1,4 @@
 use std::{
-    net::IpAddr,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -25,7 +24,7 @@ const RPC_TIMEOUT: Duration = Duration::from_millis(900);
 #[serde(rename_all = "PascalCase")]
 struct Record {
     #[serde(rename = "IP")]
-    ip: IpAddr,
+    ip: String,
     #[serde(with = "rfc3339")]
     first: OffsetDateTime,
     #[serde(with = "rfc3339")]
@@ -54,7 +53,7 @@ struct Cursor {
 struct InitialLoad {
     cursor: OffsetDateTime,
     since: OffsetDateTime,
-    before: Option<(OffsetDateTime, IpAddr)>,
+    before: Option<(OffsetDateTime, String)>,
     remaining: usize,
 }
 
@@ -194,8 +193,8 @@ impl History {
     ) -> Result<bool, Status> {
         for _ in 0..100 {
             let limit = load.remaining.min(PAGE);
-            let prev = load.before.map(|(at, _)| format(at));
-            let before_ip = load.before.map(|(_, ip)| ip);
+            let prev = load.before.as_ref().map(|(at, _)| format(*at));
+            let before_ip = load.before.as_ref().map(|(_, ip)| ip.clone());
             let page: Page = self.client.call_with_timeout("postgres.visitors.load-page", json!({
                 "since": format(load.since), "before": prev, "before_ip": before_ip, "limit": limit,
             }), RPC_TIMEOUT).await?;
@@ -203,7 +202,9 @@ impl History {
             if records.len() > limit {
                 return Err(Status::data_loss("visitor page exceeds the requested size"));
             }
-            let next = records.last().map(|record| (record.last, record.ip));
+            let next = records
+                .last()
+                .map(|record| (record.last, record.ip.clone()));
             if next.is_some() && next == load.before {
                 return Err(Status::data_loss("visitor load cursor did not advance"));
             }
@@ -260,7 +261,7 @@ impl Controller {
         let mut batch = Vec::new();
         for shard in &self.visitors {
             let mut visitors = shard.lock().expect("adaptive visitors");
-            for (&ip, visitor) in visitors.iter_mut() {
+            for (ip, visitor) in visitors.iter_mut() {
                 if !visitor.dirty && !(final_flush && visitor.delta > 0) {
                     continue;
                 }
@@ -271,7 +272,7 @@ impl Controller {
                     *strike_only -= 1;
                 }
                 batch.push(Record {
-                    ip,
+                    ip: ip.clone(),
                     first: stamp(visitor.first),
                     last: stamp(visitor.last),
                     strike: stamp(visitor.strike),
@@ -290,7 +291,7 @@ impl Controller {
     fn requeue_metadata(&self, records: &[Record]) {
         // The legacy save RPC adds clean deltas. A lost reply cannot prove the write was rolled back.
         for record in records {
-            if let Some(visitor) = self.visitors(record.ip).get_mut(&record.ip) {
+            if let Some(visitor) = self.visitors(&record.ip).get_mut(&record.ip) {
                 visitor.dirty = true;
                 visitor.delta = visitor
                     .delta
@@ -307,9 +308,9 @@ impl Controller {
             if last < cutoff {
                 continue;
             }
-            let ip = record.ip.to_canonical();
-            let mut visitors = self.visitors(ip);
-            let visitor = self.entry(&mut visitors, ip, now);
+            let ip = record.ip.clone();
+            let mut visitors = self.visitors(&ip);
+            let visitor = self.entry(&mut visitors, &ip, now);
             let first = millis(record.first).div_euclid(1_000) * 1_000;
             if first > 0 {
                 visitor.first = visitor.first.min(first);
