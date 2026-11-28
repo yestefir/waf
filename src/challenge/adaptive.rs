@@ -356,7 +356,7 @@ impl Controller {
         let now = now_ms().div_euclid(1_000) * 1_000;
         let policy = self.known_policy(decision, now);
         self.visitors(ip).get(ip).is_some_and(|visitor| {
-            visitor.strike <= now - decision.strike_ttl_ms
+            (visitor.strike == 0 || visitor.strike <= now - decision.strike_ttl_ms)
                 && visitor.last >= policy.active_after
                 && visitor.first <= policy.first_before
                 && visitor.clean >= policy.requests
