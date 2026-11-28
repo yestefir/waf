@@ -15,6 +15,14 @@ use super::{Config, Controller, LABELS, Observation, now_ms, persistence::Histor
 
 const METHODS: [&str; 3] = ["challenge.gear", "challenge.observe", "challenge.status"];
 
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct ModuleConfig {
+    exempt_known: bool,
+    #[serde(flatten)]
+    config: Config,
+}
+
 struct Service {
     controller: Arc<Controller>,
     history: Option<Arc<History>>,
@@ -175,7 +183,9 @@ pub(crate) async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<
         "subscribes": manifest.subscriptions, "consumers": ["challenge", "proxy", "rest-api"],
     }));
     module::run_with_args(manifest, args, |host| {
-        let mut config: Config = module::load_config(host.directory())?;
+        let settings: ModuleConfig = module::load_config(host.directory())?;
+        let mut config = settings.config;
+        config.exempt_known = settings.exempt_known;
         config.normalize();
         config.validate()?;
         let service = Arc::new(OnceLock::<Service>::new());
