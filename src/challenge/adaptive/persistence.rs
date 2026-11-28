@@ -18,7 +18,7 @@ use super::{Controller, SLOT_MS, now_ms};
 
 const PAGE: usize = 1_000;
 const MAX_STRIKE_ONLY_PER_FLUSH: usize = 5_000;
-const RPC_TIMEOUT: Duration = Duration::from_millis(900);
+const RPC_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
