@@ -93,7 +93,11 @@ impl ModuleConfig {
             blocked_thresholds,
             offender_thresholds,
             min_baseline_rps: if self.min_baseline_rps > 0.0 {
-                self.min_baseline_rps
+                if self.min_baseline_rps.is_infinite() {
+                    f64::MAX
+                } else {
+                    self.min_baseline_rps
+                }
             } else {
                 defaults.min_baseline_rps
             },
