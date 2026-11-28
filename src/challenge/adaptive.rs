@@ -98,7 +98,7 @@ where
         if values[i] <= 0 {
             defaults[i]
         } else {
-            (values[i] as u32).min(20)
+            values[i].min(20) as u32
         }
     }))
 }
