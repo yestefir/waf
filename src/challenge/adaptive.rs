@@ -219,28 +219,12 @@ impl Controller {
         }
     }
 
-    fn monitor(&self, site: &str) -> Option<Arc<Mutex<Monitor>>> {
-        self.monitors
-            .read()
-            .expect("adaptive sites")
-            .get(site)
-            .cloned()
-    }
-
-    fn register_site(&self, site: &str) -> Option<Arc<Mutex<Monitor>>> {
-        if let Some(monitor) = self.monitor(site) {
-            return Some(monitor);
-        }
+    fn monitor(&self, site: &str) -> Arc<Mutex<Monitor>> {
         let mut monitors = self.monitors.write().expect("adaptive sites");
-        if monitors.len() == 256 {
-            return monitors.get(site).cloned();
-        }
-        Some(
-            monitors
-                .entry(site.to_owned())
-                .or_insert_with(|| Arc::new(Mutex::new(Monitor::new(now_ms()))))
-                .clone(),
-        )
+        monitors
+            .entry(site.to_owned())
+            .or_insert_with(|| Arc::new(Mutex::new(Monitor::new(now_ms()))))
+            .clone()
     }
 
     fn visitors(&self, ip: IpAddr) -> std::sync::MutexGuard<'_, HashMap<IpAddr, Visitor>> {
@@ -253,9 +237,7 @@ impl Controller {
     }
 
     pub fn observe(&self, site: &str, ip: IpAddr, kind: Observation) {
-        let Some(monitor) = self.monitor(site) else {
-            return;
-        };
+        let monitor = self.monitor(site);
         self.observe_on(&monitor, Some(ip), kind);
     }
 
@@ -318,9 +300,7 @@ impl Controller {
 
     pub fn decide(&self, site: &str, always: bool, base: u32) -> Decision {
         let now = now_ms();
-        let Some(monitor) = self.monitor(site) else {
-            return Decision::fixed(always, base);
-        };
+        let monitor = self.monitor(site);
         let mut monitor = monitor.lock().expect("adaptive site");
         monitor.evaluate(now, &self.config);
         self.decision_for(&monitor, always, base)

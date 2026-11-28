@@ -58,9 +58,7 @@ impl Service {
         if site.is_empty() || site.len() > 256 {
             return Err(Status::invalid_argument("invalid adaptive challenge site"));
         }
-        self.controller
-            .register_site(site)
-            .ok_or_else(|| Status::resource_exhausted("adaptive site capacity exhausted"))
+        Ok(self.controller.monitor(site))
     }
 
     fn decide(&self, request: Request) -> Result<Gear, Status> {
