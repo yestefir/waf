@@ -186,8 +186,14 @@ async fn dispatch(
                     _ => { checks.insert("rules".into(),json!("not_ready")); ready=false; }
                 }
             }
-            checks.insert("database".into(),if services.postgres.is_some(){json!("degraded")}else{json!("disabled")});
-            checks.insert("rate_limit".into(),if services.rate.is_some(){json!("degraded")}else{json!("disabled")});
+            match services.postgres.as_ref(){
+                None=>{checks.insert("database".into(),json!("disabled"));false}
+                Some(client)=>{let healthy=client.call_with_timeout::<_,Value>("postgres.status",json!({}),timeout).await.is_ok_and(|v|v["ready"].as_bool()==Some(true));checks.insert("database".into(),if healthy{json!("ok")}else{json!("degraded")});healthy}
+            };
+            match services.rate.as_ref(){
+                None=>{checks.insert("rate_limit".into(),json!("disabled"));false}
+                Some(client)=>{let healthy=client.call_with_timeout::<_,Value>("rate-limit.status",json!({}),timeout).await.is_ok_and(|v|v["fallback"].as_bool()!=Some(true));checks.insert("rate_limit".into(),if healthy{json!("ok")}else{json!("degraded")});healthy}
+            };
             if let Some(client)=services.maintenance.as_ref(){if client.call_with_timeout::<_,Value>("maintenance.state",json!({}),timeout).await.is_ok(){checks.insert("maintenance".into(),json!("ok"));}else{checks.insert("maintenance".into(),json!("unavailable"));ready=false;}}else{checks.insert("maintenance".into(),json!("disabled"));}
             (if ready{200}else{503},json!({"status":if ready{"ready"}else{"not_ready"},"ready":ready,"checks":checks,"rules":rules}))
         }
