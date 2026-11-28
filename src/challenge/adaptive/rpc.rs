@@ -195,7 +195,7 @@ pub(crate) async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<
                     let history = host
                         .optional_service("postgres")?
                         .map(|client| Arc::new(History::new(client)));
-                    let mut controller = Controller::new(config, []);
+                    let mut controller = Controller::new(config);
                     controller.persistence = history.is_some();
                     let controller = Arc::new(controller);
                     let task = history.as_ref().map(|history| {

@@ -471,7 +471,7 @@ impl Challenge {
             overrides,
             write_token,
             adaptive: adaptive_config.enabled.then(|| adaptive::Controller::new(
-                adaptive_config, ingress_sites.iter().map(|site| site.name.as_str()).chain(config.sites.keys().map(String::as_str)),
+                adaptive_config,
             )),
             risk_based: config.risk.enabled,
             risky_ttl: config.risk.risky_ttl_seconds,

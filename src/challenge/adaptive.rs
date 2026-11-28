@@ -218,20 +218,10 @@ impl Decision {
 }
 
 impl Controller {
-    pub fn new<'a>(config: Config, sites: impl IntoIterator<Item = &'a str>) -> Self {
+    pub fn new(config: Config) -> Self {
         Self {
             config,
-            monitors: RwLock::new(
-                sites
-                    .into_iter()
-                    .map(|site| {
-                        (
-                            site.to_owned(),
-                            Arc::new(Mutex::new(Monitor::new(now_ms()))),
-                        )
-                    })
-                    .collect(),
-            ),
+            monitors: RwLock::default(),
             visitors: std::array::from_fn(|_| Mutex::default()),
             persistence: false,
         }
