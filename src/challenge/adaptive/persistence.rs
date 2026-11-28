@@ -136,7 +136,7 @@ impl History {
                     cursor: start.cursor,
                     since: stamp(now_ms() - controller.config.known_active_seconds * 1000),
                     before: None,
-                    remaining: controller.config.max_known_visitors,
+                    remaining: controller.config.max_known_visitors as usize,
                 });
             }
             let load = initial.as_mut().expect("visitor load state");

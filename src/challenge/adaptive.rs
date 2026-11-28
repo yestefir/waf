@@ -40,7 +40,7 @@ pub(super) struct Config {
     known_min_slots: u16,
     known_active_seconds: i64,
     strike_ttl_seconds: i64,
-    max_known_visitors: usize,
+    max_known_visitors: i64,
 }
 
 fn blocked_thresholds<'de, D>(deserializer: D) -> Result<[u64; 3], D::Error>
@@ -129,11 +129,29 @@ impl Default for Config {
 }
 
 impl Config {
+    pub(super) fn normalize(&mut self) {
+        let defaults = Self::default();
+        if self.window_seconds <= 0 {
+            self.window_seconds = defaults.window_seconds;
+        }
+        if self.cooldown_seconds <= 0 {
+            self.cooldown_seconds = defaults.cooldown_seconds;
+        }
+        if self.eval_interval_ms <= 0 {
+            self.eval_interval_ms = defaults.eval_interval_ms;
+        }
+        if self.min_baseline_rps <= 0.0 || !self.min_baseline_rps.is_finite() {
+            self.min_baseline_rps = defaults.min_baseline_rps;
+        }
+        if self.max_known_visitors <= 0 {
+            self.max_known_visitors = defaults.max_known_visitors;
+        }
+    }
+
     pub fn validate(&self) -> Result<(), &'static str> {
-        if !(5..=600).contains(&self.window_seconds)
-            || self.window_seconds % 5 != 0
-            || !(1..=86_400).contains(&self.cooldown_seconds)
-            || !(1..=5_000).contains(&self.eval_interval_ms)
+        if self.window_seconds <= 0
+            || self.cooldown_seconds <= 0
+            || self.eval_interval_ms <= 0
             || self.blocked_thresholds.contains(&0)
             || self.offender_thresholds.contains(&0)
             || self
@@ -155,7 +173,7 @@ impl Config {
             || !(1..=2_592_000).contains(&self.strike_ttl_seconds)
             || self.known_min_requests == 0
             || self.known_min_slots == 0
-            || !(64..=1_000_000).contains(&self.max_known_visitors)
+            || self.max_known_visitors <= 0
         {
             return Err("invalid adaptive challenge settings");
         }
@@ -280,7 +298,8 @@ impl Controller {
         now: i64,
     ) -> &'a mut Visitor {
         if !visitors.contains_key(&ip)
-            && visitors.len() >= self.config.max_known_visitors.div_ceil(self.visitors.len())
+            && visitors.len()
+                >= (self.config.max_known_visitors as usize).div_ceil(self.visitors.len())
         {
             let stale: Vec<_> = visitors
                 .iter()

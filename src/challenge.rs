@@ -415,7 +415,9 @@ impl Challenge {
         {
             return Err("invalid challenge difficulty, TTL or replay limit".into());
         }
-        config.adaptive.validate()?;
+        let mut adaptive_config = config.adaptive.clone();
+        adaptive_config.normalize();
+        adaptive_config.validate()?;
         let reputation = risk::Provider::open(&config.risk)?;
         let mut sites = config.sites.clone();
         if let Some(site) = sites.keys().find(|site| !valid_site_id(site)) {
@@ -468,8 +470,8 @@ impl Challenge {
             sites,
             overrides,
             write_token,
-            adaptive: config.adaptive.enabled.then(|| adaptive::Controller::new(
-                config.adaptive.clone(), ingress_sites.iter().map(|site| site.name.as_str()).chain(config.sites.keys().map(String::as_str)),
+            adaptive: adaptive_config.enabled.then(|| adaptive::Controller::new(
+                adaptive_config, ingress_sites.iter().map(|site| site.name.as_str()).chain(config.sites.keys().map(String::as_str)),
             )),
             risk_based: config.risk.enabled,
             risky_ttl: config.risk.risky_ttl_seconds,
