@@ -222,11 +222,24 @@ async fn dispatch(
         ("GET", "/api/top-ips") | ("GET", "/api/events") | ("GET", "/api/history") => {
             let Some(client) = services.postgres.as_ref() else { return make_response(200, json!([])); };
             let (rpc, input) = match url.path() {
-                "/api/top-ips" => ("postgres.events.top-ips", json!({"hours":query_value(&url,"hours",24),"limit":query_value(&url,"limit",20)})),
-                _ => ("postgres.events.history", json!({"site":query_value_str(&url,"site"),"category":query_value_str(&url,"category"),"severity":query_value_str(&url,"severity"),"ip":query_value_str(&url,"ip"),"ray":query_value_str(&url,"ray"),"before_id":query_value(&url,"before_id",0),"limit":query_value(&url,"limit",100)})),
+                "/api/top-ips" => {
+                    let hours=match query_number(&url,"hours",24,1,8760){Ok(v)=>v,Err(e)=>return make_response(400,json!({"error":e}))};
+                    let limit=match query_number(&url,"limit",20,1,200){Ok(v)=>v,Err(e)=>return make_response(400,json!({"error":e}))};
+                    ("postgres.events.top-ips",json!({"hours":hours,"limit":limit}))
+                }
+                _ => {
+                    let limit=match query_number(&url,"limit",100,1,1000){Ok(v)=>v,Err(e)=>return make_response(400,json!({"error":e}))};
+                    let before=match query_number(&url,"before_id",0,1,i64::MAX){Ok(v)=>v,Err(e)=>return make_response(400,json!({"error":e}))};
+                    let ray=query_value_str(&url,"ray").trim().to_lowercase();
+                    if !ray.is_empty()&&(ray.len()!=16||!ray.bytes().all(|b|b.is_ascii_hexdigit())){return make_response(400,json!({"error":"ray must contain 16 hexadecimal characters"}));}
+                    ("postgres.events.history",json!({"site":query_value_str(&url,"site"),"category":query_value_str(&url,"category"),"severity":query_value_str(&url,"severity"),"ip":query_value_str(&url,"ip"),"ray":ray,"before_id":before,"limit":limit}))
+                }
             };
-            let data = client.call_with_timeout::<_, Value>(rpc,input,timeout).await
-                .map_err(|_| Status::unavailable("waf data unavailable"))?;
+            let data = match client.call_with_timeout::<_, Value>(rpc,input,timeout).await {
+                Ok(data)=>data,
+                Err(_) if url.path()=="/api/top-ips"=>return make_response(503,json!({"error":"waf data unavailable"})),
+                Err(_) =>return make_response(503,json!({"error":"event history unavailable"})),
+            };
             (200,data)
         },
         ("POST", "/api/bans") => {
@@ -391,11 +404,27 @@ fn is_public_ip(value: &str) -> bool {
     })
 }
 
-fn query_value(url: &url::Url, key: &str, default: i64) -> i64 {
-    url.query_pairs()
+fn query_number(
+    url: &url::Url,
+    key: &str,
+    default: i64,
+    min: i64,
+    max: i64,
+) -> Result<i64, String> {
+    let Some(value) = url
+        .query_pairs()
         .find(|(name, _)| name == key)
-        .and_then(|(_, value)| value.parse().ok())
-        .unwrap_or(default)
+        .map(|(_, value)| value.into_owned())
+    else {
+        return Ok(default);
+    };
+    let number = value
+        .parse::<i64>()
+        .map_err(|_| format!("{key} must be between {min} and {max}"))?;
+    if !(min..=max).contains(&number) {
+        return Err(format!("{key} must be between {min} and {max}"));
+    }
+    Ok(number)
 }
 
 fn query_value_str(url: &url::Url, key: &str) -> String {
