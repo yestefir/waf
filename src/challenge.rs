@@ -1042,7 +1042,9 @@ impl Challenge {
                 None => Ok(0),
             }
         };
-        let ((observed, vouched, banned), shared) = tokio::try_join!(persistent, backend)?;
+        let shared_trust = grants::shared_risk_at(self, ip);
+        let ((observed, vouched, banned), shared, trust) =
+            tokio::try_join!(persistent, backend, shared_trust)?;
         let local = self.local.lock().expect("challenge state");
         let revoked_before = local.revoked_before;
         let recent = local.risk.get(&ip).copied().unwrap_or_default();
@@ -1052,7 +1054,7 @@ impl Challenge {
             .as_ref()
             .map_or(0, |adaptive| adaptive.strike(ip));
         Ok(RiskSignal {
-            observed_at: observed.max(shared).max(recent).max(strike),
+            observed_at: observed.max(shared).max(trust).max(recent).max(strike),
             revoked_before,
             vouched_at: vouched,
             banned,
@@ -1074,6 +1076,7 @@ impl Challenge {
         if let Some(store) = &self.redis {
             let _ = share_risk(store, &self.risk_key(ip), now, ttl).await;
         }
+        let _ = grants::mark_shared_risk(self, ip, now, ttl).await;
     }
 
     fn risk_retention(&self) -> Duration {

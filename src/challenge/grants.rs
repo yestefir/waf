@@ -1,14 +1,55 @@
-use std::{collections::HashMap, net::IpAddr, sync::Mutex, time::Duration};
+use std::{cmp::max, collections::HashMap, net::IpAddr, sync::Mutex, time::Duration};
 
+use ring::digest::{SHA256, digest};
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 use tonic::Status;
 
-use super::{Challenge, RiskSignal, now_ms};
+use super::{Challenge, RiskSignal, hex, now_ms};
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 struct Grant {
     issued: i64,
     expires: i64,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+struct TrustState {
+    #[serde(
+        rename = "Until",
+        alias = "until",
+        default = "zero_time",
+        with = "time::serde::rfc3339"
+    )]
+    until: OffsetDateTime,
+    #[serde(
+        rename = "RiskAt",
+        alias = "risk_at",
+        default = "zero_time",
+        with = "time::serde::rfc3339"
+    )]
+    risk_at: OffsetDateTime,
+    #[serde(
+        rename = "Expires",
+        alias = "expires",
+        default = "zero_time",
+        with = "time::serde::rfc3339"
+    )]
+    expires: OffsetDateTime,
+    #[serde(rename = "Vouched", alias = "vouched", default)]
+    vouched: bool,
+}
+
+impl TrustState {
+    fn empty() -> Self {
+        let zero = from_ms(0);
+        Self {
+            until: zero,
+            risk_at: zero,
+            expires: zero,
+            vouched: false,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -33,11 +74,22 @@ impl Grants {
             return Ok(false);
         }
         let grant = if let Some(store) = &challenge.redis {
-            let value = store
-                .get(&key(challenge, ip))
+            if let Some(state) = read_shared_optional(challenge, ip).await? {
+                let now = OffsetDateTime::now_utc();
+                let risk_at = millis(state.risk_at);
+                return Ok(state.vouched
+                    && state.until > now
+                    && state.expires > now
+                    && (risk_at == 0 || risk_at + challenge.risky_ttl * 1_000 <= now_ms())
+                    && risk_at >= signal.cutoff());
+            }
+            let legacy = store
+                .get(&legacy_key(challenge, ip))
                 .await
                 .map_err(|_| unavailable())?;
-            value.as_deref().map(decode).transpose()?
+            let legacy = legacy.as_deref().map(decode_grant).transpose()?;
+            return Ok(legacy
+                .is_some_and(|grant| grant.expires > now_ms() && grant.issued > signal.cutoff()));
         } else {
             self.0.lock().expect("challenge grants").get(&ip).copied()
         };
@@ -66,6 +118,7 @@ impl Grants {
         }
         let now = now_ms();
         let cutoff = now - challenge.risky_ttl * 1_000;
+        let mut new_risk_at = 0;
         for address in old.into_iter().chain([ip]) {
             let risk = challenge
                 .risk(address, None)
@@ -74,26 +127,49 @@ impl Grants {
             if risk.banned || risk.cutoff() >= cutoff {
                 return Ok(false);
             }
+            if address == ip {
+                new_risk_at = risk.observed_at;
+            }
         }
         let grant = Grant {
             issued: now,
             expires: now + request.ttl_seconds as i64 * 1_000,
         };
         if let Some(store) = &challenge.redis {
-            let key = key(challenge, ip);
-            let value = serde_json::to_string(&grant).map_err(|_| unavailable())?;
-            let ttl = Duration::from_secs(request.ttl_seconds);
-            for _ in 0..6 {
+            let key = trust_key(challenge, ip);
+            for _ in 0..16 {
                 let previous = store.get(&key).await.map_err(|_| unavailable())?;
-                if previous
+                let mut state = previous
                     .as_deref()
-                    .map(decode)
+                    .map(decode_state)
                     .transpose()?
-                    .is_some_and(|current| current.issued > now)
-                    || store
-                        .compare_and_swap(&key, previous.as_deref(), &value, ttl)
-                        .await
-                        .map_err(|_| unavailable())?
+                    .unwrap_or_else(TrustState::empty);
+                let risk_at = millis(state.risk_at);
+                if risk_at > now || (risk_at > 0 && risk_at + challenge.risky_ttl * 1_000 > now) {
+                    return Ok(false);
+                }
+                let until = from_ms(now + request.ttl_seconds as i64 * 1_000);
+                state.until = until;
+                state.risk_at = from_ms(max(risk_at, new_risk_at));
+                state.expires = max_time(state.expires, until);
+                state.vouched = true;
+                let value = serde_json::to_string(&state).map_err(|_| unavailable())?;
+                let remaining = max(
+                    request.ttl_seconds as i64,
+                    state.expires.unix_timestamp() - OffsetDateTime::now_utc().unix_timestamp(),
+                );
+                if remaining > 30 * 24 * 3600 {
+                    return Err(unavailable());
+                }
+                if store
+                    .compare_and_swap(
+                        &key,
+                        previous.as_deref(),
+                        &value,
+                        Duration::from_secs(remaining.max(1) as u64),
+                    )
+                    .await
+                    .map_err(|_| unavailable())?
                 {
                     return Ok(true);
                 }
@@ -116,12 +192,123 @@ impl Grants {
     }
 }
 
-fn key(challenge: &Challenge, ip: IpAddr) -> String {
+fn trust_key(challenge: &Challenge, ip: IpAddr) -> String {
+    let hash = digest(&SHA256, ip.to_string().as_bytes());
+    format!("{}:trust:{}", challenge.prefix, hex(hash.as_ref()))
+}
+
+fn legacy_key(challenge: &Challenge, ip: IpAddr) -> String {
     format!("{}:vouch:{ip}", challenge.prefix)
 }
 
-fn decode(value: &str) -> Result<Grant, Status> {
+pub(super) async fn shared_risk_at(challenge: &Challenge, ip: IpAddr) -> Result<i64, ()> {
+    if challenge.redis.is_none() {
+        return Ok(0);
+    }
+    let state = read_shared(challenge, ip).await.map_err(|_| ())?;
+    Ok(millis(state.risk_at))
+}
+
+pub(super) async fn mark_shared_risk(
+    challenge: &Challenge,
+    ip: IpAddr,
+    now: i64,
+    ttl: Duration,
+) -> Result<(), ()> {
+    let Some(store) = &challenge.redis else {
+        return Ok(());
+    };
+    let key = trust_key(challenge, ip);
+    for _ in 0..16 {
+        let previous = store.get(&key).await.map_err(|_| ())?;
+        let mut state = previous
+            .as_deref()
+            .map(decode_state)
+            .transpose()
+            .map_err(|_| ())?
+            .unwrap_or_else(TrustState::empty);
+        let risk_at = max(millis(state.risk_at), now);
+        state.until = from_ms(0);
+        state.risk_at = from_ms(risk_at);
+        state.expires = max_time(state.expires, from_ms(now + ttl.as_millis() as i64));
+        state.vouched = false;
+        let value = serde_json::to_string(&state).map_err(|_| ())?;
+        let remaining = max(
+            ttl.as_secs() as i64,
+            state.expires.unix_timestamp() - OffsetDateTime::now_utc().unix_timestamp(),
+        );
+        if remaining > 30 * 24 * 3600 {
+            return Err(());
+        }
+        if store
+            .compare_and_swap(
+                &key,
+                previous.as_deref(),
+                &value,
+                Duration::from_secs(remaining.max(1) as u64),
+            )
+            .await
+            .map_err(|_| ())?
+        {
+            return Ok(());
+        }
+    }
+    Err(())
+}
+
+async fn read_shared(challenge: &Challenge, ip: IpAddr) -> Result<TrustState, Status> {
+    Ok(read_shared_optional(challenge, ip)
+        .await?
+        .unwrap_or_else(TrustState::empty))
+}
+
+async fn read_shared_optional(
+    challenge: &Challenge,
+    ip: IpAddr,
+) -> Result<Option<TrustState>, Status> {
+    let Some(store) = &challenge.redis else {
+        return Ok(None);
+    };
+    store
+        .get(&trust_key(challenge, ip))
+        .await
+        .map_err(|_| unavailable())?
+        .as_deref()
+        .map(decode_state)
+        .transpose()
+        .map_err(|_| unavailable())
+}
+
+fn decode_state(value: &str) -> Result<TrustState, Status> {
     serde_json::from_str(value).map_err(|_| unavailable())
+}
+
+fn decode_grant(value: &str) -> Result<Grant, Status> {
+    serde_json::from_str(value).map_err(|_| unavailable())
+}
+
+fn from_ms(value: i64) -> OffsetDateTime {
+    if value == 0 {
+        return zero_time();
+    }
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(value) * 1_000_000)
+        .unwrap_or(OffsetDateTime::UNIX_EPOCH)
+}
+
+fn zero_time() -> OffsetDateTime {
+    OffsetDateTime::from_unix_timestamp(-62_135_596_800).expect("year 1 timestamp")
+}
+
+fn millis(value: OffsetDateTime) -> i64 {
+    if value.year() <= 1 {
+        0
+    } else {
+        (value.unix_timestamp_nanos() / 1_000_000) as i64
+    }
+}
+
+fn max_time(left: OffsetDateTime, right: OffsetDateTime) -> OffsetDateTime {
+    if left > right { left } else { right }
 }
 
 fn unavailable() -> Status {

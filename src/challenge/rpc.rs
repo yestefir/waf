@@ -159,6 +159,14 @@ impl Service {
                 )
                 .await
                 .map_err(|_| Status::unavailable("challenge risk state unavailable"))?;
+                super::grants::mark_shared_risk(
+                    &self.challenge,
+                    ip,
+                    now,
+                    self.challenge.risk_retention(),
+                )
+                .await
+                .map_err(|_| Status::unavailable("challenge trust state unavailable"))?;
             }
         }
         if let Some(adaptive) = &self.challenge.adaptive {
