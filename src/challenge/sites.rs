@@ -19,7 +19,6 @@ const TTL: Duration = Duration::from_secs(30 * 24 * 3600);
 const REFRESH: Duration = Duration::from_secs(24 * 3600);
 const CACHE: Duration = Duration::from_secs(2);
 const MAX_SITES: usize = 256;
-const MAX_BYTES: u64 = 32 * 1024;
 type Overrides = BTreeMap<String, bool>;
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -167,14 +166,7 @@ fn updated(mut values: Overrides, site: &str, enabled: Option<bool>) -> Result<O
 }
 
 fn decode(raw: &[u8]) -> Result<Overrides, Error> {
-    if raw.len() as u64 > MAX_BYTES {
-        return Err("challenge site overrides exceed size limit".into());
-    }
-    let values: Overrides = serde_json::from_slice(raw)?;
-    if values.len() > MAX_SITES || values.keys().any(|site| !valid_site_id(site)) {
-        return Err("invalid challenge site overrides".into());
-    }
-    Ok(values)
+    Ok(serde_json::from_slice(raw)?)
 }
 
 async fn read_redis(redis: &Storage) -> Result<(Option<String>, Overrides), Error> {
@@ -189,9 +181,9 @@ async fn read_redis(redis: &Storage) -> Result<(Option<String>, Overrides), Erro
 
 fn read_file(path: &Path) -> Result<Overrides, Error> {
     match fs::File::open(path) {
-        Ok(file) => {
+        Ok(mut file) => {
             let mut raw = Vec::new();
-            file.take(MAX_BYTES + 1).read_to_end(&mut raw)?;
+            file.read_to_end(&mut raw)?;
             decode(&raw)
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Overrides::default()),
