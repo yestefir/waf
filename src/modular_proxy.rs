@@ -525,10 +525,22 @@ impl Clients {
     }
 
     pub async fn resolve(&self, request: &HeaderMap, peer: SocketAddr) -> Result<Resolved, Status> {
-        self.ip.call_with_timeout("client-ip.resolve", json!({
-            "remote_addr": peer,
-            "header": encode_headers(request, |key| matches!(key, "x-forwarded-for" | "cf-connecting-ip")),
-        }), self.timeout).await
+        let mut headers = encode_headers(request, |key| {
+            matches!(key, "x-forwarded-for" | "cf-connecting-ip")
+        });
+        for values in headers.values_mut() {
+            values.truncate(1);
+        }
+        self.ip
+            .call_with_timeout(
+                "client-ip.resolve",
+                json!({
+                    "remote_addr": peer,
+                    "header": headers,
+                }),
+                self.timeout,
+            )
+            .await
     }
 
     pub async fn identity_assertion(&self, ip: IpAddr) -> Result<Option<String>, Status> {

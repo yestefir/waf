@@ -63,8 +63,6 @@ fn resolve(resolver: &Resolver, value: Value) -> Result<Resolved, Status> {
     if request.remote_addr.len() > 128 {
         return Err(too_large());
     }
-    let peer =
-        peer_ip(&request.remote_addr).ok_or_else(|| Status::invalid_argument("invalid peer IP"))?;
     let mut headers = HeaderMap::new();
     let mut forwarded_bytes = 0;
     let mut forwarded_parts = 0;
@@ -77,7 +75,7 @@ fn resolve(resolver: &Resolver, value: Value) -> Result<Resolved, Status> {
         } else {
             continue;
         };
-        for value in values {
+        if let Some(value) = values.first() {
             if name == "x-forwarded-for" {
                 forwarded_bytes += value.len();
                 forwarded_parts += 1 + value.bytes().filter(|byte| *byte == b',').count();
@@ -87,11 +85,13 @@ fn resolve(resolver: &Resolver, value: Value) -> Result<Resolved, Status> {
             if forwarded_bytes > 16384 || forwarded_parts > 64 || cloudflare_bytes > 128 {
                 return Err(too_large());
             }
-            let value = HeaderValue::from_str(&value)
+            let value = HeaderValue::from_str(value)
                 .map_err(|_| Status::invalid_argument("invalid forwarding header"))?;
-            headers.append(name.clone(), value);
+            headers.append(name, value);
         }
     }
+    let peer =
+        peer_ip(&request.remote_addr).ok_or_else(|| Status::invalid_argument("invalid peer IP"))?;
     Ok(Resolved {
         ip: resolver.resolve(&headers, peer),
         trusted_peer: resolver.trusts(peer),
@@ -104,6 +104,9 @@ fn peer_ip(address: &str) -> Option<IpAddr> {
     }
     if let Some(address) = address.strip_prefix('[') {
         return address.split_once("]:")?.0.parse().ok();
+    }
+    if address.matches(':').count() != 1 {
+        return None;
     }
     address.split_once(':')?.0.parse().ok()
 }

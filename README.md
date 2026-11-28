@@ -32,11 +32,11 @@ devam eder. Bir istek ve yanıtı aynı kural sürümüyle değerlendirilir.
   uygulanır. Gövde sınırları normal, `Next-Action`, multipart ve parça
   yükleme sırasıyla seçilir. Bir site gövde ve eşzamanlılık ayarlarını
   geçersiz kılabilir. Uzunluğu beyan edilmemiş gövdeler 413 alır.
-- `trusted_proxies` içindeki eşler için `X-Forwarded-For` sağdan sola
-  çözülür. `cloudflare_proxies` içindeki doğrudan eşlerde geçerli tek
-  `CF-Connecting-IP` önceliklidir. Güvenilir ara proxy bu başlığı ancak
-  güvenilmeyen istemci adresi zincirden bulunamazsa aktarabilir. Bu eşler,
-  istemciden gelen forwarding başlıklarını temizleyip yeniden üretmelidir.
+- `trusted_proxies` içindeki eşler için ilk `X-Forwarded-For` alanı sağdan sola
+  çözülür. `cloudflare_proxies` içindeki doğrudan eşlerde ilk
+  `CF-Connecting-IP` alanı geçerli bir IP ise önceliklidir. Güvenilir ara proxy
+  bu başlığı ancak güvenilmeyen istemci adresi zincirden bulunamazsa aktarabilir.
+  Bu eşler, istemciden gelen forwarding başlıklarını temizleyip yeniden üretmelidir.
   IP izin listesi istek denetiminden ve hız sınırından muaftır.
   IP listeleri adres ve CIDR kabul eder. IPv6 hız kovaları /64 başına tutulur.
   Upstream'e iletilen IP başlıkları bu çözümden üretilir.
@@ -511,9 +511,8 @@ kapsar. Bilinçli davranış farkları ilgili aşamada belgelenir.
 | 8 | **Yönetim ve eski ayarlar.** Yetkili REST uçlarının yol, durum kodu, JSON ve yetkilendirme uyumu. Eski ayarların dönüştürülmesi, bilinmeyen anahtarların raporlanması ve Go API tüketicileriyle sözleşme testleri. | Yönetim uçları ve yetkiler Go HTTP istemcisiyle sınandı. `--migrate-settings` legacy YAML ve ortam değerlerini dönüştürür, karşılığı olmayan ayarları raporlar. |
 | 9 | **Bağımsız modüller ve dağıtım.** SDK/RPC sözleşmeleri, keşif, bağımlılık ve süreç gözetimi, Docker ve çoklu replika dağıtımı. Son kabulde temiz kurulum, Go/Rust trafik karşılaştırması, yük ölçümü, kademeli geçiş ve geri dönüş provası. | Go modüllerinin her biri için Rust’ta bağımsız servis kaynağı var: `proxy`, `maintenance`, `challenge`, `challenge-agear`, `crawler`, `reputation`, `ip-share`, `audit`, `server-auth`, `rest-api`, `postgres`, `events`, `geoip`, `identity`, `admin`, `client-ip`, `ip-filter`, `rate-limit`, `redis`, `request-limits` ve `rule-engine`. Yeni taşınan `events`, `geoip`, `identity` RPC’lerinin metadata’sı Go sözleşmeleriyle eşleşiyor. `rate-limit`, `redis`, `rule-engine`, `client-ip`, `ip-filter` ve `request-limits` için ayrı Rust modül binary’leri bulunuyor. Admin route’ları kayıtlı. Modüler proxy artık identity assertion’ını çağırıyor ve blok olaylarını events/PostgreSQL servislerine aktarıyor. Kaynak eşleşmesi tek başına süreçler arası davranış eşitliğini kanıtlamıyor: Go/Rust RPC yanıtları, hata ve kesinti senaryoları ile proxy consumer zinciri modül modül karşılaştırılacak. SDK paketleme/dağıtımı, canlı PostgreSQL şema/veri uyumu, temiz kurulum, trafik, yük, çoklu replika ve geri dönüş doğrulamaları açık. |
 
-Mevcut farklar arasında tekrarlanan `CF-Connecting-IP` alanının yok sayılması,
-kısıtlı sitelerde hatalı yüzde kodlamasının 404 alması ve multipart sınırlarında
-CRLF zorunluluğu var.
+Mevcut farklar arasında kısıtlı sitelerde hatalı yüzde kodlamasının 404 alması
+ve multipart sınırlarında CRLF zorunluluğu var.
 
 ### Eski `settings.yml` dosyasını dönüştürme
 
