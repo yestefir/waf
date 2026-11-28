@@ -301,7 +301,7 @@ impl Database {
             .bind(&filter.severity)
             .bind(&filter.ip)
             .bind(&filter.ray)
-            .bind(filter.before_id.unwrap_or_default() as i64)
+            .bind(filter.before_id.unwrap_or_default())
             .bind(filter.limit as i64)
             .fetch_all(pool),
         )

@@ -97,7 +97,7 @@ impl Event {
 #[derive(Default)]
 pub struct Filter {
     pub limit: usize,
-    pub before_id: Option<u64>,
+    pub before_id: Option<i64>,
     pub site: String,
     pub category: String,
     pub severity: String,
@@ -107,7 +107,8 @@ pub struct Filter {
 
 impl Filter {
     fn matches(&self, event: &Event) -> bool {
-        self.before_id.is_none_or(|id| event.id < id)
+        self.before_id
+            .is_none_or(|id| id > 0 && event.id < id as u64)
             && (self.site.is_empty() || event.site == self.site)
             && (self.category.is_empty() || event.category == self.category)
             && (self.severity.is_empty() || event.severity == self.severity)
@@ -546,7 +547,7 @@ mod tests {
         let filtered = store.recent(&filter);
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].id, recent[0].id);
-        filter.before_id = Some(recent[0].id);
+        filter.before_id = Some(recent[0].id as i64);
         assert!(store.recent(&filter).is_empty());
     }
 }

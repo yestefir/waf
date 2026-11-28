@@ -847,9 +847,9 @@ fn event_filter(query: &str) -> Result<Filter, &'static str> {
         "" => None,
         value => Some(
             value
-                .parse::<u64>()
+                .parse::<i64>()
                 .ok()
-                .filter(|value| (1..=i64::MAX as u64).contains(value))
+                .filter(|value| *value >= 1)
                 .ok_or("before_id must be between 1 and 9223372036854775807")?,
         ),
     };

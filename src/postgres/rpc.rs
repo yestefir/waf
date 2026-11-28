@@ -309,7 +309,7 @@ async fn call(
         "postgres.events.history" => {
             let filter = crate::events::Filter {
                 limit: limit as usize,
-                before_id: (input.before_id > 0).then_some(input.before_id as u64),
+                before_id: (input.before_id != 0).then_some(input.before_id),
                 site: input.site,
                 category: input.category,
                 severity: input.severity,
