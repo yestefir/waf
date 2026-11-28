@@ -173,9 +173,12 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
             Database::start(options.application_name("waf-postgres-module"), &pg_config);
         let visitors = Arc::new(crate::visitors::History::new(database.clone()));
         let db = database.clone();
-        host.handle("postgres.status", move |_| {
+        host.handle("postgres.status", move |value| {
             let db = db.clone();
-            async move { Ok(json!({"ready":db.ready().await})) }
+            async move {
+                decode_request(value)?;
+                Ok(json!({"ready":db.ready().await}))
+            }
         })?;
         for op in [
             "postgres.events.add",
@@ -249,22 +252,25 @@ async fn call(
     op: &str,
     value: Value,
 ) -> Result<Value, Status> {
+    let event = value.get("event").cloned();
+    let input = decode_request(value)?;
     if op == "postgres.events.add"
-        && value
-            .get("event")
-            .and_then(|v| v.get("category"))
-            .and_then(Value::as_str)
-            .is_none_or(str::is_empty)
+        && event
+            .as_ref()
+            .and_then(Value::as_object)
+            .is_none_or(|event| {
+                ["ip", "category"].iter().any(|field| {
+                    event
+                        .get(*field)
+                        .and_then(Value::as_str)
+                        .is_none_or(str::is_empty)
+                })
+            })
     {
         return Err(Status::invalid_argument("event IP and category required"));
     }
-    let input: Request = serde_json::from_value(value)
-        .map_err(|_| Status::invalid_argument("invalid PostgreSQL request"))?;
-    let hours = if input.hours == 0 { 24 } else { input.hours };
-    let limit = if input.limit == 0 { 100 } else { input.limit };
-    if !(1..=8760).contains(&hours) || !(1..=1000).contains(&limit) {
-        return Err(Status::invalid_argument("query bounds invalid"));
-    }
+    let hours = input.hours;
+    let limit = input.limit;
     let ip = || {
         input
             .ip
@@ -498,6 +504,22 @@ async fn call(
             "PostgreSQL operation is not implemented",
         )),
     }
+}
+
+fn decode_request(value: Value) -> Result<Request, Status> {
+    let mut request = serde_json::from_value::<Option<Request>>(value)
+        .map_err(|_| Status::invalid_argument("invalid PostgreSQL request"))?
+        .unwrap_or_default();
+    if request.limit == 0 {
+        request.limit = 100;
+    }
+    if request.hours == 0 {
+        request.hours = 24;
+    }
+    if !(1..=8760).contains(&request.hours) || !(1..=1000).contains(&request.limit) {
+        return Err(Status::invalid_argument("query bounds invalid"));
+    }
+    Ok(request)
 }
 
 fn internal(error: impl std::fmt::Display) -> Status {
