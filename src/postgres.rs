@@ -359,7 +359,16 @@ impl Database {
         let pool = self.migrated_pool()?;
         let rows = time::timeout(
             QUERY_TIMEOUT,
-            sqlx::query_scalar::<_, Json<Value>>(
+            sqlx::query_as::<
+                _,
+                (
+                    String,
+                    i64,
+                    Vec<String>,
+                    Vec<String>,
+                    ::time::OffsetDateTime,
+                ),
+            >(
                 "WITH recent AS (
                     SELECT * FROM waf_ip_hour_stats
                     WHERE bucket >= date_trunc('hour', now() - make_interval(hours => $1))
@@ -367,12 +376,12 @@ impl Database {
                     SELECT ip, sum(event_count)::bigint AS count, max(last_seen) AS last_seen
                     FROM recent GROUP BY ip ORDER BY count DESC LIMIT $2
                  )
-                 SELECT jsonb_build_object(
-                     'ip', ranked.ip, 'count', ranked.count, 'last_seen', ranked.last_seen,
-                     'categories', COALESCE(array_agg(DISTINCT recent.category ORDER BY recent.category)
-                                           FILTER (WHERE recent.category <> ''), ARRAY[]::text[]),
-                     'sites', COALESCE(array_agg(DISTINCT recent.site ORDER BY recent.site)
-                                      FILTER (WHERE recent.site <> ''), ARRAY[]::text[]))
+                 SELECT ranked.ip, ranked.count,
+                        COALESCE(array_agg(DISTINCT recent.category ORDER BY recent.category)
+                                 FILTER (WHERE recent.category <> ''), ARRAY[]::text[]),
+                        COALESCE(array_agg(DISTINCT recent.site ORDER BY recent.site)
+                                 FILTER (WHERE recent.site <> ''), ARRAY[]::text[]),
+                        ranked.last_seen
                  FROM ranked JOIN recent USING (ip)
                  GROUP BY ranked.ip, ranked.count, ranked.last_seen
                  ORDER BY ranked.count DESC",
@@ -383,7 +392,14 @@ impl Database {
         )
         .await
         .map_err(|_| sqlx::Error::PoolTimedOut)??;
-        Ok(rows.into_iter().map(|Json(row)| row).collect())
+        rows.into_iter()
+            .map(|(ip, count, categories, sites, last_seen)| {
+                let last_seen = last_seen
+                    .format(&::time::format_description::well_known::Rfc3339)
+                    .map_err(|_| sqlx::Error::Protocol("invalid IP last-seen timestamp".into()))?;
+                Ok(serde_json::json!({"ip":ip,"count":count,"categories":categories,"sites":sites,"last_seen":last_seen}))
+            })
+            .collect()
     }
 
     pub async fn active_bans(&self) -> Result<Vec<BanRecord>, sqlx::Error> {
