@@ -142,14 +142,43 @@ impl Policy {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Request {
+    #[serde(deserialize_with = "string_or_default")]
     site: String,
+    #[serde(deserialize_with = "string_or_default")]
     uri: String,
+    #[serde(deserialize_with = "string_or_default")]
     path: String,
+    #[serde(deserialize_with = "string_or_default")]
     content_type: String,
+    #[serde(deserialize_with = "bool_or_default")]
     next_action: bool,
+    #[serde(deserialize_with = "int_or_default")]
     length: i64,
+    #[serde(deserialize_with = "bool_or_default")]
     has_body: bool,
+    #[serde(deserialize_with = "int_or_default")]
     header_bytes: i64,
+}
+
+fn string_or_default<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn bool_or_default<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn int_or_default<'de, D>(deserializer: D) -> Result<i64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<i64>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 #[derive(Serialize)]
