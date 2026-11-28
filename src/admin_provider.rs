@@ -316,13 +316,16 @@ async fn dispatch(
             )
         }
         ("GET", "/api/rules") => {
-            pass(
-                services.rules.as_ref(),
-                "rules.categories",
-                timeout,
-                json!({}),
-            )
-            .await?
+            let Some(client) = services.rules.as_ref() else {
+                return make_response(503, json!({"error":"waf data unavailable"}));
+            };
+            match client
+                .call_with_timeout::<_, Value>("rules.categories", json!({}), timeout)
+                .await
+            {
+                Ok(value) => (200, value),
+                Err(_) => return make_response(503, json!({"error":"waf data unavailable"})),
+            }
         }
         ("GET", "/api/rules/status") => {
             let Some(client) = services.rules.as_ref() else {
@@ -417,8 +420,13 @@ async fn dispatch(
             Some(client) => {
                 let status = client
                     .call_with_timeout::<_, Value>("postgres.migrations", json!({}), timeout)
-                    .await
-                    .map_err(|_| Status::unavailable("migration status unavailable"))?;
+                    .await;
+                let status = match status {
+                    Ok(value) => value,
+                    Err(_) => {
+                        return make_response(503, json!({"error":"migration status unavailable"}));
+                    }
+                };
                 (200, json!({"enabled":true,"status":status}))
             }
             None => (200, json!({"enabled":false})),
