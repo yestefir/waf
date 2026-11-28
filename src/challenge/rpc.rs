@@ -325,7 +325,7 @@ impl Service {
         let headers = decode_headers(input.header.unwrap_or_default())?;
         let scheme = if headers
             .get("x-forwarded-proto")
-            .is_some_and(|value| value == "https")
+            .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"https"))
         {
             "https"
         } else {
