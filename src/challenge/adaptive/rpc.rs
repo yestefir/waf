@@ -175,7 +175,8 @@ pub(crate) async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<
         "subscribes": manifest.subscriptions, "consumers": ["challenge", "proxy", "rest-api"],
     }));
     module::run_with_args(manifest, args, |host| {
-        let config: Config = module::load_config(host.directory())?;
+        let mut config: Config = module::load_config(host.directory())?;
+        config.normalize();
         config.validate()?;
         let service = Arc::new(OnceLock::<Service>::new());
         for method in METHODS {
