@@ -394,11 +394,6 @@ impl Controller {
                 let mut monitor = monitor.lock().expect("adaptive site");
                 monitor.evaluate(now, &self.config);
                 let gear = monitor.gear;
-                let baseline = if monitor.evals < WARMUP {
-                    self.config.min_baseline_rps.max(monitor.window.rps)
-                } else {
-                    monitor.baseline
-                };
                 Status {
                     site,
                     level: LABELS[gear],
@@ -412,7 +407,7 @@ impl Controller {
                     window_blocked: monitor.window.blocked,
                     window_offenders: monitor.window.offenders,
                     rps: monitor.window.rps,
-                    baseline_rps: baseline,
+                    baseline_rps: monitor.baseline,
                     attack_since_unix: monitor.attack_start / 1_000,
                     escalations_total: monitor.escalations,
                     last_reason: monitor.reason.clone(),
