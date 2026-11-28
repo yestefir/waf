@@ -11,6 +11,8 @@ use super::{Challenge, RiskSignal, hex, now_ms};
 struct Grant {
     issued: i64,
     expires: i64,
+    #[serde(default)]
+    risk_at: i64,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -81,7 +83,7 @@ impl Grants {
                     && state.until > now
                     && state.expires > now
                     && (risk_at == 0 || risk_at + challenge.risky_ttl * 1_000 <= now_ms())
-                    && risk_at >= signal.cutoff());
+                    && risk_at >= signal.risk_at);
             }
             let legacy = store
                 .get(&legacy_key(challenge, ip))
@@ -93,12 +95,16 @@ impl Grants {
                 .transpose()
                 .map_err(|_| store_unavailable(challenge))?;
             return Ok(legacy
-                .is_some_and(|grant| grant.expires > now_ms() && grant.issued > signal.cutoff()));
+                .is_some_and(|grant| grant.expires > now_ms() && grant.issued > signal.risk_at));
         } else {
             self.0.lock().expect("challenge grants").get(&ip).copied()
         };
         let now = now_ms();
-        Ok(grant.is_some_and(|grant| grant.expires > now && grant.issued > signal.cutoff()))
+        Ok(grant.is_some_and(|grant| {
+            grant.expires > now
+                && grant.risk_at >= signal.risk_at
+                && (grant.risk_at == 0 || grant.risk_at + challenge.risky_ttl * 1_000 <= now)
+        }))
     }
 
     pub async fn issue(&self, challenge: &Challenge, request: Vouch) -> Result<bool, Status> {
@@ -132,12 +138,13 @@ impl Grants {
                 return Ok(false);
             }
             if address == ip {
-                new_risk_at = risk.observed_at;
+                new_risk_at = risk.risk_at;
             }
         }
         let grant = Grant {
             issued: now,
             expires: now + request.ttl_seconds as i64 * 1_000,
+            risk_at: new_risk_at,
         };
         if let Some(store) = &challenge.redis {
             let key = trust_key(challenge, ip);

@@ -202,6 +202,7 @@ pub(crate) struct Assessment {
 
 struct RiskSignal {
     observed_at: i64,
+    risk_at: i64,
     revoked_before: i64,
     vouched_at: i64,
     banned: bool,
@@ -739,14 +740,16 @@ impl Challenge {
                 else {
                     return false;
                 };
+                let expiry = expires.parse::<i64>().ok();
+                let issued = issued.parse::<i64>().ok();
                 matches_ip(ip, scope.ip)
                     && *binding == scope.fingerprint
-                    && expires
-                        .parse::<i64>()
-                        .is_ok_and(|expiry| expiry > now / 1000)
-                    && issued
-                        .parse::<i64>()
-                        .is_ok_and(|ts| ts > risk && ts <= now + SKEW_MS)
+                    && expiry.zip(issued).is_some_and(|(expiry, issued)| {
+                        expiry > now / 1000
+                            && expiry > issued / 1000
+                            && issued > risk
+                            && issued <= now + SKEW_MS
+                    })
                     && difficulty
                         .parse::<u32>()
                         .is_ok_and(|diff| (assessment.difficulty..=20).contains(&diff))
@@ -1122,8 +1125,10 @@ impl Challenge {
             .adaptive
             .as_ref()
             .map_or(0, |adaptive| adaptive.strike(ip));
+        let risk_at = shared.max(trust).max(recent);
         Ok(RiskSignal {
-            observed_at: observed.max(shared).max(trust).max(recent).max(strike),
+            observed_at: observed.max(risk_at).max(strike),
+            risk_at,
             revoked_before,
             vouched_at: vouched,
             banned,
