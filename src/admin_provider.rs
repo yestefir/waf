@@ -244,20 +244,22 @@ async fn dispatch(
         },
         ("POST", "/api/bans") => {
             let Some(client) = services.reputation.as_ref() else { return make_response(503, json!({"error":"reputation kapalı"})); };
-            let input: Value = serde_json::from_slice(&request.body).map_err(|_| Status::invalid_argument("invalid ban request"))?;
-            let ip = input.get("ip").and_then(Value::as_str).filter(|ip| ip.parse::<std::net::IpAddr>().is_ok()).ok_or_else(|| Status::invalid_argument("geçerli bir IP adresi gerekli"))?;
-            let hours = input.get("hours").and_then(Value::as_i64).unwrap_or(0);
-            if !(0..=8760).contains(&hours) { return Err(Status::invalid_argument("süre 0 ile 8760 saat arasında olmalı")); }
+            let input=match strict_json(&request.body,&["ip","reason","hours"]){Ok(v)=>v,Err(_)=>return make_response(400,json!({"error":"ip gerekli"}))};
+            let Some(raw_ip)=input.get("ip").and_then(Value::as_str) else{return make_response(400,json!({"error":"ip gerekli"}));};
+            let Ok(ip)=raw_ip.trim().parse::<std::net::IpAddr>() else{return make_response(400,json!({"error":"geçerli bir IP adresi gerekli"}));};
+            let ip=canonical_ip(ip);
+            let hours=match input.get("hours"){None=>0,Some(v)=>match v.as_i64(){Some(n)=>n,None=>return make_response(400,json!({"error":"süre 0 ile 8760 saat arasında olmalı"}))}};
+            if !(0..=8760).contains(&hours) { return make_response(400,json!({"error":"süre 0 ile 8760 saat arasında olmalı"})); }
             let reason = input.get("reason").and_then(Value::as_str).filter(|r| !r.is_empty()).unwrap_or("manuel ban");
-            client.call_with_timeout::<_, Value>("reputation.bans.add",json!({"ip":ip,"reason":reason,"hours":hours}),timeout).await
-                .map_err(|_| Status::unavailable("waf data unavailable"))?;
+            if client.call_with_timeout::<_, Value>("reputation.bans.add",json!({"ip":ip,"reason":reason,"hours":hours}),timeout).await.is_err(){return make_response(503,json!({"error":"waf data unavailable"}));}
             (200,json!({"status":"banned","ip":ip}))
         },
         ("DELETE", "/api/bans") => {
             let Some(client) = services.reputation.as_ref() else { return make_response(503, json!({"error":"reputation kapalı"})); };
-            let ip = url.query_pairs().find(|(key,_)| key == "ip").map(|(_,v)| v.into_owned()).filter(|ip| ip.parse::<std::net::IpAddr>().is_ok()).ok_or_else(|| Status::invalid_argument("ip gerekli"))?;
-            client.call_with_timeout::<_, Value>("reputation.bans.remove",json!({"ip":ip}),timeout).await
-                .map_err(|_| Status::unavailable("waf data unavailable"))?;
+            let Some(raw_ip)=url.query_pairs().find(|(key,_)| key == "ip").map(|(_,v)| v.into_owned()) else{return make_response(400,json!({"error":"ip gerekli"}));};
+            let Ok(ip)=raw_ip.trim().parse::<std::net::IpAddr>() else{return make_response(400,json!({"error":"ip gerekli"}));};
+            let ip=canonical_ip(ip);
+            if client.call_with_timeout::<_, Value>("reputation.bans.remove",json!({"ip":ip}),timeout).await.is_err(){return make_response(503,json!({"error":"waf data unavailable"}));}
             (200,json!({"status":"unbanned","ip":ip}))
         },
         ("GET", "/api/defense") => match services.gear.as_ref() {
@@ -372,6 +374,26 @@ async fn optional_call(
         .call_with_timeout(method, input, timeout)
         .await
         .map(Some)
+}
+
+fn strict_json(body: &[u8], fields: &[&str]) -> Result<Value, ()> {
+    let mut decoder = serde_json::Deserializer::from_slice(body);
+    let value = Value::deserialize(&mut decoder).map_err(|_| ())?;
+    decoder.end().map_err(|_| ())?;
+    let object = value.as_object().ok_or(())?;
+    if object.keys().any(|key| !fields.contains(&key.as_str())) {
+        return Err(());
+    }
+    Ok(value)
+}
+
+fn canonical_ip(ip: std::net::IpAddr) -> String {
+    match ip {
+        std::net::IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map_or_else(|| ip.to_string(), |v4| v4.to_string()),
+        _ => ip.to_string(),
+    }
 }
 
 fn valid_site(site: &str) -> bool {
