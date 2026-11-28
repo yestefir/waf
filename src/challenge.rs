@@ -157,7 +157,7 @@ pub struct Challenge {
     verified: AtomicU64,
     storage_errors: AtomicU64,
     rejected: Mutex<BTreeMap<String, u64>>,
-    solve_sum_ms: AtomicU64,
+    solve_sum_ns: AtomicU64,
     solve_buckets: [AtomicU64; 9],
 }
 
@@ -455,7 +455,7 @@ impl Challenge {
             verified: AtomicU64::new(0),
             storage_errors: AtomicU64::new(0),
             rejected: Mutex::default(),
-            solve_sum_ms: AtomicU64::new(0),
+            solve_sum_ns: AtomicU64::new(0),
             solve_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
         }))
     }
@@ -624,7 +624,7 @@ impl Challenge {
             "storage_errors_total": self.storage_errors.load(Relaxed),
             "rejected_total": &*rejected, "replay_entries": self.local.lock().expect("challenge state").used.len(),
             "replay_capacity": self.max_entries, "solve_duration_count": verified,
-            "solve_duration_sum_seconds": self.solve_sum_ms.load(Relaxed) as f64 / 1000.0,
+            "solve_duration_sum_seconds": self.solve_sum_ns.load(Relaxed) as f64 / 1_000_000_000.0,
             "solve_duration_buckets": BUCKETS.iter().zip(&self.solve_buckets).map(|(upper, count)|
                 serde_json::json!({"le": *upper as f64 / 1000.0, "count": count.load(Relaxed)})).collect::<Vec<_>>(),
         })
@@ -886,8 +886,10 @@ impl Challenge {
         if *binding != scope.fingerprint {
             return Err(forbidden("scope", "challenge scope mismatch"));
         }
-        let age = now_ms().saturating_sub(timestamp);
-        if !(-SKEW_MS..=FRESH_MS).contains(&age) {
+        let age = OffsetDateTime::now_utc()
+            .unix_timestamp_nanos()
+            .saturating_sub(i128::from(timestamp) * 1_000_000);
+        if !(-i128::from(SKEW_MS) * 1_000_000..=i128::from(FRESH_MS) * 1_000_000).contains(&age) {
             return Err(forbidden("expired", "token expired"));
         }
         let assessment = self
@@ -916,7 +918,9 @@ impl Challenge {
                 }
                 return Err(forbidden("interaction", "interaction verification failed"));
             }
-            if age < 500 || proof.behavior.elapsed_ms > age + 250 {
+            if age < 500_000_000
+                || i128::from(proof.behavior.elapsed_ms) * 1_000_000 > age + 250_000_000
+            {
                 return Err(forbidden("interaction_time", "interaction timing mismatch"));
             }
         }
@@ -961,10 +965,10 @@ impl Challenge {
             mode.label()
         ));
         let secure = if scope.secure { "; Secure" } else { "" };
-        let solve_ms = issued.saturating_sub(timestamp).max(0) as u64;
-        self.solve_sum_ms.fetch_add(solve_ms, Relaxed);
+        let solve_ns = age.max(0) as u64;
+        self.solve_sum_ns.fetch_add(solve_ns, Relaxed);
         for (upper, count) in BUCKETS.iter().zip(&self.solve_buckets) {
-            if solve_ms <= *upper {
+            if age <= i128::from(*upper) * 1_000_000 {
                 count.fetch_add(1, Relaxed);
             }
         }
@@ -976,6 +980,24 @@ impl Challenge {
     async fn consume(&self, token: &str) -> Result<(), Rejection> {
         let hash = hex(digest(&SHA256, token.as_bytes()).as_ref());
         let replay = || rejection(StatusCode::FORBIDDEN, "replay", "token replay detected");
+        let now = now_ms();
+        {
+            let mut local = self.local.lock().expect("challenge state");
+            if local.used.get(&hash).is_some_and(|expiry| *expiry > now) {
+                return Err(replay());
+            }
+            if local.used.len() >= self.max_entries {
+                local.used.retain(|_, expiry| *expiry > now);
+                if local.used.len() >= self.max_entries {
+                    return Err(rejection(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "capacity",
+                        "verification capacity exhausted",
+                    ));
+                }
+            }
+            local.used.insert(hash.clone(), now + FRESH_MS + SKEW_MS);
+        }
         if let Some(redis) = &self.redis {
             let consumed = redis
                 .compare_and_swap(
@@ -991,22 +1013,6 @@ impl Challenge {
                 })?;
             return if consumed { Ok(()) } else { Err(replay()) };
         }
-        let now = now_ms();
-        let mut local = self.local.lock().expect("challenge state");
-        if local.used.get(&hash).is_some_and(|expiry| *expiry > now) {
-            return Err(replay());
-        }
-        if local.used.len() >= self.max_entries {
-            local.used.retain(|_, expiry| *expiry > now);
-            if local.used.len() >= self.max_entries {
-                return Err(rejection(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "capacity",
-                    "verification capacity exhausted",
-                ));
-            }
-        }
-        local.used.insert(hash, now + FRESH_MS + SKEW_MS);
         Ok(())
     }
 
