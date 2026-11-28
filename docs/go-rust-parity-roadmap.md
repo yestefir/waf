@@ -20,7 +20,7 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 | 12 | `challenge` | `src/challenge/` | Site override yenilemesi, lazy fallback ve okuma davranışı; config toleransı, RPC bazlı Redis status, Redis timeout’u, RPC limitleri, site listesi girişleri, secret/TTL doğrulaması, origin/header kuralları, verify/RPC JSON varsayılanları ve doğrulama sırası, ortak Redis trust/risk state’i, vouch iptali, clearance expiry, replay kapasitesi ve solve ölçümü eşitlendi; kalan stats/token/replay/RPC denetimi sürüyor |
 | 13 | `challenge-agear` | `src/challenge/adaptive/` | Bilinmeyen YAML alanları, scalar/dizi config varsayılanları, RPC sıfır değerleri/hata sırası, raw observe visitor anahtarları, en yüksek tetiklenen gear seviyesi, sınırsız ve lazy site monitor kaydı, status reason metinleri, saniye hassasiyetli visitor/known-visitor zamanları, visitor cache shard/eviction/sayaç politikası ve kalıcılık RPC timeout/flush/retry/merge/shutdown/sync sınırları eşitlendi; karar ve tam kalıcılık denetimi sürüyor |
 | 14 | `maintenance` | `src/maintenance/` | Bekliyor: Redis fallback, sürüm ve cache uyumu |
-| 15 | `postgres` | `src/postgres/`, `migrations/` | Bekliyor: RPC, sorgu, migration ve şema uyumu |
+| 15 | `postgres` | `src/postgres/`, `migrations/` | Visitor RPC sorgu zaman aşımı agear çağrı süresiyle eşitlendi; tam RPC, sorgu, migration ve şema denetimi bekliyor |
 | 16 | `rule-engine` | `src/bin/waf-rule-engine.rs`, `src/rules.rs` | Bekliyor: kural eşleştirme, reload ve persistence uyumu |
 | 17 | `proxy` | `src/modular_proxy.rs`, `src/proxy.rs` | Telemetry farkları kapatıldı; tüm HTTP/streaming aşamaları bekliyor |
 | 18 | `rest-api` | `src/rest_api.rs` | Bekliyor: route, auth, timeout ve response wire uyumu |

@@ -19,6 +19,7 @@ use crate::{events, postgres::Database};
 pub const SLOT_MS: i64 = 300_000;
 const MAX_PENDING: usize = 16_384;
 const BATCH: usize = 1_000;
+const MODULE_VISITOR_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Default)]
 pub struct Pending {
@@ -218,7 +219,7 @@ impl History {
     ) -> Result<(Vec<ReplicatedRecord>, OffsetDateTime), sqlx::Error> {
         let pool = self.database.migrated_pool()?;
         let cursor = timeout(
-            Duration::from_secs(5),
+            MODULE_VISITOR_TIMEOUT,
             sqlx::query_scalar::<_, Option<OffsetDateTime>>(
                 "SELECT max(updated_at) FROM waf_known_visitors",
             )
@@ -227,7 +228,7 @@ impl History {
         .await
         .map_err(|_| sqlx::Error::PoolTimedOut)??
         .unwrap_or(zero_time());
-        let rows = timeout(Duration::from_secs(5), sqlx::query_as::<_, ReplicatedRow>(
+        let rows = timeout(MODULE_VISITOR_TIMEOUT, sqlx::query_as::<_, ReplicatedRow>(
             "SELECT ip, first_seen, last_seen, COALESCE(strike_at, '0001-01-01 00:00:00+00'::timestamptz), clean_count, active_slots
              FROM waf_known_visitors WHERE last_seen >= $1 ORDER BY last_seen DESC LIMIT $2"
         ).bind(since).bind(limit).fetch_all(pool)).await.map_err(|_| sqlx::Error::PoolTimedOut)??;
@@ -242,7 +243,7 @@ impl History {
         cursor: OffsetDateTime,
     ) -> Result<(Vec<ReplicatedRecord>, OffsetDateTime), sqlx::Error> {
         let pool = self.database.migrated_pool()?;
-        let rows = timeout(Duration::from_secs(5), sqlx::query_as::<_, ReplicatedRowWithCursor>(
+        let rows = timeout(MODULE_VISITOR_TIMEOUT, sqlx::query_as::<_, ReplicatedRowWithCursor>(
             "SELECT ip, first_seen, last_seen, COALESCE(strike_at, '0001-01-01 00:00:00+00'::timestamptz), clean_count, active_slots, updated_at
              FROM waf_known_visitors WHERE updated_at >= $1 ORDER BY updated_at LIMIT 50000"
         ).bind(cursor - Duration::from_secs(5)).fetch_all(pool)).await.map_err(|_| sqlx::Error::PoolTimedOut)??;
@@ -267,7 +268,7 @@ impl History {
     pub async fn module_cursor(&self) -> Result<OffsetDateTime, sqlx::Error> {
         let pool = self.database.migrated_pool()?;
         Ok(timeout(
-            Duration::from_secs(5),
+            MODULE_VISITOR_TIMEOUT,
             sqlx::query_scalar::<_, Option<OffsetDateTime>>(
                 "SELECT max(updated_at) FROM waf_known_visitors",
             )
@@ -291,7 +292,7 @@ impl History {
         } else {
             sqlx::query_as::<_, ReplicatedRow>("SELECT ip, first_seen, last_seen, COALESCE(strike_at, '0001-01-01 00:00:00+00'::timestamptz), clean_count, active_slots FROM waf_known_visitors WHERE last_seen >= $1 AND (last_seen, ip) < ($2, $3) ORDER BY last_seen DESC, ip DESC LIMIT $4").bind(since).bind(before).bind(before_ip).bind(limit)
         };
-        let rows = timeout(Duration::from_secs(5), query.fetch_all(pool))
+        let rows = timeout(MODULE_VISITOR_TIMEOUT, query.fetch_all(pool))
             .await
             .map_err(|_| sqlx::Error::PoolTimedOut)??;
         Ok(rows.into_iter().map(ReplicatedRecord::from).collect())
@@ -309,7 +310,7 @@ impl History {
         } else {
             sqlx::query_as::<_, ReplicatedRowWithCursor>("SELECT ip, first_seen, last_seen, COALESCE(strike_at, '0001-01-01 00:00:00+00'::timestamptz), clean_count, active_slots, updated_at FROM waf_known_visitors WHERE (updated_at, ip) > ($1, $2) ORDER BY updated_at, ip LIMIT $3").bind(cursor).bind(cursor_ip).bind(limit)
         };
-        let rows = timeout(Duration::from_secs(5), query.fetch_all(pool))
+        let rows = timeout(MODULE_VISITOR_TIMEOUT, query.fetch_all(pool))
             .await
             .map_err(|_| sqlx::Error::PoolTimedOut)??;
         let mut records = Vec::with_capacity(rows.len());
@@ -372,7 +373,7 @@ impl History {
                     acc
                 },
             );
-        timeout(Duration::from_secs(5), sqlx::query(
+        timeout(MODULE_VISITOR_TIMEOUT, sqlx::query(
             "INSERT INTO waf_known_visitors AS v (ip, first_seen, last_seen, strike_at, clean_count, active_slots, updated_at)
              SELECT ip, first_seen, last_seen, strike_at, clean_count, active_slots, clock_timestamp()
              FROM unnest($1::text[], $2::timestamptz[], $3::timestamptz[], $4::timestamptz[], $5::bigint[], $6::int[])
@@ -387,7 +388,7 @@ impl History {
     pub async fn purge_module(&self, before: OffsetDateTime) -> Result<u64, sqlx::Error> {
         let pool = self.database.migrated_pool()?;
         let result = timeout(
-            Duration::from_secs(5),
+            MODULE_VISITOR_TIMEOUT,
             sqlx::query("DELETE FROM waf_known_visitors WHERE last_seen < $1")
                 .bind(before)
                 .execute(pool),
