@@ -263,29 +263,37 @@ async fn dispatch(
             )
         }
         ("GET", "/api/stats") => {
-            let requests = optional_call(
+            let requests = match optional_call(
                 services.postgres.as_ref(),
                 "postgres.requests.stats",
                 json!({}),
                 timeout,
             )
-            .await?
-            .unwrap_or(json!(0));
-            let events = optional_call(
+            .await
+            {
+                Ok(value) => value.unwrap_or(json!(0)),
+                Err(_) => return make_response(503, json!({"error":"event stats unavailable"})),
+            };
+            let events = match optional_call(
                 services.postgres.as_ref(),
                 "postgres.events.stats",
                 json!({}),
                 timeout,
             )
-            .await?
-            .unwrap_or(json!({"total_events":0,"by_category":{}}));
+            .await
+            {
+                Ok(value) => value.unwrap_or(json!({"total_events":0,"by_category":{}})),
+                Err(_) => return make_response(503, json!({"error":"event stats unavailable"})),
+            };
             let runtime = optional_call(
                 services.rules.as_ref(),
                 "rules.runtime",
                 json!({"mode":"block"}),
                 timeout,
             )
-            .await?
+            .await
+            .ok()
+            .flatten()
             .unwrap_or(json!({"mode":"block"}));
             let rate = optional_call(
                 services.rate.as_ref(),
@@ -293,10 +301,14 @@ async fn dispatch(
                 json!({"enabled":false}),
                 timeout,
             )
-            .await?
+            .await
+            .ok()
+            .flatten()
             .unwrap_or(json!({"enabled":false}));
             let rules = optional_call(services.rules.as_ref(), "rules.status", json!({}), timeout)
-                .await?
+                .await
+                .ok()
+                .flatten()
                 .unwrap_or(json!({}));
             (
                 200,
