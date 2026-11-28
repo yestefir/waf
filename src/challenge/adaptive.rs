@@ -24,11 +24,14 @@ pub(super) struct Config {
     window_seconds: i64,
     cooldown_seconds: i64,
     eval_interval_ms: i64,
+    #[serde(deserialize_with = "blocked_thresholds")]
     blocked_thresholds: [u64; 3],
+    #[serde(deserialize_with = "offender_thresholds")]
     offender_thresholds: [usize; 3],
     blocked_ratio: [f64; 3],
     rps_multipliers: [f64; 3],
     min_baseline_rps: f64,
+    #[serde(deserialize_with = "difficulties")]
     difficulties: [u32; 3],
     exempt_known: bool,
     exempt_known_static: bool,
@@ -38,6 +41,66 @@ pub(super) struct Config {
     known_active_seconds: i64,
     strike_ttl_seconds: i64,
     max_known_visitors: usize,
+}
+
+fn blocked_thresholds<'de, D>(deserializer: D) -> Result<[u64; 3], D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let defaults = [20, 100, 500];
+    let Some(values) = Option::<Vec<i64>>::deserialize(deserializer)? else {
+        return Ok(defaults);
+    };
+    if values.len() != defaults.len() {
+        return Ok(defaults);
+    }
+    Ok(std::array::from_fn(|i| {
+        if values[i] > 0 {
+            values[i] as u64
+        } else {
+            defaults[i]
+        }
+    }))
+}
+
+fn offender_thresholds<'de, D>(deserializer: D) -> Result<[usize; 3], D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let defaults = [5, 20, 100];
+    let Some(values) = Option::<Vec<i64>>::deserialize(deserializer)? else {
+        return Ok(defaults);
+    };
+    if values.len() != defaults.len() {
+        return Ok(defaults);
+    }
+    Ok(std::array::from_fn(|i| {
+        if values[i] > 0 {
+            values[i] as usize
+        } else {
+            defaults[i]
+        }
+    }))
+}
+
+fn difficulties<'de, D>(deserializer: D) -> Result<[u32; 3], D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let defaults = [9, 13, 17];
+    let Some(values) = Option::<Vec<i64>>::deserialize(deserializer)? else {
+        return Ok(defaults);
+    };
+    if values.len() != defaults.len() {
+        return Ok(defaults);
+    }
+    Ok(std::array::from_fn(|i| {
+        if values[i] <= 0 {
+            defaults[i]
+        } else {
+            (values[i] as u32).min(20)
+        }
+    }))
 }
 
 impl Default for Config {
@@ -87,7 +150,6 @@ impl Config {
                 .difficulties
                 .iter()
                 .any(|bits| !(1..=20).contains(bits))
-            || self.difficulties.windows(2).any(|pair| pair[0] > pair[1])
             || !(1..=2_592_000).contains(&self.known_min_age_seconds)
             || !(1..=2_592_000).contains(&self.known_active_seconds)
             || !(1..=2_592_000).contains(&self.strike_ttl_seconds)
