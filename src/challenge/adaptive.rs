@@ -280,15 +280,32 @@ impl Controller {
         now: i64,
     ) -> &'a mut Visitor {
         if !visitors.contains_key(&ip)
-            && visitors.len() >= self.config.max_known_visitors / self.visitors.len()
+            && visitors.len() >= self.config.max_known_visitors.div_ceil(self.visitors.len())
         {
-            let victim = visitors
+            let stale: Vec<_> = visitors
                 .iter()
+                .filter(|(_, visitor)| now - visitor.last > 3_600_000 && visitor.clean < 10)
                 .take(32)
-                .min_by_key(|(_, v)| (v.dirty, v.clean >= 10 && v.slots >= 2, v.last))
-                .map(|(ip, _)| *ip);
-            if let Some(victim) = victim {
-                visitors.remove(&victim);
+                .map(|(ip, _)| *ip)
+                .collect();
+            if !stale.is_empty() {
+                for victim in stale {
+                    visitors.remove(&victim);
+                }
+            } else {
+                let unproven: Vec<_> = visitors
+                    .iter()
+                    .filter(|(_, visitor)| visitor.clean < 10 || visitor.slots < 2)
+                    .take(16)
+                    .map(|(ip, _)| *ip)
+                    .collect();
+                if !unproven.is_empty() {
+                    for victim in unproven {
+                        visitors.remove(&victim);
+                    }
+                } else if let Some(victim) = visitors.keys().next().copied() {
+                    visitors.remove(&victim);
+                }
             }
         }
         visitors.entry(ip).or_insert_with(|| Visitor {
