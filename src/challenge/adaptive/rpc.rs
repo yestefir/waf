@@ -147,6 +147,15 @@ impl Request {
     }
 }
 
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct BlockedEvent {
+    #[serde(deserialize_with = "super::super::default_on_null")]
+    site: String,
+    #[serde(deserialize_with = "super::super::default_on_null")]
+    client_ip: String,
+}
+
 #[derive(Serialize)]
 struct Gear {
     gear: usize,
@@ -196,12 +205,12 @@ impl Service {
         })
     }
 
-    fn observe(&self, request: Request, kind: Observation) -> Result<(), Status> {
-        let monitor = self.monitor(&request.site)?;
-        let ip = (!request.client_ip.is_empty()).then(|| request.client_ip.clone());
+    fn observe(&self, site: String, client_ip: String, kind: Observation) -> Result<(), Status> {
+        let monitor = self.monitor(&site)?;
+        let ip = (!client_ip.is_empty()).then_some(client_ip.clone());
         self.controller.observe_on(&monitor, ip, kind);
         if matches!(kind, Observation::Blocked)
-            && !request.client_ip.is_empty()
+            && !client_ip.is_empty()
             && let Some(history) = &self.history
         {
             history.strikes.notify_one();
@@ -232,7 +241,7 @@ impl Service {
                         )));
                     }
                 };
-                self.observe(request, kind)?;
+                self.observe(request.site, request.client_ip, kind)?;
                 Ok(json!({"recorded": true}))
             }
             "challenge.status" => {
@@ -343,10 +352,10 @@ pub(crate) async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<
                     if event.name == "request.blocked"
                         && event.source != "proxy"
                         && let Some(service) = service.get()
-                        && let Ok(request) = input::<Request>(event.data)
-                        && !request.site.is_empty()
+                        && let Ok(event) = input::<BlockedEvent>(event.data)
+                        && !event.site.is_empty()
                     {
-                        service.observe(request, Observation::Blocked)?;
+                        service.observe(event.site, event.client_ip, Observation::Blocked)?;
                     }
                     Ok(())
                 })
