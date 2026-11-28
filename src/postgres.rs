@@ -75,6 +75,7 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
     ),
 ];
 const BATCH_SIZE: usize = 200;
+const FLUSH_ATTEMPTS: usize = 3;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(10);
 const MIGRATION_TIMEOUT: Duration = Duration::from_secs(40);
@@ -755,17 +756,17 @@ impl Database {
                     while let Some(event) = queue.recv().await {
                         batch.push(event);
                         if batch.len() == BATCH_SIZE {
-                            self.flush(&mut batch).await;
+                            self.flush(&mut batch, false).await;
                         }
                     }
-                    self.flush(&mut batch).await;
+                    self.flush(&mut batch, true).await;
                     while self.visitors.flush(&self.pool, &mut visitors).await {}
                     let lost = self.pending_requests.swap(0, Relaxed);
                     self.counters.request_dropped.fetch_add(lost, Relaxed);
                     return;
                 }
                 _ = flush.tick() => {
-                    self.flush(&mut batch).await;
+                    self.flush(&mut batch, false).await;
                     self.visitors.flush(&self.pool, &mut visitors).await;
                 },
                 _ = purge.tick() => {
@@ -779,68 +780,86 @@ impl Database {
                     let Some(event) = event else { return };
                     batch.push(event);
                     if batch.len() == BATCH_SIZE {
-                        self.flush(&mut batch).await;
+                        self.flush(&mut batch, false).await;
                     }
                 }
             }
         }
     }
 
-    async fn flush(&self, batch: &mut Vec<Arc<Event>>) {
+    async fn flush(&self, batch: &mut Vec<Arc<Event>>, final_flush: bool) {
+        if !batch.is_empty() {
+            let mut last_error = None;
+            for attempt in 1..=FLUSH_ATTEMPTS {
+                let result = time::timeout(FLUSH_TIMEOUT, self.flush_batch(batch))
+                    .await
+                    .unwrap_or(Err(sqlx::Error::PoolTimedOut));
+                match result {
+                    Ok(()) => {
+                        self.counters.written.fetch_add(batch.len() as u64, Relaxed);
+                        last_error = None;
+                        break;
+                    }
+                    Err(error) => {
+                        self.counters.write_errors.fetch_add(1, Relaxed);
+                        last_error = Some(error);
+                        if attempt < FLUSH_ATTEMPTS {
+                            time::sleep(Duration::from_millis(attempt as u64 * 100)).await;
+                        }
+                    }
+                }
+            }
+            if let Some(error) = last_error {
+                self.counters.dropped.fetch_add(batch.len() as u64, Relaxed);
+                tracing::warn!(%error, count = batch.len(), attempts = FLUSH_ATTEMPTS, "PostgreSQL event batch failed");
+            }
+            batch.clear();
+        }
+
         let requests = self.pending_requests.swap(0, Relaxed);
-        if requests == 0 && batch.is_empty() {
+        if requests == 0 {
             return;
         }
-        let result = time::timeout(FLUSH_TIMEOUT, async {
-            let result = self.flush_batch(batch, requests).await;
-            if matches!(result, Err((_, true))) {
-                time::sleep(Duration::from_millis(100)).await;
-                return self.flush_batch(batch, requests).await;
-            }
-            result
-        })
-        .await
-        .unwrap_or(Err((sqlx::Error::PoolTimedOut, false)));
-        match result {
-            Ok(()) => {
-                self.counters.written.fetch_add(batch.len() as u64, Relaxed);
-            }
-            Err((err, can_retry_requests)) => {
-                if !batch.is_empty() {
-                    self.counters.write_errors.fetch_add(1, Relaxed);
-                    self.counters.dropped.fetch_add(batch.len() as u64, Relaxed);
+        let mut last_error = None;
+        for attempt in 1..=FLUSH_ATTEMPTS {
+            let result = time::timeout(
+                FLUSH_TIMEOUT,
+                sqlx::query(
+                    "UPDATE waf_request_stats SET total_requests = total_requests + $1,
+                     updated_at = now() WHERE id",
+                )
+                .bind(requests as i64)
+                .execute(&self.pool),
+            )
+            .await
+            .unwrap_or(Err(sqlx::Error::PoolTimedOut));
+            match result {
+                Ok(_) => {
+                    last_error = None;
+                    break;
                 }
-                if requests != 0 {
+                Err(error) => {
                     self.counters.request_write_errors.fetch_add(1, Relaxed);
-                    if can_retry_requests {
-                        self.pending_requests.fetch_add(requests, Relaxed);
-                    } else {
-                        self.counters.request_dropped.fetch_add(requests, Relaxed);
+                    last_error = Some(error);
+                    if attempt < FLUSH_ATTEMPTS {
+                        time::sleep(Duration::from_millis(attempt as u64 * 100)).await;
                     }
                 }
-                tracing::warn!(%err, "PostgreSQL event batch failed");
             }
         }
-        batch.clear();
+        if let Some(error) = last_error {
+            if final_flush {
+                self.counters.request_dropped.fetch_add(requests, Relaxed);
+                tracing::warn!(%error, requests, attempts = FLUSH_ATTEMPTS, "PostgreSQL request counter failed permanently");
+            } else {
+                self.pending_requests.fetch_add(requests, Relaxed);
+                tracing::warn!(%error, requests, "PostgreSQL request counter flush failed; retrying later");
+            }
+        }
     }
 
-    async fn flush_batch(
-        &self,
-        batch: &[Arc<Event>],
-        requests: u64,
-    ) -> Result<(), (sqlx::Error, bool)> {
-        let retry = |err| (err, true);
-        let mut tx = self.pool.begin().await.map_err(retry)?;
-        if requests != 0 {
-            sqlx::query(
-                "UPDATE waf_request_stats SET total_requests = total_requests + $1,
-                 updated_at = now() WHERE id",
-            )
-            .bind(requests as i64)
-            .execute(&mut *tx)
-            .await
-            .map_err(retry)?;
-        }
+    async fn flush_batch(&self, batch: &[Arc<Event>]) -> Result<(), sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
         if !batch.is_empty() {
             sqlx::query(
                 "INSERT INTO waf_events (ts, site, ip, method, path, category, rule, severity, action, user_agent, detail)
@@ -850,10 +869,9 @@ impl Database {
             )
             .bind(Json(batch))
             .execute(&mut *tx)
-            .await
-            .map_err(retry)?;
+            .await?;
         }
-        tx.commit().await.map_err(|err| (err, false))
+        tx.commit().await
     }
 
     async fn purge(&self, retention_days: i32) -> Result<(), sqlx::Error> {
