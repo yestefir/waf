@@ -86,8 +86,12 @@ impl Grants {
             let legacy = store
                 .get(&legacy_key(challenge, ip))
                 .await
-                .map_err(|_| unavailable())?;
-            let legacy = legacy.as_deref().map(decode_grant).transpose()?;
+                .map_err(|_| store_unavailable(challenge))?;
+            let legacy = legacy
+                .as_deref()
+                .map(decode_grant)
+                .transpose()
+                .map_err(|_| store_unavailable(challenge))?;
             return Ok(legacy
                 .is_some_and(|grant| grant.expires > now_ms() && grant.issued > signal.cutoff()));
         } else {
@@ -138,11 +142,15 @@ impl Grants {
         if let Some(store) = &challenge.redis {
             let key = trust_key(challenge, ip);
             for _ in 0..16 {
-                let previous = store.get(&key).await.map_err(|_| unavailable())?;
+                let previous = store
+                    .get(&key)
+                    .await
+                    .map_err(|_| store_unavailable(challenge))?;
                 let mut state = previous
                     .as_deref()
                     .map(decode_state)
-                    .transpose()?
+                    .transpose()
+                    .map_err(|_| store_unavailable(challenge))?
                     .unwrap_or_else(TrustState::empty);
                 let risk_at = millis(state.risk_at);
                 if risk_at > now || (risk_at > 0 && risk_at + challenge.risky_ttl * 1_000 > now) {
@@ -169,12 +177,12 @@ impl Grants {
                         Duration::from_secs(remaining.max(1) as u64),
                     )
                     .await
-                    .map_err(|_| unavailable())?
+                    .map_err(|_| store_unavailable(challenge))?
                 {
                     return Ok(true);
                 }
             }
-            return Err(unavailable());
+            return Err(store_unavailable(challenge));
         }
         let mut grants = self.0.lock().expect("challenge grants");
         if grants.len() >= 10_000 && !grants.contains_key(&ip) {
@@ -202,12 +210,16 @@ pub(super) async fn grant_proof(
     if let Some(store) = &challenge.redis {
         let key = trust_key(challenge, ip);
         for _ in 0..16 {
-            let previous = store.get(&key).await.map_err(|_| ())?;
+            let previous = store.get(&key).await.map_err(|_| {
+                challenge.record_storage_error();
+            })?;
             let mut state = previous
                 .as_deref()
                 .map(decode_state)
                 .transpose()
-                .map_err(|_| ())?
+                .map_err(|_| {
+                    challenge.record_storage_error();
+                })?
                 .unwrap_or_else(TrustState::empty);
             let risk_at = millis(state.risk_at);
             if risk_at > token_time {
@@ -234,11 +246,14 @@ pub(super) async fn grant_proof(
                     Duration::from_secs(remaining.max(1) as u64),
                 )
                 .await
-                .map_err(|_| ())?
+                .map_err(|_| {
+                    challenge.record_storage_error();
+                })?
             {
                 return Ok(true);
             }
         }
+        challenge.record_storage_error();
         return Err(());
     }
     let local = challenge.local.lock().expect("challenge state");
@@ -328,11 +343,11 @@ async fn read_shared_optional(
     store
         .get(&trust_key(challenge, ip))
         .await
-        .map_err(|_| unavailable())?
+        .map_err(|_| store_unavailable(challenge))?
         .as_deref()
         .map(decode_state)
         .transpose()
-        .map_err(|_| unavailable())
+        .map_err(|_| store_unavailable(challenge))
 }
 
 fn decode_state(value: &str) -> Result<TrustState, Status> {
@@ -369,4 +384,9 @@ fn max_time(left: OffsetDateTime, right: OffsetDateTime) -> OffsetDateTime {
 
 fn unavailable() -> Status {
     Status::unavailable("challenge address grant unavailable")
+}
+
+fn store_unavailable(challenge: &Challenge) -> Status {
+    challenge.record_storage_error();
+    unavailable()
 }

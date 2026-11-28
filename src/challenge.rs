@@ -155,6 +155,7 @@ pub struct Challenge {
     pages: AtomicU64,
     attempts: AtomicU64,
     verified: AtomicU64,
+    storage_errors: AtomicU64,
     rejected: Mutex<BTreeMap<String, u64>>,
     solve_sum_ms: AtomicU64,
     solve_buckets: [AtomicU64; 9],
@@ -452,6 +453,7 @@ impl Challenge {
             pages: AtomicU64::new(0),
             attempts: AtomicU64::new(0),
             verified: AtomicU64::new(0),
+            storage_errors: AtomicU64::new(0),
             rejected: Mutex::default(),
             solve_sum_ms: AtomicU64::new(0),
             solve_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
@@ -619,7 +621,7 @@ impl Challenge {
         serde_json::json!({
             "enabled": true, "pages_issued_total": self.pages.load(Relaxed),
             "verification_attempts_total": self.attempts.load(Relaxed), "verified_total": verified,
-            "storage_errors_total": rejected.get("storage").copied().unwrap_or_default(),
+            "storage_errors_total": self.storage_errors.load(Relaxed),
             "rejected_total": &*rejected, "replay_entries": self.local.lock().expect("challenge state").used.len(),
             "replay_capacity": self.max_entries, "solve_duration_count": verified,
             "solve_duration_sum_seconds": self.solve_sum_ms.load(Relaxed) as f64 / 1000.0,
@@ -902,12 +904,16 @@ impl Challenge {
             return Err(forbidden("target", "challenge target mismatch"));
         }
         if proof.behavior.webdriver {
-            self.mark_risk(scope.ip).await;
+            if self.mark_risk(scope.ip).await.is_err() {
+                return Err(storage_error());
+            }
             return Err(forbidden("automation", "automated browser detected"));
         }
         if mode == ProofMode::Interactive {
             if !proof.behavior.valid() {
-                self.mark_risk(scope.ip).await;
+                if self.mark_risk(scope.ip).await.is_err() {
+                    return Err(storage_error());
+                }
                 return Err(forbidden("interaction", "interaction verification failed"));
             }
             if age < 500 || proof.behavior.elapsed_ms > age + 250 {
@@ -915,7 +921,9 @@ impl Challenge {
             }
         }
         if !valid_pow(&proof.token, &proof.nonce, difficulty) {
-            self.mark_risk(scope.ip).await;
+            if self.mark_risk(scope.ip).await.is_err() {
+                return Err(storage_error());
+            }
             return Err(forbidden("solution", "invalid solution"));
         }
         self.consume(&proof.token).await?;
@@ -977,7 +985,10 @@ impl Challenge {
                     REPLAY_TTL,
                 )
                 .await
-                .map_err(|_| storage_error())?;
+                .map_err(|_| {
+                    self.record_storage_error();
+                    storage_error()
+                })?;
             return if consumed { Ok(()) } else { Err(replay()) };
         }
         let now = now_ms();
@@ -1053,12 +1064,22 @@ impl Challenge {
                 Some(store) => store
                     .get(&self.risk_key(ip))
                     .await
-                    .map_err(|_| ())?
-                    .map_or(Ok(0), |value| value.parse::<i64>().map_err(|_| ())),
+                    .map_err(|_| {
+                        self.record_storage_error();
+                    })?
+                    .map_or(Ok(0), |value| {
+                        value.parse::<i64>().map_err(|_| {
+                            self.record_storage_error();
+                        })
+                    }),
                 None => Ok(0),
             }
         };
-        let shared_trust = grants::shared_risk_at(self, ip);
+        let shared_trust = async {
+            grants::shared_risk_at(self, ip).await.map_err(|()| {
+                self.record_storage_error();
+            })
+        };
         let ((observed, vouched, banned), shared, trust) =
             tokio::try_join!(persistent, backend, shared_trust)?;
         let local = self.local.lock().expect("challenge state");
@@ -1085,14 +1106,23 @@ impl Challenge {
         )
     }
 
-    async fn mark_risk(&self, ip: IpAddr) {
+    async fn mark_risk(&self, ip: IpAddr) -> Result<(), ()> {
         let now = now_ms();
         let ttl = self.risk_retention();
         self.record_risk(ip, now);
-        if let Some(store) = &self.redis {
-            let _ = share_risk(store, &self.risk_key(ip), now, ttl).await;
+        if let Some(store) = &self.redis
+            && share_risk(store, &self.risk_key(ip), now, ttl)
+                .await
+                .is_err()
+        {
+            self.record_storage_error();
+            return Err(());
         }
-        let _ = grants::mark_shared_risk(self, ip, now, ttl).await;
+        if grants::mark_shared_risk(self, ip, now, ttl).await.is_err() {
+            self.record_storage_error();
+            return Err(());
+        }
+        Ok(())
     }
 
     fn risk_retention(&self) -> Duration {
@@ -1107,6 +1137,10 @@ impl Challenge {
             .lock()
             .expect("challenge state")
             .record_risk(ip, now);
+    }
+
+    pub(crate) fn record_storage_error(&self) {
+        self.storage_errors.fetch_add(1, Relaxed);
     }
 
     fn sign(&self, raw: &str) -> String {

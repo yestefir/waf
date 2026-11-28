@@ -72,7 +72,7 @@ impl Settings {
                 .map_err(|_| "cannot derive challenge secret")?;
             return Ok(hex(&bytes));
         }
-        Err("challenge secret is required".into())
+        Err("challenge secret is required (config or WAF_CHALLENGE_SECRET)".into())
     }
 }
 
@@ -150,22 +150,30 @@ impl Service {
             let now = now_ms();
             self.challenge.record_risk(ip, now);
             if let Some(store) = &self.challenge.redis {
-                share_risk(
+                if share_risk(
                     store,
                     &self.challenge.risk_key(ip),
                     now,
                     self.challenge.risk_retention(),
                 )
                 .await
-                .map_err(|_| Status::unavailable("challenge risk state unavailable"))?;
-                super::grants::mark_shared_risk(
+                .is_err()
+                {
+                    self.challenge.record_storage_error();
+                    return Err(Status::unavailable("challenge risk state unavailable"));
+                }
+                if super::grants::mark_shared_risk(
                     &self.challenge,
                     ip,
                     now,
                     self.challenge.risk_retention(),
                 )
                 .await
-                .map_err(|_| Status::unavailable("challenge trust state unavailable"))?;
+                .is_err()
+                {
+                    self.challenge.record_storage_error();
+                    return Err(Status::unavailable("challenge trust state unavailable"));
+                }
             }
         }
         if let Some(adaptive) = &self.challenge.adaptive {
@@ -276,8 +284,11 @@ impl Service {
             }
             _ => {}
         }
-        if let Some(redis) = &self.redis {
-            check_redis(redis).await?;
+        if let Some(redis) = &self.redis
+            && let Err(error) = check_redis(redis).await
+        {
+            self.challenge.record_storage_error();
+            return Err(error);
         }
         let mut input: Call = decode(value)?;
         input.ip = input.ip.to_canonical();
@@ -394,6 +405,13 @@ impl Service {
             self.challenge
                 .page(&scope, &crate::events::ray_id(), &assessment)
         };
+        if response
+            .headers()
+            .get("x-waf-challenge-failure")
+            .is_some_and(|reason| reason.as_bytes().eq_ignore_ascii_case(b"storage"))
+        {
+            return Err(Status::unavailable("shared challenge storage unavailable"));
+        }
         page_result(gateway, response).await
     }
 }
@@ -431,9 +449,6 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
     module::run_with_args(manifest, args, |host| {
         let mut settings: Settings = module::load_config(host.directory())?;
         let secret = settings.secret()?;
-        if secret.trim().len() < 32 {
-            return Err("challenge requires a secret of at least 32 bytes".into());
-        }
         if settings.config.max_replay_entries == 0 {
             settings.config.max_replay_entries = Config::default().max_replay_entries;
         }
