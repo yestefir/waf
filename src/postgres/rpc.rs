@@ -339,11 +339,15 @@ async fn call(
             if input.threshold < 1 {
                 return Err(Status::invalid_argument("positive threshold required"));
             }
-            Ok(json!(
-                db.ban_candidates(hours, input.threshold)
-                    .await
-                    .map_err(internal)?
-            ))
+            let candidates = db
+                .ban_candidates(hours, input.threshold)
+                .await
+                .map_err(internal)?;
+            Ok(if candidates.is_empty() {
+                Value::Null
+            } else {
+                json!(candidates)
+            })
         }
         "postgres.events.offenders" => {
             if input.threshold < 1 || input.days < 1 {
@@ -351,11 +355,15 @@ async fn call(
                     "positive hours, threshold and days required",
                 ));
             }
-            Ok(json!(
-                db.offenders(hours, input.threshold, input.days)
-                    .await
-                    .map_err(internal)?
-            ))
+            let offenders = db
+                .offenders(hours, input.threshold, input.days)
+                .await
+                .map_err(internal)?;
+            Ok(if offenders.is_empty() {
+                Value::Null
+            } else {
+                json!(offenders)
+            })
         }
         "postgres.visitors.touch" => {
             let ip = input
