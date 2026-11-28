@@ -406,9 +406,6 @@ async fn dispatch(
             None => (200, json!({"enabled":false})),
         },
         ("GET", "/api/top-ips") | ("GET", "/api/events") | ("GET", "/api/history") => {
-            let Some(client) = services.postgres.as_ref() else {
-                return make_response(200, json!([]));
-            };
             let (rpc, input) = match url.path() {
                 "/api/top-ips" => {
                     let hours = match query_number(&url, "hours", 24, 1, 8760) {
@@ -447,6 +444,9 @@ async fn dispatch(
                         json!({"site":query_value_str(&url,"site"),"category":query_value_str(&url,"category"),"severity":query_value_str(&url,"severity"),"ip":query_value_str(&url,"ip"),"ray":ray,"before_id":before,"limit":limit}),
                     )
                 }
+            };
+            let Some(client) = services.postgres.as_ref() else {
+                return make_response(200, json!([]));
             };
             let data = match client
                 .call_with_timeout::<_, Value>(rpc, input, timeout)
