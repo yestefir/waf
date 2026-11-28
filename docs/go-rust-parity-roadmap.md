@@ -1,0 +1,52 @@
+# Go → Rust Eşitlik Yol Haritası
+
+Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlarının Rust karşılığının bulunduğunu değil, Go davranışıyla karşılaştırma ve doğrulama işinin durumunu izler. Hiçbir modül henüz uçtan uca eşitlik denetiminden geçmiş sayılmıyor.
+
+## Modül sırası ve durumu
+
+| Sıra | Go modülü | Rust karşılığı | Durum |
+| ---: | --- | --- | --- |
+| 1 | `sdk` | `src/module/` | Bekliyor: protokol, lifecycle, cancellation ve wire uyumu |
+| 2 | `client-ip` | `src/bin/waf-client-ip.rs`, `src/client_ip.rs` | İlk farklar kapatıldı; tam denetim sürüyor |
+| 3 | `request-limits` | `src/bin/waf-request-limits.rs` | İlk farklar kapatıldı; tam denetim sürüyor |
+| 4 | `ip-filter` | `src/bin/waf-ip-filter.rs` | İlk karşılaştırma yapıldı; regex ve tüm sınır durumları bekliyor |
+| 5 | `rate-limit` | `src/bin/waf-rate-limit.rs` | İlk farklar kapatıldı; cluster ve yoğunluk davranışı bekliyor |
+| 6 | `redis` | `src/bin/waf-redis.rs`, `src/redis_state.rs` | İlk farklar kapatıldı; canlı depolama davranışı bekliyor |
+| 7 | `events` | `src/events/` | İlk farklar kapatıldı; saklama ve log davranışı bekliyor |
+| 8 | `identity` | `src/identity_rpc.rs`, `src/identity.rs` | İlk farklar kapatıldı; token/GeoIP entegrasyonu bekliyor |
+| 9 | `geoip` | `src/geoip_rpc.rs`, `src/geoip.rs` | Süre ve RPC farkları kapatıldı; hata/iptal akışı bekliyor |
+| 10 | `crawler` | `src/crawler.rs`, `src/crawler/`, `src/crawler_ranges.rs` | RPC, süre, concurrency ve sıkıştırma farkları kapatıldı; DNS/range sınırları bekliyor |
+| 11 | `reputation` | `src/reputation.rs`, `src/reputation/` | İlk farklar kapatıldı; PostgreSQL ile ortak davranış denetimi bekliyor |
+| 12 | `challenge` | `src/challenge/` | Bekliyor: token, replay, Redis ve site override uyumu |
+| 13 | `challenge-agear` | `src/challenge/adaptive/` | Bekliyor: adaptive kararlar ve kalıcılık uyumu |
+| 14 | `maintenance` | `src/maintenance/` | Bekliyor: Redis fallback, sürüm ve cache uyumu |
+| 15 | `postgres` | `src/postgres/`, `migrations/` | Bekliyor: RPC, sorgu, migration ve şema uyumu |
+| 16 | `rule-engine` | `src/bin/waf-rule-engine.rs`, `src/rules.rs` | Bekliyor: kural eşleştirme, reload ve persistence uyumu |
+| 17 | `proxy` | `src/modular_proxy.rs`, `src/proxy.rs` | Telemetry farkları kapatıldı; tüm HTTP/streaming aşamaları bekliyor |
+| 18 | `rest-api` | `src/rest_api.rs` | Bekliyor: route, auth, timeout ve response wire uyumu |
+| 19 | `admin` | `src/admin_provider.rs` | Dependency metadata eşitlendi; her endpoint için parity denetimi bekliyor |
+| 20 | `server-auth` | `src/server_auth.rs` | RPC varsayılanları eşitlendi; config ve auth edge-case denetimi bekliyor |
+| 21 | `audit` | `src/audit.rs` | Requirement açıklaması eşitlendi; event lifecycle denetimi bekliyor |
+| 22 | `ip-share` | `src/ip_share/` | Bekliyor; `src/ip_share/rpc.rs` üzerinde korunması gereken kullanıcı değişikliği var |
+
+## Tamamlanma ölçütleri
+
+- Her modülün Go config alanları, varsayılanları, doğrulaması, RPC/HTTP sözleşmesi, hata/fallback davranışı ve lifecycle’ı karşılaştırılıp farklar kapatılmış olmalı.
+- Redis ve PostgreSQL wire sözleşmeleri, atomik işlemleri, tabloları, indeksleri, migration sırası ve hata davranışı Go ile eşleşmeli.
+- Proxy için IP çözümleme, kontrol sırası, telemetry, header/body streaming, WebSocket, timeout ve response inspection davranışları karşılaştırılmalı.
+- Modül manifestleri, dependency/capability açıklamaları, build çıktıları, config şablonları ve dağıtım dosyaları aynı özellik setini sunmalı.
+- Uçtan uca davranış Go referansıyla doğrulanmalı; yalnızca başarılı derleme eşitlik kanıtı sayılmaz.
+
+## Sonraki işler
+
+1. `sdk` ve modül runtime wire/lifecycle uyumunu baştan sona denetle.
+2. `challenge` → `challenge-agear` → `maintenance` sırasıyla state, Redis ve cancellation farklarını kapat.
+3. `postgres` RPC/şema/migration denetimini yap; ardından `reputation` ve diğer depolama tüketicilerini tekrar doğrula.
+4. `rule-engine`, `proxy`, `rest-api` ve `admin` uçtan uca sözleşmelerini karşılaştır.
+5. Kalan modülleri ve deployment/build çıktısını denetle; bütün maddeler kanıtlandıktan sonra eşitlik hedefini tamamla.
+
+## Çalışma notları
+
+- Commitler tek davranış değişikliği veya tek dar metadata düzeltmesi etrafında tutuluyor.
+- Önceki kullanıcı değişiklikleri özellikle `src/ip_share/rpc.rs` dosyasında ayrı tutulmalı ve bu migration commitlerine eklenmemeli.
+- Derleme ve Clippy yerel statik kanıt sağlar; davranış eşitliği için yeterli değildir.
