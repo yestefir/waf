@@ -1,6 +1,6 @@
 use std::{env, error::Error, ffi::OsString, sync::Arc, time::Duration};
 
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use tonic::Status;
@@ -104,6 +104,14 @@ where
             .map(Option::unwrap_or_default)
             .collect(),
     )
+}
+
+fn empty_list_as_null<T: Serialize>(items: Vec<T>) -> Value {
+    if items.is_empty() {
+        Value::Null
+    } else {
+        json!(items)
+    }
 }
 
 pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
@@ -383,7 +391,7 @@ async fn call(
             let since = input.since.unwrap_or_else(zero_time);
             let (records, cursor) = visitors.load_module(since, limit).await.map_err(internal)?;
             Ok(
-                json!({"records":records,"cursor":cursor.format(&time::format_description::well_known::Rfc3339).map_err(internal)?}),
+                json!({"records":empty_list_as_null(records),"cursor":cursor.format(&time::format_description::well_known::Rfc3339).map_err(internal)?}),
             )
         }
         "postgres.visitors.changes" => {
@@ -392,7 +400,7 @@ async fn call(
                 .await
                 .map_err(internal)?;
             Ok(
-                json!({"records":records,"cursor":cursor.format(&time::format_description::well_known::Rfc3339).map_err(internal)?}),
+                json!({"records":empty_list_as_null(records),"cursor":cursor.format(&time::format_description::well_known::Rfc3339).map_err(internal)?}),
             )
         }
         "postgres.visitors.save" => {
@@ -427,7 +435,7 @@ async fn call(
                 )
                 .await
                 .map_err(internal)?;
-            Ok(json!({"records":records}))
+            Ok(json!({"records":empty_list_as_null(records)}))
         }
         "postgres.visitors.changes-page" => {
             let (records, cursor, cursor_ip) = visitors
@@ -439,7 +447,7 @@ async fn call(
                 .await
                 .map_err(internal)?;
             Ok(
-                json!({"records":records,"cursor":cursor.format(&time::format_description::well_known::Rfc3339).map_err(internal)?,"cursor_ip":cursor_ip}),
+                json!({"records":empty_list_as_null(records),"cursor":cursor.format(&time::format_description::well_known::Rfc3339).map_err(internal)?,"cursor_ip":cursor_ip}),
             )
         }
         "postgres.identity.link" => {
