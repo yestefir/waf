@@ -56,6 +56,7 @@ struct InitialLoad {
     since: OffsetDateTime,
     before: Option<(OffsetDateTime, String)>,
     remaining: usize,
+    records: Vec<Record>,
 }
 
 pub(super) struct History {
@@ -128,26 +129,47 @@ impl History {
     ) -> Result<bool, Status> {
         let Some(start) = *cursor else {
             if initial.is_none() {
-                let start: Cursor = self
+                let start: Cursor = match self
                     .client
                     .call_with_timeout("postgres.visitors.cursor", (), RPC_TIMEOUT)
-                    .await?;
+                    .await
+                {
+                    Ok(start) => start,
+                    Err(error) => {
+                        *cursor = Some(stamp(0));
+                        return Err(error);
+                    }
+                };
                 *initial = Some(InitialLoad {
                     cursor: start.cursor,
                     since: stamp(now_ms() - controller.config.known_active_seconds * 1000),
                     before: None,
                     remaining: controller.config.max_known_visitors as usize,
+                    records: Vec::new(),
                 });
             }
-            let load = initial.as_mut().expect("visitor load state");
-            if self.load_batch(controller, load).await? {
+            let complete = match self
+                .load_batch(initial.as_mut().expect("visitor load state"))
+                .await
+            {
+                Ok(complete) => complete,
+                Err(error) => {
+                    *initial = None;
+                    *cursor = Some(stamp(0));
+                    return Err(error);
+                }
+            };
+            if complete {
+                let load = initial.take().expect("visitor load state");
+                controller.merge_records(load.records);
                 *cursor = Some(load.cursor);
-                *initial = None;
                 return Ok(false);
             }
             return Ok(true);
         };
         let mut after = continuation.clone().unwrap_or((start, String::new()));
+        let mut staged = Vec::new();
+        let mut next_cursor = start;
         for _ in 0..100 {
             let page: Page = self
                 .client
@@ -159,12 +181,14 @@ impl History {
                     RPC_TIMEOUT,
                 )
                 .await?;
-            let records = page.records.unwrap_or_default();
-            if records.is_empty() {
+            let page_records = page.records.unwrap_or_default();
+            if page_records.is_empty() {
+                controller.merge_records(staged);
+                *cursor = Some(next_cursor);
                 *continuation = None;
                 return Ok(false);
             }
-            if records.len() > PAGE {
+            if page_records.len() > PAGE {
                 return Err(Status::data_loss("visitor page exceeds the requested size"));
             }
             let next = (
@@ -175,23 +199,24 @@ impl History {
             if next.1.is_empty() || (!after.1.is_empty() && next <= after) {
                 return Err(Status::data_loss("visitor change cursor did not advance"));
             }
-            let end = records.len() < PAGE;
-            controller.merge_records(records);
-            *cursor = Some(cursor.unwrap_or(start).max(next.0));
-            *continuation = (!end).then(|| next.clone());
+            let end = page_records.len() < PAGE;
+            next_cursor = next_cursor.max(next.0);
+            staged.extend(page_records);
+            after = next;
             if end {
+                controller.merge_records(staged);
+                *cursor = Some(next_cursor);
+                *continuation = None;
                 return Ok(false);
             }
-            after = next;
         }
+        controller.merge_records(staged);
+        *cursor = Some(next_cursor);
+        *continuation = Some(after);
         Ok(true)
     }
 
-    async fn load_batch(
-        &self,
-        controller: &Controller,
-        load: &mut InitialLoad,
-    ) -> Result<bool, Status> {
+    async fn load_batch(&self, load: &mut InitialLoad) -> Result<bool, Status> {
         for _ in 0..100 {
             let limit = load.remaining.min(PAGE);
             let prev = load.before.as_ref().map(|(at, _)| format(*at));
@@ -211,7 +236,7 @@ impl History {
             }
             load.before = next;
             let count = records.len();
-            controller.merge_records(records);
+            load.records.extend(records);
             load.remaining -= count;
             if count < limit || load.remaining == 0 {
                 return Ok(true);
