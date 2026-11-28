@@ -328,7 +328,7 @@ impl Database {
                     WHERE bucket >= date_trunc('hour', now() - make_interval(hours => $1))
                  ), ranked AS (
                     SELECT ip, sum(event_count)::bigint AS count, max(last_seen) AS last_seen
-                    FROM recent GROUP BY ip ORDER BY count DESC, ip LIMIT $2
+                    FROM recent GROUP BY ip ORDER BY count DESC LIMIT $2
                  )
                  SELECT jsonb_build_object(
                      'ip', ranked.ip, 'count', ranked.count, 'last_seen', ranked.last_seen,
@@ -338,7 +338,7 @@ impl Database {
                                       FILTER (WHERE recent.site <> ''), ARRAY[]::text[]))
                  FROM ranked JOIN recent USING (ip)
                  GROUP BY ranked.ip, ranked.count, ranked.last_seen
-                 ORDER BY ranked.count DESC, ranked.ip",
+                 ORDER BY ranked.count DESC",
             )
             .bind(hours)
             .bind(limit)
