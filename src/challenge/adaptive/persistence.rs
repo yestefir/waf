@@ -17,6 +17,7 @@ use waf::module::Client;
 use super::{Controller, SLOT_MS, now_ms};
 
 const PAGE: usize = 1_000;
+const FLUSH_BATCH: usize = 2_000;
 const MAX_STRIKE_ONLY_PER_FLUSH: usize = 5_000;
 const RPC_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -225,19 +226,33 @@ impl History {
             if cancel.is_some_and(CancellationToken::is_cancelled) {
                 return;
             }
-            let records = controller.pending_records(&mut strike_only, cancel.is_none());
+            let records =
+                controller.pending_records(&mut strike_only, cancel.is_none(), FLUSH_BATCH);
             if records.is_empty() {
                 return;
             }
-            if let Err(error) = self
-                .client
-                .call_with_timeout::<_, Value>(
-                    "postgres.visitors.save",
-                    json!({"records": records}),
-                    RPC_TIMEOUT,
-                )
-                .await
-            {
+            let deadline = tokio::time::Instant::now() + RPC_TIMEOUT;
+            let mut failure = None;
+            for page in records.chunks(PAGE) {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    failure = Some(Status::deadline_exceeded("visitor save timed out"));
+                    break;
+                }
+                if let Err(error) = self
+                    .client
+                    .call_with_timeout::<_, Value>(
+                        "postgres.visitors.save",
+                        json!({"records": page}),
+                        remaining,
+                    )
+                    .await
+                {
+                    failure = Some(error);
+                    break;
+                }
+            }
+            if let Some(error) = failure {
                 controller.requeue_metadata(&records);
                 self.failed("save", error);
                 return;
@@ -257,7 +272,12 @@ impl History {
 }
 
 impl Controller {
-    fn pending_records(&self, strike_only: &mut usize, final_flush: bool) -> Vec<Record> {
+    fn pending_records(
+        &self,
+        strike_only: &mut usize,
+        final_flush: bool,
+        limit: usize,
+    ) -> Vec<Record> {
         let mut batch = Vec::new();
         for shard in &self.visitors {
             let mut visitors = shard.lock().expect("adaptive visitors");
@@ -280,7 +300,7 @@ impl Controller {
                     slots: i64::from(visitor.slots),
                 });
                 visitor.dirty = false;
-                if batch.len() == PAGE {
+                if batch.len() == limit {
                     return batch;
                 }
             }
