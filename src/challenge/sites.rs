@@ -67,10 +67,7 @@ impl SiteOverrides {
     pub fn open(redis: Option<Storage>, file: PathBuf) -> Result<Self, Error> {
         let (backend, values) = match redis {
             Some(redis) => (Backend::Redis(redis), None),
-            None => {
-                let values = read_file(&file)?;
-                (Backend::File(file), Some(Arc::new(values)))
-            }
+            None => (Backend::File(file), None),
         };
         Ok(Self {
             backend,

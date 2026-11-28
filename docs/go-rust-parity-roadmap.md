@@ -17,7 +17,7 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 | 9 | `geoip` | `src/geoip_rpc.rs`, `src/geoip.rs` | Süre ve RPC farkları kapatıldı; hata/iptal akışı bekliyor |
 | 10 | `crawler` | `src/crawler.rs`, `src/crawler/`, `src/crawler_ranges.rs` | RPC, süre, concurrency ve sıkıştırma farkları kapatıldı; DNS/range sınırları bekliyor |
 | 11 | `reputation` | `src/reputation.rs`, `src/reputation/` | İlk farklar kapatıldı; PostgreSQL ile ortak davranış denetimi bekliyor |
-| 12 | `challenge` | `src/challenge/` | Site override yenilemesi, Redis timeout’u, RPC limitleri, site listesi girişleri, secret/TTL doğrulaması, origin/header kuralları, verify JSON varsayılanları, ortak Redis trust/risk state’i, replay kapasitesi ve solve ölçümü eşitlendi; kalan stats/token/replay/RPC denetimi sürüyor |
+| 12 | `challenge` | `src/challenge/` | Site override yenilemesi ve lazy fallback, Redis timeout’u, RPC limitleri, site listesi girişleri, secret/TTL doğrulaması, origin/header kuralları, verify JSON varsayılanları, ortak Redis trust/risk state’i, replay kapasitesi ve solve ölçümü eşitlendi; kalan stats/token/replay/RPC denetimi sürüyor |
 | 13 | `challenge-agear` | `src/challenge/adaptive/` | Bekliyor: adaptive kararlar ve kalıcılık uyumu |
 | 14 | `maintenance` | `src/maintenance/` | Bekliyor: Redis fallback, sürüm ve cache uyumu |
 | 15 | `postgres` | `src/postgres/`, `migrations/` | Bekliyor: RPC, sorgu, migration ve şema uyumu |
