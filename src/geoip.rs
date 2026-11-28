@@ -22,6 +22,10 @@ pub struct Config {
     pub timeout_ms: u64,
     pub cache_ttl_seconds: u64,
     pub cache_entries: u64,
+    #[serde(skip)]
+    pub timeout: Option<Duration>,
+    #[serde(skip)]
+    pub cache_ttl: Option<Duration>,
 }
 
 impl Default for Config {
@@ -32,6 +36,8 @@ impl Default for Config {
             timeout_ms: 1500,
             cache_ttl_seconds: 600,
             cache_entries: 10_000,
+            timeout: None,
+            cache_ttl: None,
         }
     }
 }
@@ -118,8 +124,16 @@ impl Resolver {
         {
             return Err("geoip.api_url requires HTTPS or a loopback HTTP endpoint".into());
         }
-        if !(1..=10000).contains(&config.timeout_ms)
-            || !(1..=86400).contains(&config.cache_ttl_seconds)
+        let timeout = config
+            .timeout
+            .unwrap_or_else(|| Duration::from_millis(config.timeout_ms));
+        let cache_ttl = config
+            .cache_ttl
+            .unwrap_or_else(|| Duration::from_secs(config.cache_ttl_seconds));
+        if timeout.is_zero()
+            || timeout > Duration::from_secs(10)
+            || cache_ttl.is_zero()
+            || cache_ttl > Duration::from_secs(86400)
             || !(1..=1_000_000).contains(&config.cache_entries)
         {
             return Err("invalid geoip timeout or cache settings".into());
@@ -132,7 +146,7 @@ impl Resolver {
         let mut key = HeaderValue::from_str(key).map_err(|_| "invalid WAF_SERVICE_API_KEY")?;
         key.set_sensitive(true);
         let client = Client::builder()
-            .timeout(Duration::from_millis(config.timeout_ms))
+            .timeout(timeout)
             .redirect(reqwest::redirect::Policy::none())
             .pool_max_idle_per_host(32)
             .build()?;
@@ -142,7 +156,7 @@ impl Resolver {
             key,
             cache: Cache::builder()
                 .max_capacity(config.cache_entries)
-                .time_to_live(Duration::from_secs(config.cache_ttl_seconds))
+                .time_to_live(cache_ttl)
                 .build(),
             pending: Semaphore::new(32),
             started: Instant::now(),

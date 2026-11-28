@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tonic::Status;
 use waf::{
@@ -37,9 +37,19 @@ impl Default for Config {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct LookupRequest {
+    #[serde(deserialize_with = "null_default")]
     ip: String,
+}
+
+fn null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned + Default,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 #[derive(Serialize)]
@@ -125,12 +135,6 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
         } else {
             config.cache_entries
         };
-        if timeout > Duration::from_secs(10)
-            || cache_ttl > Duration::from_secs(24 * 60 * 60)
-            || cache_entries > 1_000_000
-        {
-            return Err("invalid GeoIP timeout or cache limits".into());
-        }
         let api_key = std::env::var("WAF_SERVICE_API_KEY").unwrap_or_default();
         let resolver = if api_key.trim().is_empty() {
             tracing::info!("WAF_SERVICE_API_KEY is not set; GeoIP lookups return unknown metadata");
@@ -142,6 +146,8 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                 timeout_ms: (timeout.as_millis() as u64).max(1),
                 cache_ttl_seconds: cache_ttl.as_secs().max(1),
                 cache_entries,
+                timeout: Some(timeout),
+                cache_ttl: Some(cache_ttl),
             };
             Resolver::open(&resolver_config)?
         };
@@ -159,8 +165,9 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
 }
 
 async fn lookup(service: &Service, value: Value) -> Result<LookupResult, Status> {
-    let request: LookupRequest = serde_json::from_value(value)
-        .map_err(|_| Status::invalid_argument("invalid GeoIP lookup request"))?;
+    let request = serde_json::from_value::<Option<LookupRequest>>(value)
+        .map_err(|_| Status::invalid_argument("invalid GeoIP lookup request"))?
+        .unwrap_or_default();
     let ip = request
         .ip
         .parse::<IpAddr>()
