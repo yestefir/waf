@@ -1,13 +1,11 @@
 use std::{
-    fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    fs::{self, OpenOptions},
+    io::{self, Write},
     path::Path,
 };
 
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::de::DeserializeOwned;
-
-const MAX_CONFIG: u64 = 1 << 20;
 
 pub fn load_config<T: DeserializeOwned>(directory: &Path) -> Result<T, Box<dyn std::error::Error>> {
     let config = directory.join("config.yml");
@@ -24,14 +22,7 @@ pub fn load_config<T: DeserializeOwned>(directory: &Path) -> Result<T, Box<dyn s
 }
 
 fn read(path: &Path) -> io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    File::open(path)?
-        .take(MAX_CONFIG + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_CONFIG {
-        return Err(io::Error::other("module config exceeds 1 MiB"));
-    }
-    Ok(bytes)
+    fs::read(path)
 }
 
 pub fn create_config(config: &Path, template: &Path) -> io::Result<bool> {
