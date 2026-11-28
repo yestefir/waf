@@ -180,144 +180,517 @@ async fn dispatch(
             let mut ready = true;
             let mut rules = json!({"version":0,"digest":""});
             match services.rules.as_ref() {
-                None => { checks.insert("rules".into(),json!("not_configured")); ready=false; }
-                Some(client) => match client.call_with_timeout::<_,Value>("rules.status",json!({}),timeout).await {
-                    Ok(state) if state["version"].as_u64().unwrap_or(0)>0 && state["digest"].as_str().is_some_and(|d|!d.is_empty()) => { checks.insert("rules".into(),json!("ok")); rules=json!({"version":state["version"],"digest":state["digest"]}); }
-                    _ => { checks.insert("rules".into(),json!("not_ready")); ready=false; }
+                None => {
+                    checks.insert("rules".into(), json!("not_configured"));
+                    ready = false;
                 }
+                Some(client) => match client
+                    .call_with_timeout::<_, Value>("rules.status", json!({}), timeout)
+                    .await
+                {
+                    Ok(state)
+                        if state["version"].as_u64().unwrap_or(0) > 0
+                            && state["digest"].as_str().is_some_and(|d| !d.is_empty()) =>
+                    {
+                        checks.insert("rules".into(), json!("ok"));
+                        rules = json!({"version":state["version"],"digest":state["digest"]});
+                    }
+                    _ => {
+                        checks.insert("rules".into(), json!("not_ready"));
+                        ready = false;
+                    }
+                },
             }
-            match services.postgres.as_ref(){
-                None=>{checks.insert("database".into(),json!("disabled"));false}
-                Some(client)=>{let healthy=client.call_with_timeout::<_,Value>("postgres.status",json!({}),timeout).await.is_ok_and(|v|v["ready"].as_bool()==Some(true));checks.insert("database".into(),if healthy{json!("ok")}else{json!("degraded")});healthy}
+            match services.postgres.as_ref() {
+                None => {
+                    checks.insert("database".into(), json!("disabled"));
+                    false
+                }
+                Some(client) => {
+                    let healthy = client
+                        .call_with_timeout::<_, Value>("postgres.status", json!({}), timeout)
+                        .await
+                        .is_ok_and(|v| v["ready"].as_bool() == Some(true));
+                    checks.insert(
+                        "database".into(),
+                        if healthy {
+                            json!("ok")
+                        } else {
+                            json!("degraded")
+                        },
+                    );
+                    healthy
+                }
             };
-            match services.rate.as_ref(){
-                None=>{checks.insert("rate_limit".into(),json!("disabled"));false}
-                Some(client)=>{let healthy=client.call_with_timeout::<_,Value>("rate-limit.status",json!({}),timeout).await.is_ok_and(|v|v["fallback"].as_bool()!=Some(true));checks.insert("rate_limit".into(),if healthy{json!("ok")}else{json!("degraded")});healthy}
+            match services.rate.as_ref() {
+                None => {
+                    checks.insert("rate_limit".into(), json!("disabled"));
+                    false
+                }
+                Some(client) => {
+                    let healthy = client
+                        .call_with_timeout::<_, Value>("rate-limit.status", json!({}), timeout)
+                        .await
+                        .is_ok_and(|v| v["fallback"].as_bool() != Some(true));
+                    checks.insert(
+                        "rate_limit".into(),
+                        if healthy {
+                            json!("ok")
+                        } else {
+                            json!("degraded")
+                        },
+                    );
+                    healthy
+                }
             };
-            if let Some(client)=services.maintenance.as_ref(){if client.call_with_timeout::<_,Value>("maintenance.state",json!({}),timeout).await.is_ok(){checks.insert("maintenance".into(),json!("ok"));}else{checks.insert("maintenance".into(),json!("unavailable"));ready=false;}}else{checks.insert("maintenance".into(),json!("disabled"));}
-            (if ready{200}else{503},json!({"status":if ready{"ready"}else{"not_ready"},"ready":ready,"checks":checks,"rules":rules}))
+            if let Some(client) = services.maintenance.as_ref() {
+                if client
+                    .call_with_timeout::<_, Value>("maintenance.state", json!({}), timeout)
+                    .await
+                    .is_ok()
+                {
+                    checks.insert("maintenance".into(), json!("ok"));
+                } else {
+                    checks.insert("maintenance".into(), json!("unavailable"));
+                    ready = false;
+                }
+            } else {
+                checks.insert("maintenance".into(), json!("disabled"));
+            }
+            (
+                if ready { 200 } else { 503 },
+                json!({"status":if ready{"ready"}else{"not_ready"},"ready":ready,"checks":checks,"rules":rules}),
+            )
         }
         ("GET", "/api/stats") => {
-            let requests=optional_call(services.postgres.as_ref(),"postgres.requests.stats",json!({}),timeout).await?.unwrap_or(json!(0));
-            let events=optional_call(services.postgres.as_ref(),"postgres.events.stats",json!({}),timeout).await?.unwrap_or(json!({"total_events":0,"by_category":{}}));
-            let runtime=optional_call(services.rules.as_ref(),"rules.runtime",json!({"mode":"block"}),timeout).await?.unwrap_or(json!({"mode":"block"}));
-            let rate=optional_call(services.rate.as_ref(),"rate-limit.status",json!({"enabled":false}),timeout).await?.unwrap_or(json!({"enabled":false}));
-            let rules=optional_call(services.rules.as_ref(),"rules.status",json!({}),timeout).await?.unwrap_or(json!({}));
-            (200,json!({"stats":{"total_requests":requests,"total_events":events["total_events"],"by_category":events["by_category"]},"mode":runtime["mode"].as_str().unwrap_or("block"),"db":services.postgres.is_some(),"capabilities":{"database":services.postgres.is_some(),"reputation":services.reputation.is_some(),"challenge":services.challenge.is_some(),"maintenance":services.maintenance.is_some()},"rate_limit":rate,"rules":rules}))
+            let requests = optional_call(
+                services.postgres.as_ref(),
+                "postgres.requests.stats",
+                json!({}),
+                timeout,
+            )
+            .await?
+            .unwrap_or(json!(0));
+            let events = optional_call(
+                services.postgres.as_ref(),
+                "postgres.events.stats",
+                json!({}),
+                timeout,
+            )
+            .await?
+            .unwrap_or(json!({"total_events":0,"by_category":{}}));
+            let runtime = optional_call(
+                services.rules.as_ref(),
+                "rules.runtime",
+                json!({"mode":"block"}),
+                timeout,
+            )
+            .await?
+            .unwrap_or(json!({"mode":"block"}));
+            let rate = optional_call(
+                services.rate.as_ref(),
+                "rate-limit.status",
+                json!({"enabled":false}),
+                timeout,
+            )
+            .await?
+            .unwrap_or(json!({"enabled":false}));
+            let rules = optional_call(services.rules.as_ref(), "rules.status", json!({}), timeout)
+                .await?
+                .unwrap_or(json!({}));
+            (
+                200,
+                json!({"stats":{"total_requests":requests,"total_events":events["total_events"],"by_category":events["by_category"]},"mode":runtime["mode"].as_str().unwrap_or("block"),"db":services.postgres.is_some(),"capabilities":{"database":services.postgres.is_some(),"reputation":services.reputation.is_some(),"challenge":services.challenge.is_some(),"maintenance":services.maintenance.is_some()},"rate_limit":rate,"rules":rules}),
+            )
         }
-        ("GET", "/api/rules") => pass(services.rules.as_ref(), "rules.categories", timeout, json!({})).await?,
-        ("GET", "/api/rules/status") => pass(services.rules.as_ref(), "rules.status", timeout, json!({})).await?,
+        ("GET", "/api/rules") => {
+            pass(
+                services.rules.as_ref(),
+                "rules.categories",
+                timeout,
+                json!({}),
+            )
+            .await?
+        }
+        ("GET", "/api/rules/status") => {
+            let Some(client) = services.rules.as_ref() else {
+                return make_response(503, json!({"error":"waf data unavailable"}));
+            };
+            match client
+                .call_with_timeout::<_, Value>("rules.status", json!({}), timeout)
+                .await
+            {
+                Ok(value) => (200, value),
+                Err(_) => return make_response(503, json!({"error":"waf data unavailable"})),
+            }
+        }
         ("GET", "/api/runtime/status") => {
-            let runtime=optional_call(services.rules.as_ref(),"rules.runtime",json!({"mode":"block","categories":{},"applied_version":0}),timeout).await?.unwrap_or(json!({"mode":"block","categories":{},"applied_version":0}));
-            let challenge=optional_call(services.challenge.as_ref(),"challenge.status",json!({}),timeout).await?.unwrap_or(json!({}));
-            let rate=optional_call(services.rate.as_ref(),"rate-limit.status",json!({}),timeout).await?.unwrap_or(json!({}));
-            (200,json!({"available":true,"persistent":false,"version":0,"updated_at":null,"mode":runtime["mode"],"challenge_enabled":challenge["enabled"].as_bool().unwrap_or(false),"rate_limit_enabled":rate["enabled"].as_bool().unwrap_or(false),"categories":runtime["categories"],"applied_version":runtime["applied_version"]}))
+            let runtime = optional_call(
+                services.rules.as_ref(),
+                "rules.runtime",
+                json!({"mode":"block","categories":{},"applied_version":0}),
+                timeout,
+            )
+            .await?
+            .unwrap_or(json!({"mode":"block","categories":{},"applied_version":0}));
+            let challenge = optional_call(
+                services.challenge.as_ref(),
+                "challenge.status",
+                json!({}),
+                timeout,
+            )
+            .await?
+            .unwrap_or(json!({}));
+            let rate = optional_call(
+                services.rate.as_ref(),
+                "rate-limit.status",
+                json!({}),
+                timeout,
+            )
+            .await?
+            .unwrap_or(json!({}));
+            (
+                200,
+                json!({"available":true,"persistent":false,"version":0,"updated_at":null,"mode":runtime["mode"],"challenge_enabled":challenge["enabled"].as_bool().unwrap_or(false),"rate_limit_enabled":rate["enabled"].as_bool().unwrap_or(false),"categories":runtime["categories"],"applied_version":runtime["applied_version"]}),
+            )
         }
-        ("GET", "/api/rate-limit") => pass(services.rate.as_ref(), "rate-limit.status", timeout, json!({"enabled":false,"configurable":false,"profiles":[],"skip_paths":[],"backend":"none","fallback":false,"redis_errors":0,"active_bans":[],"ban_scope":"observed_on_this_instance"})).await?,
-        ("GET", "/api/bans") => pass(services.reputation.as_ref(), "reputation.bans.list", timeout, json!({"error":"reputation kapalı"})).await?,
-        ("GET", "/api/challenge") => pass(services.challenge.as_ref(), "challenge.status", timeout, json!({"error":"challenge yapılandırılmamış"})).await?,
-        ("GET", "/api/maintenance") => pass(services.maintenance.as_ref(), "maintenance.state", timeout, json!({"error":"maintenance state unavailable"})).await?,
+        ("GET", "/api/rate-limit") => {
+            let fallback = json!({"enabled":false,"configurable":false,"profiles":[],"skip_paths":[],"backend":"none","fallback":false,"redis_errors":0,"active_bans":[],"ban_scope":"observed_on_this_instance"});
+            let value = optional_call(
+                services.rate.as_ref(),
+                "rate-limit.status",
+                json!({}),
+                timeout,
+            )
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(fallback);
+            (200, value)
+        }
+        ("GET", "/api/bans") => {
+            pass(
+                services.reputation.as_ref(),
+                "reputation.bans.list",
+                timeout,
+                json!({"error":"reputation kapalı"}),
+            )
+            .await?
+        }
+        ("GET", "/api/challenge") => {
+            pass(
+                services.challenge.as_ref(),
+                "challenge.status",
+                timeout,
+                json!({"error":"challenge yapılandırılmamış"}),
+            )
+            .await?
+        }
+        ("GET", "/api/maintenance") => {
+            pass(
+                services.maintenance.as_ref(),
+                "maintenance.state",
+                timeout,
+                json!({"error":"maintenance state unavailable"}),
+            )
+            .await?
+        }
         ("GET", "/api/migrations") => match services.postgres.as_ref() {
             Some(client) => {
-                let status = client.call_with_timeout::<_, Value>("postgres.migrations", json!({}), timeout).await
+                let status = client
+                    .call_with_timeout::<_, Value>("postgres.migrations", json!({}), timeout)
+                    .await
                     .map_err(|_| Status::unavailable("migration status unavailable"))?;
                 (200, json!({"enabled":true,"status":status}))
             }
             None => (200, json!({"enabled":false})),
         },
         ("GET", "/api/top-ips") | ("GET", "/api/events") | ("GET", "/api/history") => {
-            let Some(client) = services.postgres.as_ref() else { return make_response(200, json!([])); };
+            let Some(client) = services.postgres.as_ref() else {
+                return make_response(200, json!([]));
+            };
             let (rpc, input) = match url.path() {
                 "/api/top-ips" => {
-                    let hours=match query_number(&url,"hours",24,1,8760){Ok(v)=>v,Err(e)=>return make_response(400,json!({"error":e}))};
-                    let limit=match query_number(&url,"limit",20,1,200){Ok(v)=>v,Err(e)=>return make_response(400,json!({"error":e}))};
-                    ("postgres.events.top-ips",json!({"hours":hours,"limit":limit}))
+                    let hours = match query_number(&url, "hours", 24, 1, 8760) {
+                        Ok(v) => v,
+                        Err(e) => return make_response(400, json!({"error":e})),
+                    };
+                    let limit = match query_number(&url, "limit", 20, 1, 200) {
+                        Ok(v) => v,
+                        Err(e) => return make_response(400, json!({"error":e})),
+                    };
+                    (
+                        "postgres.events.top-ips",
+                        json!({"hours":hours,"limit":limit}),
+                    )
                 }
                 _ => {
-                    let limit=match query_number(&url,"limit",100,1,1000){Ok(v)=>v,Err(e)=>return make_response(400,json!({"error":e}))};
-                    let before=match query_number(&url,"before_id",0,1,i64::MAX){Ok(v)=>v,Err(e)=>return make_response(400,json!({"error":e}))};
-                    let ray=query_value_str(&url,"ray").trim().to_lowercase();
-                    if !ray.is_empty()&&(ray.len()!=16||!ray.bytes().all(|b|b.is_ascii_hexdigit())){return make_response(400,json!({"error":"ray must contain 16 hexadecimal characters"}));}
-                    ("postgres.events.history",json!({"site":query_value_str(&url,"site"),"category":query_value_str(&url,"category"),"severity":query_value_str(&url,"severity"),"ip":query_value_str(&url,"ip"),"ray":ray,"before_id":before,"limit":limit}))
+                    let limit = match query_number(&url, "limit", 100, 1, 1000) {
+                        Ok(v) => v,
+                        Err(e) => return make_response(400, json!({"error":e})),
+                    };
+                    let before = match query_number(&url, "before_id", 0, 1, i64::MAX) {
+                        Ok(v) => v,
+                        Err(e) => return make_response(400, json!({"error":e})),
+                    };
+                    let ray = query_value_str(&url, "ray").trim().to_lowercase();
+                    if !ray.is_empty()
+                        && (ray.len() != 16 || !ray.bytes().all(|b| b.is_ascii_hexdigit()))
+                    {
+                        return make_response(
+                            400,
+                            json!({"error":"ray must contain 16 hexadecimal characters"}),
+                        );
+                    }
+                    (
+                        "postgres.events.history",
+                        json!({"site":query_value_str(&url,"site"),"category":query_value_str(&url,"category"),"severity":query_value_str(&url,"severity"),"ip":query_value_str(&url,"ip"),"ray":ray,"before_id":before,"limit":limit}),
+                    )
                 }
             };
-            let data = match client.call_with_timeout::<_, Value>(rpc,input,timeout).await {
-                Ok(data)=>data,
-                Err(_) if url.path()=="/api/top-ips"=>return make_response(503,json!({"error":"waf data unavailable"})),
-                Err(_) =>return make_response(503,json!({"error":"event history unavailable"})),
+            let data = match client
+                .call_with_timeout::<_, Value>(rpc, input, timeout)
+                .await
+            {
+                Ok(data) => data,
+                Err(_) if url.path() == "/api/top-ips" => {
+                    return make_response(503, json!({"error":"waf data unavailable"}));
+                }
+                Err(_) => return make_response(503, json!({"error":"event history unavailable"})),
             };
-            (200,data)
-        },
+            (200, data)
+        }
         ("POST", "/api/bans") => {
-            let Some(client) = services.reputation.as_ref() else { return make_response(503, json!({"error":"reputation kapalı"})); };
-            let input=match strict_json(&request.body,&["ip","reason","hours"]){Ok(v)=>v,Err(_)=>return make_response(400,json!({"error":"ip gerekli"}))};
-            let Some(raw_ip)=input.get("ip").and_then(Value::as_str) else{return make_response(400,json!({"error":"ip gerekli"}));};
-            let Ok(ip)=raw_ip.trim().parse::<std::net::IpAddr>() else{return make_response(400,json!({"error":"geçerli bir IP adresi gerekli"}));};
-            let ip=canonical_ip(ip);
-            let hours=match input.get("hours"){None=>0,Some(v)=>match v.as_i64(){Some(n)=>n,None=>return make_response(400,json!({"error":"süre 0 ile 8760 saat arasında olmalı"}))}};
-            if !(0..=8760).contains(&hours) { return make_response(400,json!({"error":"süre 0 ile 8760 saat arasında olmalı"})); }
-            let reason = input.get("reason").and_then(Value::as_str).filter(|r| !r.is_empty()).unwrap_or("manuel ban");
-            if client.call_with_timeout::<_, Value>("reputation.bans.add",json!({"ip":ip,"reason":reason,"hours":hours}),timeout).await.is_err(){return make_response(503,json!({"error":"waf data unavailable"}));}
-            (200,json!({"status":"banned","ip":ip}))
-        },
+            let Some(client) = services.reputation.as_ref() else {
+                return make_response(503, json!({"error":"reputation kapalı"}));
+            };
+            let input = match strict_json(&request.body, &["ip", "reason", "hours"]) {
+                Ok(v) => v,
+                Err(_) => return make_response(400, json!({"error":"ip gerekli"})),
+            };
+            let Some(raw_ip) = input.get("ip").and_then(Value::as_str) else {
+                return make_response(400, json!({"error":"ip gerekli"}));
+            };
+            let Ok(ip) = raw_ip.trim().parse::<std::net::IpAddr>() else {
+                return make_response(400, json!({"error":"geçerli bir IP adresi gerekli"}));
+            };
+            let ip = canonical_ip(ip);
+            let hours = match input.get("hours") {
+                None => 0,
+                Some(v) => match v.as_i64() {
+                    Some(n) => n,
+                    None => {
+                        return make_response(
+                            400,
+                            json!({"error":"süre 0 ile 8760 saat arasında olmalı"}),
+                        );
+                    }
+                },
+            };
+            if !(0..=8760).contains(&hours) {
+                return make_response(400, json!({"error":"süre 0 ile 8760 saat arasında olmalı"}));
+            }
+            let reason = input
+                .get("reason")
+                .and_then(Value::as_str)
+                .filter(|r| !r.is_empty())
+                .unwrap_or("manuel ban");
+            if client
+                .call_with_timeout::<_, Value>(
+                    "reputation.bans.add",
+                    json!({"ip":ip,"reason":reason,"hours":hours}),
+                    timeout,
+                )
+                .await
+                .is_err()
+            {
+                return make_response(503, json!({"error":"waf data unavailable"}));
+            }
+            (200, json!({"status":"banned","ip":ip}))
+        }
         ("DELETE", "/api/bans") => {
-            let Some(client) = services.reputation.as_ref() else { return make_response(503, json!({"error":"reputation kapalı"})); };
-            let Some(raw_ip)=url.query_pairs().find(|(key,_)| key == "ip").map(|(_,v)| v.into_owned()) else{return make_response(400,json!({"error":"ip gerekli"}));};
-            let Ok(ip)=raw_ip.trim().parse::<std::net::IpAddr>() else{return make_response(400,json!({"error":"ip gerekli"}));};
-            let ip=canonical_ip(ip);
-            if client.call_with_timeout::<_, Value>("reputation.bans.remove",json!({"ip":ip}),timeout).await.is_err(){return make_response(503,json!({"error":"waf data unavailable"}));}
-            (200,json!({"status":"unbanned","ip":ip}))
-        },
+            let Some(client) = services.reputation.as_ref() else {
+                return make_response(503, json!({"error":"reputation kapalı"}));
+            };
+            let Some(raw_ip) = url
+                .query_pairs()
+                .find(|(key, _)| key == "ip")
+                .map(|(_, v)| v.into_owned())
+            else {
+                return make_response(400, json!({"error":"ip gerekli"}));
+            };
+            let Ok(ip) = raw_ip.trim().parse::<std::net::IpAddr>() else {
+                return make_response(400, json!({"error":"ip gerekli"}));
+            };
+            let ip = canonical_ip(ip);
+            if client
+                .call_with_timeout::<_, Value>("reputation.bans.remove", json!({"ip":ip}), timeout)
+                .await
+                .is_err()
+            {
+                return make_response(503, json!({"error":"waf data unavailable"}));
+            }
+            (200, json!({"status":"unbanned","ip":ip}))
+        }
         ("GET", "/api/defense") => match services.gear.as_ref() {
             Some(client) => {
-                let state=client.call_with_timeout::<_,Value>("challenge.status",json!({}),timeout).await.map_err(|_|Status::unavailable("defense status unavailable"))?;
+                let state = client
+                    .call_with_timeout::<_, Value>("challenge.status", json!({}), timeout)
+                    .await
+                    .map_err(|_| Status::unavailable("defense status unavailable"))?;
                 let sites=state["sites"].as_array().into_iter().flatten().map(|site|json!({"site":site["site"],"level":site["gear"],"level_num":site["gear_num"],"difficulty_floor":site["difficulty_floor"],"window_requests":site["window_requests"],"window_blocked":site["window_blocked"],"window_offenders":site["window_offenders"],"rps":site["rps"],"baseline_rps":site["baseline_rps"],"attack_since_unix":site["attack_since_unix"],"escalations_total":site["escalations_total"],"last_reason":site["last_reason"]})).collect::<Vec<_>>();
-                (200,json!({"enabled":true,"known_visitors_tracked":state["known_visitors_tracked"],"store_enabled":state["store_enabled"],"store_errors_total":state["store_errors_total"],"sites":sites}))
+                (
+                    200,
+                    json!({"enabled":true,"known_visitors_tracked":state["known_visitors_tracked"],"store_enabled":state["store_enabled"],"store_errors_total":state["store_errors_total"],"sites":sites}),
+                )
             }
-            None => (200,json!({"enabled":false,"known_visitors_tracked":0,"store_enabled":false,"store_errors_total":0,"sites":[]})),
+            None => (
+                200,
+                json!({"enabled":false,"known_visitors_tracked":0,"store_enabled":false,"store_errors_total":0,"sites":[]}),
+            ),
         },
         ("GET", "/metrics") => {
-            let events=optional_call(services.postgres.as_ref(),"postgres.events.stats",json!({}),timeout).await?.unwrap_or(json!({"total_events":0,"by_category":{}}));
-            let requests=optional_call(services.postgres.as_ref(),"postgres.requests.stats",json!({}),timeout).await?.unwrap_or(json!(0));
-            let rules=optional_call(services.rules.as_ref(),"rules.status",json!({}),timeout).await?.unwrap_or(json!({}));
-            let rate=optional_call(services.rate.as_ref(),"rate-limit.status",json!({}),timeout).await?.unwrap_or(json!({}));
-            let body=format!("# TYPE waf_requests_total counter\nwaf_requests_total {}\n# TYPE waf_events_total counter\nwaf_events_total {}\n# TYPE waf_rule_snapshot_version gauge\nwaf_rule_snapshot_version {}\n# TYPE waf_rule_request_count gauge\nwaf_rule_request_count {}\n# TYPE waf_rule_response_count gauge\nwaf_rule_response_count {}\n# TYPE waf_rule_reload_attempts_total counter\nwaf_rule_reload_attempts_total {}\n# TYPE waf_rule_reload_successes_total counter\nwaf_rule_reload_successes_total {}\n# TYPE waf_rule_reload_failures_total counter\nwaf_rule_reload_failures_total {}\n# TYPE waf_rate_limit_enabled gauge\nwaf_rate_limit_enabled {}\n",
-                requests.as_i64().unwrap_or(0),events["total_events"].as_i64().unwrap_or(0),rules["version"].as_u64().unwrap_or(0),rules["request_rules"].as_u64().unwrap_or(0),rules["response_rules"].as_u64().unwrap_or(0),rules["reload_attempts"].as_u64().unwrap_or(0),rules["reload_successes"].as_u64().unwrap_or(0),rules["reload_failures"].as_u64().unwrap_or(0),i32::from(rate["enabled"].as_bool().unwrap_or(false)));
-            return make_text_response(200,body);
+            let events = optional_call(
+                services.postgres.as_ref(),
+                "postgres.events.stats",
+                json!({}),
+                timeout,
+            )
+            .await?
+            .unwrap_or(json!({"total_events":0,"by_category":{}}));
+            let requests = optional_call(
+                services.postgres.as_ref(),
+                "postgres.requests.stats",
+                json!({}),
+                timeout,
+            )
+            .await?
+            .unwrap_or(json!(0));
+            let rules = optional_call(services.rules.as_ref(), "rules.status", json!({}), timeout)
+                .await?
+                .unwrap_or(json!({}));
+            let rate = optional_call(
+                services.rate.as_ref(),
+                "rate-limit.status",
+                json!({}),
+                timeout,
+            )
+            .await?
+            .unwrap_or(json!({}));
+            let body = format!(
+                "# TYPE waf_requests_total counter\nwaf_requests_total {}\n# TYPE waf_events_total counter\nwaf_events_total {}\n# TYPE waf_rule_snapshot_version gauge\nwaf_rule_snapshot_version {}\n# TYPE waf_rule_request_count gauge\nwaf_rule_request_count {}\n# TYPE waf_rule_response_count gauge\nwaf_rule_response_count {}\n# TYPE waf_rule_reload_attempts_total counter\nwaf_rule_reload_attempts_total {}\n# TYPE waf_rule_reload_successes_total counter\nwaf_rule_reload_successes_total {}\n# TYPE waf_rule_reload_failures_total counter\nwaf_rule_reload_failures_total {}\n# TYPE waf_rate_limit_enabled gauge\nwaf_rate_limit_enabled {}\n",
+                requests.as_i64().unwrap_or(0),
+                events["total_events"].as_i64().unwrap_or(0),
+                rules["version"].as_u64().unwrap_or(0),
+                rules["request_rules"].as_u64().unwrap_or(0),
+                rules["response_rules"].as_u64().unwrap_or(0),
+                rules["reload_attempts"].as_u64().unwrap_or(0),
+                rules["reload_successes"].as_u64().unwrap_or(0),
+                rules["reload_failures"].as_u64().unwrap_or(0),
+                i32::from(rate["enabled"].as_bool().unwrap_or(false))
+            );
+            return make_text_response(200, body);
         }
         ("GET", "/api/challenge/sites") => {
-            let sites=url.query_pairs().filter(|(k,_)|k=="site").map(|(_,v)|v.into_owned()).collect::<Vec<_>>();
-            if sites.len()>64||sites.iter().any(|site|!valid_site(site)){return make_response(400,json!({"error":"invalid site"}));}
-            let Some(client)=services.challenge.as_ref()else{return make_response(503,json!({"error":"challenge yapılandırılmamış"}));};
-            (200,client.call_with_timeout::<_,Value>("challenge.sites",json!({"sites":sites}),timeout).await.map_err(|_|Status::unavailable("waf data unavailable"))?)
+            let sites = url
+                .query_pairs()
+                .filter(|(k, _)| k == "site")
+                .map(|(_, v)| v.into_owned())
+                .collect::<Vec<_>>();
+            if sites.len() > 64 || sites.iter().any(|site| !valid_site(site)) {
+                return make_response(400, json!({"error":"invalid site"}));
+            }
+            let Some(client) = services.challenge.as_ref() else {
+                return make_response(503, json!({"error":"challenge yapılandırılmamış"}));
+            };
+            (
+                200,
+                client
+                    .call_with_timeout::<_, Value>(
+                        "challenge.sites",
+                        json!({"sites":sites}),
+                        timeout,
+                    )
+                    .await
+                    .map_err(|_| Status::unavailable("waf data unavailable"))?,
+            )
         }
         ("PUT", "/internal/challenge/sites") => {
-            let Some(client)=services.challenge.as_ref()else{return make_response(503,json!({"error":"challenge yapılandırılmamış"}));};
-            let input:Value=serde_json::from_slice(&request.body).map_err(|_|Status::invalid_argument("invalid challenge site update"))?;
-            let site=input["site"].as_str().filter(|site|valid_site(site)).ok_or_else(||Status::invalid_argument("invalid site"))?;
-            let enabled=input.get("enabled").cloned().ok_or_else(||Status::invalid_argument("enabled required"))?;
-            (200,client.call_with_timeout::<_,Value>("challenge.site.set",json!({"site":site,"enabled":enabled}),timeout).await.map_err(|_|Status::unavailable("waf data unavailable"))?)
+            let Some(client) = services.challenge.as_ref() else {
+                return make_response(503, json!({"error":"challenge yapılandırılmamış"}));
+            };
+            let input: Value = serde_json::from_slice(&request.body)
+                .map_err(|_| Status::invalid_argument("invalid challenge site update"))?;
+            let site = input["site"]
+                .as_str()
+                .filter(|site| valid_site(site))
+                .ok_or_else(|| Status::invalid_argument("invalid site"))?;
+            let enabled = input
+                .get("enabled")
+                .cloned()
+                .ok_or_else(|| Status::invalid_argument("enabled required"))?;
+            (
+                200,
+                client
+                    .call_with_timeout::<_, Value>(
+                        "challenge.site.set",
+                        json!({"site":site,"enabled":enabled}),
+                        timeout,
+                    )
+                    .await
+                    .map_err(|_| Status::unavailable("waf data unavailable"))?,
+            )
         }
         ("PUT", "/internal/maintenance") => {
-            let Some(client)=services.maintenance.as_ref()else{return make_response(503,json!({"error":"maintenance state unavailable"}));};
-            let input:Value=serde_json::from_slice(&request.body).map_err(|_|Status::invalid_argument("invalid maintenance update"))?;
-            if input["enabled"].as_bool().is_none()||input["version"].as_u64().unwrap_or(0)==0{return make_response(400,json!({"error":"enabled ve pozitif version gerekli"}));}
-            let state=json!({"enabled":input["enabled"],"version":input["version"]});
-            let result=client.call_with_timeout::<_,Value>("maintenance.set",state.clone(),timeout).await.map_err(|_|Status::unavailable("maintenance state unavailable"))?;
-            (200,if result.is_null(){state}else{result})
+            let Some(client) = services.maintenance.as_ref() else {
+                return make_response(503, json!({"error":"maintenance state unavailable"}));
+            };
+            let input: Value = serde_json::from_slice(&request.body)
+                .map_err(|_| Status::invalid_argument("invalid maintenance update"))?;
+            if input["enabled"].as_bool().is_none() || input["version"].as_u64().unwrap_or(0) == 0 {
+                return make_response(400, json!({"error":"enabled ve pozitif version gerekli"}));
+            }
+            let state = json!({"enabled":input["enabled"],"version":input["version"]});
+            let result = client
+                .call_with_timeout::<_, Value>("maintenance.set", state.clone(), timeout)
+                .await
+                .map_err(|_| Status::unavailable("maintenance state unavailable"))?;
+            (200, if result.is_null() { state } else { result })
         }
         ("POST", "/internal/identity/link") => {
-            if identity_ttl<=0{return make_response(503,json!({"error":"identity linking is not enabled"}));}
-            let Some(client)=services.challenge.as_ref()else{return make_response(503,json!({"error":"identity linking is not enabled"}));};
-            let input:Value=serde_json::from_slice(&request.body).map_err(|_|Status::invalid_argument("invalid identity link"))?;
-            let account=input["account_ref"].as_str().filter(|v|!v.is_empty()&&v.len()<=128).ok_or_else(||Status::invalid_argument("account_ref and new_ip are required"))?;
-            let new_ip=input["new_ip"].as_str().filter(|v|is_public_ip(v)).ok_or_else(||Status::invalid_argument("new_ip must be a public IP address"))?;
-            let old_ip=input["old_ip"].as_str().unwrap_or("");
-            if !old_ip.is_empty()&&!is_public_ip(old_ip){return make_response(400,json!({"error":"old_ip must be a public IP address"}));}
-            let result=client.call_with_timeout::<_,Value>("challenge.vouch",json!({"old_ip":old_ip,"new_ip":new_ip,"ttl_seconds":identity_ttl}),timeout).await.map_err(|_|Status::unavailable("waf data unavailable"))?;
-            let vouched=result["vouched"].as_bool().unwrap_or(false);
-            if let Some(db)=services.postgres.as_ref(){let _=db.call_with_timeout::<_,Value>("postgres.identity.link",json!({"account_ref":account,"old_ip":old_ip,"new_ip":new_ip,"vouched":vouched}),Duration::from_secs(2)).await;}
-            (200,json!({"vouched":vouched}))
+            if identity_ttl <= 0 {
+                return make_response(503, json!({"error":"identity linking is not enabled"}));
+            }
+            let Some(client) = services.challenge.as_ref() else {
+                return make_response(503, json!({"error":"identity linking is not enabled"}));
+            };
+            let input: Value = serde_json::from_slice(&request.body)
+                .map_err(|_| Status::invalid_argument("invalid identity link"))?;
+            let account = input["account_ref"]
+                .as_str()
+                .filter(|v| !v.is_empty() && v.len() <= 128)
+                .ok_or_else(|| Status::invalid_argument("account_ref and new_ip are required"))?;
+            let new_ip = input["new_ip"]
+                .as_str()
+                .filter(|v| is_public_ip(v))
+                .ok_or_else(|| Status::invalid_argument("new_ip must be a public IP address"))?;
+            let old_ip = input["old_ip"].as_str().unwrap_or("");
+            if !old_ip.is_empty() && !is_public_ip(old_ip) {
+                return make_response(400, json!({"error":"old_ip must be a public IP address"}));
+            }
+            let result = client
+                .call_with_timeout::<_, Value>(
+                    "challenge.vouch",
+                    json!({"old_ip":old_ip,"new_ip":new_ip,"ttl_seconds":identity_ttl}),
+                    timeout,
+                )
+                .await
+                .map_err(|_| Status::unavailable("waf data unavailable"))?;
+            let vouched = result["vouched"].as_bool().unwrap_or(false);
+            if let Some(db) = services.postgres.as_ref() {
+                let _=db.call_with_timeout::<_,Value>("postgres.identity.link",json!({"account_ref":account,"old_ip":old_ip,"new_ip":new_ip,"vouched":vouched}),Duration::from_secs(2)).await;
+            }
+            (200, json!({"vouched":vouched}))
         }
         _ => (404, json!({"error":"not found"})),
     };
