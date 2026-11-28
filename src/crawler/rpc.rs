@@ -44,23 +44,22 @@ fn enabled() -> bool {
 
 impl Settings {
     fn config(self) -> Result<Config, Box<dyn Error>> {
-        let seconds = |value: &str| {
+        let duration = |value: &str| {
             parse_duration(value)
-                .map(|duration| duration.as_secs() + u64::from(duration.subsec_nanos() != 0))
+                .filter(|duration| !duration.is_zero())
                 .ok_or("invalid crawler duration")
         };
-        let dns_timeout = parse_duration(&self.dns_timeout).ok_or("invalid crawler DNS timeout")?;
         Ok(Config {
             enabled: true,
             verify_dns: self.verify_dns,
-            cache_ttl_seconds: seconds(&self.cache_ttl)?,
-            dns_timeout_ms: u64::try_from(dns_timeout.as_nanos().div_ceil(1_000_000))?,
+            cache_ttl: duration(&self.cache_ttl)?,
+            dns_timeout: duration(&self.dns_timeout)?,
             dns_server: self.dns_server,
             crawlers: self.crawlers.unwrap_or_default(),
             verified_ranges: self.verified_ranges,
             allow_ai_crawlers: false,
             refresh_ranges: self.refresh_ranges,
-            refresh_interval_seconds: seconds(&self.refresh_interval)?,
+            refresh_interval: duration(&self.refresh_interval)?,
             published: self.published,
         })
     }

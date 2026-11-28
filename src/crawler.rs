@@ -34,14 +34,14 @@ pub const AI: &str = "ai_bots";
 pub struct Config {
     enabled: bool,
     verify_dns: bool,
-    cache_ttl_seconds: u64,
-    dns_timeout_ms: u64,
+    cache_ttl: Duration,
+    dns_timeout: Duration,
     dns_server: Option<SocketAddr>,
     crawlers: Vec<Rule>,
     verified_ranges: Vec<IpNet>,
     pub allow_ai_crawlers: bool,
     refresh_ranges: bool,
-    refresh_interval_seconds: u64,
+    refresh_interval: Duration,
     published: Option<Vec<ranges::Spec>>,
 }
 
@@ -50,14 +50,14 @@ impl Default for Config {
         Self {
             enabled: false,
             verify_dns: true,
-            cache_ttl_seconds: 3600,
-            dns_timeout_ms: 1500,
+            cache_ttl: Duration::from_secs(3600),
+            dns_timeout: Duration::from_millis(1500),
             dns_server: None,
             crawlers: Vec::new(),
             verified_ranges: Vec::new(),
             allow_ai_crawlers: false,
             refresh_ranges: true,
-            refresh_interval_seconds: 21600,
+            refresh_interval: Duration::from_secs(21600),
             published: None,
         }
     }
@@ -118,9 +118,9 @@ impl Verifier {
         if !config.enabled {
             return Ok(None);
         }
-        if !(1..=86400).contains(&config.cache_ttl_seconds)
-            || !(1..=5000).contains(&config.dns_timeout_ms)
-            || !(1..=604800).contains(&config.refresh_interval_seconds)
+        if config.cache_ttl.is_zero()
+            || config.dns_timeout.is_zero()
+            || config.refresh_interval.is_zero()
         {
             return Err("invalid crawler time settings".into());
         }
@@ -143,7 +143,7 @@ impl Verifier {
                 return Err("invalid crawler verification rule".into());
             }
         }
-        let timeout = Duration::from_millis(config.dns_timeout_ms);
+        let timeout = config.dns_timeout;
         let dns = if config.verify_dns {
             let mut builder = match config.dns_server {
                 None => TokioResolver::builder_tokio()?,
@@ -171,7 +171,7 @@ impl Verifier {
             rules,
             ranges: config.verified_ranges.clone(),
             timeout,
-            ttl: Duration::from_secs(config.cache_ttl_seconds),
+            ttl: config.cache_ttl,
             cache: std::array::from_fn(|_| Mutex::default()),
             published: ranges::Registry::new(config)?,
             budget: CrawlerBudget::new(redis),

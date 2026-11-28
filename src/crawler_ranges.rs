@@ -148,9 +148,7 @@ impl Registry {
         Ok(Self {
             client,
             providers,
-            refresh: config
-                .refresh_ranges
-                .then(|| Duration::from_secs(config.refresh_interval_seconds)),
+            refresh: config.refresh_ranges.then_some(config.refresh_interval),
         })
     }
 
