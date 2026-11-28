@@ -42,12 +42,14 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
     manifest.subscriptions = vec!["security.event".into()];
     manifest.requirements = Some(json!({
         "module":"events", "name":"Security Event Ring",
+        "description":"In-memory ring buffer, redacted JSON event log and live security statistics",
         "provides":["events.store","events.recent","events.stats"],
         "dependencies":[{"module":"postgres","required":false,"version":"^1.0.0",
             "active_when_missing":true,"fallback_behavior":"in_memory_ring_buffer",
             "capabilities_used":["storage.postgres"],
             "description":"Optional relational database archiving. When missing, uses circular memory ring buffer and local files."}],
-        "subscribes":manifest.subscriptions,"consumers":["audit","rest-api","proxy","rule-engine","challenge-agear"]
+        "subscribes":["security.event","request.blocked"],
+        "consumers":["audit","rest-api","proxy","rule-engine","challenge-agear"]
     }));
     module::run_with_args(manifest, args, |host| {
         let config: Config = module::load_config(host.directory())?;
@@ -61,7 +63,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                 host.directory().join(path)
             };
             if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
+                create_log_parent(parent)?;
             }
             Some(path)
         };
@@ -182,4 +184,17 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
         })
     })
     .await
+}
+
+fn create_log_parent(path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700).create(path)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(path)
+    }
 }

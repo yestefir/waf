@@ -33,22 +33,40 @@ const RING_SIZE: usize = 1000;
 const LOG_QUEUE: usize = 8192;
 const FIELD_BYTES: usize = 512;
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Event {
+    #[serde(deserialize_with = "zero_on_null")]
     id: u64,
     #[serde(deserialize_with = "empty_on_null")]
     time: String,
+    #[serde(deserialize_with = "empty_on_null")]
     site: String,
-    ip: IpAddr,
+    #[serde(deserialize_with = "empty_on_null")]
+    ip: String,
+    #[serde(deserialize_with = "empty_on_null")]
     method: String,
+    #[serde(deserialize_with = "empty_on_null")]
     path: String,
+    #[serde(deserialize_with = "empty_on_null")]
     category: String,
+    #[serde(deserialize_with = "empty_on_null")]
     rule: String,
+    #[serde(deserialize_with = "empty_on_null")]
     severity: String,
+    #[serde(deserialize_with = "empty_on_null")]
     action: String,
+    #[serde(deserialize_with = "empty_on_null")]
     user_agent: String,
+    #[serde(deserialize_with = "empty_on_null")]
     detail: String,
+}
+
+fn zero_on_null<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<u64>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 fn empty_on_null<'de, D>(deserializer: D) -> Result<String, D::Error>
@@ -56,25 +74,6 @@ where
     D: Deserializer<'de>,
 {
     Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
-}
-
-impl Default for Event {
-    fn default() -> Self {
-        Self {
-            id: 0,
-            time: String::new(),
-            site: String::new(),
-            ip: IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
-            method: String::new(),
-            path: String::new(),
-            category: String::new(),
-            rule: String::new(),
-            severity: String::new(),
-            action: String::new(),
-            user_agent: String::new(),
-            detail: String::new(),
-        }
-    }
 }
 
 impl Event {
@@ -112,7 +111,7 @@ impl Filter {
             && (self.site.is_empty() || event.site == self.site)
             && (self.category.is_empty() || event.category == self.category)
             && (self.severity.is_empty() || event.severity == self.severity)
-            && (self.ip.is_empty() || event.ip.to_string() == self.ip)
+            && (self.ip.is_empty() || event.ip == self.ip)
             && (self.ray.is_empty()
                 || event
                     .detail
@@ -152,11 +151,14 @@ impl Store {
     ) -> std::io::Result<(Self, Option<LogWriter>)> {
         let errors = Arc::new(AtomicU64::new(0));
         let (log, writer) = if let Some(path) = path {
-            let file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-                .await?;
+            let mut options = OpenOptions::new();
+            options.create(true).append(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o644);
+            }
+            let file = options.open(path).await?;
             let (tx, rx) = mpsc::channel(LOG_QUEUE);
             let stop = CancellationToken::new();
             let task = tokio::spawn(write_log(
@@ -264,7 +266,7 @@ impl Store {
                 .format(&Rfc3339)
                 .unwrap_or_default(),
             site: "-".into(),
-            ip,
+            ip: ip.to_string(),
             method: String::new(),
             path: String::new(),
             category: "reputation".into(),
@@ -387,7 +389,7 @@ impl<'a> Audit<'a> {
                 .format(&Rfc3339)
                 .unwrap_or_default(),
             site: self.site.into(),
-            ip: self.ip,
+            ip: self.ip.to_string(),
             method: self.method.as_str().into(),
             path: redacted_path(&self.uri),
             category: category.into(),
