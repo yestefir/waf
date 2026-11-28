@@ -380,7 +380,7 @@ impl Controller {
                     baseline_rps: baseline,
                     attack_since_unix: monitor.attack_start / 1_000,
                     escalations_total: monitor.escalations,
-                    last_reason: monitor.reason,
+                    last_reason: monitor.reason.clone(),
                 }
             })
             .collect();
@@ -431,7 +431,7 @@ struct Monitor {
     baseline: f64,
     evals: u64,
     escalations: u64,
-    reason: &'static str,
+    reason: String,
     window: Window,
 }
 
@@ -447,7 +447,7 @@ impl Monitor {
             baseline: 0.0,
             evals: 0,
             escalations: 0,
-            reason: "",
+            reason: String::new(),
             window: Window::default(),
         }
     }
@@ -507,18 +507,37 @@ impl Monitor {
         window.rps = window.total as f64 * 1_000.0 / elapsed as f64;
         let ratio = window.blocked as f64 / window.total.max(1) as f64;
         let mut raw = 0;
-        let mut reason = "";
+        let mut reason = String::new();
         for i in 0..3 {
             let candidate = if window.blocked >= config.blocked_thresholds[i]
-                && (window.offenders >= config.offender_thresholds[i]
-                    || ratio >= config.blocked_ratio[i])
+                && window.offenders >= config.offender_thresholds[i]
             {
-                Some("blocked_traffic")
+                Some(format!(
+                    "{} blocked requests from {} IPs in {}",
+                    window.blocked,
+                    window.offenders,
+                    duration_label(config.window_seconds)
+                ))
+            } else if window.blocked >= config.blocked_thresholds[i]
+                && ratio >= config.blocked_ratio[i]
+            {
+                Some(format!(
+                    "{:.0}% of requests blocked ({}/{})",
+                    ratio * 100.0,
+                    window.blocked,
+                    window.total
+                ))
             } else if self.evals >= WARMUP
                 && window.rps
                     >= self.baseline.max(config.min_baseline_rps) * config.rps_multipliers[i]
             {
-                Some("traffic_above_baseline")
+                let baseline = self.baseline.max(config.min_baseline_rps);
+                Some(format!(
+                    "traffic {:.0} req/s is {:.1}x the {:.0} req/s baseline",
+                    window.rps,
+                    window.rps / baseline,
+                    baseline
+                ))
             } else {
                 None
             };
@@ -553,9 +572,22 @@ impl Monitor {
             self.last_high = now;
             if self.gear == 0 {
                 self.attack_start = 0;
-                self.reason = "";
+                self.reason.clear();
             }
         }
+    }
+}
+
+fn duration_label(seconds: i64) -> String {
+    let hours = seconds / 3_600;
+    let minutes = seconds % 3_600 / 60;
+    let seconds = seconds % 60;
+    if hours > 0 {
+        format!("{hours}h{minutes}m{seconds}s")
+    } else if minutes > 0 {
+        format!("{minutes}m{seconds}s")
+    } else {
+        format!("{seconds}s")
     }
 }
 
@@ -573,8 +605,8 @@ struct Status<'a> {
     #[serde(skip_serializing_if = "is_zero")]
     attack_since_unix: i64,
     escalations_total: u64,
-    #[serde(skip_serializing_if = "str::is_empty")]
-    last_reason: &'static str,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    last_reason: String,
 }
 
 fn is_zero(value: &i64) -> bool {
