@@ -723,16 +723,35 @@ async fn dispatch(
             let Some(client) = services.challenge.as_ref() else {
                 return make_response(503, json!({"error":"challenge yapılandırılmamış"}));
             };
-            let input: Value = serde_json::from_slice(&request.body)
-                .map_err(|_| Status::invalid_argument("invalid challenge site update"))?;
+            let input = match strict_json(&request.body, &["site", "enabled"]) {
+                Ok(v) => v,
+                Err(_) => {
+                    return make_response(
+                        400,
+                        json!({"error":"site ve enabled (true, false veya null) gerekli"}),
+                    );
+                }
+            };
             let site = input["site"]
                 .as_str()
                 .filter(|site| valid_site(site))
-                .ok_or_else(|| Status::invalid_argument("invalid site"))?;
+                .ok_or_else(|| Status::invalid_argument("invalid site"));
+            let site = match site {
+                Ok(site) => site,
+                Err(_) => {
+                    return make_response(
+                        400,
+                        json!({"error":"site ve enabled (true, false veya null) gerekli"}),
+                    );
+                }
+            };
             let enabled = input
                 .get("enabled")
                 .cloned()
-                .ok_or_else(|| Status::invalid_argument("enabled required"))?;
+                .filter(|value| value.is_null() || value.is_boolean());
+            let Some(enabled) = enabled else {
+                return make_response(400, json!({"error":"enabled true, false veya null olmalı"}));
+            };
             (
                 200,
                 client
@@ -749,16 +768,31 @@ async fn dispatch(
             let Some(client) = services.maintenance.as_ref() else {
                 return make_response(503, json!({"error":"maintenance state unavailable"}));
             };
-            let input: Value = serde_json::from_slice(&request.body)
-                .map_err(|_| Status::invalid_argument("invalid maintenance update"))?;
+            let input = match strict_json(&request.body, &["enabled", "version"]) {
+                Ok(v) => v,
+                Err(_) => {
+                    return make_response(
+                        400,
+                        json!({"error":"enabled ve pozitif version gerekli"}),
+                    );
+                }
+            };
             if input["enabled"].as_bool().is_none() || input["version"].as_u64().unwrap_or(0) == 0 {
                 return make_response(400, json!({"error":"enabled ve pozitif version gerekli"}));
             }
             let state = json!({"enabled":input["enabled"],"version":input["version"]});
             let result = client
                 .call_with_timeout::<_, Value>("maintenance.set", state.clone(), timeout)
-                .await
-                .map_err(|_| Status::unavailable("maintenance state unavailable"))?;
+                .await;
+            let result = match result {
+                Ok(value) => value,
+                Err(error) if error.message().contains("stale maintenance version") => {
+                    return make_response(409, json!({"error":"stale maintenance version"}));
+                }
+                Err(_) => {
+                    return make_response(503, json!({"error":"maintenance state unavailable"}));
+                }
+            };
             (200, if result.is_null() { state } else { result })
         }
         ("POST", "/internal/identity/link") => {
