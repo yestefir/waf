@@ -248,7 +248,11 @@ async fn dispatch(
             (200,json!({"status":"unbanned","ip":ip}))
         },
         ("GET", "/api/defense") => match services.gear.as_ref() {
-            Some(client) => (200, client.call_with_timeout::<_,Value>("challenge.status",json!({}),timeout).await.map_err(|_|Status::unavailable("defense status unavailable"))?),
+            Some(client) => {
+                let state=client.call_with_timeout::<_,Value>("challenge.status",json!({}),timeout).await.map_err(|_|Status::unavailable("defense status unavailable"))?;
+                let sites=state["sites"].as_array().into_iter().flatten().map(|site|json!({"site":site["site"],"level":site["gear"],"level_num":site["gear_num"],"difficulty_floor":site["difficulty_floor"],"window_requests":site["window_requests"],"window_blocked":site["window_blocked"],"window_offenders":site["window_offenders"],"rps":site["rps"],"baseline_rps":site["baseline_rps"],"attack_since_unix":site["attack_since_unix"],"escalations_total":site["escalations_total"],"last_reason":site["last_reason"]})).collect::<Vec<_>>();
+                (200,json!({"enabled":true,"known_visitors_tracked":state["known_visitors_tracked"],"store_enabled":state["store_enabled"],"store_errors_total":state["store_errors_total"],"sites":sites}))
+            }
             None => (200,json!({"enabled":false,"known_visitors_tracked":0,"store_enabled":false,"store_errors_total":0,"sites":[]})),
         },
         ("GET", "/metrics") => {
