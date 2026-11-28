@@ -164,19 +164,19 @@ impl Store {
         let candidates = bounded(
             sqlx::query_as::<_, Candidate>(
                 "SELECT e.ip, count(*), count(DISTINCT NULLIF(e.rule, '')),
-                    array_agg(DISTINCT e.category ORDER BY e.category)
+                    array_agg(DISTINCT e.category)
              FROM waf_events AS e
              WHERE e.ts > now() - make_interval(hours => $1)
                AND e.action = 'blocked' AND e.ip <> ''
                AND e.category NOT IN ('reputation', 'limit', 'rate_limit', 'data_leak',
-                   'path_shield', 'reader_shield', 'bad_user_agent', 'reconnaissance', 'ip_share')
+                   'path_shield', 'reader_shield', 'bad_user_agent', 'reconnaissance')
                AND NOT EXISTS (
                    SELECT 1 FROM waf_ip_bans AS b WHERE b.ip = e.ip
                      AND (b.expires_at IS NULL OR b.expires_at > now())
                )
              GROUP BY e.ip
              HAVING count(*) >= $2 AND count(DISTINCT NULLIF(e.rule, '')) >= 2
-             ORDER BY count(*) DESC, e.ip LIMIT 500",
+             ORDER BY count(*) DESC LIMIT 500",
             )
             .bind(self.policy.window_hours)
             .bind(self.policy.threshold)

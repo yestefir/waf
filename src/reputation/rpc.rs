@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use tokio::sync::Mutex;
@@ -148,19 +148,29 @@ struct Score {
     banned: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct Request {
-    ip: IpAddr,
-    #[serde(default)]
+    #[serde(deserialize_with = "null_default")]
+    ip: String,
+    #[serde(deserialize_with = "null_default")]
     reason: String,
-    #[serde(default)]
+    #[serde(deserialize_with = "null_default")]
     hours: i32,
-    #[serde(default)]
+    #[serde(deserialize_with = "null_default")]
     site: String,
-    #[serde(default)]
+    #[serde(deserialize_with = "null_default")]
     rule: String,
-    #[serde(default)]
+    #[serde(deserialize_with = "null_default")]
     category: String,
+}
+
+fn null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned + Default,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 #[derive(Deserialize)]
@@ -288,9 +298,14 @@ impl Service {
         if method == "reputation.bans.list" {
             return Ok(json!(self.list().await?));
         }
-        let request: Request = serde_json::from_value(input)
-            .map_err(|_| Status::invalid_argument("invalid reputation request"))?;
-        let ip = request.ip.to_canonical();
+        let request = serde_json::from_value::<Option<Request>>(input)
+            .map_err(|_| Status::invalid_argument("invalid reputation request"))?
+            .unwrap_or_default();
+        let ip = request
+            .ip
+            .parse::<IpAddr>()
+            .map_err(|_| Status::invalid_argument("invalid IP"))?
+            .to_canonical();
         match method {
             "reputation.score" => return Ok(json!(self.score(ip).await?)),
             "reputation.bans.add" => {
@@ -341,9 +356,11 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
     manifest.requires.insert("postgres".into(), "^1.0.0".into());
     manifest.requirements = Some(json!({
         "module": "reputation", "name": "IP Reputation", "provides": manifest.capabilities,
+        "description": "Dynamic client threat scoring, strike tracking and automatic ban enforcement",
         "dependencies": [{"module": "postgres", "required": true, "version": "^1.0.0",
             "capabilities_used": ["storage.postgres"], "fallback_behavior": "abort", "active_when_missing": false}],
-        "consumers": ["rule-engine", "ip-filter", "rest-api", "proxy"],
+        "subscribes": ["request.blocked"],
+        "consumers": ["rule-engine", "ip-filter", "rest-api"],
     }));
     module::run_with_args(manifest, args, |host| {
         let settings: Settings = module::load_config(host.directory())?;
