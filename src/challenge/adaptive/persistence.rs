@@ -301,21 +301,23 @@ impl Controller {
 
     fn merge_records(&self, records: Vec<Record>) {
         let now = now_ms();
-        let cutoff = now - self.config.known_active_seconds * 1_000;
+        let cutoff = now.div_euclid(1_000) * 1_000 - self.config.known_active_seconds * 1_000;
         for record in records {
-            let last = millis(record.last);
+            let last = millis(record.last).div_euclid(1_000) * 1_000;
             if last < cutoff {
                 continue;
             }
             let ip = record.ip.to_canonical();
             let mut visitors = self.visitors(ip);
             let visitor = self.entry(&mut visitors, ip, now);
-            let first = millis(record.first);
+            let first = millis(record.first).div_euclid(1_000) * 1_000;
             if first > 0 {
                 visitor.first = visitor.first.min(first);
             }
             visitor.last = visitor.last.max(last);
-            visitor.strike = visitor.strike.max(millis(record.strike));
+            visitor.strike = visitor
+                .strike
+                .max(millis(record.strike).div_euclid(1_000) * 1_000);
             visitor.clean = visitor.clean.max(record.clean.clamp(0, 1 << 31) as u32);
             visitor.slots = visitor.slots.max(record.slots.clamp(0, 1 << 15) as u16);
             visitor.last_slot = visitor.last_slot.max(last / SLOT_MS);

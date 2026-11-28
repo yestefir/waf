@@ -267,6 +267,7 @@ impl Controller {
         let mut monitor = monitor.lock().expect("adaptive site");
         monitor.record(now, blocked, ip, &self.config);
         drop(monitor);
+        let now = now.div_euclid(1_000) * 1_000;
         if matches!(kind, Observation::Challenged) {
             return;
         }
@@ -358,7 +359,7 @@ impl Controller {
     }
 
     pub fn known(&self, ip: IpAddr, decision: &Decision) -> bool {
-        let now = now_ms();
+        let now = now_ms().div_euclid(1_000) * 1_000;
         let policy = self.known_policy(decision, now);
         self.visitors(ip).get(&ip).is_some_and(|visitor| {
             visitor.strike <= now - decision.strike_ttl_ms
@@ -376,6 +377,7 @@ impl Controller {
     }
 
     pub fn known_policy(&self, decision: &Decision, now: i64) -> KnownPolicy {
+        let now = now.div_euclid(1_000) * 1_000;
         let mut first_before = now - self.config.known_min_age_seconds * 1_000;
         if decision.attack_start != 0 {
             first_before = first_before.min(decision.attack_start.div_euclid(1_000) * 1_000 - 1);
