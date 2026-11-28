@@ -18,7 +18,7 @@ const WARMUP: u64 = 12;
 const LABELS: [&str; 4] = ["normal", "elevated", "attack", "severe"];
 
 #[derive(Clone, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub(super) struct Config {
     pub enabled: bool,
     window_seconds: i64,
