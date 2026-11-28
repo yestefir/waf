@@ -284,7 +284,8 @@ impl Service {
             }
             _ => {}
         }
-        if let Some(redis) = &self.redis
+        if operation == "challenge.check"
+            && let Some(redis) = &self.redis
             && let Err(error) = check_redis(redis).await
         {
             self.challenge.record_storage_error();
