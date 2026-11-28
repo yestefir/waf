@@ -85,6 +85,7 @@ pub struct Config {
     difficulty: u32,
     mode: ProofMode,
     ttl_seconds: i64,
+    trust_seconds: i64,
     max_replay_entries: usize,
     exempt_paths: Option<AllowedPaths>,
     sites: BTreeMap<String, SitePolicy>,
@@ -102,6 +103,7 @@ impl Default for Config {
             difficulty: 15,
             mode: ProofMode::Pow,
             ttl_seconds: 86_400,
+            trust_seconds: 1_800,
             max_replay_entries: 100_000,
             exempt_paths: None,
             sites: BTreeMap::new(),
@@ -134,6 +136,7 @@ pub struct Challenge {
     difficulty: u32,
     mode: ProofMode,
     ttl: i64,
+    trust_ttl: i64,
     always: bool,
     exempt_paths: AllowedPaths,
     use_static_paths: bool,
@@ -377,6 +380,7 @@ impl Challenge {
     ) -> Result<Arc<Self>, Box<dyn std::error::Error>> {
         if !(1..=20).contains(&config.difficulty)
             || !(1..=2_591_940).contains(&config.ttl_seconds)
+            || !(1..=2_591_940).contains(&config.trust_seconds)
             || !(1..=1_000_000).contains(&config.max_replay_entries)
         {
             return Err("invalid challenge difficulty, TTL or replay limit".into());
@@ -422,6 +426,7 @@ impl Challenge {
             difficulty: config.difficulty,
             mode: config.mode,
             ttl: config.ttl_seconds,
+            trust_ttl: config.trust_seconds,
             always: config.always_challenge,
             exempt_paths: config.exempt_paths.clone().unwrap_or_else(|| AllowedPaths::patterns([
                 r"^/_next/static/",
@@ -922,6 +927,17 @@ impl Challenge {
             return Err(forbidden("risk", "new risk detected"));
         }
         let issued = now_ms();
+        let trust_ttl = if assessment.level == risk::Level::Clean {
+            self.trust_ttl
+        } else {
+            self.trust_ttl.min(self.risky_ttl)
+        };
+        if !grants::grant_proof(self, scope.ip, timestamp, trust_ttl)
+            .await
+            .map_err(|_| storage_error())?
+        {
+            return Err(forbidden("risk", "new risk detected"));
+        }
         let ttl = if assessment.level != risk::Level::Clean
             || risk.observed_at > issued - self.risky_ttl * 1000
         {
@@ -1080,7 +1096,10 @@ impl Challenge {
     }
 
     fn risk_retention(&self) -> Duration {
-        Duration::from_secs((self.ttl.max(self.risky_ttl) + SKEW_MS / 1000).min(2_592_000) as u64)
+        Duration::from_secs(
+            (self.ttl.max(self.risky_ttl).max(self.trust_ttl) + SKEW_MS / 1000).min(2_592_000)
+                as u64,
+        )
     }
 
     fn record_risk(&self, ip: IpAddr, now: i64) {

@@ -192,6 +192,62 @@ impl Grants {
     }
 }
 
+pub(super) async fn grant_proof(
+    challenge: &Challenge,
+    ip: IpAddr,
+    token_time: i64,
+    ttl_seconds: i64,
+) -> Result<bool, ()> {
+    let now = now_ms();
+    if let Some(store) = &challenge.redis {
+        let key = trust_key(challenge, ip);
+        for _ in 0..16 {
+            let previous = store.get(&key).await.map_err(|_| ())?;
+            let mut state = previous
+                .as_deref()
+                .map(decode_state)
+                .transpose()
+                .map_err(|_| ())?
+                .unwrap_or_else(TrustState::empty);
+            let risk_at = millis(state.risk_at);
+            if risk_at > token_time {
+                return Ok(false);
+            }
+            let until = from_ms(now + ttl_seconds * 1_000);
+            state.until = until;
+            state.risk_at = from_ms(risk_at);
+            state.expires = max_time(state.expires, until);
+            state.vouched = false;
+            let value = serde_json::to_string(&state).map_err(|_| ())?;
+            let remaining = max(
+                ttl_seconds,
+                state.expires.unix_timestamp() - OffsetDateTime::now_utc().unix_timestamp(),
+            );
+            if remaining > 30 * 24 * 3600 {
+                return Err(());
+            }
+            if store
+                .compare_and_swap(
+                    &key,
+                    previous.as_deref(),
+                    &value,
+                    Duration::from_secs(remaining.max(1) as u64),
+                )
+                .await
+                .map_err(|_| ())?
+            {
+                return Ok(true);
+            }
+        }
+        return Err(());
+    }
+    let local = challenge.local.lock().expect("challenge state");
+    Ok(!local
+        .risk
+        .get(&ip)
+        .is_some_and(|risk_at| *risk_at > token_time))
+}
+
 fn trust_key(challenge: &Challenge, ip: IpAddr) -> String {
     let hash = digest(&SHA256, ip.to_string().as_bytes());
     format!("{}:trust:{}", challenge.prefix, hex(hash.as_ref()))

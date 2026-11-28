@@ -45,7 +45,6 @@ struct Settings {
     secret: String,
     #[serde(default)]
     adaptive: bool,
-    trust_seconds: Option<i64>,
     #[serde(flatten)]
     config: Config,
 }
@@ -437,9 +436,6 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
         }
         if settings.config.max_replay_entries == 0 {
             settings.config.max_replay_entries = Config::default().max_replay_entries;
-        }
-        if !(1..=2_591_940).contains(&settings.trust_seconds.unwrap_or(1800)) {
-            return Err("invalid challenge trust_seconds".into());
         }
         settings.config.resolve(host.directory());
         settings.config.adaptive.enabled = settings.adaptive;
