@@ -343,9 +343,6 @@ async fn call(
             if input.records.len() > 2000 {
                 return Err(Status::invalid_argument("visitor batch too large"));
             }
-            if input.records.iter().any(|r| r.clean < 0 || r.slots < 0) {
-                return Err(Status::invalid_argument("invalid visitor record"));
-            }
             visitors
                 .save_module(&input.records)
                 .await

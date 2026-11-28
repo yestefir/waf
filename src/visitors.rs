@@ -183,7 +183,7 @@ pub struct ReplicatedRecord {
     #[serde(rename = "Clean")]
     pub clean: i64,
     #[serde(rename = "Slots")]
-    pub slots: i32,
+    pub slots: i64,
 }
 
 impl History {
@@ -259,7 +259,7 @@ impl History {
                     last,
                     strike,
                     clean,
-                    slots,
+                    slots: i64::from(slots),
                 }
             })
             .collect();
@@ -323,7 +323,7 @@ impl History {
                 last,
                 strike,
                 clean,
-                slots,
+                slots: i64::from(slots),
             });
             next = updated_at;
             ip = row_ip;
@@ -352,7 +352,7 @@ impl History {
                     r.last,
                     (r.strike != zero_time()).then_some(r.strike),
                     r.clean,
-                    r.slots,
+                    r.slots as i32,
                 )
             })
             .fold(
@@ -426,7 +426,7 @@ impl From<ReplicatedRow> for ReplicatedRecord {
             last: row.2,
             strike: row.3,
             clean: row.4,
-            slots: row.5,
+            slots: i64::from(row.5),
         }
     }
 }
