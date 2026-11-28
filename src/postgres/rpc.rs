@@ -1,6 +1,6 @@
 use std::{env, error::Error, ffi::OsString, sync::Arc, time::Duration};
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use tonic::Status;
@@ -31,37 +31,79 @@ impl Default for Config {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct Request {
+    #[serde(deserialize_with = "default_on_null")]
     ip: String,
+    #[serde(deserialize_with = "default_on_null")]
     reason: String,
+    #[serde(deserialize_with = "default_on_null")]
     source: String,
     #[serde(with = "::time::serde::rfc3339::option")]
     expires_at: Option<::time::OffsetDateTime>,
+    #[serde(deserialize_with = "default_on_null")]
     hours: i32,
+    #[serde(deserialize_with = "default_on_null")]
     threshold: i32,
+    #[serde(deserialize_with = "default_on_null")]
     days: i32,
+    #[serde(deserialize_with = "default_on_null")]
     limit: i32,
+    #[serde(deserialize_with = "default_on_null")]
     before_id: i64,
+    #[serde(deserialize_with = "default_on_null")]
     site: String,
+    #[serde(deserialize_with = "default_on_null")]
     category: String,
+    #[serde(deserialize_with = "default_on_null")]
     severity: String,
+    #[serde(deserialize_with = "default_on_null")]
     ray: String,
     event: Option<crate::events::Event>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "visitor_records")]
     records: Vec<crate::visitors::ReplicatedRecord>,
     #[serde(default, with = "::time::serde::rfc3339::option")]
     since: Option<::time::OffsetDateTime>,
     #[serde(default, with = "::time::serde::rfc3339::option")]
     cursor: Option<::time::OffsetDateTime>,
+    #[serde(deserialize_with = "default_on_null")]
     cursor_ip: String,
     #[serde(default, with = "::time::serde::rfc3339::option")]
     before: Option<::time::OffsetDateTime>,
+    #[serde(deserialize_with = "default_on_null")]
     before_ip: String,
+    #[serde(deserialize_with = "default_on_null")]
     account_ref: String,
+    #[serde(deserialize_with = "default_on_null")]
     old_ip: String,
+    #[serde(deserialize_with = "default_on_null")]
     new_ip: String,
+    #[serde(deserialize_with = "default_on_null")]
     vouched: bool,
     set: Value,
+    #[serde(deserialize_with = "default_on_null")]
     directory: String,
+}
+
+fn default_on_null<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn visitor_records<'de, D>(
+    deserializer: D,
+) -> Result<Vec<crate::visitors::ReplicatedRecord>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(
+        Option::<Vec<Option<crate::visitors::ReplicatedRecord>>>::deserialize(deserializer)?
+            .unwrap_or_default()
+            .into_iter()
+            .map(Option::unwrap_or_default)
+            .collect(),
+    )
 }
 
 pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> {

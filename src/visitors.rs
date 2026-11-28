@@ -9,7 +9,7 @@ use std::{
 };
 
 use moka::future::Cache;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use sqlx::{PgPool, types::Json};
 use time::OffsetDateTime;
 use tokio::time::timeout;
@@ -172,18 +172,79 @@ pub struct History {
 
 #[derive(Clone, Deserialize, Serialize)]
 pub struct ReplicatedRecord {
-    #[serde(rename = "IP")]
+    #[serde(
+        rename = "IP",
+        alias = "ip",
+        default,
+        deserialize_with = "deserialize_default_on_null"
+    )]
     pub ip: String,
-    #[serde(rename = "First", with = "::time::serde::rfc3339")]
+    #[serde(
+        rename = "First",
+        alias = "first",
+        default = "zero_time",
+        serialize_with = "::time::serde::rfc3339::serialize",
+        deserialize_with = "deserialize_zero_time"
+    )]
     pub first: OffsetDateTime,
-    #[serde(rename = "Last", with = "::time::serde::rfc3339")]
+    #[serde(
+        rename = "Last",
+        alias = "last",
+        default = "zero_time",
+        serialize_with = "::time::serde::rfc3339::serialize",
+        deserialize_with = "deserialize_zero_time"
+    )]
     pub last: OffsetDateTime,
-    #[serde(rename = "Strike", with = "::time::serde::rfc3339")]
+    #[serde(
+        rename = "Strike",
+        alias = "strike",
+        default = "zero_time",
+        serialize_with = "::time::serde::rfc3339::serialize",
+        deserialize_with = "deserialize_zero_time"
+    )]
     pub strike: OffsetDateTime,
-    #[serde(rename = "Clean")]
+    #[serde(
+        rename = "Clean",
+        alias = "clean",
+        default,
+        deserialize_with = "deserialize_default_on_null"
+    )]
     pub clean: i64,
-    #[serde(rename = "Slots")]
+    #[serde(
+        rename = "Slots",
+        alias = "slots",
+        default,
+        deserialize_with = "deserialize_default_on_null"
+    )]
     pub slots: i64,
+}
+
+impl Default for ReplicatedRecord {
+    fn default() -> Self {
+        Self {
+            ip: String::new(),
+            first: zero_time(),
+            last: zero_time(),
+            strike: zero_time(),
+            clean: 0,
+            slots: 0,
+        }
+    }
+}
+
+fn deserialize_default_on_null<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn deserialize_zero_time<'de, D>(deserializer: D) -> Result<OffsetDateTime, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(::time::serde::rfc3339::option::deserialize(deserializer)?.unwrap_or_else(zero_time))
 }
 
 impl History {
