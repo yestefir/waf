@@ -22,7 +22,7 @@ use ring::{
     hmac,
     rand::{SecureRandom, SystemRandom},
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::Deserializer};
 use time::OffsetDateTime;
 use tokio::sync::Semaphore;
 use waf::redis_state;
@@ -288,23 +288,35 @@ impl Scope {
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Behavior {
+    #[serde(deserialize_with = "default_on_null")]
     elapsed_ms: i64,
+    #[serde(deserialize_with = "default_on_null")]
     visible_ms: i64,
+    #[serde(deserialize_with = "default_on_null")]
     pointer_events: i64,
+    #[serde(deserialize_with = "default_on_null")]
     pointer_travel: i64,
+    #[serde(deserialize_with = "default_on_null")]
     touch_events: i64,
+    #[serde(deserialize_with = "default_on_null")]
     target_hits: i64,
+    #[serde(deserialize_with = "default_on_null")]
     focus_changes: i64,
+    #[serde(deserialize_with = "default_on_null")]
     viewport: String,
+    #[serde(deserialize_with = "default_on_null")]
     interaction_mode: String,
+    #[serde(deserialize_with = "default_on_null")]
     webdriver: bool,
+    #[serde(deserialize_with = "default_on_null")]
     screen_w: i64,
+    #[serde(deserialize_with = "default_on_null")]
     screen_h: i64,
-    #[serde(rename = "plugins_len")]
+    #[serde(rename = "plugins_len", deserialize_with = "default_on_null")]
     _plugins: i64,
-    #[serde(rename = "languages")]
+    #[serde(rename = "languages", deserialize_with = "default_on_null")]
     _languages: i64,
-    #[serde(rename = "hardware_concurrency")]
+    #[serde(rename = "hardware_concurrency", deserialize_with = "default_on_null")]
     _concurrency: i64,
 }
 
@@ -332,14 +344,25 @@ impl Behavior {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 struct Submission {
+    #[serde(deserialize_with = "default_on_null")]
     token: String,
+    #[serde(deserialize_with = "default_on_null")]
     nonce: String,
+    #[serde(deserialize_with = "default_on_null")]
     target_id: String,
-    #[serde(default)]
+    #[serde(deserialize_with = "default_on_null")]
     behavior: Behavior,
+}
+
+fn default_on_null<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 impl Challenge {
