@@ -292,8 +292,9 @@ impl Host {
     }
 
     fn configure(&self, value: Value) -> Result<Value, Status> {
-        let config: Configuration = serde_json::from_value(value)
-            .map_err(|_| Status::invalid_argument("invalid module configuration"))?;
+        let config = serde_json::from_value::<Option<Configuration>>(value)
+            .map_err(|_| Status::invalid_argument("invalid module configuration"))?
+            .unwrap_or_default();
         let mut state = self.0.state.lock().expect("module state");
         if state.peers.is_some() || state.started || self.0.context.is_cancelled() {
             return Err(Status::failed_precondition(
