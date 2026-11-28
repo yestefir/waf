@@ -138,8 +138,8 @@ pub struct WriteStats {
 #[derive(Serialize)]
 pub struct BanRecord {
     ip: String,
-    reason: Option<String>,
-    source: Option<String>,
+    reason: String,
+    source: String,
     #[serde(with = "::time::serde::rfc3339")]
     created_at: ::time::OffsetDateTime,
     #[serde(default, with = "::time::serde::rfc3339::option")]
@@ -357,8 +357,8 @@ impl Database {
                 _,
                 (
                     String,
-                    Option<String>,
-                    Option<String>,
+                    String,
+                    String,
                     ::time::OffsetDateTime,
                     Option<::time::OffsetDateTime>,
                 ),
