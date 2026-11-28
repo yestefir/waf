@@ -23,7 +23,7 @@ impl Storage {
                     value: String,
                 }
                 let reply: Reply = client
-                    .call_with_timeout("redis.get", json!({"key": key}), Duration::from_millis(250))
+                    .call_with_timeout("redis.get", json!({"key": key}), Duration::from_millis(500))
                     .await?;
                 Ok(reply.found.then_some(reply.value))
             }
@@ -46,7 +46,7 @@ impl Storage {
                 }
                 let reply: Reply = client.call_with_timeout("redis.compare-set", json!({
                     "key": key, "expected": expected, "value": value, "ttl_ms": ttl.as_millis() as u64,
-                }), Duration::from_millis(250)).await?;
+                }), Duration::from_millis(500)).await?;
                 Ok(reply.updated)
             }
         }

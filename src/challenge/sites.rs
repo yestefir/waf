@@ -84,25 +84,36 @@ impl SiteOverrides {
 
     pub async fn snapshot(&self) -> Result<Arc<Overrides>, Error> {
         let mut cached = self.cached.lock().await;
-        if let Backend::Redis(redis) = &self.backend
-            && cached.checked.is_none_or(|at| at.elapsed() >= CACHE)
-        {
-            match read_redis(redis).await {
-                Ok((raw, values)) => {
-                    cached.values = Some(Arc::new(values));
-                    if let Some(raw) = raw
-                        && cached.refreshed.is_none_or(|at| at.elapsed() >= REFRESH)
-                        && redis
-                            .compare_and_swap(KEY, Some(&raw), &raw, TTL)
-                            .await
-                            .unwrap_or(false)
-                    {
-                        cached.refreshed = Some(Instant::now());
+        if cached.checked.is_none_or(|at| at.elapsed() >= CACHE) {
+            match &self.backend {
+                Backend::File(file) => match read_file(file) {
+                    Ok(values) => {
+                        cached.values = Some(Arc::new(values));
+                        cached.checked = Some(Instant::now());
                     }
-                }
-                Err(error) => tracing::debug!(%error, "challenge site overrides unavailable"),
+                    Err(error) => tracing::debug!(%error, "challenge site overrides unavailable"),
+                },
+                Backend::Redis(redis) => match read_redis(redis).await {
+                    Ok((raw, values)) => {
+                        let has_values = !values.is_empty();
+                        cached.values = Some(Arc::new(values));
+                        cached.checked = Some(Instant::now());
+                        if has_values
+                            && let Some(raw) = raw
+                            && cached.refreshed.is_none_or(|at| at.elapsed() >= REFRESH)
+                            && redis
+                                .compare_and_swap(KEY, Some(&raw), &raw, TTL)
+                                .await
+                                .unwrap_or(false)
+                        {
+                            cached.refreshed = Some(Instant::now());
+                        }
+                    }
+                    Err(error) => {
+                        tracing::debug!(%error, "challenge site overrides unavailable")
+                    }
+                },
             }
-            cached.checked = Some(Instant::now());
         }
         cached
             .values
