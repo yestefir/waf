@@ -246,10 +246,12 @@ impl Controller {
     }
 
     fn visitors(&self, ip: IpAddr) -> std::sync::MutexGuard<'_, HashMap<IpAddr, Visitor>> {
-        let mut hash = std::collections::hash_map::DefaultHasher::new();
-        use std::hash::{Hash, Hasher};
-        ip.hash(&mut hash);
-        self.visitors[(hash.finish() as usize) % self.visitors.len()]
+        let mut hash = 2_166_136_261u32;
+        for byte in ip.to_string().bytes() {
+            hash ^= u32::from(byte);
+            hash = hash.wrapping_mul(16_777_619);
+        }
+        self.visitors[(hash as usize) % self.visitors.len()]
             .lock()
             .expect("adaptive visitors")
     }
@@ -278,14 +280,14 @@ impl Controller {
             visitor.strike = visitor.strike.max(now);
             visitor.dirty |= self.persistence;
         } else {
-            visitor.clean = visitor.clean.saturating_add(1);
+            visitor.clean = visitor.clean.saturating_add(1).min(1 << 31);
             if self.persistence {
                 visitor.delta = visitor.delta.saturating_add(1);
                 visitor.dirty = true;
             }
             let slot = now / SLOT_MS;
             if slot > visitor.last_slot {
-                visitor.slots = visitor.slots.saturating_add(1);
+                visitor.slots = visitor.slots.saturating_add(1).min(1 << 15);
                 visitor.last_slot = slot;
             }
         }

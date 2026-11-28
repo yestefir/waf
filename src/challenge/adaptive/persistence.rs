@@ -32,8 +32,8 @@ struct Record {
     last: OffsetDateTime,
     #[serde(with = "rfc3339")]
     strike: OffsetDateTime,
-    clean: u32,
-    slots: u16,
+    clean: i64,
+    slots: i64,
 }
 
 #[derive(Deserialize)]
@@ -275,8 +275,8 @@ impl Controller {
                     first: stamp(visitor.first),
                     last: stamp(visitor.last),
                     strike: stamp(visitor.strike),
-                    clean: std::mem::take(&mut visitor.delta),
-                    slots: visitor.slots,
+                    clean: i64::from(std::mem::take(&mut visitor.delta)),
+                    slots: i64::from(visitor.slots),
                 });
                 visitor.dirty = false;
                 if batch.len() == PAGE {
@@ -292,7 +292,9 @@ impl Controller {
         for record in records {
             if let Some(visitor) = self.visitors(record.ip).get_mut(&record.ip) {
                 visitor.dirty = true;
-                visitor.delta = visitor.delta.saturating_add(record.clean);
+                visitor.delta = visitor
+                    .delta
+                    .saturating_add(u32::try_from(record.clean).unwrap_or(u32::MAX));
             }
         }
     }
@@ -314,10 +316,8 @@ impl Controller {
             }
             visitor.last = visitor.last.max(last);
             visitor.strike = visitor.strike.max(millis(record.strike));
-            visitor.clean = visitor
-                .clean
-                .max(record.clean.saturating_add(visitor.delta));
-            visitor.slots = visitor.slots.max(record.slots);
+            visitor.clean = visitor.clean.max(record.clean.clamp(0, 1 << 31) as u32);
+            visitor.slots = visitor.slots.max(record.slots.clamp(0, 1 << 15) as u16);
             visitor.last_slot = visitor.last_slot.max(last / SLOT_MS);
         }
     }
