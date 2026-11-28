@@ -55,7 +55,7 @@ struct Gear {
 
 impl Service {
     fn monitor(&self, site: &str) -> Result<Arc<std::sync::Mutex<super::Monitor>>, Status> {
-        if site.is_empty() || site.len() > 256 {
+        if site.is_empty() {
             return Err(Status::invalid_argument("invalid adaptive challenge site"));
         }
         Ok(self.controller.monitor(site))
