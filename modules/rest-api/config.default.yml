@@ -1,6 +1,6 @@
 listen: 127.0.0.1:9090
 timeout: 5s
-provider: management
+provider: admin
 tls_cert: ""
 tls_key: ""
 allow_plaintext_network: false
