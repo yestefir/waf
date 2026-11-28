@@ -267,21 +267,34 @@ impl Database {
         let pool = self.migrated_pool()?;
         let rows = time::timeout(
             QUERY_TIMEOUT,
-            sqlx::query_scalar::<_, Json<Value>>(
-                "SELECT to_jsonb(event) FROM (
-                    SELECT id, ts AS time, COALESCE(site, '') AS site, COALESCE(ip, '') AS ip,
-                           COALESCE(method, '') AS method, COALESCE(path, '') AS path,
-                           COALESCE(category, '') AS category, COALESCE(rule, '') AS rule,
-                           COALESCE(severity, 'medium') AS severity, COALESCE(action, '') AS action,
-                           COALESCE(user_agent, '') AS user_agent, COALESCE(detail, '') AS detail
-                    FROM waf_events
-                    WHERE ($1 = '' OR site = $1) AND ($2 = '' OR category = $2)
-                      AND ($3 = '' OR severity = $3) AND ($4 = '' OR ip = $4)
-                      AND ($5 = '' OR detail = 'ray=' || $5 OR detail LIKE 'ray=' || $5 || ';%')
-                      AND ($6 = 0 OR id < $6)
-                    ORDER BY ts DESC, id DESC
-                    LIMIT $7
-                ) AS event",
+            sqlx::query_as::<
+                _,
+                (
+                    i64,
+                    ::time::OffsetDateTime,
+                    String,
+                    String,
+                    String,
+                    String,
+                    String,
+                    String,
+                    String,
+                    String,
+                    String,
+                    String,
+                ),
+            >(
+                "SELECT id, ts, COALESCE(site, ''), COALESCE(ip, ''), COALESCE(method, ''),
+                        COALESCE(path, ''), COALESCE(category, ''), COALESCE(rule, ''),
+                        COALESCE(severity, 'medium'), COALESCE(action, ''),
+                        COALESCE(user_agent, ''), COALESCE(detail, '')
+                 FROM waf_events
+                 WHERE ($1 = '' OR site = $1) AND ($2 = '' OR category = $2)
+                   AND ($3 = '' OR severity = $3) AND ($4 = '' OR ip = $4)
+                   AND ($5 = '' OR detail = 'ray=' || $5 OR detail LIKE 'ray=' || $5 || ';%')
+                   AND ($6 = 0 OR id < $6)
+                 ORDER BY ts DESC, id DESC
+                 LIMIT $7",
             )
             .bind(&filter.site)
             .bind(&filter.category)
@@ -294,7 +307,31 @@ impl Database {
         )
         .await
         .map_err(|_| sqlx::Error::PoolTimedOut)??;
-        Ok(rows.into_iter().map(|Json(row)| row).collect())
+        rows.into_iter()
+            .map(
+                |(
+                    id,
+                    timestamp,
+                    site,
+                    ip,
+                    method,
+                    path,
+                    category,
+                    rule,
+                    severity,
+                    action,
+                    user_agent,
+                    detail,
+                )| {
+                    let timestamp = timestamp
+                        .format(&::time::format_description::well_known::Rfc3339)
+                        .map_err(|_| {
+                            sqlx::Error::Protocol("invalid event timestamp".to_owned())
+                        })?;
+                    Ok(serde_json::json!({"id":id,"time":timestamp,"site":site,"ip":ip,"method":method,"path":path,"category":category,"rule":rule,"severity":severity,"action":action,"user_agent":user_agent,"detail":detail}))
+                },
+            )
+            .collect()
     }
 
     pub async fn stats(&self) -> Result<Stats, sqlx::Error> {
