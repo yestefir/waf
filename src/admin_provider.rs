@@ -84,7 +84,7 @@ const ENDPOINTS: &[(&str, &str)] = &[
 
 pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
     let mut manifest = Manifest::new("admin", "1.0.0");
-    manifest.description = "REST management API provider".into();
+    manifest.description = "REST management API served from the modular WAF".into();
     manifest.requires.insert("rest-api".into(), "^1.0.0".into());
     for (id, version) in [
         ("postgres", "^1.0.0"),
@@ -101,8 +101,20 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
     manifest.capabilities.push("rest-api.handle".into());
     manifest.requirements = Some(json!({
         "module":"admin", "name":"Management API provider",
-        "description":"Serves management endpoints through rest-api",
-        "provides":["rest-api.handle"], "consumers":["rest-api"]
+        "description":"Serves the WAF management REST endpoints (stats, events, bans, rules, maintenance, metrics) through rest-api, reading and writing only via module RPC.",
+        "provides":["rest-api.handle"],
+        "dependencies":[
+          {"module":"rest-api","required":true,"version":"^1.0.0","capabilities_used":["rest-api.register"],"description":"Owns HTTP and authorisation; this module is only a provider."},
+          {"module":"postgres","required":false,"version":"^1.0.0","active_when_missing":true,"fallback_behavior":"empty_history","capabilities_used":["postgres.events.history","postgres.events.top-ips","postgres.events.stats","postgres.requests.stats","postgres.migrations","postgres.identity.link"],"description":"Events, request totals, migrations. Without it history endpoints return empty lists and totals are zero."},
+          {"module":"reputation","required":false,"version":"^1.0.0","active_when_missing":true,"fallback_behavior":"bans_unavailable","capabilities_used":["reputation.bans.list","reputation.bans.add","reputation.bans.remove"],"description":"Ban management; 503 when missing."},
+          {"module":"rule-engine","required":false,"version":"^1.1.0","active_when_missing":true,"fallback_behavior":"rules_unavailable","capabilities_used":["rules.status","rules.categories","rules.runtime"],"description":"Rule and runtime status; readiness is false without it."},
+          {"module":"rate-limit","required":false,"version":"^1.2.0","active_when_missing":true,"fallback_behavior":"rate_limit_disabled","capabilities_used":["rate-limit.status"],"description":"Rate limiter status."},
+          {"module":"challenge","required":false,"version":"^1.3.0","active_when_missing":true,"fallback_behavior":"challenge_unavailable","capabilities_used":["challenge.status","challenge.vouch","challenge.sites","challenge.site.set"],"description":"Challenge status, per-site switches and identity vouching."},
+          {"module":"challenge-agear","required":false,"version":"^1.1.0","active_when_missing":true,"fallback_behavior":"defense_disabled","capabilities_used":["challenge.status"],"description":"Adaptive defense status."},
+          {"module":"maintenance","required":false,"version":"^1.2.0","active_when_missing":true,"fallback_behavior":"maintenance_unavailable","capabilities_used":["maintenance.state","maintenance.set"],"description":"Maintenance mode state."},
+          {"module":"ip-share","required":false,"version":"^1.0.0","active_when_missing":true,"fallback_behavior":"status_disabled","capabilities_used":["ipshare.status"],"description":"Optional IP-share status."}
+        ],
+        "consumers":["rest-api"]
     }));
     module::run_with_args(manifest, args, |host| {
         let mut config: Config = module::load_config(host.directory())?;
