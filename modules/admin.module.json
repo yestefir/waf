@@ -12,6 +12,7 @@
     "rate-limit": "^1.2.0",
     "challenge": "^1.3.0",
     "challenge-agear": "^1.1.0",
-    "maintenance": "^1.2.0"
+    "maintenance": "^1.2.0",
+    "ip-share": "^1.0.0"
   }
 }

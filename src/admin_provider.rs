@@ -54,6 +54,7 @@ struct Backends {
     challenge: Option<Client>,
     gear: Option<Client>,
     maintenance: Option<Client>,
+    ip_share: Option<Client>,
 }
 
 const ENDPOINTS: &[(&str, &str)] = &[
@@ -75,6 +76,7 @@ const ENDPOINTS: &[(&str, &str)] = &[
     ("GET", "/api/defense"),
     ("GET", "/api/migrations"),
     ("GET", "/api/maintenance"),
+    ("GET", "/api/ip-share"),
     ("PUT", "/internal/maintenance"),
     ("POST", "/internal/identity/link"),
     ("GET", "/metrics"),
@@ -92,6 +94,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
         ("challenge", "^1.3.0"),
         ("challenge-agear", "^1.1.0"),
         ("maintenance", "^1.2.0"),
+        ("ip-share", "^1.0.0"),
     ] {
         manifest.optional.insert(id.into(), version.into());
     }
@@ -132,6 +135,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                         challenge: host.optional_service("challenge")?,
                         gear: host.optional_service("challenge-agear")?,
                         maintenance: host.optional_service("maintenance")?,
+                        ip_share: host.optional_service("ip-share")?,
                     };
                     *backends
                         .write()
@@ -389,6 +393,18 @@ async fn dispatch(
             .unwrap_or(fallback);
             (200, value)
         }
+        ("GET", "/api/ip-share") => match services.ip_share.as_ref() {
+            Some(client) => match client
+                .call_with_timeout::<_, Value>("ipshare.status", json!({}), timeout)
+                .await
+            {
+                Ok(status) => (200, status),
+                Err(_) => {
+                    return make_response(503, json!({"error":"ip-share modülü yanıt vermiyor"}));
+                }
+            },
+            None => (200, json!({"enabled":false})),
+        },
         ("GET", "/api/bans") => {
             pass(
                 services.reputation.as_ref(),
