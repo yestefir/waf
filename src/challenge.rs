@@ -77,7 +77,7 @@ impl ProofMode {
 }
 
 #[derive(Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Config {
     enabled: bool,
     always_challenge: bool,
