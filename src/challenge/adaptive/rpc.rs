@@ -161,8 +161,11 @@ impl Service {
     }
 
     fn decide(&self, request: Request) -> Result<Gear, Status> {
-        let monitor = self.monitor(&request.site)?;
+        if request.site.is_empty() {
+            return Err(Status::invalid_argument("site is required"));
+        }
         let ip = request.ip()?;
+        let monitor = self.monitor(&request.site)?;
         let (gear, decision) = {
             let mut monitor = monitor.lock().expect("adaptive site");
             monitor.evaluate(now_ms(), &self.controller.config);
