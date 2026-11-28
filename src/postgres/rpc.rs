@@ -477,7 +477,11 @@ async fn call(
                     .map_err(internal)?;
                 snapshots.push(json!({"ID":id,"Directory":directory,"Set":{"Digest":digest,"Requests":requests.0,"Responses":responses.0,"UserAgents":user_agents.0},"CreatedAt":created_at}));
             }
-            Ok(json!(snapshots))
+            Ok(if snapshots.is_empty() {
+                Value::Null
+            } else {
+                json!(snapshots)
+            })
         }
         "postgres.rules.activate" => {
             let get_set_value =

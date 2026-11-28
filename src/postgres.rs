@@ -101,7 +101,7 @@ struct MigrationItem {
     #[serde(skip_serializing_if = "Option::is_none")]
     duration_ms: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    note: Option<&'static str>,
+    note: Option<String>,
 }
 
 fn migration_checksum(sql: &str) -> ring::digest::Digest {
@@ -547,15 +547,16 @@ impl Database {
                 applied.push(item.clone());
                 match definition {
                     Some((_, expected_name, _)) if !name.eq_ignore_ascii_case(expected_name) => {
-                        item.note = Some("migration name differs from the applied migration");
+                        item.note = Some(format!("name was {name:?}, now {expected_name:?}"));
                         drifted.push(item);
                     }
                     Some((_, _, expected_checksum)) if checksum != *expected_checksum => {
-                        item.note = Some("SQL changed after it was applied");
+                        item.note = Some("SQL changed after it was applied".to_owned());
                         drifted.push(item);
                     }
                     None => {
-                        item.note = Some("recorded in the database but unknown to this build");
+                        item.note =
+                            Some("recorded in the database but unknown to this build".to_owned());
                         unknown.push(item);
                     }
                     _ => {}
