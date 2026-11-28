@@ -577,18 +577,36 @@ async fn dispatch(
             )
             .await?
             .unwrap_or(json!({}));
-            let body = format!(
-                "# TYPE waf_requests_total counter\nwaf_requests_total {}\n# TYPE waf_events_total counter\nwaf_events_total {}\n# TYPE waf_rule_snapshot_version gauge\nwaf_rule_snapshot_version {}\n# TYPE waf_rule_request_count gauge\nwaf_rule_request_count {}\n# TYPE waf_rule_response_count gauge\nwaf_rule_response_count {}\n# TYPE waf_rule_reload_attempts_total counter\nwaf_rule_reload_attempts_total {}\n# TYPE waf_rule_reload_successes_total counter\nwaf_rule_reload_successes_total {}\n# TYPE waf_rule_reload_failures_total counter\nwaf_rule_reload_failures_total {}\n# TYPE waf_rate_limit_enabled gauge\nwaf_rate_limit_enabled {}\n",
+            let runtime =
+                optional_call(services.rules.as_ref(), "rules.runtime", json!({}), timeout)
+                    .await?
+                    .unwrap_or(json!({}));
+            let mut body = format!(
+                "# TYPE waf_requests_total counter\nwaf_requests_total {}\n# TYPE waf_events_total counter\nwaf_events_total {}\n# TYPE waf_rule_snapshot_version gauge\nwaf_rule_snapshot_version {}\n# TYPE waf_rule_persistent_version gauge\nwaf_rule_persistent_version {}\n# TYPE waf_rule_request_count gauge\nwaf_rule_request_count {}\n# TYPE waf_rule_response_count gauge\nwaf_rule_response_count {}\n# TYPE waf_rule_reload_attempts_total counter\nwaf_rule_reload_attempts_total {}\n# TYPE waf_rule_reload_successes_total counter\nwaf_rule_reload_successes_total {}\n# TYPE waf_rule_reload_failures_total counter\nwaf_rule_reload_failures_total {}\n# TYPE waf_runtime_applied_version gauge\nwaf_runtime_applied_version {}\n# TYPE waf_rate_limit_enabled gauge\nwaf_rate_limit_enabled {}\n# TYPE waf_rate_limit_configurable gauge\nwaf_rate_limit_configurable {}\n# TYPE waf_rate_limit_fallback gauge\nwaf_rate_limit_fallback {}\n# TYPE waf_rate_limit_redis_errors counter\nwaf_rate_limit_redis_errors {}\n",
                 requests.as_i64().unwrap_or(0),
                 events["total_events"].as_i64().unwrap_or(0),
                 rules["version"].as_u64().unwrap_or(0),
+                rules["persistent_version"].as_u64().unwrap_or(0),
                 rules["request_rules"].as_u64().unwrap_or(0),
                 rules["response_rules"].as_u64().unwrap_or(0),
                 rules["reload_attempts"].as_u64().unwrap_or(0),
                 rules["reload_successes"].as_u64().unwrap_or(0),
                 rules["reload_failures"].as_u64().unwrap_or(0),
-                i32::from(rate["enabled"].as_bool().unwrap_or(false))
+                runtime["applied_version"].as_u64().unwrap_or(0),
+                i32::from(rate["enabled"].as_bool().unwrap_or(false)),
+                i32::from(rate["configurable"].as_bool().unwrap_or(false)),
+                i32::from(rate["fallback"].as_bool().unwrap_or(false)),
+                rate["redis_errors"].as_u64().unwrap_or(0)
             );
+            if let Some(categories) = events["by_category"].as_object() {
+                body.push_str("# TYPE waf_events_by_category counter\n");
+                for (category, count) in categories {
+                    body.push_str(&format!(
+                        "waf_events_by_category{{category={category:?}}} {}\n",
+                        count.as_i64().unwrap_or(0)
+                    ));
+                }
+            }
             return make_text_response(200, body);
         }
         ("GET", "/api/challenge/sites") => {
