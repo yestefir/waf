@@ -17,7 +17,6 @@ use waf::module::{self, Client, Hooks, Manifest};
 
 const SHARDS: usize = 64;
 const BUCKETS_PER_SHARD: usize = 250_000_usize.div_ceil(SHARDS);
-const REDIS_TIMEOUT: Duration = Duration::from_millis(200);
 const REDIS_MAX_TTL_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 
 #[derive(Deserialize)]
@@ -136,9 +135,9 @@ impl Limiter {
         for shard in &self.shards {
             shard.lock().expect("rate limit shard").retain(|_, bucket| {
                 now.saturating_duration_since(bucket.last_fill) <= Duration::from_secs(300)
+                    || bucket.ban_until(self.ban).is_some_and(|until| now <= until)
                     || bucket.last_ban.is_some_and(|start| {
-                        now.saturating_duration_since(start)
-                            <= Duration::from_secs(3600).max(self.ban)
+                        now.saturating_duration_since(start) <= Duration::from_secs(3600)
                     })
             });
         }
@@ -232,10 +231,9 @@ impl SharedWindow {
         }
         let slot = now.as_secs() / self.seconds;
         let reply: Increment = redis
-            .call_with_timeout(
+            .call(
                 "redis.increment",
                 json!({"key": format!("ratelimit/{key}/{slot}"), "delta": 1, "ttl_ms": ttl_ms}),
-                REDIS_TIMEOUT,
             )
             .await?;
         Ok(reply.value > self.limit)
