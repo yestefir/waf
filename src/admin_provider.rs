@@ -904,11 +904,20 @@ async fn pass(
         }
         return Ok((200, fallback));
     };
-    let value = client
+    match client
         .call_with_timeout::<_, Value>(method, json!({}), timeout)
         .await
-        .map_err(|_| Status::unavailable("waf data unavailable"))?;
-    Ok((200, value))
+    {
+        Ok(value) => Ok((200, value)),
+        Err(_) => {
+            let message = if method == "maintenance.state" {
+                "maintenance state unavailable"
+            } else {
+                "waf data unavailable"
+            };
+            Ok((503, json!({"error":message})))
+        }
+    }
 }
 
 async fn optional_call(
