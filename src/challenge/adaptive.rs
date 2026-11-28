@@ -287,7 +287,7 @@ impl Controller {
                 visitor.dirty = true;
             }
             let slot = now / SLOT_MS;
-            if slot > visitor.last_slot {
+            if slot != visitor.last_slot || visitor.slots == 0 {
                 visitor.slots = visitor.slots.saturating_add(1).min(1 << 15);
                 visitor.last_slot = slot;
             }
