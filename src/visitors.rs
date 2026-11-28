@@ -20,6 +20,7 @@ pub const SLOT_MS: i64 = 300_000;
 const MAX_PENDING: usize = 16_384;
 const BATCH: usize = 1_000;
 const MODULE_VISITOR_TIMEOUT: Duration = Duration::from_secs(20);
+const MODULE_VISITOR_LOAD_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Default)]
 pub struct Pending {
@@ -268,7 +269,7 @@ impl History {
     pub async fn module_cursor(&self) -> Result<OffsetDateTime, sqlx::Error> {
         let pool = self.database.migrated_pool()?;
         Ok(timeout(
-            MODULE_VISITOR_TIMEOUT,
+            MODULE_VISITOR_LOAD_TIMEOUT,
             sqlx::query_scalar::<_, Option<OffsetDateTime>>(
                 "SELECT max(updated_at) FROM waf_known_visitors",
             )
@@ -292,7 +293,7 @@ impl History {
         } else {
             sqlx::query_as::<_, ReplicatedRow>("SELECT ip, first_seen, last_seen, COALESCE(strike_at, '0001-01-01 00:00:00+00'::timestamptz), clean_count, active_slots FROM waf_known_visitors WHERE last_seen >= $1 AND (last_seen, ip) < ($2, $3) ORDER BY last_seen DESC, ip DESC LIMIT $4").bind(since).bind(before).bind(before_ip).bind(limit)
         };
-        let rows = timeout(MODULE_VISITOR_TIMEOUT, query.fetch_all(pool))
+        let rows = timeout(MODULE_VISITOR_LOAD_TIMEOUT, query.fetch_all(pool))
             .await
             .map_err(|_| sqlx::Error::PoolTimedOut)??;
         Ok(rows.into_iter().map(ReplicatedRecord::from).collect())

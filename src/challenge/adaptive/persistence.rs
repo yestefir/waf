@@ -57,6 +57,7 @@ struct InitialLoad {
     before: Option<(OffsetDateTime, String)>,
     remaining: usize,
     records: Vec<Record>,
+    deadline: tokio::time::Instant,
 }
 
 pub(super) struct History {
@@ -129,9 +130,11 @@ impl History {
     ) -> Result<bool, Status> {
         let Some(start) = *cursor else {
             if initial.is_none() {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                 let start: Cursor = match self
                     .client
-                    .call_with_timeout("postgres.visitors.cursor", (), RPC_TIMEOUT)
+                    .call_with_timeout("postgres.visitors.cursor", (), remaining)
                     .await
                 {
                     Ok(start) => start,
@@ -146,6 +149,7 @@ impl History {
                     before: None,
                     remaining: controller.config.max_known_visitors as usize,
                     records: Vec::new(),
+                    deadline,
                 });
             }
             let complete = match self
@@ -168,9 +172,14 @@ impl History {
             return Ok(true);
         };
         let mut after = continuation.clone().unwrap_or((start, String::new()));
+        let deadline = tokio::time::Instant::now() + RPC_TIMEOUT;
         let mut staged = Vec::new();
         let mut next_cursor = start;
         for _ in 0..100 {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(Status::deadline_exceeded("visitor sync timed out"));
+            }
             let page: Page = self
                 .client
                 .call_with_timeout(
@@ -178,7 +187,7 @@ impl History {
                     json!({
                         "cursor": format(after.0), "cursor_ip": after.1, "limit": PAGE,
                     }),
-                    RPC_TIMEOUT,
+                    remaining.min(RPC_TIMEOUT),
                 )
                 .await?;
             let page_records = page.records.unwrap_or_default();
@@ -218,12 +227,18 @@ impl History {
 
     async fn load_batch(&self, load: &mut InitialLoad) -> Result<bool, Status> {
         for _ in 0..100 {
+            let remaining = load
+                .deadline
+                .saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(Status::deadline_exceeded("visitor load timed out"));
+            }
             let limit = load.remaining.min(PAGE);
             let prev = load.before.as_ref().map(|(at, _)| format(*at));
             let before_ip = load.before.as_ref().map(|(_, ip)| ip.clone());
             let page: Page = self.client.call_with_timeout("postgres.visitors.load-page", json!({
                 "since": format(load.since), "before": prev, "before_ip": before_ip, "limit": limit,
-            }), RPC_TIMEOUT).await?;
+            }), remaining).await?;
             let records = page.records.unwrap_or_default();
             if records.len() > limit {
                 return Err(Status::data_loss("visitor page exceeds the requested size"));
