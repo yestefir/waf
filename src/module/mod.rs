@@ -5,7 +5,7 @@ mod resources;
 
 use std::{collections::BTreeMap, net::SocketAddr, time::Duration};
 
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use tonic::{
     Request, Status,
@@ -24,7 +24,6 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_MESSAGE: usize = 1 << 20;
 
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub struct Manifest {
     pub id: String,
     pub version: String,
@@ -157,17 +156,28 @@ pub struct ModuleStatus {
     pub ready: bool,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Event {
+    #[serde(deserialize_with = "null_string")]
     pub name: String,
+    #[serde(deserialize_with = "null_string")]
     pub source: String,
     pub data: Value,
 }
 
-#[derive(Serialize, Deserialize)]
+fn null_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default)]
 struct Envelope {
+    #[serde(deserialize_with = "null_string")]
     method: String,
-    #[serde(default)]
     payload: Value,
 }
 

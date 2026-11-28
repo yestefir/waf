@@ -416,8 +416,9 @@ impl Host {
             return Err(Status::unavailable("module is not ready"));
         }
         if message.method == "event.deliver" {
-            let event: Event = serde_json::from_value(message.payload)
+            let event = serde_json::from_value::<Option<Event>>(message.payload)
                 .map_err(|_| Status::invalid_argument("invalid module event"))?;
+            let event = event.unwrap_or_default();
             let callback = self
                 .0
                 .hooks
@@ -485,8 +486,9 @@ impl Host {
 #[tonic::async_trait]
 impl Runtime for Host {
     async fn call(&self, request: Request<Vec<u8>>) -> Result<Response<Vec<u8>>, Status> {
-        let message = serde_json::from_slice(&request.into_inner())
-            .map_err(|_| Status::invalid_argument("invalid API envelope"))?;
+        let message = serde_json::from_slice::<Option<Envelope>>(&request.into_inner())
+            .map_err(|_| Status::invalid_argument("invalid API envelope"))?
+            .unwrap_or_default();
         let response = AssertUnwindSafe(self.dispatch(message))
             .catch_unwind()
             .await
