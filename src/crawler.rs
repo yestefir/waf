@@ -2,7 +2,7 @@ use std::{
     collections::HashMap,
     hash::{DefaultHasher, Hash, Hasher},
     net::{IpAddr, SocketAddr},
-    sync::{Arc, LazyLock},
+    sync::{Arc, LazyLock, Mutex},
     time::{Duration, Instant},
 };
 
@@ -18,7 +18,7 @@ use hickory_resolver::{
 use ipnet::IpNet;
 use regex::Regex;
 use serde::Deserialize;
-use tokio::sync::Mutex;
+use tokio::sync::watch;
 
 use crate::rate_limit::{CrawlerBudget, CrawlerKind};
 
@@ -90,7 +90,35 @@ pub struct Verifier {
     pub allow_ai_crawlers: bool,
 }
 
-type CacheShard = Mutex<HashMap<(IpAddr, usize), Cached>>;
+type CacheKey = (IpAddr, usize);
+type CacheShard = Mutex<CachedShard>;
+
+#[derive(Default)]
+struct CachedShard {
+    entries: HashMap<CacheKey, Cached>,
+    in_flight: HashMap<CacheKey, watch::Sender<bool>>,
+}
+
+struct InFlightGuard<'a> {
+    shard: &'a CacheShard,
+    key: CacheKey,
+    active: bool,
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        if self.active
+            && let Some(sender) = self
+                .shard
+                .lock()
+                .expect("crawler cache")
+                .in_flight
+                .remove(&self.key)
+        {
+            sender.send_replace(true);
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Outcome {
@@ -244,38 +272,69 @@ impl Verifier {
         let mut hasher = DefaultHasher::new();
         key.hash(&mut hasher);
         let shard = &self.cache[hasher.finish() as usize % self.cache.len()];
-        let Ok(mut cache) = tokio::time::timeout_at(deadline, shard.lock()).await else {
-            return Claim::Unverified {
-                fresh: false,
-                inconclusive: true,
-            };
+        let (completed, mut receiver) = {
+            let mut cache = shard.lock().expect("crawler cache");
+            if let Some(hit) = cache
+                .entries
+                .get(&key)
+                .filter(|hit| hit.expiry > Instant::now())
+            {
+                return claim(hit.outcome, &rule.name, false);
+            }
+            if let Some(sender) = cache.in_flight.get(&key) {
+                (false, sender.subscribe())
+            } else {
+                let (sender, receiver) = watch::channel(false);
+                cache.in_flight.insert(key, sender);
+                (true, receiver)
+            }
         };
-        if let Some(hit) = cache.get(&key).filter(|hit| hit.expiry > Instant::now()) {
-            return claim(hit.outcome, &rule.name, false);
+        if !completed {
+            if tokio::time::timeout_at(deadline, receiver.wait_for(|ready| *ready))
+                .await
+                .is_err()
+            {
+                return Claim::Unverified {
+                    fresh: false,
+                    inconclusive: true,
+                };
+            }
+            return Box::pin(self.check(ua, ip)).await;
         }
+        let mut flight = InFlightGuard {
+            shard,
+            key,
+            active: true,
+        };
         let outcome = tokio::time::timeout_at(deadline, Self::confirm(dns, rule, ip))
             .await
             .unwrap_or(Outcome::Unavailable);
-        if cache.len() >= 128
+        let mut cache = shard.lock().expect("crawler cache");
+        if cache.entries.len() >= 128
             && let Some(old) = cache
+                .entries
                 .iter()
                 .min_by_key(|(_, value)| value.expiry)
                 .map(|(key, _)| *key)
         {
-            cache.remove(&old);
+            cache.entries.remove(&old);
         }
         let ttl = if outcome == Outcome::Unavailable {
             self.ttl.min(Duration::from_secs(30))
         } else {
             self.ttl
         };
-        cache.insert(
+        cache.entries.insert(
             key,
             Cached {
                 outcome,
                 expiry: Instant::now() + ttl,
             },
         );
+        if let Some(sender) = cache.in_flight.remove(&key) {
+            sender.send_replace(true);
+        }
+        flight.active = false;
         claim(outcome, &rule.name, true)
     }
 
