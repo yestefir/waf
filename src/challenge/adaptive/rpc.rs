@@ -74,7 +74,7 @@ impl Service {
                 .decision_for(&monitor, request.always_challenge, 0);
             (monitor.gear, decision)
         };
-        let known = ip.is_some_and(|ip| self.controller.known(ip, &decision));
+        let known = ip.is_some() && self.controller.known_key(&request.client_ip, &decision);
         let exempt = decision.may_exempt && known;
         let reason = match (decision.required, exempt, gear) {
             (false, _, _) => "traffic_normal".into(),

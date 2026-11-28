@@ -359,10 +359,13 @@ impl Controller {
     }
 
     pub fn known(&self, ip: IpAddr, decision: &Decision) -> bool {
+        self.known_key(&ip.to_string(), decision)
+    }
+
+    fn known_key(&self, ip: &str, decision: &Decision) -> bool {
         let now = now_ms().div_euclid(1_000) * 1_000;
         let policy = self.known_policy(decision, now);
-        let ip = ip.to_string();
-        self.visitors(&ip).get(&ip).is_some_and(|visitor| {
+        self.visitors(ip).get(ip).is_some_and(|visitor| {
             visitor.strike <= now - decision.strike_ttl_ms
                 && visitor.last >= policy.active_after
                 && visitor.first <= policy.first_before
