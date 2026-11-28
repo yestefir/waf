@@ -251,32 +251,37 @@ impl Scope {
 
     fn allows_origin(&self, headers: &HeaderMap) -> bool {
         if headers
-            .get_all("sec-fetch-site")
-            .iter()
-            .any(|value| value.as_bytes().eq_ignore_ascii_case(b"cross-site"))
+            .get("sec-fetch-site")
+            .is_some_and(|value| value.as_bytes() == b"cross-site")
         {
             return false;
         }
-        let mut origins = headers.get_all(header::ORIGIN).iter();
-        let Some(origin) = origins.next() else {
+        let Some(origin) = headers.get(header::ORIGIN) else {
             return true;
         };
-        origins.next().is_none()
-            && origin
-                .to_str()
-                .ok()
-                .and_then(|text| url::Url::parse(text).ok())
-                .is_some_and(|origin| {
-                    origin.path() == "/"
-                        && origin.query().is_none()
-                        && origin.fragment().is_none()
-                        && origin.username().is_empty()
-                        && origin.password().is_none()
-                        && self
-                            .origin
-                            .as_ref()
-                            .is_some_and(|expected| origin.origin() == expected.origin())
-                })
+        let Some(origin) = origin.to_str().ok() else {
+            return false;
+        };
+        let Some((scheme, authority)) = origin.split_once("://") else {
+            return false;
+        };
+        if self
+            .origin
+            .as_ref()
+            .is_none_or(|expected| scheme != expected.scheme())
+            || authority.is_empty()
+            || authority.contains(['/', '?', '#'])
+        {
+            return false;
+        }
+        url::Url::parse(origin).is_ok_and(|origin| {
+            origin.username().is_empty()
+                && origin.password().is_none()
+                && self
+                    .origin
+                    .as_ref()
+                    .is_some_and(|expected| origin.origin() == expected.origin())
+        })
     }
 }
 
@@ -794,17 +799,15 @@ impl Challenge {
                 "JSON body required",
             );
         }
-        if request
-            .headers()
-            .get_all(header::CONTENT_ENCODING)
-            .iter()
-            .any(|value| !value.as_bytes().eq_ignore_ascii_case(b"identity"))
-        {
-            return reject(
-                StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                "content_encoding",
-                "encoded request bodies are not supported",
-            );
+        if let Some(encoding) = request.headers().get(header::CONTENT_ENCODING) {
+            let encoding = encoding.to_str().unwrap_or("").trim();
+            if !encoding.is_empty() && !encoding.eq_ignore_ascii_case("identity") {
+                return reject(
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "content_encoding",
+                    "encoded request bodies are not supported",
+                );
+            }
         }
         let body =
             match tokio::time::timeout(Duration::from_secs(5), to_bytes(request.into_body(), 4096))
