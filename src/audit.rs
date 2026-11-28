@@ -31,6 +31,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
     manifest.subscriptions = vec!["request.blocked".into()];
     manifest.requirements = Some(json!({
         "module":"audit", "name":"Audit Observer", "provides":manifest.capabilities,
+        "description":"Example module subscribing to blocked request security events for external audit feeds",
         "dependencies":[{"module":"events","version":"^1.0.0","required":false,
           "active_when_missing":true,"fallback_behavior":"idle_listener",
           "capabilities_used":["events.recent","events.stats"]}],
