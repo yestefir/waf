@@ -302,6 +302,17 @@ impl AppState {
         headers: &HeaderMap,
         authority: Option<&HeaderValue>,
     ) -> Option<Response<Body>> {
+        self.shield_violation(target, method, headers, authority)
+            .and_then(|violation| Detection::Shield(violation).apply(audit, self.mode, false))
+    }
+
+    fn shield_violation(
+        &self,
+        target: &axum::http::Uri,
+        method: &Method,
+        headers: &HeaderMap,
+        authority: Option<&HeaderValue>,
+    ) -> Option<ShieldViolation> {
         let authority = authority.and_then(|value| {
             value
                 .to_str()
@@ -312,7 +323,6 @@ impl AppState {
         let host = authority.as_ref().map_or("", |authority| authority.host());
         self.paths
             .shield(target, method, headers, host, &self.trusted_domains)
-            .and_then(|violation| Detection::Shield(violation).apply(audit, self.mode, false))
     }
 
     fn site(&self, request: &Request<Body>) -> Option<&SiteRuntime> {
@@ -580,10 +590,27 @@ pub async fn handle(
         }
         if let Some(reputation) = &clients.reputation {
             match reputation.score(client_ip).await {
-                Ok(true) => return blocked(
-                    &audit, "reputation", "ip-ban",
-                    (StatusCode::FORBIDDEN, axum::Json(serde_json::json!({"error": "request blocked by waf", "reason": "reputation"}))).into_response(),
-                ),
+                Ok(true) => {
+                    if let Err(error) = clients
+                        .observe_challenge(&site.site.name, client_ip, "blocked")
+                        .await
+                    {
+                        warn!(code = %error.code(), "challenge observation failed");
+                    }
+                    return module_rejection(
+                        &audit,
+                        "reputation",
+                        &modular_proxy::Decision {
+                            allowed: false,
+                            status: Some(StatusCode::FORBIDDEN.as_u16()),
+                            reason: Some("reputation:ip-ban".into()),
+                            retry_after: None,
+                        },
+                        false,
+                        Some(clients),
+                    )
+                    .await;
+                }
                 Ok(false) => {}
                 Err(error) => return module_unavailable("reputation", error),
             }
@@ -591,18 +618,25 @@ pub async fn handle(
         if let Some(shared) = &clients.ip_share {
             match shared.inspect(&site.site.name, client_ip).await {
                 Ok(verdict) if !verdict.allowed && verdict.status == Some(403) => {
-                    return blocked(
+                    if let Err(error) = clients
+                        .observe_challenge(&site.site.name, client_ip, "blocked")
+                        .await
+                    {
+                        warn!(code = %error.code(), "challenge observation failed");
+                    }
+                    return module_rejection(
                         &audit,
-                        "ip_share",
-                        "ip-share:attacker",
-                        (
-                            StatusCode::FORBIDDEN,
-                            axum::Json(serde_json::json!({
-                                "error": "request blocked by waf", "reason": "ip-share"
-                            })),
-                        )
-                            .into_response(),
-                    );
+                        "ip-share",
+                        &modular_proxy::Decision {
+                            allowed: false,
+                            status: Some(StatusCode::FORBIDDEN.as_u16()),
+                            reason: Some("ip-share:attacker".into()),
+                            retry_after: None,
+                        },
+                        false,
+                        Some(clients),
+                    )
+                    .await;
                 }
                 Ok(_) => {}
                 Err(error) => tracing::debug!(code = %error.code(), "IP share check failed open"),
@@ -783,7 +817,8 @@ pub async fn handle(
                 "crawler",
                 denial.category,
                 denial.rule,
-                true,
+                &format!("{}:{}", denial.category, denial.rule),
+                false,
             )
             .await;
             return response;
@@ -795,24 +830,27 @@ pub async fn handle(
 
     if let Some(clients) = modules
         && scope.category_enabled("path_shield")
-        && let Some(response) = state.shield_response(
-            &audit,
+        && let Some(violation) = state.shield_violation(
             &target_uri,
             &method,
             request.headers(),
             original_authority(request.uri(), request.headers()).as_ref(),
         )
     {
-        record_module_blocked(
-            clients,
-            &audit,
-            "path-shield",
-            "path_shield",
-            "shielded-path",
-            true,
-        )
-        .await;
-        return response;
+        let (rule, _) = violation.decision();
+        if let Some(response) = Detection::Shield(violation).apply(&audit, state.mode, false) {
+            record_module_blocked(
+                clients,
+                &audit,
+                "rule-engine",
+                "path_shield",
+                rule,
+                &format!("path_shield:{rule}"),
+                false,
+            )
+            .await;
+            return response;
+        }
     }
 
     if let Some(verdict) = &crawler_verdict
@@ -1168,7 +1206,7 @@ pub async fn handle(
     {
         return module_unavailable("challenge", status);
     }
-    let assertion = if site.site.identity != Some(false) {
+    let assertion = if modules.is_some() || site.site.identity != Some(false) {
         let value = if let Some(clients) = modules {
             match clients.identity_assertion(client_ip).await {
                 Ok(value) => value,
@@ -1464,10 +1502,12 @@ async fn module_gate(
     match result {
         Ok(decision) if decision.allowed => None,
         Ok(decision) => {
-            if decision.status() == StatusCode::FORBIDDEN
-                && let Err(status) = clients
-                    .observe_challenge(audit.site, audit.client_ip(), "blocked")
-                    .await
+            if matches!(
+                decision.status(),
+                StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS
+            ) && let Err(status) = clients
+                .observe_challenge(audit.site, audit.client_ip(), "blocked")
+                .await
             {
                 warn!(code = %status.code(), "challenge observation failed");
             }
@@ -1502,21 +1542,23 @@ async fn module_rejection(
     let (category, rule) = reason.split_once(':').unwrap_or((stage, reason));
     let ray = audit.record(category, rule, "medium", "blocked", "");
     if let Some(clients) = clients {
-        let emit = !response_body
-            && matches!(
-                stage,
-                "request-limits" | "rate-limit" | "ip-filter" | "rule-engine"
-            );
-        record_module_blocked(clients, audit, stage, category, rule, emit).await;
+        let emit = !response_body;
+        record_module_blocked(clients, audit, stage, category, rule, reason, emit).await;
     }
     if response_body {
         return withheld_response(ray.as_deref());
     }
-    let mut response = (
-        decision.status(),
-        axum::Json(serde_json::json!({"error": "request blocked by waf", "reason": reason})),
-    )
-        .into_response();
+    let status = decision.status();
+    let body = if matches!(
+        status,
+        StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS
+    ) {
+        let response_category = reason.split(':').next().unwrap_or(reason);
+        serde_json::json!({"error":"request blocked by waf", "reason":response_category})
+    } else {
+        serde_json::json!({"error":reason})
+    };
+    let mut response = (status, axum::Json(body)).into_response();
     if let Some(retry) = decision.retry_after.filter(|retry| *retry != 0) {
         response
             .headers_mut()
@@ -1531,12 +1573,12 @@ async fn record_module_blocked(
     stage: &str,
     category: &str,
     rule: &str,
+    reason: &str,
     emit: bool,
 ) {
     let event = audit.module_event(stage, category, rule);
-    let reason = format!("{category}:{rule}");
     clients
-        .record_blocked(event, audit.site, audit.client_ip(), &reason, stage, emit)
+        .record_blocked(event, audit.site, audit.client_ip(), reason, stage, emit)
         .await;
 }
 

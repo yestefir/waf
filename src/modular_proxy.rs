@@ -409,8 +409,8 @@ impl Decision {
     pub fn status(&self) -> StatusCode {
         self.status
             .and_then(|code| StatusCode::from_u16(code).ok())
-            .filter(StatusCode::is_client_error)
-            .unwrap_or(StatusCode::FORBIDDEN)
+            .filter(|status| status.is_client_error() || status.is_server_error())
+            .unwrap_or(StatusCode::SERVICE_UNAVAILABLE)
     }
 }
 
