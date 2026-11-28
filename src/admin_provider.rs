@@ -564,7 +564,34 @@ async fn dispatch(
                     .call_with_timeout::<_, Value>("challenge.status", json!({}), timeout)
                     .await
                     .map_err(|_| Status::unavailable("defense status unavailable"))?;
-                let sites=state["sites"].as_array().into_iter().flatten().map(|site|json!({"site":site["site"],"level":site["gear"],"level_num":site["gear_num"],"difficulty_floor":site["difficulty_floor"],"window_requests":site["window_requests"],"window_blocked":site["window_blocked"],"window_offenders":site["window_offenders"],"rps":site["rps"],"baseline_rps":site["baseline_rps"],"attack_since_unix":site["attack_since_unix"],"escalations_total":site["escalations_total"],"last_reason":site["last_reason"]})).collect::<Vec<_>>();
+                let sites = state["sites"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|site| {
+                        let mut mapped = json!({
+                            "site":site["site"],
+                            "level":site["gear"],
+                            "level_num":site["gear_num"],
+                            "difficulty_floor":site["difficulty_floor"],
+                            "window_requests":site["window_requests"],
+                            "window_blocked":site["window_blocked"],
+                            "window_offenders":site["window_offenders"],
+                            "rps":site["rps"],
+                            "baseline_rps":site["baseline_rps"],
+                            "escalations_total":site["escalations_total"]
+                        });
+                        if let Some(value) = site["attack_since_unix"].as_i64().filter(|v| *v != 0)
+                        {
+                            mapped["attack_since_unix"] = json!(value);
+                        }
+                        if let Some(value) = site["last_reason"].as_str().filter(|v| !v.is_empty())
+                        {
+                            mapped["last_reason"] = json!(value);
+                        }
+                        mapped
+                    })
+                    .collect::<Vec<_>>();
                 (
                     200,
                     json!({"enabled":true,"known_visitors_tracked":state["known_visitors_tracked"],"store_enabled":state["store_enabled"],"store_errors_total":state["store_errors_total"],"sites":sites}),
