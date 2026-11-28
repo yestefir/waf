@@ -529,18 +529,24 @@ impl Monitor {
         let mut raw = 0;
         let mut reason = "";
         for i in 0..3 {
-            if window.blocked >= config.blocked_thresholds[i]
+            let candidate = if window.blocked >= config.blocked_thresholds[i]
                 && (window.offenders >= config.offender_thresholds[i]
                     || ratio >= config.blocked_ratio[i])
             {
-                raw = i + 1;
-                reason = "blocked_traffic";
+                Some("blocked_traffic")
             } else if self.evals >= WARMUP
                 && window.rps
                     >= self.baseline.max(config.min_baseline_rps) * config.rps_multipliers[i]
             {
+                Some("traffic_above_baseline")
+            } else {
+                None
+            };
+            if i + 1 > raw
+                && let Some(candidate) = candidate
+            {
                 raw = i + 1;
-                reason = "traffic_above_baseline";
+                reason = candidate;
             }
         }
         if raw == 0 && self.gear == 0 && now - self.started >= config.window_seconds * 1_000 {
