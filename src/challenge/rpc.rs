@@ -111,7 +111,7 @@ struct Event {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Sites {
-    sites: Vec<String>,
+    sites: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -227,15 +227,16 @@ impl Service {
         match operation {
             "challenge.status" => return Ok(self.challenge.stats()),
             "challenge.sites" => {
-                let requested = decode::<Option<Sites>>(value)?.unwrap_or_default();
-                if requested.sites.len() > 256
-                    || requested.sites.iter().any(|id| !valid_site_id(id))
-                {
+                let mut requested = decode::<Option<Sites>>(value)?
+                    .and_then(|requested| requested.sites)
+                    .unwrap_or_default();
+                if requested.len() > 256 {
                     return Err(Status::invalid_argument("invalid challenge sites"));
                 }
+                requested.retain(|id| valid_site_id(id));
                 let sites = self
                     .challenge
-                    .site_states(&requested.sites)
+                    .site_states(&requested)
                     .await
                     .ok_or_else(|| Status::unavailable("challenge site state unavailable"))?;
                 return Ok(json!({"sites": sites}));
