@@ -302,12 +302,8 @@ impl Controller {
 
     fn merge_records(&self, records: Vec<Record>) {
         let now = now_ms();
-        let cutoff = now.div_euclid(1_000) * 1_000 - self.config.known_active_seconds * 1_000;
         for record in records {
             let last = millis(record.last).div_euclid(1_000) * 1_000;
-            if last < cutoff {
-                continue;
-            }
             let ip = record.ip.clone();
             let mut visitors = self.visitors(&ip);
             let existed = visitors.contains_key(&ip);
