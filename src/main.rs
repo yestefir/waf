@@ -68,8 +68,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some("server-auth") => server_auth::run(args).await,
             Some("rest-api") => rest_api::run(args).await,
             Some("audit") => audit::run(args).await,
+            Some("events") => events::rpc::run(args).await,
             Some("admin") => admin_provider::run(args).await,
-            _ => Err("usage: waf --module <proxy|maintenance|challenge|challenge-agear|crawler|reputation|postgres|ip-share|server-auth|rest-api|admin|audit> [--waf-describe]".into()),
+            _ => Err("usage: waf --module <proxy|maintenance|challenge|challenge-agear|crawler|reputation|postgres|ip-share|server-auth|rest-api|admin|audit|events> [--waf-describe]".into()),
         };
     }
     if args.next_if(|arg| arg == "--migrate-settings").is_some() {

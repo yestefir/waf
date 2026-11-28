@@ -11,7 +11,7 @@ use std::{
 
 use http::{HeaderValue, Request, Uri, header};
 use ring::rand::{SecureRandom, SystemRandom};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::{
     fs::OpenOptions,
@@ -26,13 +26,17 @@ use crate::{
     postgres::Database,
 };
 
+pub mod rpc;
+
 const RING_SIZE: usize = 1000;
 const LOG_QUEUE: usize = 8192;
 const FIELD_BYTES: usize = 512;
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(default)]
 pub struct Event {
     id: u64,
+    #[serde(deserialize_with = "empty_on_null")]
     time: String,
     site: String,
     ip: IpAddr,
@@ -46,10 +50,39 @@ pub struct Event {
     detail: String,
 }
 
+fn empty_on_null<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+impl Default for Event {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            time: String::new(),
+            site: String::new(),
+            ip: IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+            method: String::new(),
+            path: String::new(),
+            category: String::new(),
+            rule: String::new(),
+            severity: String::new(),
+            action: String::new(),
+            user_agent: String::new(),
+            detail: String::new(),
+        }
+    }
+}
+
 impl Event {
     pub(crate) fn normalize_module_time(&mut self) -> Result<(), &'static str> {
-        let mut parsed =
-            OffsetDateTime::parse(&self.time, &Rfc3339).map_err(|_| "invalid event time")?;
+        let mut parsed = if self.time.is_empty() {
+            OffsetDateTime::now_utc()
+        } else {
+            OffsetDateTime::parse(&self.time, &Rfc3339).map_err(|_| "invalid event time")?
+        };
         if parsed
             == OffsetDateTime::from_unix_timestamp(-62_135_596_800)
                 .map_err(|_| "invalid event time")?
@@ -189,6 +222,31 @@ impl Store {
             total_events: state.sequence,
             by_category: state.by_category.clone(),
         }
+    }
+
+    pub(crate) fn count_module_request(&self) {
+        self.requests.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn add_module_event(&self, mut event: Event) -> Result<Event, &'static str> {
+        event.normalize_module_time()?;
+        if event.severity.is_empty() {
+            event.severity = "medium".into();
+        }
+        event.path = match event.path.parse::<Uri>() {
+            _ if event.path.is_empty() => String::new(),
+            Ok(uri) => redacted_path(&uri),
+            Err(_) if event.path.contains('?') => truncate(&format!(
+                "{}?[REDACTED]",
+                event.path.split('?').next().unwrap_or_default()
+            )),
+            Err(_) => truncate(&event.path),
+        };
+        event.user_agent = truncate(&event.user_agent);
+        event.detail = truncate(&event.detail);
+        event.id = 0;
+        self.add(event.clone());
+        Ok(event)
     }
 
     pub fn log_stats(&self) -> (u64, u64) {
