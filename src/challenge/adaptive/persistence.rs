@@ -148,7 +148,7 @@ impl History {
             return Ok(true);
         };
         let mut after = continuation.clone().unwrap_or((start, String::new()));
-        for _ in 0..8 {
+        for _ in 0..100 {
             let page: Page = self
                 .client
                 .call_with_timeout(
@@ -192,7 +192,7 @@ impl History {
         controller: &Controller,
         load: &mut InitialLoad,
     ) -> Result<bool, Status> {
-        for _ in 0..8 {
+        for _ in 0..100 {
             let limit = load.remaining.min(PAGE);
             let prev = load.before.map(|(at, _)| format(at));
             let before_ip = load.before.map(|(_, ip)| ip);
@@ -224,7 +224,7 @@ impl History {
             if cancel.is_some_and(CancellationToken::is_cancelled) {
                 return;
             }
-            let records = controller.pending_records(&mut strike_only);
+            let records = controller.pending_records(&mut strike_only, cancel.is_none());
             if records.is_empty() {
                 return;
             }
@@ -256,12 +256,12 @@ impl History {
 }
 
 impl Controller {
-    fn pending_records(&self, strike_only: &mut usize) -> Vec<Record> {
+    fn pending_records(&self, strike_only: &mut usize, final_flush: bool) -> Vec<Record> {
         let mut batch = Vec::new();
         for shard in &self.visitors {
             let mut visitors = shard.lock().expect("adaptive visitors");
             for (&ip, visitor) in visitors.iter_mut() {
-                if !visitor.dirty {
+                if !visitor.dirty && !(final_flush && visitor.delta > 0) {
                     continue;
                 }
                 if visitor.clean == 0 && visitor.slots == 0 {
