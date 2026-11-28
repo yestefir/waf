@@ -14,6 +14,7 @@ pub(crate) mod rpc;
 
 const BUCKET_MS: i64 = 5_000;
 const MAX_OFFENDERS: usize = 1_024;
+const DIRTY_DELTA: u32 = 64;
 const WARMUP: u64 = 12;
 const LABELS: [&str; 4] = ["normal", "elevated", "attack", "severe"];
 
@@ -266,6 +267,7 @@ impl Controller {
         };
         let mut visitors = self.visitors(&ip);
         let visitor = self.entry(&mut visitors, &ip, now);
+        let is_new = visitor.clean == 0 && visitor.slots == 0;
         visitor.last = visitor.last.max(now);
         if blocked {
             visitor.strike = visitor.strike.max(now);
@@ -274,12 +276,15 @@ impl Controller {
             visitor.clean = visitor.clean.saturating_add(1).min(1 << 31);
             if self.persistence {
                 visitor.delta = visitor.delta.saturating_add(1);
-                visitor.dirty = true;
             }
             let slot = now / SLOT_MS;
             if slot != visitor.last_slot || visitor.slots == 0 {
                 visitor.slots = visitor.slots.saturating_add(1).min(1 << 15);
                 visitor.last_slot = slot;
+                visitor.dirty |= self.persistence;
+            }
+            if self.persistence && (is_new || visitor.delta >= DIRTY_DELTA) {
+                visitor.dirty = true;
             }
         }
     }
