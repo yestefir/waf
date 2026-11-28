@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tonic::Status;
 use waf::{
@@ -18,11 +18,23 @@ struct Config {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Request {
+    #[serde(deserialize_with = "null_default")]
     key: String,
+    #[serde(deserialize_with = "null_default")]
     value: String,
     expected: Option<String>,
+    #[serde(deserialize_with = "null_default")]
     delta: i64,
+    #[serde(deserialize_with = "null_default")]
     ttl_ms: u64,
+}
+
+fn null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned + Default,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 const OPERATIONS: [&str; 6] = [
@@ -94,7 +106,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     manifest.requirements = Some(json!({
         "module": "redis",
         "name": "Shared Redis State",
-        "description": "Cluster-wide key-value caching and atomic counters",
+        "description": "Cluster-wide key-value caching, atomic counters and pub/sub broker",
         "provides": manifest.capabilities,
         "dependencies": [],
         "consumers": ["rate-limit", "challenge", "maintenance", "reputation", "rest-api"],
