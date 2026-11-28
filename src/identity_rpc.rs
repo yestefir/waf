@@ -149,11 +149,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                 })?;
                 let claims = service
                     .signer
-                    .verify(
-                        &request.token,
-                        OffsetDateTime::now_utc().unix_timestamp(),
-                        service.max_skew,
-                    )
+                    .verify_at(&request.token, OffsetDateTime::now_utc(), service.max_skew)
                     .map_err(Status::unauthenticated)?;
                 serde_json::to_value(claims)
                     .map_err(|_| Status::internal("identity claims unavailable"))
@@ -217,8 +213,11 @@ async fn assertion(service: &Service, value: Value) -> Result<Value, Status> {
             Ok(result) => {
                 claims.country = result.info.cc.filter(|value| !value.is_empty());
                 claims.city = result.info.city.filter(|value| !value.is_empty());
-                claims.asn = result.info.asn.filter(|value| *value != 0);
-                claims.network = result.info.net;
+                claims.asn = result.info.asn.filter(|value| *value != 0).map(u64::from);
+                claims.network = result.info.net.map(|network| match network {
+                    Network::Hosting => "hosting".into(),
+                    Network::Unknown => "unknown".into(),
+                });
                 if result.has_location {
                     claims.lat = result.info.lat;
                     claims.lon = result.info.lon;
@@ -246,12 +245,14 @@ async fn assertion(service: &Service, value: Value) -> Result<Value, Status> {
             });
         match result {
             Ok(first_seen) => {
-                let now = OffsetDateTime::now_utc().unix_timestamp();
-                let first_seen = first_seen.unix_timestamp();
-                if first_seen > 0 && first_seen <= now {
-                    claims.first_seen = Some(first_seen);
-                    let days = ((now - first_seen) / 86_400) as u64;
-                    claims.seen_days = (days != 0).then_some(days);
+                let now = OffsetDateTime::now_utc();
+                if first_seen.unix_timestamp_nanos() != -62_135_596_800i128 * 1_000_000_000 {
+                    claims.first_seen = Some(first_seen.unix_timestamp());
+                    let age = now.unix_timestamp_nanos() - first_seen.unix_timestamp_nanos();
+                    if age > 0 {
+                        let days = (age / 86_400_000_000_000) as i64;
+                        claims.seen_days = (days != 0).then_some(days);
+                    }
                 }
             }
             Err(error) => dependency_failure(service, "postgres", error)?,

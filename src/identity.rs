@@ -73,8 +73,11 @@ impl Service {
                 Ok(info) => {
                     claims.country = info.country.clone().filter(|value| !value.is_empty());
                     claims.city = info.city.clone().filter(|value| !value.is_empty());
-                    claims.asn = info.asn.filter(|value| *value != 0);
-                    claims.network = Some(info.network);
+                    claims.asn = info.asn.filter(|value| *value != 0).map(u64::from);
+                    claims.network = Some(match info.network {
+                        geoip::Network::Hosting => "hosting".into(),
+                        geoip::Network::Unknown => "unknown".into(),
+                    });
                     if let Some((lat, lon)) = info.location {
                         claims.lat = lat;
                         claims.lon = lon;
@@ -82,50 +85,67 @@ impl Service {
                     }
                 }
                 Err(error) if self.strict => return Err(error),
-                Err(_) => claims.network = Some(geoip::Network::Unknown),
+                Err(_) => {}
             }
         }
-        claims.ts = OffsetDateTime::now_utc().unix_timestamp();
-        if let Some(first_seen) = first_seen
-            .map(|time| time.unix_timestamp())
-            .filter(|time| *time <= claims.ts && *time > 0)
-        {
-            claims.first_seen = Some(first_seen);
-            let days = ((claims.ts - first_seen) / 86400) as u64;
+        let now = OffsetDateTime::now_utc();
+        claims.ts = now.unix_timestamp();
+        if let Some(first_seen) = first_seen.filter(|time| {
+            *time < now && time.unix_timestamp_nanos() != -62_135_596_800i128 * 1_000_000_000
+        }) {
+            claims.first_seen = Some(first_seen.unix_timestamp());
+            let days = ((now.unix_timestamp_nanos() - first_seen.unix_timestamp_nanos())
+                / 86_400_000_000_000) as i64;
             claims.seen_days = (days != 0).then_some(days);
         }
         self.signer.sign(&claims)
     }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
 pub struct Claims {
-    pub ip: IpAddr,
-    #[serde(rename = "cc", skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "empty_on_null")]
+    pub ip: String,
+    #[serde(rename = "cc", skip_serializing_if = "option_empty")]
     pub country: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "option_empty")]
     pub city: Option<String>,
-    #[serde(default, skip_serializing_if = "zero")]
+    #[serde(
+        default,
+        deserialize_with = "float_on_null",
+        skip_serializing_if = "zero"
+    )]
     pub lat: f64,
-    #[serde(default, skip_serializing_if = "zero")]
+    #[serde(
+        default,
+        deserialize_with = "float_on_null",
+        skip_serializing_if = "zero"
+    )]
     pub lon: f64,
-    #[serde(default, rename = "loc", skip_serializing_if = "std::ops::Not::not")]
+    #[serde(
+        default,
+        rename = "loc",
+        deserialize_with = "bool_on_null",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
     pub has_location: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub asn: Option<u32>,
-    #[serde(rename = "net", skip_serializing_if = "Option::is_none")]
-    pub network: Option<geoip::Network>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "option_zero")]
+    pub asn: Option<u64>,
+    #[serde(rename = "net", skip_serializing_if = "option_empty")]
+    pub network: Option<String>,
+    #[serde(skip_serializing_if = "option_zero")]
     pub first_seen: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub seen_days: Option<u64>,
+    #[serde(skip_serializing_if = "option_zero")]
+    pub seen_days: Option<i64>,
+    #[serde(deserialize_with = "int_on_null")]
     pub ts: i64,
 }
 
 impl Claims {
     pub fn new(ip: IpAddr) -> Self {
         Self {
-            ip: ip.to_canonical(),
+            ip: ip.to_canonical().to_string(),
             country: None,
             city: None,
             lat: 0.0,
@@ -142,6 +162,42 @@ impl Claims {
 
 fn zero(value: &f64) -> bool {
     *value == 0.0
+}
+
+fn option_empty(value: &Option<String>) -> bool {
+    value.as_deref().is_none_or(str::is_empty)
+}
+
+fn option_zero<T: Default + PartialEq>(value: &Option<T>) -> bool {
+    value.as_ref().is_none_or(|value| *value == T::default())
+}
+
+fn empty_on_null<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn float_on_null<'de, D>(deserializer: D) -> Result<f64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<f64>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn bool_on_null<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn int_on_null<'de, D>(deserializer: D) -> Result<i64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<i64>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 pub struct Signer(hmac::Key);
@@ -185,17 +241,32 @@ impl Signer {
     }
 
     pub fn verify(&self, token: &str, now: i64, skew: Duration) -> Result<Claims, &'static str> {
+        let now =
+            OffsetDateTime::from_unix_timestamp(now).map_err(|_| "malformed identity assertion")?;
+        self.verify_at(token, now, skew)
+    }
+
+    pub fn verify_at(
+        &self,
+        token: &str,
+        now: OffsetDateTime,
+        skew: Duration,
+    ) -> Result<Claims, &'static str> {
         let invalid = "malformed identity assertion";
-        if token.len() > 128 * 1024 {
-            return Err(invalid);
-        }
         let (prefix, mac) = token.rsplit_once('.').ok_or(invalid)?;
         let payload = prefix.strip_prefix("v1.").ok_or(invalid)?;
         let mac = URL_SAFE_NO_PAD.decode(mac).map_err(|_| invalid)?;
         hmac::verify(&self.0, prefix.as_bytes(), &mac).map_err(|_| "bad identity signature")?;
         let payload = URL_SAFE_NO_PAD.decode(payload).map_err(|_| invalid)?;
         let claims: Claims = serde_json::from_slice(&payload).map_err(|_| invalid)?;
-        if now.abs_diff(claims.ts) > skew.as_secs() {
+        if claims.ip.is_empty() {
+            return Err(invalid);
+        }
+        if now
+            .unix_timestamp_nanos()
+            .abs_diff(i128::from(claims.ts) * 1_000_000_000)
+            > skew.as_nanos()
+        {
             return Err("identity assertion outside allowed clock skew");
         }
         Ok(claims)
