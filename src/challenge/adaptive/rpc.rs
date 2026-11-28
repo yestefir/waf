@@ -64,8 +64,8 @@ impl Service {
     }
 
     fn decide(&self, request: Request) -> Result<Gear, Status> {
-        let ip = request.ip()?;
         let monitor = self.monitor(&request.site)?;
+        let ip = request.ip()?;
         let (gear, decision) = {
             let mut monitor = monitor.lock().expect("adaptive site");
             monitor.evaluate(now_ms(), &self.controller.config);
@@ -121,7 +121,12 @@ impl Service {
                     "clean" => Observation::Clean,
                     "blocked" => Observation::Blocked,
                     "challenged" => Observation::Challenged,
-                    _ => return Err(Status::invalid_argument("invalid challenge observation")),
+                    _ => {
+                        return Err(Status::invalid_argument(format!(
+                            "invalid observe type {:?} (must be clean, blocked, or challenged)",
+                            request.kind
+                        )));
+                    }
                 };
                 self.observe(request, kind)?;
                 Ok(json!({"recorded": true}))
