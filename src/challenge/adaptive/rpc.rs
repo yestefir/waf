@@ -237,7 +237,8 @@ pub(crate) async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<
                     if event.name == "request.blocked"
                         && event.source != "proxy"
                         && let Some(service) = service.get()
-                        && let Ok(request) = input(event.data)
+                        && let Ok(request) = input::<Request>(event.data)
+                        && !request.site.is_empty()
                     {
                         service.observe(request, Observation::Blocked)?;
                     }
