@@ -21,15 +21,17 @@ struct Service {
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct Request {
+    #[serde(deserialize_with = "super::super::default_on_null")]
     site: String,
-    #[serde(default)]
+    #[serde(deserialize_with = "super::super::default_on_null")]
     client_ip: String,
-    #[serde(default)]
+    #[serde(deserialize_with = "super::super::default_on_null")]
     always_challenge: bool,
-    #[serde(rename = "type")]
-    kind: Option<String>,
+    #[serde(rename = "type", deserialize_with = "super::super::default_on_null")]
+    kind: String,
 }
 
 impl Request {
@@ -56,7 +58,7 @@ struct Gear {
 impl Service {
     fn monitor(&self, site: &str) -> Result<Arc<std::sync::Mutex<super::Monitor>>, Status> {
         if site.is_empty() {
-            return Err(Status::invalid_argument("invalid adaptive challenge site"));
+            return Err(Status::invalid_argument("site is required"));
         }
         Ok(self.controller.monitor(site))
     }
@@ -105,17 +107,35 @@ impl Service {
 
     fn dispatch(&self, method: &str, value: Value) -> Result<Value, Status> {
         match method {
-            "challenge.gear" => serde_json::to_value(self.decide(input(value)?)?)
-                .map_err(|_| Status::internal("invalid gear response")),
+            "challenge.gear" => {
+                let request = input::<Option<Request>>(value)?.unwrap_or_default();
+                serde_json::to_value(self.decide(request)?)
+                    .map_err(|_| Status::internal("invalid gear response"))
+            }
             "challenge.observe" => {
-                let request: Request = input(value)?;
-                let kind = match request.kind.as_deref() {
-                    Some("clean") => Observation::Clean,
-                    Some("blocked") => Observation::Blocked,
-                    Some("challenged") => Observation::Challenged,
+                let request = input::<Option<Request>>(value)?.unwrap_or_default();
+                if request.site.is_empty() {
+                    return Err(Status::invalid_argument("site is required"));
+                }
+                let kind = match request.kind.as_str() {
+                    "clean" => Observation::Clean,
+                    "blocked" => Observation::Blocked,
+                    "challenged" => Observation::Challenged,
                     _ => return Err(Status::invalid_argument("invalid challenge observation")),
                 };
-                self.observe(request, kind)?;
+                let monitor = self.monitor(&request.site)?;
+                let ip = request
+                    .client_ip
+                    .parse::<IpAddr>()
+                    .ok()
+                    .map(|ip| ip.to_canonical());
+                self.controller.observe_on(&monitor, ip, kind);
+                if matches!(kind, Observation::Blocked)
+                    && ip.is_some()
+                    && let Some(history) = &self.history
+                {
+                    history.strikes.notify_one();
+                }
                 Ok(json!({"recorded": true}))
             }
             "challenge.status" => {
