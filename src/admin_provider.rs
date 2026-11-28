@@ -607,6 +607,66 @@ async fn dispatch(
                     ));
                 }
             }
+            if let Some(challenge) = optional_call(
+                services.challenge.as_ref(),
+                "challenge.status",
+                json!({}),
+                timeout,
+            )
+            .await
+            .ok()
+            .flatten()
+            {
+                body.push_str(&format!("# TYPE waf_challenge_storage_errors_total counter\nwaf_challenge_storage_errors_total {}\n# TYPE waf_challenge_pages_issued_total counter\nwaf_challenge_pages_issued_total {}\n# TYPE waf_challenge_verification_attempts_total counter\nwaf_challenge_verification_attempts_total {}\n# TYPE waf_challenge_verified_total counter\nwaf_challenge_verified_total {}\n# TYPE waf_challenge_rejected_total counter\n",challenge["storage_errors_total"].as_u64().unwrap_or(0),challenge["pages_issued_total"].as_u64().unwrap_or(0),challenge["verification_attempts_total"].as_u64().unwrap_or(0),challenge["verified_total"].as_u64().unwrap_or(0)));
+                if let Some(rejected) = challenge["rejected_total"].as_object() {
+                    for (reason, count) in rejected {
+                        body.push_str(&format!(
+                            "waf_challenge_rejected_total{{reason={reason:?}}} {}\n",
+                            count.as_u64().unwrap_or(0)
+                        ));
+                    }
+                }
+                body.push_str(&format!("# TYPE waf_challenge_replay_entries gauge\nwaf_challenge_replay_entries {}\n# TYPE waf_challenge_replay_capacity gauge\nwaf_challenge_replay_capacity {}\n# TYPE waf_challenge_solve_duration_seconds histogram\n",challenge["replay_entries"].as_i64().unwrap_or(0),challenge["replay_capacity"].as_i64().unwrap_or(0)));
+                if let Some(buckets) = challenge["solve_duration_buckets"].as_array() {
+                    for bucket in buckets {
+                        body.push_str(&format!(
+                            "waf_challenge_solve_duration_seconds_bucket{{le={:?}}} {}\n",
+                            bucket["le"].as_f64().unwrap_or(0.0),
+                            bucket["count"].as_u64().unwrap_or(0)
+                        ));
+                    }
+                }
+                body.push_str(&format!("waf_challenge_solve_duration_seconds_bucket{{le=\"+Inf\"}} {}\nwaf_challenge_solve_duration_seconds_sum {}\nwaf_challenge_solve_duration_seconds_count {}\n",challenge["solve_duration_count"].as_u64().unwrap_or(0),challenge["solve_duration_sum_seconds"].as_f64().unwrap_or(0.0),challenge["solve_duration_count"].as_u64().unwrap_or(0)));
+            }
+            if let Some(gear) = optional_call(
+                services.gear.as_ref(),
+                "challenge.status",
+                json!({}),
+                timeout,
+            )
+            .await
+            .ok()
+            .flatten()
+            {
+                body.push_str(&format!("# TYPE waf_defense_known_visitors gauge\nwaf_defense_known_visitors {}\n# TYPE waf_defense_store_errors_total counter\nwaf_defense_store_errors_total {}\n# TYPE waf_defense_level gauge\n",gear["known_visitors_tracked"].as_i64().unwrap_or(0),gear["store_errors_total"].as_u64().unwrap_or(0)));
+                if let Some(sites) = gear["sites"].as_array() {
+                    for site in sites {
+                        body.push_str(&format!(
+                            "waf_defense_level{{site={:?}}} {}\n",
+                            site["site"].as_str().unwrap_or(""),
+                            site["gear_num"].as_i64().unwrap_or(0)
+                        ));
+                    }
+                    body.push_str("# TYPE waf_defense_escalations_total counter\n");
+                    for site in sites {
+                        body.push_str(&format!(
+                            "waf_defense_escalations_total{{site={:?}}} {}\n",
+                            site["site"].as_str().unwrap_or(""),
+                            site["escalations_total"].as_u64().unwrap_or(0)
+                        ));
+                    }
+                }
+            }
             return make_text_response(200, body);
         }
         ("GET", "/api/challenge/sites") => {
