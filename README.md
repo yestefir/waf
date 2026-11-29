@@ -594,8 +594,9 @@ aynı `waf-modules` yürütülebilirini kullanır. Bakım durumunu Redis ile
 paylaşmak için `WAF_REDIS_URL` ayarlanır ve replikalarda aynı `state_key`
 ve `version_key` kullanılır. Redis kesilirse modül son bilinen durumu korur.
 Başlangıçta durum henüz okunamadıysa proxy `503` döndürür.
-`pages_dir` mevcut bakım HTML dosyalarını gösterir. Boş bırakıldığında
-modül düz metin bakım yanıtı döndürür. Yerleşik proxy bakım ayarı ile
+`pages_dir` mevcut bakım HTML dosyalarını gösterir; varsayılan `pages`
+dizini modül/config dizinine göre çözülür. HTML kaynakları eksikse modül
+başlamaz. Yerleşik proxy bakım ayarı ile
 bağımsız bakım modülünden biri etkinleştirilir.
 
 Tarayıcı doğrulaması için `modules/challenge.module.json` ile

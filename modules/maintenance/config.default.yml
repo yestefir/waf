@@ -1,4 +1,4 @@
-pages_dir: ''
+pages_dir: pages
 turnstile_site_key: ''
 turnstile_site_key_env: WAF_TURNSTILE_SITE_KEY
 logout_path: /auth/logout

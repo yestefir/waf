@@ -41,13 +41,6 @@ struct Settings {
 impl Settings {
     fn build(mut self, directory: &std::path::Path) -> Result<Arc<Maintenance>, Box<dyn Error>> {
         let config = &mut self.maintenance;
-        if config
-            .pages_dir
-            .as_ref()
-            .is_some_and(|path| path.as_os_str().is_empty())
-        {
-            config.pages_dir = None;
-        }
         config.resolve(directory);
         config.auth_url = config.auth_url.take().filter(|url| !url.trim().is_empty());
         let defaults = Config::default();

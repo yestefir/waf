@@ -42,7 +42,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             enabled: false,
-            pages_dir: None,
+            pages_dir: Some(PathBuf::from("pages")),
             turnstile_site_key: String::new(),
             logout_path: "/auth/logout".into(),
             redis_url: String::new(),
@@ -98,6 +98,9 @@ impl Config {
     }
 
     pub fn resolve(&mut self, base: &Path) {
+        if self.pages_dir.is_none() {
+            self.pages_dir = Some(PathBuf::from("pages"));
+        }
         if let Some(dir) = self.pages_dir.as_mut()
             && dir.is_relative()
         {
