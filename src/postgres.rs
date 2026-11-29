@@ -743,6 +743,14 @@ impl Database {
         if migrations_run {
             return self.migrate().await;
         }
+        let summary = self.migration_summary().await?;
+        if !summary.clean {
+            tracing::warn!(
+                pending = summary.pending.len(),
+                drifted = summary.drifted.len(),
+                "PostgreSQL migrations_run kapalı; şema güncel olmayabilir"
+            );
+        }
         Ok(())
     }
 
