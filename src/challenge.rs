@@ -827,36 +827,46 @@ impl Challenge {
         self.sites.get(site).and_then(|policy| policy.enabled)
     }
 
-    pub async fn site_states(&self, requested: &[String]) -> Option<BTreeMap<String, SiteState>> {
-        let overrides = self.overrides.snapshot().await.ok()?;
-        Some(
-            self.sites
-                .keys()
-                .chain(overrides.keys())
-                .chain(requested.iter().filter(|site| valid_site_id(site)))
-                .map(|site| {
-                    (
-                        site.clone(),
-                        self.site_state(site, overrides.get(site).copied()),
-                    )
-                })
-                .collect(),
-        )
+    pub async fn site_states(
+        &self,
+        requested: &[String],
+    ) -> Result<BTreeMap<String, SiteState>, tonic::Status> {
+        let overrides = self.overrides.snapshot().await.map_err(sites::rpc_status)?;
+        Ok(self
+            .sites
+            .keys()
+            .chain(overrides.keys())
+            .chain(requested.iter().filter(|site| valid_site_id(site)))
+            .map(|site| {
+                (
+                    site.clone(),
+                    self.site_state(site, overrides.get(site).copied()),
+                )
+            })
+            .collect())
     }
 
-    pub async fn set_site(&self, site: &str, enabled: Option<bool>) -> Option<SiteState> {
+    pub async fn set_site(
+        &self,
+        site: &str,
+        enabled: Option<bool>,
+    ) -> Result<Option<SiteState>, tonic::Status> {
         if enabled == Some(true) && self.adaptive.is_none() && !self.always_for(site) {
-            return None;
+            return Ok(None);
         }
-        self.update_site(site, enabled).await
+        self.update_site(site, enabled).await.map(Some)
     }
 
-    async fn update_site(&self, site: &str, enabled: Option<bool>) -> Option<SiteState> {
+    async fn update_site(
+        &self,
+        site: &str,
+        enabled: Option<bool>,
+    ) -> Result<SiteState, tonic::Status> {
         if let Err(error) = self.overrides.set(site, enabled).await {
             tracing::debug!(%error, %site, "challenge site update failed");
-            return None;
+            return Err(sites::rpc_status(error));
         }
-        Some(self.site_state(site, enabled))
+        Ok(self.site_state(site, enabled))
     }
 
     pub fn has_write_token(&self) -> bool {

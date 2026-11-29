@@ -190,8 +190,8 @@ async fn challenge_sites(State(state): State<AdminState>, RawQuery(query): RawQu
         return api_error(StatusCode::BAD_REQUEST, "invalid challenge sites");
     }
     match challenge.site_states(&sites).await {
-        Some(sites) => private_json(serde_json::json!({"sites":sites})),
-        None => api_error(
+        Ok(sites) => private_json(serde_json::json!({"sites":sites})),
+        Err(_) => api_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "challenge sites unavailable",
         ),
@@ -229,8 +229,8 @@ async fn set_challenge_site(State(state): State<AdminState>, request: Request) -
         return invalid();
     }
     match challenge.set_site(&update.site, enabled).await {
-        Some(site) => private_json(serde_json::json!({"sites":{(update.site):site}})),
-        None => api_error(
+        Ok(Some(site)) => private_json(serde_json::json!({"sites":{(update.site):site}})),
+        Ok(None) | Err(_) => api_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "challenge site update unavailable",
         ),

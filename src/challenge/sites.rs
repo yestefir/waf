@@ -11,6 +11,7 @@ use super::storage::Storage;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
+use tonic::Status;
 
 use crate::path_policy::AllowedPaths;
 
@@ -21,6 +22,13 @@ const CACHE: Duration = Duration::from_secs(2);
 const MAX_SITES: usize = 256;
 type Overrides = BTreeMap<String, bool>;
 type Error = Box<dyn std::error::Error + Send + Sync>;
+
+pub(super) fn rpc_status(error: Error) -> Status {
+    match error.downcast::<Status>() {
+        Ok(status) => *status,
+        Err(error) => Status::unknown(error.to_string()),
+    }
+}
 
 #[derive(Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]

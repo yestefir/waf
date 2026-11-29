@@ -426,11 +426,7 @@ impl Service {
                 if requested.len() > 256 {
                     return Err(Status::unknown("too many sites requested"));
                 }
-                let sites = self
-                    .challenge
-                    .site_states(&requested)
-                    .await
-                    .ok_or_else(|| Status::unavailable("challenge site state unavailable"))?;
+                let sites = self.challenge.site_states(&requested).await?;
                 return Ok(json!({"sites": sites}));
             }
             "challenge.site.set" => {
@@ -450,15 +446,17 @@ impl Service {
                     self.challenge
                         .update_site(&change.site, change.enabled)
                         .await
+                        .map(Some)
                 } else {
                     self.challenge.set_site(&change.site, change.enabled).await
                 };
-                updated.ok_or_else(|| Status::unknown("challenge site update refused"))?;
+                if updated?.is_none() {
+                    return Err(Status::unknown("challenge site update refused"));
+                }
                 let sites = self
                     .challenge
                     .site_states(std::slice::from_ref(&change.site))
-                    .await
-                    .ok_or_else(|| Status::unavailable("challenge site state unavailable"))?;
+                    .await?;
                 return Ok(json!({"sites": sites}));
             }
             "challenge.observe" => {
