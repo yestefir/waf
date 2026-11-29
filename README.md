@@ -395,7 +395,9 @@ Giriş ve oturum uçları, statik kaynaklar ile doğrulanmış crawler’ların
 genel okumaları bakım kapısından geçebilir. `maintenance.auth_url`
 tanımlanırsa oturum çerezi introspection servisine
 `WAF_MAINTENANCE_AUTH_TOKEN` ve `WAF_MAINTENANCE_PROXY_TOKEN` ile
-doğrulatılır. Geçen trafik mevcut WAF denetimlerine girer.
+doğrulatılır. Proxy token başlığını `maintenance.proxy_token_header`,
+Origin değerini `maintenance.auth_origin` ile ayarlayabilirsin. Geçen
+trafik mevcut WAF denetimlerine girer.
 
 HTML için yapılandırma dosyasına göre çözümlenen `maintenance.pages_dir`
 dizini Go biçimindeki `index.html`, `login.html` ve `profile.html`

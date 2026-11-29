@@ -43,6 +43,7 @@ pub struct Config {
     version_key: String,
     auth_url: Option<String>,
     auth_origin: Option<String>,
+    proxy_token_header: String,
     access_cookie: String,
     login_pages: AllowedPaths,
     auth_paths: AllowedPaths,
@@ -61,6 +62,7 @@ impl Default for Config {
             version_key: "waf:maintenance:version".into(),
             auth_url: None,
             auth_origin: None,
+            proxy_token_header: "X-WAF-Proxy-Token".into(),
             access_cookie: "access_token".into(),
             login_pages: AllowedPaths::patterns([r"^/auth/login$"]),
             auth_paths: AllowedPaths::patterns([

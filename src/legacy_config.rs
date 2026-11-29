@@ -263,6 +263,7 @@ fn convert(
             "version_key",
             "turnstile_site_key",
             "access_cookie",
+            "proxy_token_header",
             "login_pages",
             "auth_paths",
             "logout_path",

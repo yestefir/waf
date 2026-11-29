@@ -4,7 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use http::{HeaderMap, HeaderValue, StatusCode, header};
+use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use moka::{Expiry, future::Cache};
 use reqwest::{Client, Url};
 use ring::digest::{SHA256, digest};
@@ -184,6 +184,7 @@ pub(super) struct Authorizer {
     endpoint: Url,
     token: HeaderValue,
     proxy_token: HeaderValue,
+    proxy_token_header: HeaderName,
     origin: Option<HeaderValue>,
     cookie: String,
     cache: Cache<[u8; 32], Arc<Access>>,
@@ -217,6 +218,12 @@ impl Authorizer {
         {
             return Err("invalid maintenance.access_cookie".into());
         }
+        let proxy_token_header = if config.proxy_token_header.is_empty() {
+            HeaderName::from_static("x-waf-proxy-token")
+        } else {
+            HeaderName::from_bytes(config.proxy_token_header.as_bytes())
+                .map_err(|_| "invalid maintenance.proxy_token_header")?
+        };
         let secret = |name: &str,
                       secret: &str|
          -> Result<HeaderValue, Box<dyn std::error::Error>> {
@@ -234,6 +241,7 @@ impl Authorizer {
             endpoint,
             token: secret("WAF_MAINTENANCE_AUTH_TOKEN", auth_token)?,
             proxy_token: secret("WAF_MAINTENANCE_PROXY_TOKEN", proxy_token)?,
+            proxy_token_header,
             origin: config
                 .auth_origin
                 .as_ref()
@@ -328,7 +336,7 @@ impl Authorizer {
             .client
             .get(self.endpoint.clone())
             .header("X-WAF-Introspection-Token", self.token.clone())
-            .header("X-WAF-Proxy-Token", self.proxy_token.clone())
+            .header(self.proxy_token_header.clone(), self.proxy_token.clone())
             .header(header::AUTHORIZATION, authorization)
             .header(header::COOKIE, cookie)
             .header(header::ACCEPT, "application/json");

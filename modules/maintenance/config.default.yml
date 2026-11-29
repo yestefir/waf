@@ -10,6 +10,7 @@ auth_url: ''
 auth_token_env: WAF_MAINTENANCE_AUTH_TOKEN
 proxy_token_env: WAF_MAINTENANCE_PROXY_TOKEN
 access_cookie: access_token
+proxy_token_header: X-WAF-Proxy-Token
 login_pages: ['^/auth/login$']
 auth_paths: ['^/auth/(?:login|refresh|logout)$', '^/auth/two-factor/', '^/auth/maintenance/(?:login|refresh)$', '^/auth/maintenance/two-factor/']
 static_paths: ['^/_next/static/', '^/favicon\.ico$']
