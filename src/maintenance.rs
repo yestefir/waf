@@ -1,7 +1,10 @@
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
-    sync::{Arc, RwLock},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -13,7 +16,10 @@ use axum::{
 };
 use redis::aio::{ConnectionManager, ConnectionManagerConfig};
 use serde::{Deserialize, Serialize};
-use tokio::{sync::watch, time::timeout};
+use tokio::{
+    sync::{Semaphore, watch},
+    time::timeout,
+};
 use waf::modruntime::parse_duration;
 
 use crate::path_policy::AllowedPaths;
@@ -82,7 +88,31 @@ pub enum SetError {
     Unavailable,
 }
 
-type RedisState = (ConnectionManager, redis::Script, String, String);
+struct RedisState {
+    connections: Vec<ConnectionManager>,
+    next_connection: AtomicUsize,
+    permits: Arc<Semaphore>,
+    pool_timeout: Duration,
+    script: redis::Script,
+    state_key: String,
+    version_key: String,
+}
+
+impl RedisState {
+    async fn acquire(&self) -> Option<(ConnectionManager, tokio::sync::OwnedSemaphorePermit)> {
+        let permits = self.permits.clone();
+        let permit = if let Ok(permit) = permits.clone().try_acquire_owned() {
+            permit
+        } else {
+            timeout(self.pool_timeout, permits.acquire_owned())
+                .await
+                .ok()?
+                .ok()?
+        };
+        let index = self.next_connection.fetch_add(1, Ordering::Relaxed) % self.connections.len();
+        Some((self.connections[index].clone(), permit))
+    }
+}
 
 pub struct Maintenance {
     redis: Option<RedisState>,
@@ -225,6 +255,18 @@ impl Maintenance {
                 redis_backoff_option(option("min_retry_backoff"), Duration::from_millis(8))?;
             let max_retry_delay =
                 redis_backoff_option(option("max_retry_backoff"), Duration::from_millis(512))?;
+            let pool_size = redis_pool_size(option("pool_size"))?;
+            let max_active = option("max_active_conns")
+                .and_then(|value| value.parse::<i64>().ok())
+                .filter(|value| *value > 0)
+                .map(|value| value as usize);
+            let connection_count = max_active.map_or(pool_size, |limit| limit.min(pool_size));
+            let pool_timeout = redis_pool_timeout(
+                option("pool_timeout"),
+                response_timeout
+                    .map(|timeout| timeout + Duration::from_secs(1))
+                    .unwrap_or(Duration::from_secs(30)),
+            )?;
             let retries = match option("max_retries") {
                 None | Some("") | Some("0") => 3,
                 Some("-1") => 0,
@@ -255,13 +297,18 @@ impl Maintenance {
                 .set_connection_timeout(connection_timeout)
                 .set_number_of_retries(retries);
             let client = redis::Client::open(url).map_err(|_| "invalid maintenance.redis_url")?;
-            let connection = ConnectionManager::new_lazy_with_config(client, options)?;
-            Some((
-                connection,
-                redis::Script::new(SET_STATE),
-                config.state_key.clone(),
-                config.version_key.clone(),
-            ))
+            let connections = (0..connection_count)
+                .map(|_| ConnectionManager::new_lazy_with_config(client.clone(), options.clone()))
+                .collect::<Result<Vec<_>, _>>()?;
+            Some(RedisState {
+                connections,
+                next_connection: AtomicUsize::new(0),
+                permits: Arc::new(Semaphore::new(connection_count)),
+                pool_timeout,
+                script: redis::Script::new(SET_STATE),
+                state_key: config.state_key.clone(),
+                version_key: config.version_key.clone(),
+            })
         };
         let state = redis.is_none().then(State::default);
         let page = config
@@ -306,14 +353,14 @@ impl Maintenance {
     }
 
     pub async fn refresh(&self) {
-        let Some((connection, _, state, version)) = &self.redis else {
+        let Some(redis) = &self.redis else {
             return;
         };
-        let mut connection = connection.clone();
         let read = async {
+            let (mut connection, _permit) = redis.acquire().await?;
             let (enabled, version): (Option<String>, Option<String>) = redis::cmd("MGET")
-                .arg(state)
-                .arg(version)
+                .arg(&redis.state_key)
+                .arg(&redis.version_key)
                 .query_async(&mut connection)
                 .await
                 .ok()?;
@@ -354,12 +401,12 @@ impl Maintenance {
     }
 
     pub async fn set(&self, next: State) -> Result<(), SetError> {
-        if let Some((connection, script, state, version)) = &self.redis {
-            let mut connection = connection.clone();
-            let mut command = script.prepare_invoke();
+        if let Some(redis) = &self.redis {
+            let (mut connection, _permit) = redis.acquire().await.ok_or(SetError::Unavailable)?;
+            let mut command = redis.script.prepare_invoke();
             command
-                .key(state)
-                .key(version)
+                .key(&redis.state_key)
+                .key(&redis.version_key)
                 .arg(next.enabled.to_string())
                 .arg(next.version.to_string());
             let answer: bool = command
@@ -474,15 +521,7 @@ fn parse_redis_url(value: &str) -> Result<url::Url, Box<dyn std::error::Error>> 
 }
 
 fn validate_redis_query(query: &[(String, String)]) -> Result<(), Box<dyn std::error::Error>> {
-    const INTEGER_OPTIONS: &[&str] = &[
-        "protocol",
-        "max_retries",
-        "pool_size",
-        "min_idle_conns",
-        "max_idle_conns",
-        "max_active_conns",
-        "max_concurrent_dials",
-    ];
+    const INTEGER_OPTIONS: &[&str] = &["protocol", "max_retries", "max_concurrent_dials"];
     const DURATION_OPTIONS: &[&str] = &[
         "min_retry_backoff",
         "max_retry_backoff",
@@ -496,6 +535,12 @@ fn validate_redis_query(query: &[(String, String)]) -> Result<(), Box<dyn std::e
         "max_conn_age",
         "conn_max_lifetime_jitter",
     ];
+    const INT32_OPTIONS: &[&str] = &[
+        "pool_size",
+        "min_idle_conns",
+        "max_idle_conns",
+        "max_active_conns",
+    ];
     for (key, value) in query {
         match key.as_str() {
             "db" if !value.is_empty() => {
@@ -503,6 +548,9 @@ fn validate_redis_query(query: &[(String, String)]) -> Result<(), Box<dyn std::e
             }
             key if INTEGER_OPTIONS.contains(&key) && !value.is_empty() => {
                 value.parse::<i64>()?;
+            }
+            key if INT32_OPTIONS.contains(&key) && !value.is_empty() => {
+                value.parse::<i32>()?;
             }
             key if DURATION_OPTIONS.contains(&key) && !valid_redis_duration(value) => {
                 return Err("invalid maintenance Redis duration option".into());
@@ -616,4 +664,56 @@ fn redis_backoff_option(
         return Ok(default);
     }
     Err("invalid maintenance Redis backoff option".into())
+}
+
+fn redis_pool_size(value: Option<&str>) -> Result<usize, Box<dyn std::error::Error>> {
+    let default = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+        .saturating_mul(10);
+    let Some(value) = value.filter(|value| !value.is_empty()) else {
+        return Ok(default.min(Semaphore::MAX_PERMITS));
+    };
+    let size = value
+        .parse::<i64>()
+        .map_err(|_| "invalid maintenance Redis pool size")?;
+    if size < 0 {
+        return Err("invalid maintenance Redis pool size".into());
+    }
+    if size == 0 {
+        return Ok(default.min(Semaphore::MAX_PERMITS));
+    }
+    let size = usize::try_from(size).map_err(|_| "invalid maintenance Redis pool size")?;
+    if size > Semaphore::MAX_PERMITS {
+        return Err("invalid maintenance Redis pool size".into());
+    }
+    Ok(size)
+}
+
+fn redis_pool_timeout(
+    value: Option<&str>,
+    default: Duration,
+) -> Result<Duration, Box<dyn std::error::Error>> {
+    let Some(value) = value.filter(|value| !value.is_empty()) else {
+        return Ok(default);
+    };
+    if let Ok(seconds) = value.parse::<i64>() {
+        return Ok(if seconds > 0 {
+            Duration::from_secs(seconds as u64)
+        } else {
+            Duration::ZERO
+        });
+    }
+    if is_zero_go_duration(value) {
+        return Ok(default);
+    }
+    if let Some(positive) = value.strip_prefix('-') {
+        if is_zero_go_duration(positive) {
+            return Ok(default);
+        }
+        if parse_duration(positive).is_some() {
+            return Ok(Duration::ZERO);
+        }
+    }
+    parse_duration(value).ok_or_else(|| "invalid maintenance Redis pool timeout".into())
 }
