@@ -256,52 +256,19 @@ impl<'de> Deserialize<'de> for DependencyRequirement {
 }
 
 pub fn parse_requirement(data: &str) -> Result<ModuleRequirement, String> {
-    let value = serde_json::from_str::<Value>(data)
-        .map_err(|error| format!("invalid embedded module requirement: {error}"))?;
-    let object = value
-        .as_object()
-        .ok_or("embedded module requirement must be an object")?;
-    reject_unknown_fields(
-        object,
-        &[
-            "module",
-            "name",
-            "description",
-            "provides",
-            "dependencies",
-            "subscribes",
-            "emits",
-            "consumers",
-        ],
-    )?;
-    if let Some(dependencies) = object
-        .iter()
-        .find(|(field, _)| field.eq_ignore_ascii_case("dependencies"))
-        .and_then(|(_, dependencies)| dependencies.as_array())
-    {
-        for dependency in dependencies
-            .iter()
-            .filter(|dependency| !dependency.is_null())
-        {
-            let fields = dependency
-                .as_object()
-                .ok_or("embedded module dependency must be an object")?;
-            reject_unknown_fields(
-                fields,
-                &[
-                    "module",
-                    "required",
-                    "version",
-                    "active_when_missing",
-                    "fallback_behavior",
-                    "capabilities_used",
-                    "description",
-                ],
-            )?;
-        }
-    }
-    let requirement = serde_json::from_str::<ModuleRequirement>(data)
-        .map_err(|error| format!("invalid embedded module requirement: {error}"))?;
+    let requirement = serde_json::from_str::<StrictRequirementFields>(data)
+        .map(|requirement| requirement.0)
+        .map_err(|error| {
+            let message = error.to_string();
+            if let Some(message) = message.strip_prefix("json: unknown field ") {
+                format!(
+                    "json: unknown field {}",
+                    message.split(" at line ").next().unwrap_or(message)
+                )
+            } else {
+                format!("invalid embedded module requirement: {message}")
+            }
+        })?;
     if !valid_id(&requirement.module) {
         return Err("embedded module requirement has invalid module id".into());
     }
@@ -312,17 +279,140 @@ pub fn must_parse_requirement(data: &str) -> ModuleRequirement {
     parse_requirement(data).unwrap_or_else(|error| panic!("embedded module requirement: {error}"))
 }
 
-fn reject_unknown_fields(
-    fields: &serde_json::Map<String, Value>,
-    allowed: &[&str],
-) -> Result<(), String> {
-    if let Some(field) = fields
-        .keys()
-        .find(|field| !allowed.iter().any(|name| field.eq_ignore_ascii_case(name)))
+struct StrictRequirementFields(ModuleRequirement);
+
+impl<'de> Deserialize<'de> for StrictRequirementFields {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
     {
-        return Err(format!("unknown requirement field {field}"));
+        struct RequirementFieldsVisitor;
+
+        impl<'de> Visitor<'de> for RequirementFieldsVisitor {
+            type Value = StrictRequirementFields;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a module requirement object")
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(StrictRequirementFields(ModuleRequirement::default()))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut requirement = ModuleRequirement::default();
+                while let Some(field) = map.next_key::<String>()? {
+                    if field.eq_ignore_ascii_case("module") {
+                        decode_string_field(
+                            map.next_value::<Box<RawValue>>()?.as_ref(),
+                            &mut requirement.module,
+                        )?;
+                    } else if field.eq_ignore_ascii_case("name") {
+                        decode_string_field(
+                            map.next_value::<Box<RawValue>>()?.as_ref(),
+                            &mut requirement.name,
+                        )?;
+                    } else if field.eq_ignore_ascii_case("description") {
+                        decode_string_field(
+                            map.next_value::<Box<RawValue>>()?.as_ref(),
+                            &mut requirement.description,
+                        )?;
+                    } else if field.eq_ignore_ascii_case("provides") {
+                        requirement.provides = decode_string_list(map.next_value()?)?;
+                    } else if field.eq_ignore_ascii_case("dependencies") {
+                        requirement.dependencies = decode_strict_dependencies(map.next_value()?)?;
+                    } else if field.eq_ignore_ascii_case("subscribes") {
+                        requirement.subscribes = decode_string_list(map.next_value()?)?;
+                    } else if field.eq_ignore_ascii_case("emits") {
+                        requirement.emits = decode_string_list(map.next_value()?)?;
+                    } else if field.eq_ignore_ascii_case("consumers") {
+                        requirement.consumers = decode_string_list(map.next_value()?)?;
+                    } else {
+                        return Err(serde::de::Error::custom(format!(
+                            "json: unknown field {field:?}"
+                        )));
+                    }
+                }
+                Ok(StrictRequirementFields(requirement))
+            }
+        }
+
+        deserializer.deserialize_any(RequirementFieldsVisitor)
     }
-    Ok(())
+}
+
+struct StrictDependencyFields(DependencyRequirement);
+
+impl<'de> Deserialize<'de> for StrictDependencyFields {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct DependencyFieldsVisitor;
+
+        impl<'de> Visitor<'de> for DependencyFieldsVisitor {
+            type Value = StrictDependencyFields;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a dependency requirement object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut dependency = DependencyRequirement::default();
+                while let Some(field) = map.next_key::<String>()? {
+                    if field.eq_ignore_ascii_case("module") {
+                        decode_string_field(
+                            map.next_value::<Box<RawValue>>()?.as_ref(),
+                            &mut dependency.module,
+                        )?;
+                    } else if field.eq_ignore_ascii_case("required") {
+                        decode_bool_field(
+                            map.next_value::<Box<RawValue>>()?.as_ref(),
+                            &mut dependency.required,
+                        )?;
+                    } else if field.eq_ignore_ascii_case("version") {
+                        decode_string_field(
+                            map.next_value::<Box<RawValue>>()?.as_ref(),
+                            &mut dependency.version,
+                        )?;
+                    } else if field.eq_ignore_ascii_case("active_when_missing") {
+                        decode_bool_field(
+                            map.next_value::<Box<RawValue>>()?.as_ref(),
+                            &mut dependency.active_when_missing,
+                        )?;
+                    } else if field.eq_ignore_ascii_case("fallback_behavior") {
+                        decode_string_field(
+                            map.next_value::<Box<RawValue>>()?.as_ref(),
+                            &mut dependency.fallback_behavior,
+                        )?;
+                    } else if field.eq_ignore_ascii_case("capabilities_used") {
+                        dependency.capabilities_used = decode_string_list(map.next_value()?)?;
+                    } else if field.eq_ignore_ascii_case("description") {
+                        decode_string_field(
+                            map.next_value::<Box<RawValue>>()?.as_ref(),
+                            &mut dependency.description,
+                        )?;
+                    } else {
+                        return Err(serde::de::Error::custom(format!(
+                            "json: unknown field {field:?}"
+                        )));
+                    }
+                }
+                Ok(StrictDependencyFields(dependency))
+            }
+        }
+
+        deserializer.deserialize_map(DependencyFieldsVisitor)
+    }
 }
 
 #[derive(Clone, Default, Serialize, PartialEq, Eq)]
@@ -765,6 +855,22 @@ where
             .unwrap_or_default()
             .into_iter()
             .map(Option::unwrap_or_default)
+            .collect(),
+    )
+}
+
+fn decode_strict_dependencies<E>(raw: Box<RawValue>) -> Result<Vec<DependencyRequirement>, E>
+where
+    E: serde::de::Error,
+{
+    Ok(
+        serde_json::from_str::<Option<Vec<Option<StrictDependencyFields>>>>(raw.get())
+            .map_err(E::custom)?
+            .unwrap_or_default()
+            .into_iter()
+            .map(|dependency| {
+                dependency.map_or_else(DependencyRequirement::default, |value| value.0)
+            })
             .collect(),
     )
 }
