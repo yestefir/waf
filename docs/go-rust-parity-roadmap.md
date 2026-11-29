@@ -157,3 +157,4 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 - PostgreSQL RPC `decode_request` kontrolü tüm endpointlerden, `postgres.status` dahil, önce çalışıyor; `hours`/`limit` varsayılanı ve global sınırları Go ile eşleşiyor.
 - Reputation modülünün admin ban ekleme/silme peer çağrıları eski Go admin’in varsayılan 5 saniye backend timeout’uyla hizalandı; proxy skor timeout’u değişmedi.
 - Reputation list/ban/remove backend işlemlerinde Go’daki dahili 5 saniyelik sınır, uzun caller deadline’larıyla da korunuyor.
+- Reputation startup ban preflight’i ve worker başlatma aralığı Host cancellation’ında Go gibi `Canceled` döndürüyor.

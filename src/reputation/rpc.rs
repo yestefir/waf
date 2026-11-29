@@ -681,16 +681,21 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                         bans: Mutex::default(),
                         task: Mutex::new(None),
                     });
-                    instance.list().await?;
+                    let cancel = host.context();
+                    let preflight = tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => return Err(Status::cancelled("context canceled")),
+                        result = instance.list() => result.map(|_| ()),
+                    };
+                    preflight?;
                     let mut task = instance.task.lock().await;
-                    if host.context().is_cancelled() {
-                        return Err(Status::unavailable("reputation stopping"));
+                    if cancel.is_cancelled() {
+                        return Err(Status::cancelled("context canceled"));
                     }
                     service
                         .set(instance.clone())
                         .map_err(|_| Status::failed_precondition("reputation already started"))?;
                     let worker = instance.clone();
-                    let cancel = host.context();
                     *task = Some(tokio::spawn(async move {
                         worker.run(scan, refresh, cancel).await
                     }));
