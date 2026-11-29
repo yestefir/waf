@@ -274,6 +274,13 @@ impl RuleEngine {
             .uri
             .parse()
             .map_err(|_| Status::unknown("invalid request URI"))?;
+        if matches!(phase, Phase::Body)
+            && request.uri != "*"
+            && !request.uri.starts_with('/')
+            && uri.scheme().is_none()
+        {
+            return Err(Status::unknown("invalid request URI"));
+        }
         let path = go_decode_uri_path(uri.path());
         if matches!(phase, Phase::Body) {
             let method = request.method.as_str();
