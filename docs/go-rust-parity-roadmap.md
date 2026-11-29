@@ -104,3 +104,4 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 - PostgreSQL `events.top-ips` kategori ve site aggregate’leri Go’daki `array_agg(DISTINCT ...)` sırasız semantiğini kullanıyor.
 - PostgreSQL global retention işi Go gibi `waf_known_visitors` tablosunu silmiyor; ziyaretçi geçmişi yalnız `challenge-agear`’ın `known_active + 24 saat` eşiğiyle temizleniyor.
 - Derleme ve Clippy yerel statik kanıt sağlar; davranış eşitliği için yeterli değildir.
+- Go Unicode property doğrulaması kategori/script adlarının case-sensitive tam eşleşmesini ve kategori alias’larının Go `canonicalName` kurallarını izliyor; dönüştürme öncesi kabul kümesi Go kaynak tablolarıyla eşit.

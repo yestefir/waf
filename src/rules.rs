@@ -15,7 +15,40 @@ pub const GO_REGEX_NEST_LIMIT: u32 = 1000;
 pub const GO_REGEX_SIZE_LIMIT: usize = 128 << 20;
 
 const GO_UNICODE_PROPERTY_NAMES: &str = "adlam ahom anatolianhieroglyphs any arabic armenian ascii assigned avestan balinese bamum bassavah batak bengali bhaiksuki bopomofo brahmi braille buginese buhid c canadianaboriginal carian casedletter caucasianalbanian cc cf chakma cham cherokee chorasmian closepunctuation cn cntrl co combiningmark common connectorpunctuation control coptic cs cuneiform currencysymbol cypriot cyprominoan cyrillic dashpunctuation decimalnumber deseret devanagari digit divesakuru dogra duployan egyptianhieroglyphs elbasan elymaic enclosingmark ethiopic finalpunctuation format georgian glagolitic gothic grantha greek gujarati gunjalagondi gurmukhi han hangul hanifirohingya hanunoo hatran hebrew hiragana imperialaramaic inherited initialpunctuation inscriptionalpahlavi inscriptionalparthian javanese kaithi kannada katakana kawi kayahli kharoshthi khitansmallscript khmer khojki khudawadi l lao latin lc lepcha letter letternumber limbu lineara linearb lineseparator lisu ll lm lo lowercaseletter lt lu lycian lydian m mahajani makasar malayalam mandaic manichaean marchen mark masaramgondi mathsymbol mc me medefaidrin meeteimayek mendekikakui meroiticcursive meroitichieroglyphs miao mn modi modifierletter modifiersymbol mongolian mro multani myanmar n nabataean nagmundari nandinagari nd newa newtailue nko nl no nonspacingmark number nushu nyiakengpuachuehmong ogham olchiki oldhungarian olditalic oldnortharabian oldpermic oldpersian oldsogdian oldsoutharabian oldturkic olduyghur openpunctuation oriya osage osmanya other otherletter othernumber otherpunctuation othersymbol p pahawhhmong palmyrene paragraphseparator paucinhau pc pd pe pf phagspa phoenician pi po privateuse ps psalterpahlavi punct punctuation rejang runic s samaritan saurashtra sc separator sharada shavian siddham signwriting sinhala sk sm so sogdian sorasompeng soyombo spacingmark sundanese surrogate sylotinagri symbol syriac tagalog tagbanwa taile taitham taiviet takri tamil tangsa tangut telugu thaana thai tibetan tifinagh tirhuta titlecaseletter toto ugaritic unassigned uppercaseletter vai vithkuqi wancho warangciti yezidi yi z zanabazarsquare zl zp zs";
+const GO_UNICODE_EXACT_PROPERTIES: &str = "C Cc Cf Cn Co Cs L LC Ll Lm Lo Lt Lu M Mc Me Mn N Nd Nl No P Pc Pd Pe Pf Pi Po Ps S Sc Sk Sm So Z Zl Zp Zs Adlam Ahom Anatolian_Hieroglyphs Arabic Armenian Avestan Balinese Bamum Bassa_Vah Batak Bengali Bhaiksuki Bopomofo Brahmi Braille Buginese Buhid Canadian_Aboriginal Carian Caucasian_Albanian Chakma Cham Cherokee Chorasmian Common Coptic Cuneiform Cypriot Cypro_Minoan Cyrillic Deseret Devanagari Dives_Akuru Dogra Duployan Egyptian_Hieroglyphs Elbasan Elymaic Ethiopic Georgian Glagolitic Gothic Grantha Greek Gujarati Gunjala_Gondi Gurmukhi Han Hangul Hanifi_Rohingya Hanunoo Hatran Hebrew Hiragana Imperial_Aramaic Inherited Inscriptional_Pahlavi Inscriptional_Parthian Javanese Kaithi Kannada Katakana Kawi Kayah_Li Kharoshthi Khitan_Small_Script Khmer Khojki Khudawadi Lao Latin Lepcha Limbu Linear_A Linear_B Lisu Lycian Lydian Mahajani Makasar Malayalam Mandaic Manichaean Marchen Masaram_Gondi Medefaidrin Meetei_Mayek Mende_Kikakui Meroitic_Cursive Meroitic_Hieroglyphs Miao Modi Mongolian Mro Multani Myanmar Nabataean Nag_Mundari Nandinagari New_Tai_Lue Newa Nko Nushu Nyiakeng_Puachue_Hmong Ogham Ol_Chiki Old_Hungarian Old_Italic Old_North_Arabian Old_Permic Old_Persian Old_Sogdian Old_South_Arabian Old_Turkic Old_Uyghur Oriya Osage Osmanya Pahawh_Hmong Palmyrene Pau_Cin_Hau Phags_Pa Phoenician Psalter_Pahlavi Rejang Runic Samaritan Saurashtra Sharada Shavian Siddham SignWriting Sinhala Sogdian Sora_Sompeng Soyombo Sundanese Syloti_Nagri Syriac Tagalog Tagbanwa Tai_Le Tai_Tham Tai_Viet Takri Tamil Tangsa Tangut Telugu Thaana Thai Tibetan Tifinagh Tirhuta Toto Ugaritic Vai Vithkuqi Wancho Warang_Citi Yezidi Yi Zanabazar_Square Any Assigned Ascii Lc";
+const GO_UNICODE_CATEGORY_ALIASES: &str = "Cased_Letter Close_Punctuation Combining_Mark Connector_Punctuation Control Currency_Symbol Dash_Punctuation Decimal_Number Enclosing_Mark Final_Punctuation Format Initial_Punctuation Letter Letter_Number Line_Separator Lowercase_Letter Mark Math_Symbol Modifier_Letter Modifier_Symbol Nonspacing_Mark Number Open_Punctuation Other Other_Letter Other_Number Other_Punctuation Other_Symbol Paragraph_Separator Private_Use Punctuation Separator Space_Separator Spacing_Mark Surrogate Symbol Titlecase_Letter Unassigned Uppercase_Letter cntrl digit punct";
 const GO_UNICODE_15_REST: &str = "[[\\P{Age=15.1}]&&[\\P{Age=16.0}]]";
+
+fn canonical_go_unicode_name(name: &str) -> String {
+    let mut first = true;
+    name.chars()
+        .filter(|ch| !matches!(ch, '_' | '-' | ' '))
+        .map(|ch| {
+            let result = if first {
+                ch.to_ascii_uppercase()
+            } else {
+                ch.to_ascii_lowercase()
+            };
+            first = false;
+            result
+        })
+        .collect()
+}
+
+fn valid_go_unicode_property(name: &str) -> bool {
+    let exact = GO_UNICODE_EXACT_PROPERTIES
+        .split_ascii_whitespace()
+        .any(|valid| valid == name);
+    let canonical = canonical_go_unicode_name(name);
+    let alias = GO_UNICODE_CATEGORY_ALIASES
+        .split_ascii_whitespace()
+        .any(|valid| canonical_go_unicode_name(valid) == canonical);
+    let normalized = canonical.to_ascii_lowercase();
+    GO_UNICODE_PROPERTY_NAMES
+        .split_ascii_whitespace()
+        .any(|valid| valid == normalized)
+        && (exact || alias)
+}
 
 pub fn go_regex_pattern(pattern: &str) -> String {
     let (pattern, invalid_capture_name) = normalize_go_capture_names(pattern);
@@ -197,11 +230,7 @@ fn normalize_go_unicode_version(pattern: &str) -> String {
         };
         let starts_negated = raw_name.starts_with('^');
         let name = raw_name.strip_prefix('^').unwrap_or(&raw_name);
-        let canonical = name
-            .chars()
-            .filter(|&ch| !matches!(ch, '_' | '-' | ' '))
-            .map(|ch| ch.to_ascii_lowercase())
-            .collect::<String>();
+        let canonical = canonical_go_unicode_name(name).to_ascii_lowercase();
         let negated = (kind == 'P') ^ starts_negated;
         if matches!(canonical.as_str(), "any" | "ascii") {
             output.push_str(if negated { r"\P{" } else { r"\p{" });
@@ -407,15 +436,7 @@ fn invalid_go_unicode_property(pattern: &str) -> Option<(usize, String)> {
                     continue;
                 };
                 let name = name.strip_prefix('^').unwrap_or(&name);
-                let canonical = name
-                    .chars()
-                    .filter(|&ch| !matches!(ch, '_' | '-' | ' '))
-                    .map(|ch| ch.to_ascii_lowercase())
-                    .collect::<String>();
-                if !GO_UNICODE_PROPERTY_NAMES
-                    .split_whitespace()
-                    .any(|supported| supported == canonical)
-                {
+                if !valid_go_unicode_property(name) {
                     return Some((index, chars[index..end].iter().collect()));
                 }
                 index = end;
@@ -1471,15 +1492,7 @@ fn has_invalid_go_unicode_properties(pattern: &str) -> bool {
                 return false;
             };
             let name = name.strip_prefix('^').unwrap_or(&name);
-            let canonical = name
-                .chars()
-                .filter(|&ch| !matches!(ch, '_' | '-' | ' '))
-                .map(|ch| ch.to_ascii_lowercase())
-                .collect::<String>();
-            if !GO_UNICODE_PROPERTY_NAMES
-                .split_whitespace()
-                .any(|supported| supported == canonical)
-            {
+            if !valid_go_unicode_property(name) {
                 return true;
             }
             index = next_index;
