@@ -283,6 +283,14 @@ impl Host {
     }
 
     pub async fn statuses(&self) -> Result<Vec<ModuleStatus>, Status> {
+        self.statuses_with_context(&CallContext::new(CancellationToken::new(), None))
+            .await
+    }
+
+    pub async fn statuses_with_context(
+        &self,
+        context: &CallContext,
+    ) -> Result<Vec<ModuleStatus>, Status> {
         let ids: Vec<_> = self
             .0
             .state
@@ -300,7 +308,9 @@ impl Host {
                 let client = self
                     .connection(&id)?
                     .ok_or_else(|| Status::unavailable("module dependency unavailable"))?;
-                client.call("runtime.status", ()).await?
+                client
+                    .call_with_context(context, "runtime.status", ())
+                    .await?
             };
             statuses.push(status);
         }
