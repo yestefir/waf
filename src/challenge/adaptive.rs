@@ -152,7 +152,7 @@ impl Config {
         if self.eval_interval_ms <= 0 || self.eval_interval_ns() <= 0 {
             self.eval_interval_ms = defaults.eval_interval_ms;
         }
-        if self.min_baseline_rps <= 0.0 || !self.min_baseline_rps.is_finite() {
+        if self.min_baseline_rps <= 0.0 {
             self.min_baseline_rps = defaults.min_baseline_rps;
         }
         if self.max_known_visitors <= 0 {
@@ -177,7 +177,6 @@ impl Config {
                 .rps_multipliers
                 .iter()
                 .any(|factor| !factor.is_finite() || *factor <= 0.0)
-            || !self.min_baseline_rps.is_finite()
             || self.min_baseline_rps <= 0.0
             || self
                 .difficulties
