@@ -116,6 +116,21 @@ fn empty_list_as_null<T: Serialize>(items: Vec<T>) -> Value {
     }
 }
 
+fn normalize_rule_patterns(mut patterns: Value) -> Value {
+    if let Value::Array(patterns) = &mut patterns {
+        for pattern in patterns {
+            if let Value::Object(pattern) = pattern {
+                for field in ["Severity", "Description"] {
+                    if pattern.get(field).is_none_or(Value::is_null) {
+                        pattern.insert(field.to_owned(), Value::String(String::new()));
+                    }
+                }
+            }
+        }
+    }
+    patterns
+}
+
 fn canonical_ip(input: &str) -> Option<String> {
     if let Ok(ip) = input.parse::<std::net::IpAddr>() {
         return Some(ip.to_canonical().to_string());
@@ -501,10 +516,13 @@ async fn call(
             ).fetch_all(pool).await.map_err(internal)?;
             let mut snapshots = Vec::with_capacity(rows.len());
             for (id, directory, digest, requests, responses, user_agents, created_at) in rows {
+                let requests = normalize_rule_patterns(requests.0);
+                let responses = normalize_rule_patterns(responses.0);
+                let user_agents = normalize_rule_patterns(user_agents.0);
                 let created_at = created_at
                     .format(&time::format_description::well_known::Rfc3339)
                     .map_err(internal)?;
-                snapshots.push(json!({"ID":id,"Directory":directory,"Set":{"Digest":digest,"Requests":requests.0,"Responses":responses.0,"UserAgents":user_agents.0},"CreatedAt":created_at}));
+                snapshots.push(json!({"ID":id,"Directory":directory,"Set":{"Digest":digest,"Requests":requests,"Responses":responses,"UserAgents":user_agents},"CreatedAt":created_at}));
             }
             Ok(if snapshots.is_empty() {
                 Value::Null
