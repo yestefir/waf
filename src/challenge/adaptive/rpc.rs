@@ -355,12 +355,15 @@ pub(crate) async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<
                     if context.is_cancelled() {
                         return Err(Status::cancelled("context canceled"));
                     }
+                    let service = service
+                        .get()
+                        .ok_or_else(|| Status::unknown("challenge-agear is not started"))?;
+                    if method == "challenge.status" {
+                        return service.dispatch(method, Value::Null);
+                    }
                     let value = serde_json::from_str::<Value>(raw.get())
                         .map_err(|_| Status::invalid_argument("invalid module payload"))?;
-                    service
-                        .get()
-                        .ok_or_else(|| Status::unknown("challenge-agear is not started"))?
-                        .dispatch(method, value)
+                    service.dispatch(method, value)
                 }
             })?;
         }
