@@ -90,24 +90,46 @@ impl Database {
         rules: &StoredRules,
         expected_version: i64,
     ) -> Result<(), sqlx::Error> {
+        self.activate_rules_inner(digest, rules, Some(expected_version))
+            .await
+    }
+
+    pub async fn activate_rules_rpc(
+        &self,
+        digest: &str,
+        rules: &StoredRules,
+    ) -> Result<(), sqlx::Error> {
+        self.activate_rules_inner(digest, rules, None).await
+    }
+
+    async fn activate_rules_inner(
+        &self,
+        digest: &str,
+        rules: &StoredRules,
+        expected_version: Option<i64>,
+    ) -> Result<(), sqlx::Error> {
         let pool = self.migrated_pool()?;
         timeout(TIMEOUT, async {
             let mut tx = pool.begin().await?;
-            sqlx::query("SELECT pg_advisory_xact_lock(hashtext('waf:rules'))")
-                .execute(&mut *tx)
-                .await?;
-            let current: Option<(String, i64)> =
-                sqlx::query_as("SELECT digest, version FROM waf_rule_state WHERE id")
-                    .fetch_optional(&mut *tx)
+            if let Some(expected_version) = expected_version {
+                sqlx::query("SELECT pg_advisory_xact_lock(hashtext('waf:rules'))")
+                    .execute(&mut *tx)
                     .await?;
-            if current.as_ref().map_or(0, |(_, version)| *version) != expected_version
-            {
-                return Ok(());
+                let current: Option<i64> = sqlx::query_scalar(
+                    "SELECT version FROM waf_rule_state WHERE id",
+                )
+                .fetch_optional(&mut *tx)
+                .await?;
+                if current.unwrap_or(0) != expected_version {
+                    return Ok(());
+                }
             }
             sqlx::query(
                 "INSERT INTO waf_rule_snapshots (digest, directory, requests, responses, user_agents)
                  VALUES ($1, $2, $3, $4, $5)
-                 ON CONFLICT (digest) DO UPDATE SET created_at = now()",
+                 ON CONFLICT (digest) DO UPDATE SET directory = EXCLUDED.directory,
+                     requests = EXCLUDED.requests, responses = EXCLUDED.responses,
+                     user_agents = EXCLUDED.user_agents, created_at = now()",
             )
             .bind(digest)
             .bind(&rules.directory)
@@ -125,18 +147,34 @@ impl Database {
                 .bind(Json(sites))
                 .execute(&mut *tx)
                 .await?;
+            } else {
+                sqlx::query("DELETE FROM waf_rust_rule_sites WHERE digest = $1")
+                    .bind(digest)
+                    .execute(&mut *tx)
+                    .await?;
             }
-            let changed = sqlx::query(
-                "INSERT INTO waf_rule_state (id, digest) VALUES (TRUE, $1)
-                 ON CONFLICT (id) DO UPDATE SET digest = EXCLUDED.digest,
-                     version = waf_rule_state.version + 1, updated_at = now()
-                 WHERE waf_rule_state.version = $2",
-            )
-            .bind(digest)
-            .bind(expected_version)
-            .execute(&mut *tx)
-            .await?;
-            if changed.rows_affected() == 0 {
+            let changed = if let Some(expected_version) = expected_version {
+                sqlx::query(
+                    "INSERT INTO waf_rule_state (id, digest) VALUES (TRUE, $1)
+                     ON CONFLICT (id) DO UPDATE SET digest = EXCLUDED.digest,
+                         version = waf_rule_state.version + 1, updated_at = now()
+                     WHERE waf_rule_state.version = $2",
+                )
+                .bind(digest)
+                .bind(expected_version)
+                .execute(&mut *tx)
+                .await?
+            } else {
+                sqlx::query(
+                    "INSERT INTO waf_rule_state (id, digest) VALUES (TRUE, $1)
+                     ON CONFLICT (id) DO UPDATE SET digest = EXCLUDED.digest,
+                         version = waf_rule_state.version + 1, updated_at = now()",
+                )
+                .bind(digest)
+                .execute(&mut *tx)
+                .await?
+            };
+            if expected_version.is_some() && changed.rows_affected() == 0 {
                 return Ok(());
             }
             sqlx::query(

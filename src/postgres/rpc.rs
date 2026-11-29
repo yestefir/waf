@@ -492,17 +492,12 @@ async fn call(
                 "user_agents":get_set_value("user_agents", "UserAgents").cloned().unwrap_or(Value::Null)
             }))
             .map_err(|_| Status::invalid_argument("invalid rule set"))?;
-            let current = db
-                .rule_state()
-                .await
-                .map_err(internal)?
-                .map_or(0, |state| state.version);
             let rules = crate::postgres_rules::StoredRules {
                 directory: input.directory,
                 core,
                 sites: None,
             };
-            db.activate_rules(digest, &rules, current)
+            db.activate_rules_rpc(digest, &rules)
                 .await
                 .map_err(internal)?;
             let state = db
