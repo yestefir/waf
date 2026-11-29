@@ -335,9 +335,20 @@ pub(crate) async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<
         let service = Arc::new(OnceLock::<Service>::new());
         for method in METHODS {
             let service = service.clone();
-            host.handle(method, move |value| {
+            host.handle_raw_with_context(method, move |context, raw| {
                 let service = service.clone();
                 async move {
+                    if context
+                        .deadline()
+                        .is_some_and(|deadline| deadline <= std::time::Instant::now())
+                    {
+                        return Err(Status::deadline_exceeded("context deadline exceeded"));
+                    }
+                    if context.is_cancelled() {
+                        return Err(Status::cancelled("context canceled"));
+                    }
+                    let value = serde_json::from_str::<Value>(raw.get())
+                        .map_err(|_| Status::invalid_argument("invalid module payload"))?;
                     service
                         .get()
                         .ok_or_else(|| Status::unknown("challenge-agear is not started"))?
