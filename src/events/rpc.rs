@@ -183,6 +183,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                     Ok(())
                 })
             })),
+            ..Hooks::default()
         })
     })
     .await

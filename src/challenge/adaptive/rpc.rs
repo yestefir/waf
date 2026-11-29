@@ -412,6 +412,7 @@ pub(crate) async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<
                     Ok(())
                 })
             })),
+            ..Hooks::default()
         })
     })
     .await

@@ -16,9 +16,10 @@ use axum::{
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use base64::alphabet::Alphabet;
 use base64::{
     Engine,
-    engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, URL_SAFE_NO_PAD, alphabet},
+    engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig},
 };
 use ring::{
     digest::{Context, Digest, SHA256, digest},
@@ -54,13 +55,26 @@ const SKEW_MS: i64 = 60_000;
 const REPLAY_TTL: Duration = Duration::from_secs(360);
 const MAX_LOCAL_RISK: usize = 10_000;
 const MAX_PAGE_BYTES: usize = 256 * 1024;
+const URL_SAFE_ALPHABET: Alphabet =
+    match Alphabet::new("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_") {
+        Ok(alphabet) => alphabet,
+        Err(_) => panic!("invalid base64 alphabet"),
+    };
 const BUCKETS: [u64; 9] = [100, 500, 1000, 2000, 5000, 10_000, 30_000, 60_000, 300_000];
 const GO_RAW_URL: GeneralPurpose = GeneralPurpose::new(
-    &alphabet::URL_SAFE,
+    &URL_SAFE_ALPHABET,
     GeneralPurposeConfig::new()
         .with_encode_padding(false)
         .with_decode_allow_trailing_bits(true),
 );
+
+fn default_on_null<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -288,7 +302,8 @@ fn canonical_authority(authority: &str, scheme: &str) -> String {
         return normalized.trim_end_matches('.').to_owned();
     };
     let host = authority.host().trim_end_matches('.');
-    match authority.port().map(|port| port.as_str()) {
+    let port = authority.port().map(|port| port.as_str().to_owned());
+    match port.as_deref() {
         Some("80") if scheme == "http" => host.to_owned(),
         Some("443") if scheme == "https" => host.to_owned(),
         Some(port) => format!("{host}:{port}"),
@@ -415,7 +430,7 @@ impl<'de> Deserialize<'de> for BehaviorPatch {
                             patch.$field = Some(
                                 serde_json::from_str::<$type>(raw.get())
                                     .map_err(A::Error::custom)?,
-                            );
+                            )
                         };
                     }
                     match key.to_ascii_lowercase().as_str() {
@@ -624,7 +639,7 @@ impl Challenge {
             &["src/runtime.js", "src/pow.js", "src/app.js"],
         )?;
         let page_budget = [
-            ("__WAF_TOKEN__", 512),
+            ("__WAF_TOKEN__", 512usize),
             ("__WAF_DIFFICULTY__", 2),
             ("__WAF_TARGET__", 32),
             ("__WAF_MODE__", 11),
@@ -1432,8 +1447,8 @@ impl Challenge {
         let signature = hmac::sign(&self.key, raw.as_bytes());
         format!(
             "{}.{}",
-            URL_SAFE_NO_PAD.encode(raw),
-            URL_SAFE_NO_PAD.encode(signature.as_ref())
+            GO_RAW_URL.encode(raw),
+            GO_RAW_URL.encode(signature.as_ref())
         )
     }
 
@@ -1446,7 +1461,7 @@ impl Challenge {
                     .collect::<Vec<_>>(),
             )
             .ok()?;
-        let signature = URL_SAFE_NO_PAD.decode(signature).ok()?;
+        let signature = GO_RAW_URL.decode(signature).ok()?;
         hmac::verify(&self.key, &body, &signature).ok()?;
         String::from_utf8(body).ok()
     }

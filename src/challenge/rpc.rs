@@ -394,7 +394,7 @@ impl Service {
         match operation {
             "challenge.status" => return Ok(self.challenge.stats()),
             "challenge.sites" => {
-                let mut requested = decode_raw::<Option<Sites>>(
+                let requested = decode_raw::<Option<Sites>>(
                     raw.as_ref(),
                     &[("sites", JsonFieldType::Strings)],
                     &[],

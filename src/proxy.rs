@@ -186,7 +186,7 @@ impl AppState {
             );
         };
         if current.enabled
-            && !store.exempt(method, path)
+            && !store.exempt(method.as_str(), path)
             && let Some(response) = store.gate(method, headers, current.version).await
             && !bypass.await
         {
