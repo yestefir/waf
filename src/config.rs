@@ -253,6 +253,10 @@ pub struct Site {
     pub max_body_bytes: Option<u64>,
     pub max_action_bytes: Option<u64>,
     pub max_chunk_bytes: Option<u64>,
+    #[serde(
+        default,
+        deserialize_with = "waf::module::deserialize_go_optional_string_vec"
+    )]
     pub chunk_paths: Option<Vec<String>>,
     pub max_concurrent_requests: Option<usize>,
     #[serde(default)]
@@ -281,6 +285,7 @@ pub struct Limits {
     pub max_action_bytes: u64,
     pub max_upload_bytes: u64,
     pub max_chunk_bytes: u64,
+    #[serde(default, deserialize_with = "waf::module::deserialize_go_string_vec")]
     pub chunk_paths: Vec<String>,
     pub max_concurrent_requests: usize,
     pub request_inspection_bytes: usize,
@@ -600,6 +605,9 @@ impl Config {
             })
         {
             return Err("data_api.listen overlaps a proxy listener".into());
+        }
+        if self.limits.chunk_paths.is_empty() {
+            self.limits.chunk_paths = vec!["upload/chunk".into(), "chunked/chunk".into()];
         }
         if self.limits.max_url_length == 0
             || self.limits.max_header_bytes == 0

@@ -496,6 +496,10 @@ struct LimitSiteSettings {
     max_action_bytes: i64,
     max_upload_bytes: i64,
     max_chunk_bytes: i64,
+    #[serde(
+        default,
+        deserialize_with = "waf::module::deserialize_go_optional_string_vec"
+    )]
     chunk_paths: Option<Vec<String>>,
     max_concurrent_requests: i64,
 }

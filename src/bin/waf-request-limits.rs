@@ -19,6 +19,7 @@ struct SiteLimits {
     max_upload_bytes: i64,
     #[serde(deserialize_with = "deserialize_go_i64")]
     max_chunk_bytes: i64,
+    #[serde(deserialize_with = "waf::module::deserialize_go_optional_string_vec")]
     chunk_paths: Option<Vec<String>>,
     #[serde(deserialize_with = "deserialize_go_i64")]
     max_concurrent_requests: i64,
