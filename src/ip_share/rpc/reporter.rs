@@ -189,6 +189,19 @@ impl Reporter {
 
     async fn tick(&mut self) -> Result<(), Error> {
         let mut budget = 10;
+        if self.state.next_seq == 0 {
+            let (status, body) = self
+                .lists
+                .response(self.lists.request(Method::GET, "/v1/reports/state"))
+                .await?;
+            if status != StatusCode::OK {
+                return Err("IP report state request rejected".into());
+            }
+            let remote: ReportState = serde_json::from_slice(&body)?;
+            let mut state = self.state.clone();
+            state.next_seq = next_seq(remote.last_seq.unwrap_or(0))?;
+            self.save(state)?;
+        }
         if self.state.pending.is_some() {
             self.send().await?;
             budget -= 1;
@@ -228,17 +241,6 @@ impl Reporter {
             let entries = self.collect(&mut state, &new_bans, now);
             if entries.is_empty() {
                 break;
-            }
-            if state.next_seq == 0 {
-                let (status, body) = self
-                    .lists
-                    .response(self.lists.request(Method::GET, "/v1/reports/state"))
-                    .await?;
-                if status != StatusCode::OK {
-                    return Err("IP report state request rejected".into());
-                }
-                let remote: ReportState = serde_json::from_slice(&body)?;
-                state.next_seq = next_seq(remote.last_seq.unwrap_or(0))?;
             }
             state.pending = Some(Batch {
                 seq: state.next_seq,
