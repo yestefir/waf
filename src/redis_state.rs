@@ -485,6 +485,7 @@ impl Store {
             let mut connection = clone_connection(&lease.slot);
             match tokio::time::timeout_at(deadline, cmd.query_async(&mut connection)).await {
                 Ok(Ok(value)) => {
+                    drop(connection);
                     self.mark_connected(&lease.slot);
                     drop(lease);
                     self.warm_min_idle().await;
@@ -493,7 +494,9 @@ impl Store {
                 Ok(Err(error))
                     if attempt < self.state.max_retries && redis_command_should_retry(&error) =>
                 {
-                    if error.is_io_error() {
+                    let disconnected = error.is_io_error();
+                    drop(connection);
+                    if disconnected {
                         self.mark_disconnected(&lease.slot);
                     } else {
                         self.mark_connected(&lease.slot);
@@ -502,7 +505,9 @@ impl Store {
                     self.wait_retry(deadline, attempt).await?;
                 }
                 Ok(Err(error)) => {
-                    if error.is_io_error() {
+                    let disconnected = error.is_io_error();
+                    drop(connection);
+                    if disconnected {
                         self.mark_disconnected(&lease.slot);
                     } else {
                         self.mark_connected(&lease.slot);
@@ -510,6 +515,7 @@ impl Store {
                     return Err(error.into());
                 }
                 Err(_) => {
+                    drop(connection);
                     self.mark_disconnected(&lease.slot);
                     return Err(Error::Timeout);
                 }
@@ -534,6 +540,7 @@ impl Store {
             let mut connection = clone_connection(&lease.slot);
             match tokio::time::timeout_at(deadline, call.invoke_async(&mut connection)).await {
                 Ok(Ok(value)) => {
+                    drop(connection);
                     self.mark_connected(&lease.slot);
                     drop(lease);
                     self.warm_min_idle().await;
@@ -542,7 +549,9 @@ impl Store {
                 Ok(Err(error))
                     if attempt < self.state.max_retries && redis_command_should_retry(&error) =>
                 {
-                    if error.is_io_error() {
+                    let disconnected = error.is_io_error();
+                    drop(connection);
+                    if disconnected {
                         self.mark_disconnected(&lease.slot);
                     } else {
                         self.mark_connected(&lease.slot);
@@ -551,7 +560,9 @@ impl Store {
                     self.wait_retry(deadline, attempt).await?;
                 }
                 Ok(Err(error)) => {
-                    if error.is_io_error() {
+                    let disconnected = error.is_io_error();
+                    drop(connection);
+                    if disconnected {
                         self.mark_disconnected(&lease.slot);
                     } else {
                         self.mark_connected(&lease.slot);
@@ -559,6 +570,7 @@ impl Store {
                     return Err(error.into());
                 }
                 Err(_) => {
+                    drop(connection);
                     self.mark_disconnected(&lease.slot);
                     return Err(Error::Timeout);
                 }
