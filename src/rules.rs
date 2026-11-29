@@ -332,7 +332,20 @@ impl RuleSet {
             Kind::Response => &mut self.responses,
             Kind::UserAgents => &mut self.user_agents,
         };
-        for pattern in patterns {
+        for (index, pattern) in patterns.into_iter().enumerate() {
+            let error = |message: String| format!("{source} pattern {index}: {message}");
+            if pattern.name.trim().is_empty() {
+                return Err(error("name is required".into()).into());
+            }
+            if pattern.category.trim().is_empty() {
+                return Err(error("category is required".into()).into());
+            }
+            if pattern.pattern.is_empty() {
+                return Err(error("pattern is required".into()).into());
+            }
+            if pattern.pattern.len() > 16 * 1024 {
+                return Err(error("pattern exceeds 16384 bytes".into()).into());
+            }
             let severity = pattern
                 .severity
                 .as_deref()
@@ -344,31 +357,28 @@ impl RuleSet {
             } else {
                 severity
             };
-            if pattern.name.trim().is_empty()
-                || pattern.category.trim().is_empty()
-                || pattern.pattern.is_empty()
-                || pattern.pattern.len() > 16 * 1024
-                || !matches!(severity.as_str(), "low" | "medium" | "high" | "critical")
-                || pattern.min_status != 0 && !(100..=599).contains(&pattern.min_status)
-                || !seen.insert(pattern.name.clone())
-            {
-                return Err(
-                    format!("{source}: invalid or duplicate rule {:?}", pattern.name).into(),
-                );
+            if !matches!(severity.as_str(), "low" | "medium" | "high" | "critical") {
+                return Err(error(format!("unsupported severity {severity:?}")).into());
             }
             let regex = RegexBuilder::new(&pattern.pattern)
                 .unicode(false)
                 .build()
-                .map_err(|err| format!("{source}: rule {:?}: {err}", pattern.name))?;
+                .map_err(|err| error(format!("invalid regex: {err}")))?;
+            if pattern.min_status != 0 && !(100..=599).contains(&pattern.min_status) {
+                return Err(error("min_status must be an HTTP status code".into()).into());
+            }
             let targets = pattern
                 .targets
                 .unwrap_or_default()
                 .into_iter()
                 .map(|value| {
                     Target::parse(&value)
-                        .ok_or_else(|| format!("{source}: unsupported target {value:?}"))
+                        .ok_or_else(|| error(format!("unsupported target {value:?}")))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
+            if !seen.insert(pattern.name.clone()) {
+                return Err(error(format!("duplicate rule name {:?}", pattern.name)).into());
+            }
             target.push(Rule {
                 name: pattern.name,
                 category: pattern.category,
