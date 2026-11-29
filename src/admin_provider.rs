@@ -457,18 +457,20 @@ async fn dispatch(
         }
         ("GET", "/api/rate-limit") => {
             let fallback = json!({"enabled":false,"configurable":false,"profiles":[],"skip_paths":[],"backend":"none","fallback":false,"redis_errors":0,"active_bans":[],"ban_scope":"observed_on_this_instance"});
-            let value = optional_call(
-                &context,
-                services.rate.as_ref(),
-                "rate-limit.status",
-                json!({}),
-                timeout,
-            )
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or(fallback);
-            (200, value)
+            if let Some(client) = services.rate.as_ref() {
+                if let Ok(value) = client
+                    .call_with_context_timeout::<_, Box<RawValue>>(
+                        &context,
+                        "rate-limit.status",
+                        json!({}),
+                        timeout,
+                    )
+                    .await
+                {
+                    return make_raw_response(200, value);
+                }
+            }
+            (200, fallback)
         }
         ("GET", "/api/ip-share") => match services.ip_share.as_ref() {
             Some(client) => match client
