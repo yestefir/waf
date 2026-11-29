@@ -150,8 +150,8 @@ async fn in_context<T>(
 ) -> Result<T, Status> {
     tokio::select! {
         biased;
-        () = context.cancelled() => Err(context_error(context)),
         result = operation => result.map_err(status),
+        () = context.cancelled() => Err(context_error(context)),
     }
 }
 
@@ -161,9 +161,6 @@ async fn dispatch(
     input: Box<serde_json::value::RawValue>,
     context: CallContext,
 ) -> Result<Value, Status> {
-    if context.is_cancelled() {
-        return Err(context_error(&context));
-    }
     let request = serde_json::from_str::<Option<Request>>(input.get())
         .map_err(|error| Status::unknown(error.to_string()))?
         .unwrap_or_default();
