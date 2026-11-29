@@ -673,33 +673,143 @@ pub fn compatible(actual: &str, requirement: &str) -> bool {
     }
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Clone, Default, Serialize)]
 pub struct Peer {
-    #[serde(deserialize_with = "null_default")]
     pub manifest: Manifest,
-    #[serde(deserialize_with = "null_string")]
     pub address: String,
-    #[serde(deserialize_with = "null_string")]
     pub token: String,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+impl<'de> Deserialize<'de> for Peer {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct PeerVisitor;
+
+        impl<'de> Visitor<'de> for PeerVisitor {
+            type Value = Peer;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a module peer object")
+            }
+
+            fn visit_unit<E>(self) -> Result<Peer, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(Peer::default())
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Peer, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut peer = Peer::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    if key.eq_ignore_ascii_case("manifest") {
+                        let raw = map.next_value::<Box<RawValue>>()?;
+                        if raw.get().trim() != "null" {
+                            peer.manifest = serde_json::from_str(raw.get())
+                                .map_err(serde::de::Error::custom)?;
+                        }
+                    } else if key.eq_ignore_ascii_case("address") {
+                        decode_string_field(
+                            map.next_value::<Box<RawValue>>()?.as_ref(),
+                            &mut peer.address,
+                        )?;
+                    } else if key.eq_ignore_ascii_case("token") {
+                        decode_string_field(
+                            map.next_value::<Box<RawValue>>()?.as_ref(),
+                            &mut peer.token,
+                        )?;
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(peer)
+            }
+        }
+
+        deserializer.deserialize_any(PeerVisitor)
+    }
+}
+
+#[derive(Default, Serialize)]
 pub struct Configuration {
-    #[serde(default, deserialize_with = "nullable_map")]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub peers: BTreeMap<String, Peer>,
 }
 
-fn nullable_map<'de, D, T>(source: D) -> Result<BTreeMap<String, T>, D::Error>
+impl<'de> Deserialize<'de> for Configuration {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct ConfigurationVisitor;
+
+        impl<'de> Visitor<'de> for ConfigurationVisitor {
+            type Value = Configuration;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a module configuration object")
+            }
+
+            fn visit_unit<E>(self) -> Result<Configuration, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(Configuration::default())
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Configuration, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut config = Configuration::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    if key.eq_ignore_ascii_case("peers") {
+                        decode_peers_field(map.next_value()?, &mut config.peers)?;
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(config)
+            }
+        }
+
+        deserializer.deserialize_any(ConfigurationVisitor)
+    }
+}
+
+fn decode_peers_field<E>(raw: Box<RawValue>, peers: &mut BTreeMap<String, Peer>) -> Result<(), E>
+where
+    E: serde::de::Error,
+{
+    if raw.get().trim() == "null" {
+        peers.clear();
+        return Ok(());
+    }
+    let decoded = serde_json::from_str::<BTreeMap<String, Option<Peer>>>(raw.get())
+        .map_err(E::custom)?
+        .into_iter()
+        .map(|(id, peer)| (id, peer.unwrap_or_default()));
+    peers.extend(decoded);
+    Ok(())
+}
+
+fn nullable_map<'de, D, T>(deserializer: D) -> Result<BTreeMap<String, T>, D::Error>
 where
     D: Deserializer<'de>,
     T: Deserialize<'de> + Default,
 {
-    Ok(Option::<BTreeMap<String, Option<T>>>::deserialize(source)?
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(key, value)| (key, value.unwrap_or_default()))
-        .collect())
+    Ok(
+        Option::<BTreeMap<String, Option<T>>>::deserialize(deserializer)?
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(key, value)| (key, value.unwrap_or_default()))
+            .collect(),
+    )
 }
 
 #[derive(Default, Serialize, Deserialize)]
