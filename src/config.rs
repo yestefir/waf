@@ -474,8 +474,8 @@ impl Config {
         let mut names = std::collections::HashSet::new();
         let mut listens = std::collections::HashMap::<SocketAddr, Vec<&str>>::new();
         for site in &mut self.sites {
-            if site.name.trim().is_empty() || !names.insert(site.name.to_lowercase()) {
-                return Err(format!("site name is empty or duplicated: {}", site.name).into());
+            if site.name.is_empty() || !names.insert(site.name.clone()) || site.listen.is_empty() {
+                return Err("unique site names and listen addresses required".into());
             }
             let listen: SocketAddr = site
                 .listen
