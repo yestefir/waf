@@ -41,6 +41,12 @@ const OPERATIONS: [&str; 5] = [
     "maintenance.set",
     "maintenance.authorize",
 ];
+const CAPABILITIES: [&str; 4] = [
+    "maintenance.check",
+    "maintenance.page",
+    "maintenance.state",
+    "maintenance.authorize",
+];
 
 #[derive(Deserialize)]
 struct Settings {
@@ -193,10 +199,15 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
     let mut manifest = Manifest::new("maintenance", "1.3.1");
     manifest.description =
         "Maintenance state, authorization and externally supplied static pages".into();
-    manifest.capabilities = OPERATIONS.map(str::to_owned).into();
+    manifest.capabilities = CAPABILITIES.map(str::to_owned).into();
     manifest.requirements = Some(json!({
-        "module": "maintenance", "name": "Maintenance Mode", "provides": manifest.capabilities,
-        "dependencies": [], "consumers": ["proxy", "rest-api"],
+        "module": "maintenance", "name": "Maintenance Mode", "provides": OPERATIONS,
+        "description": "Maintenance mode gating, custom page serving and authorized bypass cookie verification",
+        "dependencies": [{"module": "redis", "required": false, "version": "^1.0.0",
+            "active_when_missing": true, "fallback_behavior": "local_state_memory",
+            "capabilities_used": ["storage.redis"],
+            "description": "Optional Redis state synchronization. When missing, state and authorization use local memory/disk."}],
+        "consumers": ["proxy", "rest-api"],
     }));
     module::run_with_args(manifest, args, |host| {
         let config: Settings = module::load_config(host.directory())?;
