@@ -158,6 +158,14 @@ fn normalize_go_repeat_syntax(pattern: &str) -> (String, bool) {
             previous_unescaped = None;
             continue;
         }
+        if in_class && chars.get(index + 1) == Some(&ch) && matches!(ch, '&' | '~') {
+            let escaped = if ch == '&' { r"\x{26}" } else { r"\x{7E}" };
+            output.push_str(escaped);
+            output.push_str(escaped);
+            index += 2;
+            previous_unescaped = None;
+            continue;
+        }
         if ch == '[' {
             if in_class && chars.get(index + 1) == Some(&':') {
                 in_posix_class = true;
