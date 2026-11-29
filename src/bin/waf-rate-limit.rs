@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    fmt,
     net::IpAddr,
     sync::{
         Arc, Mutex, OnceLock,
@@ -8,7 +9,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::Visitor};
 use serde_json::{Value, json, value::RawValue};
 use tokio::time::MissedTickBehavior;
 use tonic::Status;
@@ -54,7 +55,43 @@ fn null_i64_default<'de, D>(deserializer: D) -> Result<i64, D::Error>
 where
     D: Deserializer<'de>,
 {
-    Ok(Option::<i64>::deserialize(deserializer)?.unwrap_or_default())
+    struct GoIntVisitor;
+
+    impl Visitor<'_> for GoIntVisitor {
+        type Value = i64;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("an integer-compatible Go YAML value")
+        }
+
+        fn visit_i64<E>(self, value: i64) -> Result<i64, E> {
+            Ok(value)
+        }
+
+        fn visit_u64<E>(self, value: u64) -> Result<i64, E>
+        where
+            E: serde::de::Error,
+        {
+            i64::try_from(value).map_err(E::custom)
+        }
+
+        fn visit_f64<E>(self, value: f64) -> Result<i64, E>
+        where
+            E: serde::de::Error,
+        {
+            if !value.is_finite() || value < i64::MIN as f64 || value >= 9_223_372_036_854_775_808.0
+            {
+                return Err(E::custom("value out of range for int64"));
+            }
+            Ok(value as i64)
+        }
+
+        fn visit_unit<E>(self) -> Result<i64, E> {
+            Ok(0)
+        }
+    }
+
+    deserializer.deserialize_any(GoIntVisitor)
 }
 
 struct Bucket {
