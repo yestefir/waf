@@ -325,7 +325,7 @@ impl Signer {
                 return Err("json: unsupported value: -Inf");
             }
         }
-        let json = serde_json::to_vec(claims).map_err(|_| "invalid identity claims")?;
+        let json = crate::module::go_json_to_vec(claims).map_err(|_| "invalid identity claims")?;
         let prefix = format!("v1.{}", GO_RAW_URL.encode(json));
         let mac = hmac::sign(&self.0, prefix.as_bytes());
         Ok(format!("{prefix}.{}", GO_RAW_URL.encode(mac.as_ref())))

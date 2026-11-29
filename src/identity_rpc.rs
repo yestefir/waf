@@ -147,26 +147,170 @@ impl<'de> Deserialize<'de> for VerifyRequest {
     }
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default)]
 struct GeoLookup {
-    #[serde(default)]
     info: GeoInfo,
     has_location: bool,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default)]
 struct GeoInfo {
-    cc: Option<String>,
-    city: Option<String>,
+    cc: String,
+    city: String,
     lat: f64,
     lon: f64,
-    asn: Option<u64>,
-    net: Option<String>,
+    asn: u64,
+    net: String,
 }
 
-#[derive(Deserialize)]
+impl<'de> Deserialize<'de> for GeoLookup {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct GeoLookupVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for GeoLookupVisitor {
+            type Value = GeoLookup;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a GeoIP lookup result")
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(GeoLookup::default())
+            }
+
+            fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+            where
+                M: serde::de::MapAccess<'de>,
+            {
+                let mut result = GeoLookup::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    if module::go_json_field_eq(&key, "info") {
+                        map.next_value_seed(GeoInfoSeed(&mut result.info))?;
+                    } else if module::go_json_field_eq(&key, "has_location") {
+                        if let Some(value) = map.next_value::<Option<bool>>()? {
+                            result.has_location = value;
+                        }
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(result)
+            }
+        }
+
+        deserializer.deserialize_any(GeoLookupVisitor)
+    }
+}
+
+struct GeoInfoSeed<'a>(&'a mut GeoInfo);
+
+impl<'de> serde::de::DeserializeSeed<'de> for GeoInfoSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct GeoInfoVisitor<'a>(&'a mut GeoInfo);
+
+        impl<'de> serde::de::Visitor<'de> for GeoInfoVisitor<'_> {
+            type Value = ();
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("GeoIP information")
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(())
+            }
+
+            fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+            where
+                M: serde::de::MapAccess<'de>,
+            {
+                while let Some(key) = map.next_key::<String>()? {
+                    if module::go_json_field_eq(&key, "cc") {
+                        if let Some(value) = map.next_value::<Option<String>>()? {
+                            self.0.cc = value;
+                        }
+                    } else if module::go_json_field_eq(&key, "city") {
+                        if let Some(value) = map.next_value::<Option<String>>()? {
+                            self.0.city = value;
+                        }
+                    } else if module::go_json_field_eq(&key, "lat") {
+                        if let Some(value) = map.next_value::<Option<f64>>()? {
+                            self.0.lat = value;
+                        }
+                    } else if module::go_json_field_eq(&key, "lon") {
+                        if let Some(value) = map.next_value::<Option<f64>>()? {
+                            self.0.lon = value;
+                        }
+                    } else if module::go_json_field_eq(&key, "asn") {
+                        if let Some(value) = map.next_value::<Option<u64>>()? {
+                            self.0.asn = value;
+                        }
+                    } else if module::go_json_field_eq(&key, "net") {
+                        if let Some(value) = map.next_value::<Option<String>>()? {
+                            self.0.net = value;
+                        }
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        deserializer.deserialize_any(GeoInfoVisitor(self.0))
+    }
+}
+
+#[derive(Default)]
 struct VisitorTouch {
-    first_seen: String,
+    first_seen: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for VisitorTouch {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct VisitorTouchVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for VisitorTouchVisitor {
+            type Value = VisitorTouch;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a visitor touch result")
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(VisitorTouch::default())
+            }
+
+            fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+            where
+                M: serde::de::MapAccess<'de>,
+            {
+                let mut result = VisitorTouch::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    if module::go_json_field_eq(&key, "first_seen") {
+                        if let Some(value) = map.next_value::<Option<String>>()? {
+                            result.first_seen = Some(value);
+                        }
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(result)
+            }
+        }
+
+        deserializer.deserialize_any(VisitorTouchVisitor)
+    }
 }
 
 #[derive(Default)]
@@ -316,10 +460,10 @@ async fn assertion(
             .and_then(validate_geo);
         match result {
             Ok(result) => {
-                claims.country = result.info.cc.filter(|value| !value.is_empty());
-                claims.city = result.info.city.filter(|value| !value.is_empty());
-                claims.asn = result.info.asn.filter(|value| *value != 0);
-                claims.network = result.info.net.filter(|value| !value.is_empty());
+                claims.country = (!result.info.cc.is_empty()).then_some(result.info.cc);
+                claims.city = (!result.info.city.is_empty()).then_some(result.info.city);
+                claims.asn = (result.info.asn != 0).then_some(result.info.asn);
+                claims.network = (!result.info.net.is_empty()).then_some(result.info.net);
                 claims.lat = result.info.lat;
                 claims.lon = result.info.lon;
                 claims.has_location = result.has_location;
@@ -340,19 +484,24 @@ async fn assertion(
                     .map_err(|_| Status::unknown("missing first-seen record"))
             })
             .and_then(|result| {
-                OffsetDateTime::parse(&result.first_seen, &Rfc3339)
-                    .map_err(|_| Status::unknown("invalid first-seen record"))
+                let first_seen = result
+                    .first_seen
+                    .ok_or_else(|| Status::unknown("missing first-seen record"))?;
+                let first_seen = OffsetDateTime::parse(&first_seen, &Rfc3339)
+                    .map_err(|_| Status::unknown("invalid first-seen record"))?;
+                if first_seen.unix_timestamp_nanos() == -62_135_596_800i128 * 1_000_000_000 {
+                    return Err(Status::unknown("missing first-seen record"));
+                }
+                Ok(first_seen)
             });
         match result {
             Ok(first_seen) => {
                 let now = OffsetDateTime::now_utc();
-                if first_seen.unix_timestamp_nanos() != -62_135_596_800i128 * 1_000_000_000 {
-                    claims.first_seen = Some(first_seen.unix_timestamp());
-                    let age = now.unix_timestamp_nanos() - first_seen.unix_timestamp_nanos();
-                    if age > 0 {
-                        let days = (age / 86_400_000_000_000) as i64;
-                        claims.seen_days = (days != 0).then_some(days);
-                    }
+                claims.first_seen = Some(first_seen.unix_timestamp());
+                let age = now.unix_timestamp_nanos() - first_seen.unix_timestamp_nanos();
+                if age > 0 {
+                    let days = (age / 86_400_000_000_000) as i64;
+                    claims.seen_days = (days != 0).then_some(days);
                 }
             }
             Err(error) => dependency_failure(service, "postgres", error)?,
@@ -364,7 +513,7 @@ async fn assertion(
 }
 
 fn validate_geo(result: GeoLookup) -> Result<GeoLookup, Status> {
-    if result.info.net.as_deref().is_none_or(str::is_empty)
+    if result.info.net.is_empty()
         || result.has_location
             && (!result.info.lat.is_finite()
                 || !result.info.lon.is_finite()
