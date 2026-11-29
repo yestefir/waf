@@ -12,8 +12,8 @@ use std::{
 use serde::Serialize;
 use serde_json::Value;
 use sqlx::{
-    ConnectOptions, PgPool,
-    postgres::{PgConnectOptions, PgPoolOptions},
+    ConnectOptions, Connection, PgPool,
+    postgres::{PgConnectOptions, PgConnection, PgPoolOptions},
     types::Json,
 };
 use tokio::sync::oneshot;
@@ -90,6 +90,31 @@ const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(10);
 const RETENTION_TIMEOUT: Duration = Duration::from_secs(30);
 const MIGRATION_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+const MIGRATION_LOCK_TIMEOUT: Duration = Duration::from_secs(60);
+
+async fn acquire_migration_lock(connection: &mut PgConnection) -> Result<(), sqlx::Error> {
+    let deadline = std::time::Instant::now() + MIGRATION_LOCK_TIMEOUT;
+    let mut waiting_logged = false;
+    loop {
+        let acquired: bool =
+            sqlx::query_scalar("SELECT pg_try_advisory_lock(hashtext('waf:migrations'))")
+                .fetch_one(&mut *connection)
+                .await?;
+        if acquired {
+            return Ok(());
+        }
+        if !waiting_logged {
+            tracing::info!("migrate: another instance is migrating, waiting up to 60s");
+            waiting_logged = true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(sqlx::Error::Protocol(
+                "migrate: timed out after 60s waiting for the migration lock".into(),
+            ));
+        }
+        time::sleep(Duration::from_millis(250)).await;
+    }
+}
 
 #[derive(Serialize)]
 pub(crate) struct MigrationSummary {
@@ -1021,12 +1046,31 @@ impl Database {
     }
 
     async fn migrate(&self) -> Result<(), sqlx::Error> {
-        let mut tx = self.pool.begin().await?;
+        let pooled = self.pool.acquire().await?;
+        let mut connection = pooled.detach();
+        if let Err(error) = self.migrate_locked(&mut connection).await {
+            let _ = connection.close().await;
+            return Err(error);
+        }
+        let unlocked =
+            sqlx::query_scalar::<_, bool>("SELECT pg_advisory_unlock(hashtext('waf:migrations'))")
+                .fetch_one(&mut connection)
+                .await;
+        let closed = connection.close().await;
+        if !unlocked? {
+            return Err(sqlx::Error::Protocol(
+                "migration advisory lock was not held at unlock".into(),
+            ));
+        }
+        closed?;
+        Ok(())
+    }
+
+    async fn migrate_locked(&self, connection: &mut PgConnection) -> Result<(), sqlx::Error> {
+        acquire_migration_lock(connection).await?;
+        let mut tx = connection.begin().await?;
         sqlx::raw_sql(
-            "SET LOCAL lock_timeout = '60s';
-             SELECT pg_advisory_xact_lock(hashtext('waf:migrations'));
-             SET LOCAL lock_timeout = '0';
-             SET LOCAL statement_timeout = '10min';
+            "SET LOCAL statement_timeout = '10min';
              CREATE TABLE IF NOT EXISTS waf_rust_migrations (
                  version BIGINT PRIMARY KEY,
                  checksum BYTEA NOT NULL
@@ -1045,14 +1089,7 @@ impl Database {
         .await?;
         tx.commit().await?;
 
-        let mut tx = self.pool.begin().await?;
-        sqlx::raw_sql(
-            "SET LOCAL lock_timeout = '60s';
-             SELECT pg_advisory_xact_lock(hashtext('waf:migrations'));
-             SET LOCAL lock_timeout = '0';",
-        )
-        .execute(&mut *tx)
-        .await?;
+        let mut tx = connection.begin().await?;
         let applied_go = sqlx::query_as::<_, (i64, String, String)>(
             "SELECT id, name, checksum FROM waf_migrations ORDER BY id",
         )
@@ -1072,15 +1109,10 @@ impl Database {
         tx.commit().await?;
 
         for &(version, _, migration) in MIGRATIONS {
-            let mut tx = self.pool.begin().await?;
-            sqlx::raw_sql(
-                "SET LOCAL lock_timeout = '60s';
-                 SELECT pg_advisory_xact_lock(hashtext('waf:migrations'));
-                 SET LOCAL lock_timeout = '0';
-                 SET LOCAL statement_timeout = '10min';",
-            )
-            .execute(&mut *tx)
-            .await?;
+            let mut tx = connection.begin().await?;
+            sqlx::raw_sql("SET LOCAL statement_timeout = '10min';")
+                .execute(&mut *tx)
+                .await?;
             let checksum = migration_checksum(migration);
             let applied: Option<Vec<u8>> =
                 sqlx::query_scalar("SELECT checksum FROM waf_rust_migrations WHERE version = $1")
@@ -1109,15 +1141,10 @@ impl Database {
             tx.commit().await?;
         }
         for &(id, name, checksum) in GO_MIGRATIONS {
-            let mut tx = self.pool.begin().await?;
-            sqlx::raw_sql(
-                "SET LOCAL lock_timeout = '60s';
-                 SELECT pg_advisory_xact_lock(hashtext('waf:migrations'));
-                 SET LOCAL lock_timeout = '0';
-                 SET LOCAL statement_timeout = '10min';",
-            )
-            .execute(&mut *tx)
-            .await?;
+            let mut tx = connection.begin().await?;
+            sqlx::raw_sql("SET LOCAL statement_timeout = '10min';")
+                .execute(&mut *tx)
+                .await?;
             let applied: Option<(String, String)> =
                 sqlx::query_as("SELECT name, checksum FROM waf_migrations WHERE id = $1")
                     .bind(id)
