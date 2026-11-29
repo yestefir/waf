@@ -1,6 +1,6 @@
 use std::{error::Error, ffi::OsString, sync::Arc};
 
-use axum::http::{HeaderMap, Method, Uri};
+use axum::http::{HeaderMap, Uri};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::sync::watch;
@@ -89,7 +89,8 @@ fn apply_env(name: &str, fallback: &mut String) {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct Check {
     method: String,
     uri: String,
@@ -131,11 +132,7 @@ async fn check(store: &Maintenance, request: Check) -> Result<Gate, Status> {
         .uri
         .parse::<Uri>()
         .map_err(|_| Status::invalid_argument("invalid request URI"))?;
-    let method = request
-        .method
-        .parse::<Method>()
-        .map_err(|_| Status::invalid_argument("invalid request method"))?;
-    if !state(store)?.enabled || store.exempt(&method, uri.path()) {
+    if !state(store)?.enabled || store.exempt(&request.method, uri.path()) {
         return Ok(Gate {
             allowed: true,
             page: None,
@@ -170,7 +167,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
         let service = store.clone();
         host.handle("maintenance.check", move |value| {
             let store = service.clone();
-            async move { check(&store, input(value)?).await }
+            async move { check(&store, input::<Option<Check>>(value)?.unwrap_or_default()).await }
         })?;
         let service = store.clone();
         host.handle("maintenance.state", move |_| {

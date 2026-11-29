@@ -266,14 +266,11 @@ impl Maintenance {
         Ok(())
     }
 
-    pub fn exempt(&self, method: &Method, path: &str) -> bool {
+    pub fn exempt(&self, method: &str, path: &str) -> bool {
         canonical_path(path).is_some()
-            && ((method == Method::GET
-                && self.login_pages.matches_decoded(path.trim_end_matches('/')))
-                || (matches!(*method, Method::GET | Method::HEAD)
-                    && self.static_paths.matches_decoded(path))
-                || (matches!(*method, Method::POST | Method::PUT)
-                    && self.auth_paths.matches_decoded(path)))
+            && ((method == "GET" && self.login_pages.matches_decoded(path.trim_end_matches('/')))
+                || (matches!(method, "GET" | "HEAD") && self.static_paths.matches_decoded(path))
+                || (matches!(method, "POST" | "PUT") && self.auth_paths.matches_decoded(path)))
     }
 
     pub async fn gate(
