@@ -769,9 +769,9 @@ impl Database {
                     FROM recent GROUP BY ip ORDER BY count DESC LIMIT $2
                  )
                  SELECT ranked.ip, ranked.count,
-                        COALESCE(array_agg(DISTINCT recent.category ORDER BY recent.category)
+                        COALESCE(array_agg(DISTINCT recent.category)
                                  FILTER (WHERE recent.category <> ''), ARRAY[]::text[]),
-                        COALESCE(array_agg(DISTINCT recent.site ORDER BY recent.site)
+                        COALESCE(array_agg(DISTINCT recent.site)
                                  FILTER (WHERE recent.site <> ''), ARRAY[]::text[]),
                         ranked.last_seen
                  FROM ranked JOIN recent USING (ip)

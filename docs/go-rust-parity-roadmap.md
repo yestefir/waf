@@ -101,4 +101,5 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 - Reputation policy config’i eksik/null Go zero-value alanlarını, `auto_ban` YAML boolean alias’larını, Go `int` genişliğinde sayıları ve float→int dönüşümünü kullanıyor; geçersiz policy alanları Go’daki ortak hata ile reddediliyor. Reputation IP RPC’leri IPv6 zone değerlerini `netip.ParseAddr`/`Unmap` gibi koruyor veya mapped IPv4’e indiriyor.
 - Reputation worker statik karşılaştırmasında aday sıralaması/500 kayıt sınırı, ilk refresh ve tarama sırası, cache doğrulama aralığı, süresi geçmiş cache girdisi, aday eşikleri, otomatik ban nedeni ve yazma timeout’u Go ile eşleşiyor; canlı PostgreSQL gecikme/kesinti ve deployment doğrulaması açık.
 - Challenge başlangıcındaki `redis.status` ve `challenge-agear` `runtime.status` çağrıları Go gibi modül iptalini izliyor; her çağrının 5 saniyelik RPC deadline’ı korunuyor.
+- PostgreSQL `events.top-ips` kategori ve site aggregate’leri Go’daki `array_agg(DISTINCT ...)` sırasız semantiğini kullanıyor.
 - Derleme ve Clippy yerel statik kanıt sağlar; davranış eşitliği için yeterli değildir.
