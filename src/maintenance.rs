@@ -18,13 +18,14 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use tokio::{
     sync::{Notify, OwnedSemaphorePermit, Semaphore, watch},
-    time::{timeout, timeout_at},
+    time::timeout_at,
 };
 use waf::modruntime::parse_duration;
 
 use crate::path_policy::AllowedPaths;
 
 const STATE_CACHE_TTL: Duration = Duration::from_secs(1);
+const STATE_TIMEOUT: Duration = Duration::from_millis(300);
 
 mod auth;
 mod page;
@@ -135,6 +136,7 @@ struct RedisPoolLease {
     connections: Arc<Vec<Arc<RedisPoolSlot>>>,
     client: redis::Client,
     dial_timeout: Option<Duration>,
+    operation_deadline: Option<Instant>,
     read_timeout: Option<Duration>,
     write_timeout: Option<Duration>,
     max_idle_conns: Option<usize>,
@@ -193,7 +195,22 @@ impl RedisPoolLease {
             if connection.is_none() {
                 let mut last_error = None;
                 for attempt in 0..5 {
-                    let result = match self.dial_timeout {
+                    let dial_timeout =
+                        self.operation_deadline
+                            .map_or(self.dial_timeout, |deadline| {
+                                let remaining = deadline.saturating_duration_since(Instant::now());
+                                Some(
+                                    self.dial_timeout
+                                        .map_or(remaining, |limit| limit.min(remaining)),
+                                )
+                            });
+                    if dial_timeout.is_some_and(|timeout| timeout.is_zero()) {
+                        return Err(redis::RedisError::from((
+                            redis::ErrorKind::Io,
+                            "Redis connection deadline exceeded",
+                        )));
+                    }
+                    let result = match dial_timeout {
                         Some(timeout) => self.client.get_connection_with_timeout(timeout),
                         None => self.client.get_connection(),
                     };
@@ -210,7 +227,17 @@ impl RedisPoolLease {
                             if !retry {
                                 break;
                             }
-                            std::thread::sleep(Duration::from_millis(100));
+                            let delay = self.operation_deadline.map_or(
+                                Duration::from_millis(100),
+                                |deadline| {
+                                    Duration::from_millis(100)
+                                        .min(deadline.saturating_duration_since(Instant::now()))
+                                },
+                            );
+                            if delay.is_zero() {
+                                break;
+                            }
+                            std::thread::sleep(delay);
                         }
                     }
                 }
@@ -253,16 +280,26 @@ impl RedisPoolLease {
 }
 
 impl RedisState {
-    async fn acquire(&self) -> Option<RedisPoolLease> {
-        self.acquire_slot(false).await
+    async fn acquire(&self, operation_deadline: Option<Instant>) -> Option<RedisPoolLease> {
+        self.acquire_slot(false, operation_deadline).await
     }
 
-    async fn acquire_cold(&self) -> Option<RedisPoolLease> {
-        self.acquire_slot(true).await
+    async fn acquire_cold(&self, operation_deadline: Option<Instant>) -> Option<RedisPoolLease> {
+        self.acquire_slot(true, operation_deadline).await
     }
 
-    async fn acquire_slot(&self, cold_only: bool) -> Option<RedisPoolLease> {
-        let deadline = tokio::time::Instant::now() + self.pool_timeout;
+    async fn acquire_slot(
+        &self,
+        cold_only: bool,
+        operation_deadline: Option<Instant>,
+    ) -> Option<RedisPoolLease> {
+        if operation_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return None;
+        }
+        let mut deadline = tokio::time::Instant::now() + self.pool_timeout;
+        if let Some(operation_deadline) = operation_deadline {
+            deadline = deadline.min(tokio::time::Instant::from_std(operation_deadline));
+        }
         let permits = self.permits.clone();
         let pool_permit = if let Ok(permit) = permits.clone().try_acquire_owned() {
             permit
@@ -341,6 +378,7 @@ impl RedisState {
                     connections: self.connections.clone(),
                     client: self.client.clone(),
                     dial_timeout: self.dial_timeout,
+                    operation_deadline,
                     read_timeout: self.read_timeout,
                     write_timeout: self.write_timeout,
                     max_idle_conns: self.max_idle_conns,
@@ -369,7 +407,7 @@ impl RedisState {
         for _ in connected..target {
             let pool = self.clone();
             pending.spawn(async move {
-                let Some(lease) = pool.acquire_cold().await else {
+                let Some(lease) = pool.acquire_cold(None).await else {
                     return;
                 };
                 let _ = lease
@@ -381,18 +419,26 @@ impl RedisState {
         self.warming.store(false, Ordering::Release);
     }
 
-    async fn load_state(&self) -> Option<State> {
+    async fn load_state(&self, operation_deadline: Instant) -> Option<State> {
         for attempt in 0..=self.max_retries {
-            let Some(lease) = self.acquire().await else {
+            if Instant::now() >= operation_deadline {
+                return None;
+            }
+            let Some(lease) = self.acquire(Some(operation_deadline)).await else {
                 if attempt == self.max_retries {
                     return None;
                 }
-                tokio::time::sleep(redis_retry_delay(
-                    attempt + 1,
-                    self.min_retry_delay,
-                    self.max_retry_delay,
-                ))
-                .await;
+                let delay =
+                    redis_retry_delay(attempt + 1, self.min_retry_delay, self.max_retry_delay);
+                if timeout_at(
+                    tokio::time::Instant::from_std(operation_deadline),
+                    tokio::time::sleep(delay),
+                )
+                .await
+                .is_err()
+                {
+                    return None;
+                }
                 continue;
             };
             let state_key = self.state_key.clone();
@@ -416,15 +462,23 @@ impl RedisState {
                     return Some(State { enabled, version });
                 }
                 Err(error) => {
-                    if attempt == self.max_retries || !redis_command_should_retry(&error) {
+                    if attempt == self.max_retries
+                        || Instant::now() >= operation_deadline
+                        || !redis_command_should_retry(&error)
+                    {
                         return None;
                     }
-                    tokio::time::sleep(redis_retry_delay(
-                        attempt + 1,
-                        self.min_retry_delay,
-                        self.max_retry_delay,
-                    ))
-                    .await;
+                    let delay =
+                        redis_retry_delay(attempt + 1, self.min_retry_delay, self.max_retry_delay);
+                    if timeout_at(
+                        tokio::time::Instant::from_std(operation_deadline),
+                        tokio::time::sleep(delay),
+                    )
+                    .await
+                    .is_err()
+                    {
+                        return None;
+                    }
                 }
             }
         }
@@ -706,8 +760,8 @@ impl Maintenance {
         self.cached.read().expect("maintenance state").state
     }
 
-    pub async fn current_state(&self) -> Option<State> {
-        self.refresh().await;
+    pub async fn current_state(&self, operation_deadline: Option<Instant>) -> Option<State> {
+        self.refresh(operation_deadline).await;
         self.state()
     }
 
@@ -722,7 +776,7 @@ impl Maintenance {
         }
     }
 
-    pub async fn refresh(&self) {
+    pub async fn refresh(&self, operation_deadline: Option<Instant>) {
         let Some(redis) = &self.redis else {
             return;
         };
@@ -736,10 +790,10 @@ impl Maintenance {
                 return;
             }
         }
-        let next = timeout(Duration::from_millis(300), redis.load_state())
-            .await
-            .ok()
-            .flatten();
+        let state_deadline = Instant::now() + STATE_TIMEOUT;
+        let state_deadline =
+            operation_deadline.map_or(state_deadline, |deadline| deadline.min(state_deadline));
+        let next = redis.load_state(state_deadline).await;
         let mut cached = self.cached.write().expect("maintenance state");
         if let Some(state) = next {
             cached.state = Some(state);
@@ -762,24 +816,40 @@ impl Maintenance {
                 _ = stop.wait_for(|stop| *stop) => return,
                 _ = tick.tick() => {}
             }
-            self.refresh().await;
+            self.refresh(None).await;
         }
     }
 
-    pub async fn set(&self, next: State) -> Result<(), SetError> {
+    pub async fn set(
+        &self,
+        next: State,
+        operation_deadline: Option<Instant>,
+    ) -> Result<(), SetError> {
         if let Some(redis) = &self.redis {
             let mut answer: Option<bool> = None;
             for attempt in 0..=redis.max_retries {
-                let Some(lease) = redis.acquire().await else {
+                let Some(lease) = redis.acquire(operation_deadline).await else {
                     if attempt == redis.max_retries {
                         break;
                     }
-                    tokio::time::sleep(redis_retry_delay(
+                    let delay = redis_retry_delay(
                         attempt + 1,
                         redis.min_retry_delay,
                         redis.max_retry_delay,
-                    ))
-                    .await;
+                    );
+                    if let Some(deadline) = operation_deadline {
+                        if timeout_at(
+                            tokio::time::Instant::from_std(deadline),
+                            tokio::time::sleep(delay),
+                        )
+                        .await
+                        .is_err()
+                        {
+                            break;
+                        }
+                    } else {
+                        tokio::time::sleep(delay).await;
+                    }
                     continue;
                 };
                 let state_key = redis.state_key.clone();
@@ -805,12 +875,27 @@ impl Maintenance {
                         if attempt == redis.max_retries || !redis_command_should_retry(&error) {
                             break;
                         }
-                        tokio::time::sleep(redis_retry_delay(
+                        if operation_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                            break;
+                        }
+                        let delay = redis_retry_delay(
                             attempt + 1,
                             redis.min_retry_delay,
                             redis.max_retry_delay,
-                        ))
-                        .await;
+                        );
+                        if let Some(deadline) = operation_deadline {
+                            if timeout_at(
+                                tokio::time::Instant::from_std(deadline),
+                                tokio::time::sleep(delay),
+                            )
+                            .await
+                            .is_err()
+                            {
+                                break;
+                            }
+                        } else {
+                            tokio::time::sleep(delay).await;
+                        }
                     }
                 }
             }

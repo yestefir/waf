@@ -269,7 +269,7 @@ async fn set_maintenance(State(state): State<AdminState>, request: Request) -> R
     if next.version == 0 {
         return invalid();
     }
-    match store.set(next).await {
+    match store.set(next, None).await {
         Ok(()) => private_json(next),
         Err(maintenance::SetError::Stale) => {
             api_error(StatusCode::CONFLICT, "stale maintenance version")

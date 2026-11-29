@@ -149,19 +149,27 @@ fn normalize_keys(value: Value) -> Value {
     }
 }
 
-async fn state(store: &Maintenance) -> Result<State, Status> {
+async fn state(
+    store: &Maintenance,
+    operation_deadline: Option<std::time::Instant>,
+) -> Result<State, Status> {
     store
-        .current_state()
+        .current_state(operation_deadline)
         .await
         .ok_or_else(|| Status::unavailable("maintenance state unavailable"))
 }
 
-async fn check(store: &Maintenance, request: Check) -> Result<Gate, Status> {
+async fn check(
+    store: &Maintenance,
+    request: Check,
+    operation_deadline: Option<std::time::Instant>,
+) -> Result<Gate, Status> {
     let uri = request
         .uri
         .parse::<Uri>()
         .map_err(|_| Status::invalid_argument("invalid request URI"))?;
-    if !state(store).await?.enabled || store.exempt(&request.method, uri.path()) {
+    if !state(store, operation_deadline).await?.enabled || store.exempt(&request.method, uri.path())
+    {
         return Ok(Gate {
             allowed: true,
             page: None,
@@ -198,26 +206,36 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
             let store = service.clone();
             async move {
                 let request = input::<Option<Check>>(value)?.unwrap_or_default();
-                with_call_context(context, check(&store, request)).await
+                let deadline = context.deadline();
+                with_call_context(context, check(&store, request, deadline)).await
             }
         })?;
         let service = store.clone();
         host.handle_with_context("maintenance.state", move |context, _| {
             let store = service.clone();
-            async move { with_call_context(context, state(&store)).await }
+            async move {
+                let deadline = context.deadline();
+                with_call_context(context, state(&store, deadline)).await
+            }
         })?;
         let service = store.clone();
         host.handle_with_context("maintenance.set", move |context, value| {
             let store = service.clone();
             async move {
                 let next = input::<Option<State>>(value)?.unwrap_or_default();
+                let deadline = context.deadline();
                 with_call_context(context, async move {
-                    store.set(next).await.map_err(|error| match error {
-                        SetError::Stale => Status::failed_precondition("stale maintenance version"),
-                        SetError::Unavailable => {
-                            Status::unavailable("maintenance state unavailable")
-                        }
-                    })?;
+                    store
+                        .set(next, deadline)
+                        .await
+                        .map_err(|error| match error {
+                            SetError::Stale => {
+                                Status::failed_precondition("stale maintenance version")
+                            }
+                            SetError::Unavailable => {
+                                Status::unavailable("maintenance state unavailable")
+                            }
+                        })?;
                     Ok(json!({}))
                 })
                 .await
@@ -261,7 +279,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
             start: Some(Arc::new(move |host| {
                 let store = store.clone();
                 Box::pin(async move {
-                    store.refresh().await;
+                    store.refresh(None).await;
                     let cancel = host.context();
                     tokio::spawn(async move {
                         let (_send, stop) = watch::channel(false);

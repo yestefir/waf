@@ -132,7 +132,7 @@ async fn serve(
     }
     let rule_database = database.clone();
     if let Some(maintenance) = &maintenance {
-        maintenance.refresh().await;
+        maintenance.refresh(None).await;
     }
     let visitor_history = database
         .as_ref()
