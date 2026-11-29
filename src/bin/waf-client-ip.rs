@@ -1,8 +1,11 @@
-use std::{collections::BTreeMap, net::IpAddr, sync::Arc};
+use std::{collections::BTreeMap, fmt, net::IpAddr, sync::Arc};
 
 use ipnet::IpNet;
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{IgnoredAny, MapAccess, Visitor},
+};
+use serde_json::{json, value::RawValue};
 use tonic::Status;
 use waf::{
     client_ip::{Resolver, deserialize_networks},
@@ -18,11 +21,74 @@ struct Config {
     cloudflare_proxies: Vec<IpNet>,
 }
 
-#[derive(Deserialize)]
 struct Resolve {
     remote_addr: String,
-    #[serde(default)]
-    header: Option<BTreeMap<String, Vec<String>>>,
+    header: Option<BTreeMap<String, Option<Vec<String>>>>,
+}
+
+impl<'de> Deserialize<'de> for Resolve {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct ResolveVisitor;
+
+        impl<'de> Visitor<'de> for ResolveVisitor {
+            type Value = Resolve;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a client IP request object")
+            }
+
+            fn visit_unit<E>(self) -> Result<Resolve, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(Resolve {
+                    remote_addr: String::new(),
+                    header: None,
+                })
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Resolve, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut request = Resolve {
+                    remote_addr: String::new(),
+                    header: None,
+                };
+                while let Some(key) = map.next_key::<String>()? {
+                    if key.eq_ignore_ascii_case("remote_addr") {
+                        let raw = map.next_value::<Box<RawValue>>()?;
+                        if raw.get().trim() != "null" {
+                            request.remote_addr = serde_json::from_str(raw.get())
+                                .map_err(serde::de::Error::custom)?;
+                        }
+                    } else if key.eq_ignore_ascii_case("header") {
+                        let raw = map.next_value::<Box<RawValue>>()?;
+                        if raw.get().trim() == "null" {
+                            request.header = None;
+                        } else {
+                            let fields = serde_json::from_str::<
+                                BTreeMap<String, Option<Vec<String>>>,
+                            >(raw.get())
+                            .map_err(serde::de::Error::custom)?;
+                            request
+                                .header
+                                .get_or_insert_with(BTreeMap::new)
+                                .extend(fields);
+                        }
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(request)
+            }
+        }
+
+        deserializer.deserialize_any(ResolveVisitor)
+    }
 }
 
 #[derive(Serialize)]
@@ -46,7 +112,7 @@ async fn main() -> std::process::ExitCode {
             &config.trusted_proxies,
             &config.cloudflare_proxies,
         ));
-        host.handle("client-ip.resolve", move |value| {
+        host.handle_raw("client-ip.resolve", move |value| {
             let resolver = resolver.clone();
             async move { resolve(&resolver, value) }
         })?;
@@ -55,20 +121,22 @@ async fn main() -> std::process::ExitCode {
     .await
 }
 
-fn resolve(resolver: &Resolver, value: Value) -> Result<Resolved, Status> {
-    let request: Resolve = serde_json::from_value(value)
-        .map_err(|_| Status::invalid_argument("invalid client IP request"))?;
-    let too_large = || Status::invalid_argument("forwarding metadata exceeds limits");
+fn resolve(resolver: &Resolver, value: Box<RawValue>) -> Result<Resolved, Status> {
+    let request: Resolve =
+        serde_json::from_str(value.get()).map_err(|error| Status::unknown(error.to_string()))?;
+    let too_large = || Status::unknown("forwarding metadata exceeds limits");
     if request.remote_addr.len() > 128 {
         return Err(too_large());
     }
     let header = request.header.unwrap_or_default();
     let forwarded = header
         .get("X-Forwarded-For")
+        .and_then(Option::as_ref)
         .and_then(|values| values.first())
         .map(String::as_str);
     let cloudflare = header
         .get("Cf-Connecting-Ip")
+        .and_then(Option::as_ref)
         .and_then(|values| values.first())
         .map(String::as_str);
     if forwarded.is_some_and(|value| {
@@ -77,8 +145,7 @@ fn resolve(resolver: &Resolver, value: Value) -> Result<Resolved, Status> {
     {
         return Err(too_large());
     }
-    let peer =
-        peer_ip(&request.remote_addr).ok_or_else(|| Status::invalid_argument("invalid peer IP"))?;
+    let peer = peer_ip(&request.remote_addr).ok_or_else(|| Status::unknown("invalid peer IP"))?;
     Ok(Resolved {
         ip: resolver.resolve_values(forwarded, cloudflare, peer),
         trusted_peer: resolver.trusts(peer),
