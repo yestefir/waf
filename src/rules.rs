@@ -233,11 +233,21 @@ fn normalize_go_unicode_version(pattern: &str) -> String {
 }
 
 pub fn go_regex_error(pattern: &str, error: regex::Error) -> String {
-    if let Some(expression) = go_invalid_repeat_size(pattern) {
-        return format!("error parsing regexp: invalid repeat count: `{expression}`");
-    }
-    if let Some(expression) = invalid_go_unicode_property(pattern) {
-        return format!("error parsing regexp: invalid character class range: `{expression}`");
+    let mut rewrite_errors = [
+        go_invalid_repeat_size(pattern)
+            .map(|(offset, expression)| (offset, "invalid repeat count", expression)),
+        invalid_go_unicode_property(pattern)
+            .map(|(offset, expression)| (offset, "invalid character class range", expression)),
+        invalid_go_capture_name(pattern)
+            .map(|(offset, expression)| (offset, "invalid named capture", expression)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>();
+    if !rewrite_errors.is_empty() {
+        rewrite_errors.sort_unstable_by_key(|(offset, _, _)| *offset);
+        let (_, code, expression) = rewrite_errors.remove(0);
+        return format!("error parsing regexp: {code}: `{expression}`");
     }
     let normalized = go_regex_pattern(pattern);
     if normalized != pattern {
@@ -344,7 +354,7 @@ pub fn go_regex_error(pattern: &str, error: regex::Error) -> String {
     }
 }
 
-fn invalid_go_unicode_property(pattern: &str) -> Option<String> {
+fn invalid_go_unicode_property(pattern: &str) -> Option<(usize, String)> {
     let chars = pattern.chars().collect::<Vec<_>>();
     let mut index = 0;
     let mut in_class = false;
@@ -371,7 +381,7 @@ fn invalid_go_unicode_property(pattern: &str) -> Option<String> {
                 let (end, name) = if chars.get(index + 2) == Some(&'{') {
                     let start = index + 3;
                     let Some(offset) = chars[start..].iter().position(|&ch| ch == '}') else {
-                        return Some(chars[index..].iter().collect());
+                        return Some((index, chars[index..].iter().collect()));
                     };
                     let end = start + offset + 1;
                     (end, chars[start..start + offset].iter().collect::<String>())
@@ -391,7 +401,7 @@ fn invalid_go_unicode_property(pattern: &str) -> Option<String> {
                     .split_whitespace()
                     .any(|supported| supported == canonical)
                 {
-                    return Some(chars[index..end].iter().collect());
+                    return Some((index, chars[index..end].iter().collect()));
                 }
                 index = end;
                 previous_unescaped = None;
@@ -420,7 +430,84 @@ fn invalid_go_unicode_property(pattern: &str) -> Option<String> {
     None
 }
 
-fn go_invalid_repeat_size(pattern: &str) -> Option<String> {
+fn invalid_go_capture_name(pattern: &str) -> Option<(usize, String)> {
+    let chars = pattern.chars().collect::<Vec<_>>();
+    let mut index = 0;
+    let mut in_class = false;
+    let mut in_posix_class = false;
+    let mut class_first = false;
+    let mut previous_unescaped = None;
+    while index < chars.len() {
+        if chars[index] == '\\' {
+            if chars.get(index + 1) == Some(&'Q') && !in_class {
+                index += 2;
+                while index < chars.len() {
+                    if chars[index] == '\\' && chars.get(index + 1) == Some(&'E') {
+                        index += 2;
+                        break;
+                    }
+                    index += 1;
+                }
+            } else {
+                index += 2;
+            }
+            previous_unescaped = None;
+            continue;
+        }
+        if !in_class && chars[index] == '(' && chars.get(index + 1) == Some(&'?') {
+            let name_start = if chars.get(index + 2) == Some(&'P')
+                && chars.get(index + 3) == Some(&'<')
+                && chars.len() > index + 4
+            {
+                Some(index + 4)
+            } else if chars.get(index + 2) == Some(&'<') && chars.len() > index + 3 {
+                Some(index + 3)
+            } else {
+                None
+            };
+            if let Some(name_start) = name_start {
+                let Some(name_offset) = chars[name_start..].iter().position(|&ch| ch == '>') else {
+                    return Some((index, chars[index..].iter().collect()));
+                };
+                let name_end = name_start + name_offset;
+                let name = &chars[name_start..name_end];
+                if name.is_empty()
+                    || name
+                        .iter()
+                        .any(|ch| !ch.is_ascii_alphanumeric() && *ch != '_')
+                {
+                    return Some((index, chars[index..=name_end].iter().collect()));
+                }
+            }
+        }
+        if chars[index] == '[' {
+            if in_class && chars.get(index + 1) == Some(&':') {
+                in_posix_class = true;
+            } else if !in_class {
+                in_class = true;
+                class_first = true;
+            }
+        } else if chars[index] == ']' {
+            if in_posix_class && previous_unescaped == Some(':') {
+                in_posix_class = false;
+                class_first = false;
+            } else if in_class && class_first {
+                class_first = false;
+            } else if in_class {
+                in_class = false;
+                class_first = false;
+            }
+        }
+        if in_class && !(class_first && chars[index] == '^') {
+            class_first = false;
+        }
+        previous_unescaped = Some(chars[index]);
+        index += 1;
+    }
+    None
+}
+
+fn go_invalid_repeat_size(pattern: &str) -> Option<(usize, String)> {
     let chars = pattern.chars().collect::<Vec<_>>();
     let mut index = 0;
     let mut in_class = false;
@@ -467,7 +554,7 @@ fn go_invalid_repeat_size(pattern: &str) -> Option<String> {
             && let Some((end, min, max)) = go_repeat_bounds(&chars, index)
             && (min > 1000 || max.is_some_and(|value| value > 1000 || min > value))
         {
-            return Some(chars[index..end].iter().collect());
+            return Some((index, chars[index..end].iter().collect()));
         }
         if in_class && !(class_first && chars[index] == '^') {
             class_first = false;
