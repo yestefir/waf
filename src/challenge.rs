@@ -1014,18 +1014,16 @@ impl Challenge {
         let now = now_ms();
         {
             let mut local = self.local.lock().expect("challenge state");
+            local.used.retain(|_, expiry| *expiry > now);
             if local.used.get(&hash).is_some_and(|expiry| *expiry > now) {
                 return Err(replay());
             }
             if local.used.len() >= self.max_entries {
-                local.used.retain(|_, expiry| *expiry > now);
-                if local.used.len() >= self.max_entries {
-                    return Err(rejection(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "capacity",
-                        "verification capacity exhausted",
-                    ));
-                }
+                return Err(rejection(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "capacity",
+                    "verification capacity exhausted",
+                ));
             }
             local.used.insert(hash.clone(), now + FRESH_MS + SKEW_MS);
         }
