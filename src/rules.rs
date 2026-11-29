@@ -264,12 +264,12 @@ pub fn go_regex_error(pattern: &str, error: regex::Error) -> String {
         let (_, code, expression) = rewrite_errors.remove(0);
         return format!("error parsing regexp: {code}: `{expression}`");
     }
+    if matches!(&error, regex::Error::CompiledTooBig(_)) {
+        return format!("error parsing regexp: expression too large: `{pattern}`");
+    }
     let normalized = go_regex_pattern(pattern);
     if normalized != pattern {
         return error.to_string();
-    }
-    if matches!(&error, regex::Error::CompiledTooBig(_)) {
-        return format!("error parsing regexp: expression too large: `{pattern}`");
     }
     let mut parser = regex_syntax::ParserBuilder::new();
     parser.octal(true).nest_limit(GO_REGEX_NEST_LIMIT);
