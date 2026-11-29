@@ -577,29 +577,31 @@ async fn write_log(
         file.write_all(&line).await
     }
     let mut flush = tokio::time::interval(Duration::from_millis(500));
-    let result: std::io::Result<()> = async {
-        loop {
-            tokio::select! {
-                biased;
-                () = stop.cancelled() => {
-                    queue.close();
-                    while let Some(event) = queue.recv().await {
-                        append(&mut file, event).await?;
+    loop {
+        let result = tokio::select! {
+            biased;
+            () = stop.cancelled() => {
+                queue.close();
+                while let Some(event) = queue.recv().await {
+                    if append(&mut file, event).await.is_err() {
+                        errors.fetch_add(1, Ordering::Relaxed);
                     }
-                    return file.flush().await;
                 }
-                _ = flush.tick() => file.flush().await?,
-                event = queue.recv() => match event {
-                    Some(event) => append(&mut file, event).await?,
-                    None => return file.flush().await,
-                }
+                file.flush().await
             }
+            _ = flush.tick() => file.flush().await,
+            event = queue.recv() => match event {
+                Some(event) => append(&mut file, event).await,
+                None => file.flush().await,
+            }
+        };
+        if let Err(err) = result {
+            errors.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(%err, "WAF event log writer failed");
         }
-    }
-    .await;
-    if let Err(err) = result {
-        errors.fetch_add(1, Ordering::Relaxed);
-        tracing::warn!(%err, "WAF event log writer failed");
+        if stop.is_cancelled() || queue.is_closed() {
+            break;
+        }
     }
 }
 

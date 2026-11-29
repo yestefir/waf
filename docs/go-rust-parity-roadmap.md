@@ -12,7 +12,7 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 | 4 | `ip-filter` | `src/bin/waf-ip-filter.rs` | İlk karşılaştırma yapıldı; regex ve tüm sınır durumları bekliyor |
 | 5 | `rate-limit` | `src/bin/waf-rate-limit.rs` | İlk farklar kapatıldı; cluster ve yoğunluk davranışı bekliyor |
 | 6 | `redis` | `src/bin/waf-redis.rs`, `src/redis_state.rs` | Namespace, Go Redis URL seçenekleri, RESP3, retry/backoff ve havuz kapasite/idle/lifetime/min-idle davranışları uygulandı; canlı depolama davranışı bekliyor |
-| 7 | `events` | `src/events/` | Go uyumlu raw JSON alan çözümü (case-insensitive, kaynak sıralı duplicate ve null davranışı), query anahtarı byte escaping, `ParseQuery` parametre sınırı/hata maskelemesi ve 512 byte event metin kesmesi eşitlendi; ring, stats, log queue/yazma/close ve uçtan uca davranış denetimi sürüyor |
+| 7 | `events` | `src/events/` | Go uyumlu raw JSON alan çözümü (case-insensitive, kaynak sıralı duplicate ve null davranışı), query anahtarı byte escaping, `ParseQuery` parametre sınırı/hata maskelemesi, 512 byte event metin kesmesi ve log yazma/flush hatasında queue drain eşitlendi; ring, stats, kalan log davranışı ve uçtan uca denetim sürüyor |
 | 8 | `identity` | `src/identity_rpc.rs`, `src/identity.rs` | İlk farklar kapatıldı; token/GeoIP entegrasyonu bekliyor |
 | 9 | `geoip` | `src/geoip_rpc.rs`, `src/geoip.rs` | Süre ve RPC farkları kapatıldı; hata/iptal akışı bekliyor |
 | 10 | `crawler` | `src/crawler.rs`, `src/crawler/`, `src/crawler_ranges.rs` | RPC, süre, concurrency ve sıkıştırma farkları kapatıldı; DNS/range sınırları bekliyor |
