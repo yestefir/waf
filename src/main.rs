@@ -207,7 +207,7 @@ async fn serve(
         let app = app.with_state(state);
         let addr: SocketAddr = listen.parse()?;
         let listener = TcpListener::bind(addr).await?;
-        listeners.push((listener, app, tls.clone()));
+        listeners.push((listener, app, tls.clone(), None));
     }
     let admin_address = cfg.data_api.address()?;
     if let Some(addr) = admin_address {
@@ -232,7 +232,7 @@ async fn serve(
                 challenge,
             },
         );
-        listeners.push((listener, app, None));
+        listeners.push((listener, app, None, None));
     }
     if let Some(addr) = modular
         .as_ref()
@@ -242,7 +242,7 @@ async fn serve(
         let app = Router::new()
             .route("/metrics", get(proxy_metrics))
             .fallback(|| async { (StatusCode::NOT_FOUND, "404 page not found\n") });
-        listeners.push((listener, app, None));
+        listeners.push((listener, app, None, Some(1 << 20)));
     }
 
     let (shutdown, _) = watch::channel(false);
@@ -272,10 +272,13 @@ async fn serve(
         proxy_timeouts.and_then(|timeouts| timeouts.read_header),
         proxy_timeouts.and_then(|timeouts| timeouts.idle),
     );
-    for (listener, app, tls) in listeners {
+    for (listener, app, tls, max_header_bytes) in listeners {
         let addr = listener.local_addr()?;
         let stop = shutdown.subscribe();
         info!(%addr, tls = tls.is_some(), "WAF listener ready");
+        let listener_policy = max_header_bytes.map_or(connection_policy, |bytes| {
+            connection_policy.with_max_header_bytes(bytes)
+        });
         servers.spawn(async move {
             match tls {
                 Some(tls) => {
@@ -283,11 +286,11 @@ async fn serve(
                         TlsListener::new(listener, tls, handshake_timeout),
                         app,
                         stop,
-                        connection_policy,
+                        listener_policy,
                     )
                     .await
                 }
-                None => ingress::serve(listener, app, stop, connection_policy).await,
+                None => ingress::serve(listener, app, stop, listener_policy).await,
             }
         });
     }

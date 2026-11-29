@@ -66,6 +66,11 @@ impl ConnectionPolicy {
             max_header_bytes: u32::try_from(cfg.limits.max_header_bytes).unwrap_or(u32::MAX),
         }
     }
+
+    pub fn with_max_header_bytes(mut self, bytes: usize) -> Self {
+        self.max_header_bytes = u32::try_from(bytes).unwrap_or(u32::MAX);
+        self
+    }
 }
 
 pub async fn serve(
