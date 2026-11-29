@@ -198,7 +198,7 @@ impl Reporter {
             Some(peer) => Some(peer.list().await),
             None => None,
         };
-        let scans = self.refresh_scans(now).await;
+        self.refresh_scans(now).await;
         let mut active = BTreeSet::new();
         let new_bans: Vec<_> = bans
             .as_ref()
@@ -248,9 +248,9 @@ impl Reporter {
             self.send().await?;
         }
         if let Some(Err(error)) = bans {
-            return Err(error.into());
+            tracing::warn!(%error, "IP-share active ban refresh failed");
         }
-        scans
+        Ok(())
     }
 
     fn collect(
@@ -322,11 +322,10 @@ impl Reporter {
         entries
     }
 
-    async fn refresh_scans(&mut self, now: OffsetDateTime) -> Result<(), Error> {
+    async fn refresh_scans(&mut self, now: OffsetDateTime) {
         let Some(client) = &self.postgres else {
-            return Ok(());
+            return;
         };
-        let mut failure: Option<Error> = None;
         if self.policy.offender_weight > 0 && now >= self.offenders.due {
             self.offenders.due = now.saturating_add(self.policy.offender_scan);
             let rows: Result<Option<Vec<Offender>>, _> = client.call_with_timeout("postgres.events.offenders", json!({
@@ -335,17 +334,16 @@ impl Reporter {
             }), RPC_TIMEOUT).await;
             match rows {
                 Ok(rows) => self.offenders.rows = rows.unwrap_or_default(),
-                Err(error) => failure = Some(error.into()),
+                Err(error) => tracing::warn!(%error, "IP-share offender refresh failed"),
             }
         }
         if now >= self.visitors.due {
             self.visitors.due = now.saturating_add(self.policy.trust_scan);
             match trusted_visitors(client, &self.policy, now).await {
                 Ok(rows) => self.visitors.rows = rows,
-                Err(error) => failure = Some(error),
+                Err(error) => tracing::warn!(%error, "IP-share visitor refresh failed"),
             }
         }
-        failure.map_or(Ok(()), Err)
     }
 
     async fn send(&mut self) -> Result<(), Error> {
