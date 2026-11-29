@@ -46,6 +46,7 @@ type ContextEventHook =
 
 #[derive(Default)]
 pub struct Hooks {
+    pub preflight: Option<LifecycleHook>,
     pub start: Option<LifecycleHook>,
     pub stop: Option<LifecycleHook>,
     pub stop_with_context: Option<ContextLifecycleHook>,
@@ -227,6 +228,13 @@ impl Host {
 
     pub fn context(&self) -> CancellationToken {
         self.0.context.clone()
+    }
+
+    async fn preflight(&self) -> Result<(), Status> {
+        if let Some(preflight) = &self.0.hooks.preflight {
+            preflight(self.clone()).await?;
+        }
+        Ok(())
     }
 
     pub fn self_peer(&self) -> Result<super::Peer, Status> {
@@ -738,6 +746,7 @@ async fn run_with_args_classified(
         let mut builder = HostBuilder::with_context(manifest, directory, shutdown.clone())?;
         let hooks = setup(&mut builder)?;
         let host = builder.build(hooks);
+        host.preflight().await?;
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         host.set_self_peer(listener.local_addr()?.to_string(), token.clone());
         write_line(&Bootstrap {

@@ -231,7 +231,7 @@ async fn main() -> std::process::ExitCode {
             })?;
         }
         Ok(Hooks {
-            start: Some(std::sync::Arc::new(move |_| {
+            preflight: Some(std::sync::Arc::new(move |_| {
                 let store = store.clone();
                 Box::pin(async move { store.ping().await.map_err(status) })
             })),
