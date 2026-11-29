@@ -143,7 +143,7 @@ impl Request {
         self.client_ip
             .parse::<IpAddr>()
             .map(|ip| Some(ip.to_canonical()))
-            .map_err(|_| Status::invalid_argument("invalid client_ip"))
+            .map_err(|_| Status::unknown("invalid client_ip"))
     }
 }
 
@@ -168,14 +168,14 @@ struct Gear {
 impl Service {
     fn monitor(&self, site: &str) -> Result<Arc<std::sync::Mutex<super::Monitor>>, Status> {
         if site.is_empty() {
-            return Err(Status::invalid_argument("site is required"));
+            return Err(Status::unknown("site is required"));
         }
         Ok(self.controller.monitor(site))
     }
 
     fn decide(&self, request: Request) -> Result<Gear, Status> {
         if request.site.is_empty() {
-            return Err(Status::invalid_argument("site is required"));
+            return Err(Status::unknown("site is required"));
         }
         let ip = request.ip()?;
         let monitor = self.monitor(&request.site)?;
@@ -228,14 +228,14 @@ impl Service {
             "challenge.observe" => {
                 let request = input::<Option<Request>>(value)?.unwrap_or_default();
                 if request.site.is_empty() {
-                    return Err(Status::invalid_argument("site is required"));
+                    return Err(Status::unknown("site is required"));
                 }
                 let kind = match request.kind.as_str() {
                     "clean" => Observation::Clean,
                     "blocked" => Observation::Blocked,
                     "challenged" => Observation::Challenged,
                     _ => {
-                        return Err(Status::invalid_argument(format!(
+                        return Err(Status::unknown(format!(
                             "invalid observe type {:?} (must be clean, blocked, or challenged)",
                             request.kind
                         )));
@@ -270,7 +270,7 @@ impl Service {
 
 fn input<T: DeserializeOwned>(value: Value) -> Result<T, Status> {
     serde_json::from_value(value)
-        .map_err(|_| Status::invalid_argument("invalid adaptive challenge request"))
+        .map_err(|_| Status::unknown("invalid adaptive challenge request"))
 }
 
 pub(crate) async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
@@ -300,7 +300,7 @@ pub(crate) async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<
                 async move {
                     service
                         .get()
-                        .ok_or_else(|| Status::unavailable("adaptive challenge unavailable"))?
+                        .ok_or_else(|| Status::unknown("challenge-agear is not started"))?
                         .dispatch(method, value)
                 }
             })?;
