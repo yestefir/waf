@@ -12,10 +12,7 @@ use axum::{
 };
 use redis::aio::{ConnectionManager, ConnectionManagerConfig};
 use serde::{Deserialize, Serialize};
-use tokio::{
-    sync::{Mutex, watch},
-    time::timeout,
-};
+use tokio::{sync::watch, time::timeout};
 
 use crate::path_policy::{AllowedPaths, canonical_path};
 
@@ -87,7 +84,6 @@ type RedisState = (ConnectionManager, redis::Script, String, String);
 
 pub struct Maintenance {
     redis: Option<RedisState>,
-    io: Mutex<()>,
     cached: RwLock<Cached>,
     login_pages: AllowedPaths,
     auth_paths: AllowedPaths,
@@ -166,7 +162,6 @@ impl Maintenance {
             .transpose()?;
         Ok(Arc::new(Self {
             redis,
-            io: Mutex::new(()),
             cached: RwLock::new(Cached {
                 state,
                 stale: false,
@@ -198,7 +193,6 @@ impl Maintenance {
         let Some((connection, _, state, version)) = &self.redis else {
             return;
         };
-        let _guard = self.io.lock().await;
         let mut connection = connection.clone();
         let read = async {
             let (enabled, version): (Option<String>, Option<String>) = redis::cmd("MGET")
@@ -244,7 +238,6 @@ impl Maintenance {
     }
 
     pub async fn set(&self, next: State) -> Result<(), SetError> {
-        let _guard = self.io.lock().await;
         if let Some((connection, script, state, version)) = &self.redis {
             let mut connection = connection.clone();
             let mut command = script.prepare_invoke();
