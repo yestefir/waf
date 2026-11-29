@@ -31,9 +31,20 @@ struct Settings {
     refresh_interval: String,
     #[serde(default)]
     refresh_ranges: bool,
-    crawlers: Option<Vec<Rule>>,
-    #[serde(default, deserialize_with = "super::deserialize_verified_ranges")]
-    verified_ranges: Vec<IpNet>,
+    crawlers: Option<Vec<CrawlerSpec>>,
+    #[serde(default)]
+    verified_ranges: Option<Vec<String>>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct CrawlerSpec {
+    #[serde(deserialize_with = "super::null_default")]
+    name: String,
+    #[serde(deserialize_with = "super::null_default")]
+    ua: String,
+    #[serde(deserialize_with = "super::null_default")]
+    domains: Vec<String>,
 }
 
 impl Settings {
@@ -43,20 +54,61 @@ impl Settings {
                 .filter(|duration| !duration.is_zero())
                 .ok_or("invalid crawler duration")
         };
+        let cache_ttl = duration(&self.cache_ttl)?;
+        let dns_timeout = duration(&self.dns_timeout)?;
+        let refresh_interval = duration(&self.refresh_interval)?;
+        let crawlers = self
+            .crawlers
+            .unwrap_or_default()
+            .into_iter()
+            .map(|spec| {
+                Ok(Rule {
+                    name: spec.name,
+                    ua: super::compile_go_regex(&spec.ua)?,
+                    domains: spec.domains,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let verified_ranges = parse_verified_ranges(
+            self.verified_ranges
+                .unwrap_or_default()
+                .into_iter()
+                .map(|range| {
+                    if range.contains('/') {
+                        range
+                    } else {
+                        format!("invalid CIDR address: {range}")
+                    }
+                })
+                .collect(),
+        )?;
         Ok(Config {
             enabled: true,
             verify_dns: true,
-            cache_ttl: duration(&self.cache_ttl)?,
-            dns_timeout: duration(&self.dns_timeout)?,
+            cache_ttl,
+            dns_timeout,
             dns_server: None,
-            crawlers: self.crawlers.unwrap_or_default(),
-            verified_ranges: self.verified_ranges,
+            crawlers,
+            verified_ranges,
             allow_ai_crawlers: false,
             refresh_ranges: self.refresh_ranges,
-            refresh_interval: duration(&self.refresh_interval)?,
+            refresh_interval,
             published: None,
         })
     }
+}
+
+fn parse_verified_ranges(values: Vec<String>) -> Result<Vec<IpNet>, String> {
+    values
+        .iter()
+        .map(|value| {
+            if !value.contains('/') {
+                return Err(format!("invalid CIDR address: {value}"));
+            }
+            crate::client_ip::parse_networks(std::slice::from_ref(value))
+                .map(|mut networks| networks.remove(0))
+        })
+        .collect()
 }
 
 #[derive(Default)]
