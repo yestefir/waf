@@ -81,16 +81,52 @@ impl Store {
             return Err(Error::Invalid("Redis state timeout must be 1..5000ms"));
         }
         let invalid_url = Error::Invalid("invalid redis.url");
-        let url = url::Url::parse(url).map_err(|_| invalid_url)?;
-        if !matches!(url.scheme(), "redis" | "rediss")
-            || url.host().is_none()
-            || url.query().is_some()
-            || url.fragment().is_some()
-        {
+        let mut url = url::Url::parse(url).map_err(|_| invalid_url)?;
+        if !matches!(url.scheme(), "redis" | "rediss") || url.host().is_none() {
             return Err(Error::Invalid(
                 "redis.url must be a redis:// or rediss:// TCP endpoint",
             ));
         }
+        let path_parts = url.path().split('/').filter(|part| !part.is_empty()).collect::<Vec<_>>();
+        if path_parts.len() > 1
+            || path_parts
+                .first()
+                .is_some_and(|part| part.parse::<i64>().is_err())
+        {
+            return Err(Error::Invalid("invalid redis.url database number"));
+        }
+        let mut db = None;
+        let mut protocol = None;
+        if let Some(query) = url.query() {
+            for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+                match key.as_ref() {
+                    "db" => db = Some(value.into_owned()),
+                    "protocol" => protocol = Some(value.into_owned()),
+                    _ => return Err(Error::Invalid("unsupported redis.url option")),
+                }
+            }
+        }
+        if let Some(db) = db.filter(|db| !db.is_empty()) {
+            if db.parse::<i64>().is_err() {
+                return Err(Error::Invalid("invalid redis.url database number"));
+            }
+            url.set_path(&format!("/{db}"));
+        }
+        let protocol = protocol
+            .as_deref()
+            .filter(|protocol| !protocol.is_empty())
+            .map(|protocol| protocol.parse::<i64>())
+            .transpose()
+            .map_err(|_| Error::Invalid("invalid redis.url protocol"))?
+            .unwrap_or(0);
+        match protocol {
+            2 => {}
+            0..=1 | 3 => {
+                url.query_pairs_mut().append_pair("protocol", "resp3");
+            }
+            _ => return Err(Error::Invalid("invalid redis.url protocol")),
+        }
+        url.set_fragment(None);
         let client = redis::Client::open(url).map_err(|_| Error::Invalid("invalid redis.url"))?;
         let options = ConnectionManagerConfig::new()
             .set_connection_timeout(Some(deadline))
