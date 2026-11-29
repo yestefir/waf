@@ -13,7 +13,7 @@ use serde_json::{Value, value::RawValue};
 use std::{fmt, time::Instant};
 use tokio_util::sync::CancellationToken;
 use tonic::{
-    Request, Status,
+    Request as RpcRequest, Status,
     metadata::MetadataValue,
     transport::{Channel, Endpoint},
 };
@@ -468,6 +468,33 @@ pub struct ModuleStatus {
     pub ready: bool,
 }
 
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Request {
+    pub site: String,
+    pub client_ip: String,
+    pub method: String,
+    pub uri: String,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub header: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Decision {
+    pub allowed: bool,
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    pub status: i64,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    pub retry_after: i64,
+}
+
+fn is_zero_i64(value: &i64) -> bool {
+    *value == 0
+}
+
 #[derive(Serialize)]
 pub struct Event {
     pub name: String,
@@ -741,7 +768,7 @@ impl Client {
             payload: serde_json::value::to_raw_value(&payload)
                 .map_err(|_| Status::invalid_argument("invalid module payload"))?,
         };
-        let mut request = Request::new(
+        let mut request = RpcRequest::new(
             serde_json::to_vec(&message)
                 .map_err(|_| Status::invalid_argument("invalid module envelope"))?,
         );
