@@ -46,7 +46,6 @@ impl InspectionPaths {
 
     pub fn seo_readable(&self, path: &str, method: &Method) -> bool {
         matches!(*method, Method::GET | Method::HEAD)
-            && canonical_path(path).is_some()
             && !self.private.matches_decoded(path)
             && !self.shielded.matches_decoded(path)
     }
@@ -146,7 +145,8 @@ impl AllowedPaths {
 
     pub(crate) fn matches_decoded(&self, raw: &str) -> bool {
         self.0.as_ref().is_some_and(|patterns| {
-            let path = percent_decode_str(raw).decode_utf8_lossy();
+            let decoded: Vec<_> = percent_decode_str(raw).collect();
+            let path = go_utf8_lossy(&decoded);
             patterns.is_match(path.as_bytes())
         })
     }
@@ -177,11 +177,14 @@ impl AllowedPaths {
         let Some(patterns) = &self.0 else {
             return true;
         };
-        canonical_path(raw).is_some_and(|path| patterns.is_match(path.as_bytes()))
+        canonical_path(raw).is_some_and(|path| {
+            let path = go_utf8_lossy(&path);
+            patterns.is_match(path.as_bytes())
+        })
     }
 }
 
-pub fn canonical_path(raw: &str) -> Option<Cow<'_, str>> {
+pub fn canonical_path(raw: &str) -> Option<Vec<u8>> {
     let bytes = raw.as_bytes();
     if !raw.starts_with('/')
         || bytes
@@ -195,12 +198,39 @@ pub fn canonical_path(raw: &str) -> Option<Cow<'_, str>> {
     {
         return None;
     }
-    let path = percent_decode_str(raw).decode_utf8().ok()?;
-    let p = path.as_ref();
-    let canonical = !p.contains(['\\', '\0'])
-        && !p.contains("//")
-        && !p.split('/').any(|part| matches!(part, "." | ".."));
+    let path: Vec<_> = percent_decode_str(raw).collect();
+    let canonical = path.starts_with(b"/")
+        && !path.contains(&b'\\')
+        && !path.contains(&0)
+        && !path.windows(2).any(|pair| pair == b"//")
+        && !path
+            .split(|byte| *byte == b'/')
+            .any(|segment| matches!(segment, b"." | b".."));
     canonical.then_some(path)
+}
+
+fn go_utf8_lossy(bytes: &[u8]) -> Cow<'_, str> {
+    let Ok(value) = std::str::from_utf8(bytes) else {
+        let mut output = String::with_capacity(bytes.len());
+        let mut remaining = bytes;
+        while !remaining.is_empty() {
+            match std::str::from_utf8(remaining) {
+                Ok(value) => {
+                    output.push_str(value);
+                    break;
+                }
+                Err(error) => {
+                    let valid = error.valid_up_to();
+                    output
+                        .push_str(std::str::from_utf8(&remaining[..valid]).expect("valid prefix"));
+                    output.push('\u{FFFD}');
+                    remaining = &remaining[valid + 1..];
+                }
+            }
+        }
+        return Cow::Owned(output);
+    };
+    Cow::Borrowed(value)
 }
 
 #[cfg(test)]
