@@ -61,7 +61,7 @@ impl Default for Config {
                 r"^/auth/maintenance/(?:login|refresh)$",
                 r"^/auth/maintenance/two-factor/",
             ]),
-            static_paths: AllowedPaths::patterns([r"^/_next/static/", r"^/favicon\.ico$"]),
+            static_paths: AllowedPaths::default(),
         }
     }
 }
