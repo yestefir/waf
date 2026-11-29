@@ -371,10 +371,24 @@ impl Multipart {
                         let after = at + self.boundary.len();
                         match suffix(&self.buffer[after..], eof, &self.newline, false) {
                             Boundary::More => {
+                                if eof && go_boundary_candidate(&self.buffer[after..], true) {
+                                    if let Some(mut text) = self.text.take() {
+                                        text.push(&self.buffer[..at], inspect)?;
+                                        text.finish(inspect)?;
+                                    }
+                                    return Err(Failure::Invalid);
+                                }
                                 consumed = at;
                                 break;
                             }
                             Boundary::Invalid => {
+                                if go_boundary_candidate(&self.buffer[after..], eof) {
+                                    if let Some(mut text) = self.text.take() {
+                                        text.push(&self.buffer[..at], inspect)?;
+                                        text.finish(inspect)?;
+                                    }
+                                    return Err(Failure::Invalid);
+                                }
                                 consumed = after;
                             }
                             Boundary::Part(_, _) | Boundary::End => {
@@ -467,6 +481,16 @@ fn suffix(bytes: &[u8], eof: bool, newline: &[u8], allow_lf: bool) -> Boundary {
         Boundary::More
     } else {
         Boundary::Invalid
+    }
+}
+
+fn go_boundary_candidate(bytes: &[u8], eof: bool) -> bool {
+    match bytes {
+        [] => eof,
+        [b' ' | b'\t' | b'\r' | b'\n', ..] => true,
+        [b'-'] => false,
+        [b'-', b'-', ..] => true,
+        _ => false,
     }
 }
 
