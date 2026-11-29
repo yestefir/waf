@@ -223,7 +223,7 @@
 - Concurrent rule reload sırasında Rust her inspect için tek immutable snapshot kullanıyor; Go aşamalar arasında farklı snapshot görebiliyor. İstek içi tutarlılığı bozacak Go yarışını kopyalamıyoruz.
 - Proxy `/__waf/modules` tüm method’larda çalışıyor ve site `allowed_paths` filtresinden geçiyor; unknown-host plain-text nosniff header’ları, X-Forwarded-For peer zinciri ve trusted X-Forwarded-Proto değeri Go akışına hizalandı.
 - Admin query parsing Go `url.ParseQuery` gibi semicolon içeren pair’leri atlıyor, 10.000 parametre üstünde boş values döndürüyor, `+`/percent decode hatalarını yok sayıyor ve yinelenen değerlerin ilkini kullanıyor.
-- Admin identity-link public IP kontrolü Go `netip.Addr` gibi IPv4-mapped adresleri unmap ediyor, IPv4/IPv6 multicast’i ve private/loopback/link-local/unspecified/broadcast adreslerini reddediyor.
+- Admin identity-link IP kontrolü IPv4-mapped adresleri unmap ediyor ve IANA registry’sinde global erişilebilir olmayan özel amaçlı IPv4/IPv6 aralıklarını reddediyor.
 - Response inspection artık yanıttan yalnızca sınırlı bir prefix geçirip kalanını atlamıyor; inspect edilen yanıt yapılandırılmış sınırı aşarsa upstream içeriği istemciye vermeden `502` ile kesiliyor.
 - IP çözümlemesi tekrarlı X-Forwarded-For alanlarını sırayla birleştiriyor; çoklu `CF-Connecting-IP` belirsiz sayılıyor ve bu başlık yalnızca yapılandırılmış Cloudflare peer'inden güveniliyor. XFF zincirinde güvenilmeyen hop bulunmazsa istemci IP'si doğrudan peer kabul ediliyor.
 - Crawler doğrulamasında cache 100.000 kayıt, eşzamanlı miss 256 istek, sistem reverse-DNS işi 64 çağrı ve cache TTL 24 saat ile sınırlandırıldı.
