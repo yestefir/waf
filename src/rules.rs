@@ -12,6 +12,59 @@ use serde::{Deserialize, Serialize, Serializer, de};
 
 pub type Files = Vec<(PathBuf, Vec<u8>)>;
 
+pub fn go_regex_pattern(pattern: &str) -> String {
+    let mut output = String::with_capacity(pattern.len());
+    let mut chars = pattern.chars();
+    let mut in_class = false;
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            let Some(next) = chars.next() else {
+                output.push(ch);
+                break;
+            };
+            if !in_class {
+                let replacement = match next {
+                    'b' => Some(r"(?-u:\b)"),
+                    'B' => Some(r"(?-u:\B)"),
+                    'w' => Some("[A-Za-z0-9_]"),
+                    'W' => Some("[^A-Za-z0-9_]"),
+                    'd' => Some("[0-9]"),
+                    'D' => Some("[^0-9]"),
+                    's' => Some(r"[\x09-\x0D ]"),
+                    'S' => Some(r"[^\x09-\x0D ]"),
+                    _ => None,
+                };
+                if let Some(replacement) = replacement {
+                    output.push_str(replacement);
+                    continue;
+                }
+            } else {
+                let replacement = match next {
+                    'w' => Some("A-Za-z0-9_"),
+                    'd' => Some("0-9"),
+                    's' => Some(r"\x09-\x0D "),
+                    'b' => Some(r"\x08"),
+                    _ => None,
+                };
+                if let Some(replacement) = replacement {
+                    output.push_str(replacement);
+                    continue;
+                }
+            }
+            output.push('\\');
+            output.push(next);
+            continue;
+        }
+        if ch == '[' {
+            in_class = true;
+        } else if ch == ']' {
+            in_class = false;
+        }
+        output.push(ch);
+    }
+    output
+}
+
 pub fn read_files(dir: &Path, optional: bool) -> io::Result<Files> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -108,7 +161,7 @@ pub struct Exclusion {
 
 fn deserialize_regex<'de, D: de::Deserializer<'de>>(deserializer: D) -> Result<Regex, D::Error> {
     let pattern = String::deserialize(deserializer)?;
-    RegexBuilder::new(&pattern)
+    RegexBuilder::new(&go_regex_pattern(&pattern))
         .build()
         .map_err(de::Error::custom)
 }
@@ -357,7 +410,7 @@ impl RuleSet {
             if !matches!(severity.as_str(), "low" | "medium" | "high" | "critical") {
                 return Err(error(format!("unsupported severity {severity:?}")).into());
             }
-            let regex = RegexBuilder::new(&pattern.pattern)
+            let regex = RegexBuilder::new(&go_regex_pattern(&pattern.pattern))
                 .build()
                 .map_err(|err| error(format!("invalid regex: {err}")))?;
             if pattern.min_status != 0 && !(100..=599).contains(&pattern.min_status) {

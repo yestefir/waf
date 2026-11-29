@@ -21,7 +21,7 @@ use waf::{
     body_inspect,
     module::{self, Hooks, Manifest},
     nextjs,
-    rules::{Exclusion, Rule, RuleSet, Scope, read_files},
+    rules::{Exclusion, Rule, RuleSet, Scope, go_regex_pattern, read_files},
 };
 
 const HISTORY_LIMIT: usize = 5;
@@ -113,7 +113,13 @@ impl RuleEngine {
             directory,
             max_inspect_bytes: config.max_inspect_bytes,
             exclusions: config.exclusions.unwrap_or_default(),
-            skip_paths: RegexSet::new(config.skip_paths.unwrap_or_default())?,
+            skip_paths: RegexSet::new(
+                config
+                    .skip_paths
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|pattern| go_regex_pattern(pattern)),
+            )?,
             snapshot: ArcSwap::from_pointee(snapshot),
             reloads: Mutex::default(),
         })
