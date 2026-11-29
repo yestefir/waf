@@ -603,7 +603,7 @@ impl Database {
                     id,
                     name: name.clone(),
                     applied_at: Some(applied_at),
-                    duration_ms: Some(i64::from(duration_ms)),
+                    duration_ms: (duration_ms != 0).then_some(i64::from(duration_ms)),
                     note: None,
                 };
                 applied.push(item.clone());
