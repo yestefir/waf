@@ -1363,10 +1363,6 @@ pub async fn handle(
     if let Some(assertion) = assertion {
         parts.headers.insert(identity::HEADER, assertion);
     }
-    parts.headers.insert(
-        header::ACCEPT_ENCODING,
-        HeaderValue::from_static("identity"),
-    );
     if handshake.is_some() {
         websocket::set_upgrade_headers(&mut parts.headers);
     }
