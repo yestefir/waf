@@ -29,6 +29,7 @@ pub fn go_regex_pattern(pattern: &str) -> String {
     let mut chars = pattern.chars().peekable();
     let mut in_class = false;
     let mut in_posix_class = false;
+    let mut class_first = false;
     let mut previous_unescaped = None;
     while let Some(ch) = chars.next() {
         if ch == '\\' {
@@ -57,11 +58,17 @@ pub fn go_regex_pattern(pattern: &str) -> String {
                 for ch in quoted.chars() {
                     output.push_str(&format!(r"\x{{{:X}}}", ch as u32));
                 }
+                if in_class && !quoted.is_empty() {
+                    class_first = false;
+                }
                 previous_unescaped = None;
                 continue;
             }
             if matches!(next, '<' | '>') {
                 output.push_str(if next == '<' { r"\x{3C}" } else { r"\x{3E}" });
+                if in_class {
+                    class_first = false;
+                }
                 previous_unescaped = None;
                 continue;
             }
@@ -94,6 +101,7 @@ pub fn go_regex_pattern(pattern: &str) -> String {
                 };
                 if let Some(replacement) = replacement {
                     output.push_str(replacement);
+                    class_first = false;
                     previous_unescaped = None;
                     continue;
                 }
@@ -103,23 +111,35 @@ pub fn go_regex_pattern(pattern: &str) -> String {
             }
             output.push('\\');
             output.push(next);
+            if in_class {
+                class_first = false;
+            }
             previous_unescaped = None;
             continue;
         }
+        let opens_class = ch == '[' && !in_class;
         if ch == '[' {
             if in_class && chars.peek() == Some(&':') {
                 in_posix_class = true;
             } else if !in_class {
                 in_class = true;
+                class_first = true;
             }
         } else if ch == ']' {
             if in_posix_class && previous_unescaped == Some(':') {
                 in_posix_class = false;
+                class_first = false;
+            } else if in_class && class_first {
+                class_first = false;
             } else if in_class {
                 in_class = false;
+                class_first = false;
             }
         }
         output.push(ch);
+        if in_class && !opens_class && !(class_first && ch == '^') {
+            class_first = false;
+        }
         previous_unescaped = Some(ch);
     }
     if invalid_syntax {
