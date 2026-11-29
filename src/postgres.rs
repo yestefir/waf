@@ -126,6 +126,9 @@ fn go_migration_timestamp(value: ::time::OffsetDateTime) -> String {
 pub struct Database {
     pool: PgPool,
     connect_timeout: Duration,
+    max_connections: u32,
+    min_idle_connections: u32,
+    health_check_period: Duration,
     queue: mpsc::Sender<Arc<Event>>,
     pending_requests: AtomicU64,
     migrated: AtomicBool,
@@ -195,8 +198,10 @@ pub struct ConnectionOptions {
     connect_timeout: Option<Duration>,
     max_connections: u32,
     min_connections: u32,
+    min_idle_connections: u32,
     max_lifetime: Option<Duration>,
     idle_timeout: Option<Duration>,
+    health_check_period: Duration,
     ping_timeout: Option<Duration>,
 }
 
@@ -360,6 +365,12 @@ pub fn options(cfg: &config::Postgres) -> Result<Option<ConnectionOptions>, &'st
     let idle_timeout = pool_option("pool_max_conn_idle_time")
         .map(|value| parse_pool_duration(&value).ok_or(invalid))
         .unwrap_or(Ok(Duration::from_secs(30 * 60)))?;
+    let health_check_period = pool_option("pool_health_check_period")
+        .map(|value| parse_pool_duration(&value).ok_or(invalid))
+        .unwrap_or(Ok(Duration::from_secs(60)))?;
+    if health_check_period.is_zero() {
+        return Err(invalid);
+    }
     let ping_timeout = pool_option("pool_ping_timeout")
         .map(|value| parse_pool_duration(&value).ok_or(invalid))
         .transpose()?;
@@ -367,11 +378,11 @@ pub fn options(cfg: &config::Postgres) -> Result<Option<ConnectionOptions>, &'st
         options: parsed,
         connect_timeout,
         max_connections,
-        min_connections: min_connections
-            .max(min_idle_connections)
-            .min(max_connections),
+        min_connections: min_connections.min(max_connections),
+        min_idle_connections: min_idle_connections.min(max_connections),
         max_lifetime: (!max_lifetime.is_zero()).then_some(max_lifetime),
         idle_timeout: (!idle_timeout.is_zero()).then_some(idle_timeout),
+        health_check_period,
         ping_timeout: ping_timeout.filter(|timeout| !timeout.is_zero()),
     }))
 }
@@ -384,6 +395,9 @@ impl Database {
             .unwrap_or(Duration::from_secs(10));
         let ping_timeout = options.ping_timeout;
         let max_lifetime = options.max_lifetime;
+        let max_connections = options.max_connections;
+        let min_idle_connections = options.min_idle_connections;
+        let health_check_period = options.health_check_period;
         let pool = PgPoolOptions::new()
             .max_connections(options.max_connections)
             .min_connections(options.min_connections)
@@ -415,6 +429,9 @@ impl Database {
         let db = Arc::new(Self {
             pool,
             connect_timeout,
+            max_connections,
+            min_idle_connections,
+            health_check_period,
             queue,
             pending_requests: AtomicU64::new(0),
             migrated: AtomicBool::new(false),
@@ -1024,8 +1041,10 @@ impl Database {
         let mut visitors = None;
         let mut flush = time::interval(Duration::from_secs(1));
         let mut purge = time::interval(purge_interval);
+        let mut health = time::interval(self.health_check_period);
         flush.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
         purge.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+        health.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
         flush.tick().await;
         loop {
             tokio::select! {
@@ -1055,6 +1074,7 @@ impl Database {
                         Err(_) => tracing::warn!("PostgreSQL event retention timed out"),
                     }
                 }
+                _ = health.tick() => self.fill_min_idle().await,
                 event = queue.recv() => {
                     let Some(event) = event else { return };
                     batch.push(event);
@@ -1064,6 +1084,32 @@ impl Database {
                 }
             }
         }
+    }
+
+    async fn fill_min_idle(&self) {
+        let mut held = Vec::new();
+        while let Some(connection) = self.pool.try_acquire() {
+            held.push(connection);
+        }
+        let target = (self.min_idle_connections as usize).saturating_sub(held.len());
+        let capacity = (self.max_connections - self.pool.size()) as usize;
+        let to_create = target.min(capacity);
+        let mut opened = Vec::with_capacity(to_create);
+        for _ in 0..to_create {
+            match time::timeout(self.connect_timeout, self.pool.acquire()).await {
+                Ok(Ok(connection)) => opened.push(connection),
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "PostgreSQL minimum idle connections refill failed");
+                    break;
+                }
+                Err(_) => {
+                    tracing::warn!("PostgreSQL minimum idle connections refill timed out");
+                    break;
+                }
+            }
+        }
+        drop(opened);
+        drop(held);
     }
 
     async fn flush(&self, batch: &mut Vec<Arc<Event>>, final_flush: bool) {
