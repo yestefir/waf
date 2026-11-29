@@ -233,6 +233,9 @@ fn normalize_go_unicode_version(pattern: &str) -> String {
 }
 
 pub fn go_regex_error(pattern: &str, error: regex::Error) -> String {
+    if let Some(expression) = go_invalid_repeat_size(pattern) {
+        return format!("error parsing regexp: invalid repeat count: `{expression}`");
+    }
     let normalized = go_regex_pattern(pattern);
     if normalized != pattern {
         return error.to_string();
@@ -336,6 +339,64 @@ pub fn go_regex_error(pattern: &str, error: regex::Error) -> String {
         Err(_) => return error.to_string(),
         Ok(_) => return error.to_string(),
     }
+}
+
+fn go_invalid_repeat_size(pattern: &str) -> Option<String> {
+    let chars = pattern.chars().collect::<Vec<_>>();
+    let mut index = 0;
+    let mut in_class = false;
+    let mut in_posix_class = false;
+    let mut class_first = false;
+    let mut previous_unescaped = None;
+    while index < chars.len() {
+        if chars[index] == '\\' {
+            if chars.get(index + 1) == Some(&'Q') {
+                index += 2;
+                while index < chars.len() {
+                    if chars[index] == '\\' && chars.get(index + 1) == Some(&'E') {
+                        index += 2;
+                        break;
+                    }
+                    index += 1;
+                }
+            } else {
+                index += 2;
+            }
+            previous_unescaped = None;
+            continue;
+        }
+        if chars[index] == '[' {
+            if in_class && chars.get(index + 1) == Some(&':') {
+                in_posix_class = true;
+            } else if !in_class {
+                in_class = true;
+                class_first = true;
+            }
+        } else if chars[index] == ']' {
+            if in_posix_class && previous_unescaped == Some(':') {
+                in_posix_class = false;
+                class_first = false;
+            } else if in_class && class_first {
+                class_first = false;
+            } else if in_class {
+                in_class = false;
+                class_first = false;
+            }
+        }
+        if !in_class
+            && chars[index] == '{'
+            && let Some((end, min, max)) = go_repeat_bounds(&chars, index)
+            && (min > 1000 || max.is_some_and(|value| value > 1000 || min > value))
+        {
+            return Some(chars[index..end].iter().collect());
+        }
+        if in_class && !(class_first && chars[index] == '^') {
+            class_first = false;
+        }
+        previous_unescaped = Some(chars[index]);
+        index += 1;
+    }
+    None
 }
 
 fn previous_go_repeat(pattern: &str, end: usize) -> Option<&str> {
