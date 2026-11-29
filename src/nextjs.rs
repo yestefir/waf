@@ -90,9 +90,12 @@ fn image_target_denied(query: &str) -> bool {
         return false;
     }
     let Ok(target) = Url::parse(&raw) else {
+        return false;
+    };
+    let Some((scheme, _)) = raw.split_once(':') else {
         return true;
     };
-    if !matches!(target.scheme(), "http" | "https") {
+    if !matches!(scheme, "http" | "https") {
         return true;
     }
     match target.host() {
