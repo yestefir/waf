@@ -18,8 +18,7 @@ use waf::module::Client;
 
 use super::{Lists, Policy, reputation};
 use crate::ip_share::push::{
-    Entry, ReportResult, ReportState, SequenceGap, Status, ban_reason, classify,
-    decode_service_struct,
+    Entry, ReportResult, ReportState, SequenceGap, Status, ban_reason, decode_service_struct,
 };
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -159,12 +158,6 @@ where
     Ok(())
 }
 
-#[derive(Deserialize)]
-struct Offender {
-    ip: String,
-    categories: Vec<String>,
-}
-
 struct Visitor {
     ip: String,
     first: Stamp,
@@ -294,20 +287,6 @@ impl<'de> Deserialize<'de> for Page {
     }
 }
 
-struct Scan<T> {
-    rows: Vec<T>,
-    due: OffsetDateTime,
-}
-
-impl<T> Default for Scan<T> {
-    fn default() -> Self {
-        Self {
-            rows: Vec::new(),
-            due: OffsetDateTime::UNIX_EPOCH,
-        }
-    }
-}
-
 pub(super) struct Reporter {
     path: PathBuf,
     _lock: File,
@@ -316,7 +295,6 @@ pub(super) struct Reporter {
     reputation: Option<reputation::rpc::Peer>,
     postgres: Option<Client>,
     state: State,
-    offenders: Scan<Offender>,
     visitor_due: OffsetDateTime,
     trust_queue: VecDeque<IpAddr>,
 }
@@ -366,7 +344,6 @@ impl Reporter {
             reputation,
             postgres,
             state,
-            offenders: Scan::default(),
             visitor_due: OffsetDateTime::UNIX_EPOCH,
             trust_queue: VecDeque::new(),
         })
@@ -492,53 +469,6 @@ impl Reporter {
                     weight: self.policy.ban_weight as isize,
                     reason: ban_reason(&ban.reason),
                     observed_at: ban.created_at,
-                });
-            }
-        }
-        if entries.len() < limit
-            && self.policy.offender_weight > 0
-            && now >= self.offenders.due
-            && let Some(client) = self.postgres.clone()
-        {
-            self.offenders.due = now.saturating_add(self.policy.offender_scan);
-            let rows: Result<Option<Vec<Offender>>, _> = client
-                .call_with_timeout(
-                    "postgres.events.offenders",
-                    json!({
-                        "hours": self.policy.offender_window_hours,
-                        "threshold": self.policy.offender_min_events,
-                        "days": self.policy.offender_min_days,
-                    }),
-                    RPC_TIMEOUT,
-                )
-                .await;
-            match rows {
-                Ok(rows) => {
-                    self.offenders.rows = rows.unwrap_or_default();
-                    state.offender_marks.retain(|_, at| {
-                        now - at.0 <= self.policy.offender_resend.saturating_mul(2)
-                    });
-                }
-                Err(error) => tracing::warn!(%error, "IP-share offender refresh failed"),
-            }
-        }
-        for row in &self.offenders.rows {
-            if entries.len() == limit {
-                return entries;
-            }
-            if let Some(ip) = canonical_ip(&row.ip)
-                && state
-                    .offender_marks
-                    .get(&ip.to_string())
-                    .is_none_or(|at| now - at.0 >= self.policy.offender_resend)
-            {
-                state.offender_marks.insert(ip.to_string(), Stamp(now));
-                entries.push(Entry {
-                    ip: ip.to_string(),
-                    kind: "attack".into(),
-                    weight: self.policy.offender_weight as isize,
-                    reason: classify(&row.categories).into(),
-                    observed_at: now,
                 });
             }
         }
