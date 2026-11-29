@@ -743,7 +743,16 @@ async fn call(
         }
         "postgres.rules.state" => {
             let state = db.module_rule_state().await.map_err(internal)?;
-            Ok(state.map_or(Value::Null, |state| json!({"Digest":state.digest,"Version":state.version,"UpdatedAt":state.updated_at})))
+            match state {
+                Some(state) => Ok(json!({
+                    "Digest": state.digest,
+                    "Version": state.version,
+                    "UpdatedAt": state.updated_at
+                        .format(&time::format_description::well_known::Rfc3339)
+                        .map_err(internal)?,
+                })),
+                None => Ok(Value::Null),
+            }
         }
         "postgres.rules.snapshots" => {
             let pool = db.migrated_pool().map_err(internal)?;
@@ -792,7 +801,13 @@ async fn call(
                 .activate_rules_rpc(digest, &rules)
                 .await
                 .map_err(internal)?;
-            Ok(json!({"Digest":digest,"Version":version,"UpdatedAt":updated_at}))
+            Ok(json!({
+                "Digest": digest,
+                "Version": version,
+                "UpdatedAt": updated_at
+                    .format(&time::format_description::well_known::Rfc3339)
+                    .map_err(internal)?,
+            }))
         }
         "postgres.migrations" => Ok(serde_json::to_value(
             db.migration_summary().await.map_err(internal)?,
