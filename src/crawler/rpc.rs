@@ -2,7 +2,7 @@ use std::{
     borrow::Cow,
     error::Error,
     ffi::OsString,
-    net::{IpAddr, SocketAddr},
+    net::IpAddr,
     sync::{Arc, Mutex},
 };
 
@@ -31,17 +31,9 @@ struct Settings {
     refresh_interval: String,
     #[serde(default)]
     refresh_ranges: bool,
-    dns_server: Option<SocketAddr>,
-    #[serde(default = "enabled")]
-    verify_dns: bool,
     crawlers: Option<Vec<Rule>>,
     #[serde(default, deserialize_with = "super::deserialize_verified_ranges")]
     verified_ranges: Vec<IpNet>,
-    published: Option<Vec<ranges::Spec>>,
-}
-
-fn enabled() -> bool {
-    true
 }
 
 impl Settings {
@@ -53,16 +45,16 @@ impl Settings {
         };
         Ok(Config {
             enabled: true,
-            verify_dns: self.verify_dns,
+            verify_dns: true,
             cache_ttl: duration(&self.cache_ttl)?,
             dns_timeout: duration(&self.dns_timeout)?,
-            dns_server: self.dns_server,
+            dns_server: None,
             crawlers: self.crawlers.unwrap_or_default(),
             verified_ranges: self.verified_ranges,
             allow_ai_crawlers: false,
             refresh_ranges: self.refresh_ranges,
             refresh_interval: duration(&self.refresh_interval)?,
-            published: self.published,
+            published: None,
         })
     }
 }
