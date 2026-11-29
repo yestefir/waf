@@ -296,10 +296,6 @@ pub fn go_regex_error(pattern: &str, error: regex::Error) -> String {
     if matches!(&error, regex::Error::CompiledTooBig(_)) {
         return format!("error parsing regexp: expression too large: `{pattern}`");
     }
-    let normalized = go_regex_pattern(pattern);
-    if normalized != pattern {
-        return error.to_string();
-    }
     let mut parser = regex_syntax::ParserBuilder::new();
     parser.octal(true).nest_limit(GO_REGEX_NEST_LIMIT);
     match parser.build().parse(pattern) {
