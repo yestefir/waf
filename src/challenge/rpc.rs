@@ -517,6 +517,14 @@ impl Service {
                 if !valid_site_id(&change.site) {
                     return Err(Status::unknown("invalid site id"));
                 }
+                if change.enabled == Some(true)
+                    && self.gear.is_none()
+                    && !self.challenge.always_for(&change.site)
+                {
+                    return Err(Status::unknown(
+                        "adaptive-only site challenge requires challenge-agear",
+                    ));
+                }
                 let updated = if self.gear.is_some() {
                     self.challenge
                         .update_site_with_context(&change.site, change.enabled, Some(context))
