@@ -7,6 +7,7 @@ pub mod resources;
 use std::{
     collections::BTreeMap,
     net::{IpAddr, SocketAddr},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -1394,7 +1395,7 @@ fn bearer(token: &str) -> Result<MetadataValue<tonic::metadata::Ascii>, Status> 
 
 #[derive(Clone)]
 pub struct Client {
-    inner: wire::runtime_client::RuntimeClient<Channel>,
+    inner: Arc<Mutex<Option<wire::runtime_client::RuntimeClient<Channel>>>>,
     authorization: MetadataValue<tonic::metadata::Ascii>,
     closed: CancellationToken,
 }
@@ -1412,7 +1413,7 @@ impl Client {
             .max_decoding_message_size(MAX_MESSAGE)
             .max_encoding_message_size(MAX_MESSAGE);
         Ok(Self {
-            inner,
+            inner: Arc::new(Mutex::new(Some(inner))),
             authorization,
             closed: CancellationToken::new(),
         })
@@ -1420,6 +1421,9 @@ impl Client {
 
     pub fn close(&self) {
         self.closed.cancel();
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.take();
+        }
     }
 
     pub async fn call<T: Serialize, R: DeserializeOwned>(
@@ -1572,7 +1576,14 @@ impl Client {
         &self,
         request: RpcRequest<Vec<u8>>,
     ) -> Result<R, Status> {
-        let result = self.inner.clone().call(request).await?.into_inner();
+        let mut client = self
+            .inner
+            .lock()
+            .map_err(|_| Status::unavailable("module client connection is closed"))?
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| Status::unavailable("module client connection is closed"))?;
+        let result = client.call(request).await?.into_inner();
         serde_json::from_slice(&result).map_err(|error| Status::unknown(error.to_string()))
     }
 }
