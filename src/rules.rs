@@ -13,9 +13,11 @@ use serde::{Deserialize, Serialize, Serializer, de};
 pub type Files = Vec<(PathBuf, Vec<u8>)>;
 
 pub fn go_regex_pattern(pattern: &str) -> String {
-    let (pattern, invalid_repeat_size) = normalize_go_repeat_syntax(pattern);
+    let (pattern, invalid_capture_name) = normalize_go_capture_names(pattern);
+    let (pattern, invalid_repeat_size) = normalize_go_repeat_syntax(&pattern);
     let mut output = String::with_capacity(pattern.len());
-    let invalid_syntax = invalid_repeat_size || has_rust_only_inline_flags(&pattern);
+    let invalid_syntax =
+        invalid_capture_name || invalid_repeat_size || has_rust_only_inline_flags(&pattern);
     let mut chars = pattern.chars().peekable();
     let mut in_class = false;
     let mut in_posix_class = false;
@@ -109,6 +111,86 @@ pub fn go_regex_pattern(pattern: &str) -> String {
         output.push_str("\\");
     }
     output
+}
+
+fn normalize_go_capture_names(pattern: &str) -> (String, bool) {
+    let chars = pattern.chars().collect::<Vec<_>>();
+    let mut output = String::with_capacity(pattern.len());
+    let mut index = 0;
+    let mut capture_index = 0;
+    let mut in_class = false;
+    let mut in_posix_class = false;
+    let mut previous_unescaped = None;
+    let mut invalid_name = false;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch == '\\' {
+            output.push(ch);
+            if let Some(&next) = chars.get(index + 1) {
+                output.push(next);
+                index += 2;
+                if next == 'Q' {
+                    while index < chars.len() {
+                        if chars[index] == '\\' && chars.get(index + 1) == Some(&'E') {
+                            output.push('\\');
+                            output.push('E');
+                            index += 2;
+                            break;
+                        }
+                        output.push(chars[index]);
+                        index += 1;
+                    }
+                }
+            } else {
+                index += 1;
+            }
+            previous_unescaped = None;
+            continue;
+        }
+        if !in_class && ch == '(' && chars.get(index + 1) == Some(&'?') {
+            let name_start =
+                if chars.get(index + 2) == Some(&'P') && chars.get(index + 3) == Some(&'<') {
+                    Some(index + 4)
+                } else if chars.get(index + 2) == Some(&'<') {
+                    Some(index + 3)
+                } else {
+                    None
+                };
+            if let Some(name_start) = name_start {
+                if let Some(name_end) = chars[name_start..].iter().position(|&ch| ch == '>') {
+                    let name_end = name_start + name_end;
+                    let name = &chars[name_start..name_end];
+                    invalid_name |= name.is_empty()
+                        || name
+                            .iter()
+                            .any(|ch| !ch.is_ascii_alphanumeric() && *ch != '_');
+                    output.push_str(&format!("(?P<go_capture_{capture_index}>",));
+                    capture_index += 1;
+                    index = name_end + 1;
+                    previous_unescaped = None;
+                    continue;
+                }
+                invalid_name = true;
+            }
+        }
+        if ch == '[' {
+            if in_class && chars.get(index + 1) == Some(&':') {
+                in_posix_class = true;
+            } else if !in_class {
+                in_class = true;
+            }
+        } else if ch == ']' {
+            if in_posix_class && previous_unescaped == Some(':') {
+                in_posix_class = false;
+            } else if in_class {
+                in_class = false;
+            }
+        }
+        output.push(ch);
+        previous_unescaped = Some(ch);
+        index += 1;
+    }
+    (output, invalid_name)
 }
 
 fn normalize_go_repeat_syntax(pattern: &str) -> (String, bool) {
