@@ -10,7 +10,7 @@ use std::{
 
 use reqwest::{Method, StatusCode};
 use ring::rand;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::MapAccess, de::Visitor as DeVisitor};
 use serde_json::json;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio_util::sync::CancellationToken;
@@ -60,10 +60,7 @@ struct Offender {
     categories: Vec<String>,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "PascalCase")]
 struct Visitor {
-    #[serde(rename = "IP")]
     ip: String,
     first: Stamp,
     last: Stamp,
@@ -71,9 +68,125 @@ struct Visitor {
     clean: i64,
 }
 
-#[derive(Deserialize)]
+impl Default for Visitor {
+    fn default() -> Self {
+        let zero = Stamp(
+            OffsetDateTime::from_unix_timestamp_nanos(GO_ZERO_TIME_UNIX_NANOS)
+                .expect("valid Go zero timestamp"),
+        );
+        Self {
+            ip: String::new(),
+            first: zero,
+            last: zero,
+            strike: zero,
+            clean: 0,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Visitor {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct VisitorFields;
+
+        impl<'de> DeVisitor<'de> for VisitorFields {
+            type Value = Visitor;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a visitor record")
+            }
+
+            fn visit_unit<E>(self) -> Result<Visitor, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(Visitor::default())
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Visitor, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut visitor = Visitor::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    let raw = map.next_value::<Box<serde_json::value::RawValue>>()?;
+                    if key.eq_ignore_ascii_case("IP") {
+                        decode_field::<A::Error, _>(&raw, &mut visitor.ip)?;
+                    } else if key.eq_ignore_ascii_case("First") {
+                        decode_field::<A::Error, _>(&raw, &mut visitor.first)?;
+                    } else if key.eq_ignore_ascii_case("Last") {
+                        decode_field::<A::Error, _>(&raw, &mut visitor.last)?;
+                    } else if key.eq_ignore_ascii_case("Strike") {
+                        decode_field::<A::Error, _>(&raw, &mut visitor.strike)?;
+                    } else if key.eq_ignore_ascii_case("Clean") {
+                        decode_field::<A::Error, _>(&raw, &mut visitor.clean)?;
+                    }
+                }
+                Ok(visitor)
+            }
+        }
+
+        deserializer.deserialize_any(VisitorFields)
+    }
+}
+
+fn decode_field<E, T>(raw: &serde_json::value::RawValue, value: &mut T) -> Result<(), E>
+where
+    E: serde::de::Error,
+    T: for<'a> Deserialize<'a>,
+{
+    if raw.get().trim() != "null" {
+        *value = serde_json::from_str(raw.get()).map_err(E::custom)?;
+    }
+    Ok(())
+}
+
+#[derive(Default)]
 struct Page {
     records: Option<Vec<Visitor>>,
+}
+
+impl<'de> Deserialize<'de> for Page {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct PageVisitor;
+
+        impl<'de> DeVisitor<'de> for PageVisitor {
+            type Value = Page;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a visitor page")
+            }
+
+            fn visit_unit<E>(self) -> Result<Page, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(Page::default())
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Page, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut page = Page::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    let raw = map.next_value::<Box<serde_json::value::RawValue>>()?;
+                    if key.eq_ignore_ascii_case("records") {
+                        page.records =
+                            serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)?;
+                    }
+                }
+                Ok(page)
+            }
+        }
+
+        deserializer.deserialize_any(PageVisitor)
+    }
 }
 
 struct Scan<T> {
