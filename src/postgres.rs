@@ -1018,7 +1018,14 @@ impl Database {
     }
 
     pub async fn migration_summary(&self) -> Result<MigrationSummary, sqlx::Error> {
-        time::timeout(QUERY_TIMEOUT, async {
+        self.migration_summary_with_timeout(QUERY_TIMEOUT).await
+    }
+
+    async fn migration_summary_with_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<MigrationSummary, sqlx::Error> {
+        time::timeout(timeout, async {
             let table = &self.migrations.table;
             let exists: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
                 .bind(table)
@@ -1235,7 +1242,9 @@ impl Database {
         if migrations_run {
             return self.migrate().await;
         }
-        let summary = self.migration_summary().await?;
+        let summary = self
+            .migration_summary_with_timeout(self.migrations.timeout)
+            .await?;
         if !summary.clean {
             tracing::warn!(
                 pending = summary.pending.len(),
