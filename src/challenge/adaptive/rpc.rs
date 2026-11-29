@@ -352,7 +352,8 @@ pub(crate) async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<
                     if event.name == "request.blocked"
                         && event.source != "proxy"
                         && let Some(service) = service.get()
-                        && let Ok(event) = serde_json::from_str::<BlockedEvent>(event.data.get())
+                        && let Ok(value) = serde_json::from_str::<Value>(event.data.get())
+                        && let Ok(event) = input::<BlockedEvent>(value)
                         && !event.site.is_empty()
                     {
                         service.observe(event.site, event.client_ip, Observation::Blocked)?;

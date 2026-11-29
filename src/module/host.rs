@@ -332,7 +332,8 @@ impl Host {
     }
 
     fn configure(&self, value: &serde_json::value::RawValue) -> Result<Value, Status> {
-        let config = serde_json::from_str::<Option<Configuration>>(value.get())
+        let config = serde_json::from_str::<Value>(value.get())
+            .and_then(serde_json::from_value::<Option<Configuration>>)
             .map_err(|_| Status::invalid_argument("invalid configuration"))?
             .unwrap_or_default();
         let mut state = self.0.state.lock().expect("module state");

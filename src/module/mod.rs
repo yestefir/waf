@@ -5,8 +5,12 @@ mod resources;
 
 use std::{collections::BTreeMap, net::SocketAddr, time::Duration};
 
-use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{DeserializeOwned, IgnoredAny, MapAccess, Visitor},
+};
 use serde_json::{Value, value::RawValue};
+use std::fmt;
 use tonic::{
     Request, Status,
     metadata::MetadataValue,
@@ -109,8 +113,12 @@ fn requirements_value<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error
 where
     D: Deserializer<'de>,
 {
-    Option::<ModuleRequirement>::deserialize(deserializer)?
-        .map(|value| serde_json::to_value(value).map_err(serde::de::Error::custom))
+    Option::<Value>::deserialize(deserializer)?
+        .map(|value| {
+            serde_json::from_value::<ModuleRequirement>(value)
+                .and_then(serde_json::to_value)
+                .map_err(serde::de::Error::custom)
+        })
         .transpose()
 }
 
@@ -299,15 +307,78 @@ pub struct ModuleStatus {
     pub ready: bool,
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Serialize)]
 pub struct Event {
-    #[serde(deserialize_with = "null_string")]
     pub name: String,
-    #[serde(deserialize_with = "null_string")]
     pub source: String,
-    #[serde(default = "raw_null")]
     pub data: Box<RawValue>,
+}
+
+impl Default for Event {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            source: String::new(),
+            data: raw_null(),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Event {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct EventVisitor;
+
+        impl<'de> Visitor<'de> for EventVisitor {
+            type Value = Event;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a module event object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Event, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let (mut name, mut source, mut data) = (String::new(), String::new(), None);
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "name" => decode_string_field(
+                            map.next_value::<Box<RawValue>>()?.as_ref(),
+                            &mut name,
+                        )?,
+                        "source" => decode_string_field(
+                            map.next_value::<Box<RawValue>>()?.as_ref(),
+                            &mut source,
+                        )?,
+                        "data" => data = Some(map.next_value()?),
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(Event {
+                    name,
+                    source,
+                    data: data.unwrap_or_else(raw_null),
+                })
+            }
+        }
+
+        deserializer.deserialize_map(EventVisitor)
+    }
+}
+
+fn decode_string_field<E>(raw: &RawValue, value: &mut String) -> Result<(), E>
+where
+    E: serde::de::Error,
+{
+    if raw.get().trim() != "null" {
+        *value = serde_json::from_str(raw.get()).map_err(E::custom)?;
+    }
+    Ok(())
 }
 
 fn null_string<'de, D>(deserializer: D) -> Result<String, D::Error>
@@ -348,12 +419,9 @@ where
     )
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(default)]
+#[derive(Serialize)]
 struct Envelope {
-    #[serde(deserialize_with = "null_string")]
     method: String,
-    #[serde(default = "raw_null")]
     payload: Box<RawValue>,
 }
 
@@ -366,13 +434,45 @@ impl Default for Envelope {
     }
 }
 
-impl Default for Event {
-    fn default() -> Self {
-        Self {
-            name: String::new(),
-            source: String::new(),
-            data: raw_null(),
+impl<'de> Deserialize<'de> for Envelope {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct EnvelopeVisitor;
+
+        impl<'de> Visitor<'de> for EnvelopeVisitor {
+            type Value = Envelope;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a module API envelope")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Envelope, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let (mut method, mut payload) = (String::new(), None);
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "method" => decode_string_field(
+                            map.next_value::<Box<RawValue>>()?.as_ref(),
+                            &mut method,
+                        )?,
+                        "payload" => payload = Some(map.next_value()?),
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(Envelope {
+                    method,
+                    payload: payload.unwrap_or_else(raw_null),
+                })
+            }
         }
+
+        deserializer.deserialize_map(EnvelopeVisitor)
     }
 }
 
