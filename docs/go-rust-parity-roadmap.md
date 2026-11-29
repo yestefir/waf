@@ -64,7 +64,7 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 - SDK event publisher’ı kapanış ve bekleyen event için Go `select` gibi iki hazır kol arasında rastgele seçim yapıyor.
 - Challenge manifest açıklaması Go modülündeki harici challenge page özelliğini de belirtiyor.
 - Challenge requirement metadata’sı Go `requirement.json` ile aynı description, capability sırası, Redis `set` capability’si, dependency fallback ve açıklama alanlarını kullanıyor.
-- `challenge.check` URI parser’ı Go gibi absolute path ve `*` request-target’larını kabul ediyor, scheme’siz authority formunu reddediyor; scheme’li opaque URI ayrıntıları denetimde.
+- `challenge.check` request-target path’i Go `ParseRequestURI`/`URL.Path` gibi percent-decode ediliyor; absolute path, `*`, scheme’li hierarchical/opaque URI biçimleri kabul edilip scheme’siz authority formu reddediliyor.
 - SDK `run_with_args`, Go `Run` gibi kısa tokenı `module must be launched by the core` hatasına eşliyor.
 - SDK `Service` ve `OptionalService` bağımlılık erişim hataları Go’daki dependency kimlikli hata metinleri ve plain error’dan türeyen `Unknown` koduyla dönüyor.
 - SDK config defaults yüklemesi `config.yml` dosyasını Go gibi doğrudan exclusive create ile kuruyor.

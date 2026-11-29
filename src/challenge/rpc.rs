@@ -11,6 +11,7 @@ use axum::{
     http::{Method, Request, Uri},
     response::Response,
 };
+use percent_encoding::percent_decode_str;
 use ring::hkdf;
 use serde::{
     Deserialize, Deserializer, Serialize,
@@ -357,21 +358,94 @@ async fn check_redis_for(redis: &Client, context: &CallContext) -> Result<(), St
     Ok(())
 }
 
-fn request_uri(raw: &str) -> Result<Uri, Status> {
-    if raw == "*" || raw.starts_with('/') {
-        return Uri::builder()
-            .path_and_query(raw)
+struct RequestTarget {
+    uri: Uri,
+    path: String,
+}
+
+fn request_target(raw: &str) -> Result<RequestTarget, Status> {
+    let invalid = || Status::unknown("invalid challenge URI");
+    let path = |raw_path: &str| {
+        percent_decode_str(raw_path)
+            .decode_utf8_lossy()
+            .into_owned()
+    };
+    let build_path = |path_and_query: &str| {
+        Uri::builder()
+            .path_and_query(path_and_query)
             .build()
-            .map_err(|_| Status::unknown("invalid challenge URI"));
+            .map_err(|_| invalid())
+    };
+
+    if raw == "*" {
+        return Ok(RequestTarget {
+            uri: build_path(raw)?,
+            path: raw.into(),
+        });
     }
-    let uri = raw
-        .parse::<Uri>()
-        .map_err(|_| Status::unknown("invalid challenge URI"))?;
-    if uri.scheme().is_some() {
-        Ok(uri)
+    if raw.starts_with('/') {
+        let raw_path = raw.split_once('?').map_or(raw, |(path, _)| path);
+        return Ok(RequestTarget {
+            uri: build_path(raw)?,
+            path: path(raw_path),
+        });
+    }
+
+    let Some(colon) = raw.find(':') else {
+        return Err(invalid());
+    };
+    let scheme = &raw[..colon];
+    if !scheme
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_alphabetic)
+        || !scheme
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
+    {
+        return Err(invalid());
+    }
+    let rest = &raw[colon + 1..];
+    if rest.starts_with("//") {
+        let rest_without_query = rest.split_once('?').map_or(rest, |(value, _)| value);
+        let authority_path = &rest_without_query[2..];
+        let raw_path = authority_path
+            .find('/')
+            .map_or("", |slash| &authority_path[slash..]);
+        let uri = if authority_path.is_empty() || authority_path.starts_with('/') {
+            let suffix = raw_path_and_query(raw_path, rest.split_once('?').map(|(_, q)| q));
+            build_path(&suffix)?
+        } else {
+            raw.parse::<Uri>().map_err(|_| invalid())?
+        };
+        return Ok(RequestTarget {
+            uri,
+            path: path(raw_path),
+        });
+    }
+
+    let (raw_path, query) = rest
+        .split_once('?')
+        .map_or((rest, None), |(path, query)| (path, Some(query)));
+    let target_path = if raw_path.starts_with('/') {
+        raw_path
     } else {
-        Err(Status::unknown("invalid challenge URI"))
+        ""
+    };
+    let suffix = raw_path_and_query(target_path, query);
+    Ok(RequestTarget {
+        uri: build_path(&suffix)?,
+        path: path(target_path),
+    })
+}
+
+fn raw_path_and_query(path: &str, query: Option<&str>) -> String {
+    let mut value = path.to_owned();
+    if let Some(query) = query {
+        value.push('?');
+        value.push_str(query);
     }
+    value
 }
 
 fn storage_error(error: Status) -> Status {
@@ -662,8 +736,8 @@ impl Service {
             return Err(Status::unknown("site and valid resolved IP required"));
         }
         let ip = ip.to_canonical();
-        let (method, uri) = if gateway {
-            let uri = request_uri(input.uri.as_deref().unwrap_or_default())?;
+        let (method, target) = if gateway {
+            let target = request_target(input.uri.as_deref().unwrap_or_default())?;
             if input.method.as_deref().unwrap_or_default().is_empty() {
                 return Err(Status::unknown("method required"));
             }
@@ -672,14 +746,26 @@ impl Service {
                 .as_deref()
                 .and_then(|method| method.parse::<Method>().ok())
                 .ok_or_else(|| Status::unknown("invalid challenge method"))?;
-            (method, uri)
+            (method, target)
         } else if operation == "challenge.verify" {
-            (Method::POST, Uri::from_static(VERIFY_PATH))
+            (
+                Method::POST,
+                RequestTarget {
+                    uri: Uri::from_static(VERIFY_PATH),
+                    path: VERIFY_PATH.into(),
+                },
+            )
         } else {
-            (Method::GET, Uri::from_static("/"))
+            (
+                Method::GET,
+                RequestTarget {
+                    uri: Uri::from_static("/"),
+                    path: "/".into(),
+                },
+            )
         };
         let verified = input.verified && matches!(method, Method::GET | Method::HEAD);
-        let verification = uri.path() == VERIFY_PATH;
+        let verification = target.path == VERIFY_PATH;
         if operation == "challenge.verify" && input.body.len() > 64 * 1024 {
             return Err(Status::unknown("verification body exceeds 64 KiB"));
         }
@@ -702,7 +788,7 @@ impl Service {
         if gateway
             && !verification
             && (verified
-                || self.challenge.exempt(&input.site, uri.path(), false)
+                || self.challenge.exempt(&input.site, &target.path, false)
                 || !decision.required)
         {
             return Ok(json!({"allowed": true}));
@@ -723,7 +809,7 @@ impl Service {
         let response = if verification {
             let mut request = Request::new(Body::from(input.body));
             *request.method_mut() = method;
-            *request.uri_mut() = uri;
+            *request.uri_mut() = target.uri;
             *request.headers_mut() = headers;
             let response = self
                 .challenge
