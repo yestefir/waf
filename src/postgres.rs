@@ -78,6 +78,11 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
         "DropLegacyRuntimeState",
         "DROP TABLE IF EXISTS waf_runtime_state;",
     ),
+    (
+        8,
+        "LockAggregateBackfill",
+        include_str!("../migrations/0008_lock_aggregate_backfill.sql"),
+    ),
 ];
 const BATCH_SIZE: usize = 200;
 const FLUSH_ATTEMPTS: usize = 3;

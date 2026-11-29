@@ -83,4 +83,5 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 - PostgreSQL modül manifestinde Rust capabilities ve requirement metadata'sı Go `requirement.json` ile eşitlendi; RPC handler adları manifest capability olarak ilan edilmiyor.
 - PostgreSQL migration başlangıç denetimi Go gibi kayıtlı migration adlarını ASCII case-insensitive karşılaştırıyor; SQL checksum karşılaştırması case-sensitive kalıyor.
 - PostgreSQL, Go ile ortak advisory lock altında mevcut migration drift'ini kendi şema adımlarından önce denetliyor.
+- PostgreSQL event ve IP-saat aggregate backfill'i Go gibi ilgili advisory lock'ları, `waf_events` paylaşım kilidi ve boş tablo kontrolüyle çalıştırıyor; mevcut Rust kurulumlarına yeni migration ile uygulanıyor.
 - Derleme ve Clippy yerel statik kanıt sağlar; davranış eşitliği için yeterli değildir.
