@@ -185,7 +185,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
             let db = db.clone();
             async move {
                 decode_request(value)?;
-                Ok(json!({"ready":db.ready().await}))
+                Ok(json!({"ready":db.ping().await}))
             }
         })?;
         for op in [
