@@ -82,5 +82,5 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 - `postgres.rules.state`, `postgres.rules.snapshots` ve `postgres.rules.activate` RPC biçimleri Go ve Rust'ta eşleşiyor; boş snapshot yanıtı `null`, snapshot sırası ve Go'nun büyük harfli JSON alanları korunuyor. Eski Go rule-engine bu RPC'leri çağırmıyor; Rust monolith `rule_bank` ile otomatik senkron sağlıyor. Rust'a özgü `waf_rust_rule_sites` tablosu ve bu otomatik senkron Go paritesi dışında.
 - PostgreSQL modül manifestinde Rust capabilities ve requirement metadata'sı Go `requirement.json` ile eşitlendi; RPC handler adları manifest capability olarak ilan edilmiyor.
 - PostgreSQL migration başlangıç denetimi Go gibi kayıtlı migration adlarını ASCII case-insensitive karşılaştırıyor; SQL checksum karşılaştırması case-sensitive kalıyor.
-- PostgreSQL, mevcut Go migration drift'ini kendi şema adımlarını çalıştırmadan önce reddediyor.
+- PostgreSQL, Go ile ortak advisory lock altında mevcut migration drift'ini kendi şema adımlarından önce denetliyor.
 - Derleme ve Clippy yerel statik kanıt sağlar; davranış eşitliği için yeterli değildir.

@@ -1056,10 +1056,18 @@ impl Database {
         .await?;
         tx.commit().await?;
 
+        let mut tx = self.pool.begin().await?;
+        sqlx::raw_sql(
+            "SET LOCAL lock_timeout = '60s';
+             SELECT pg_advisory_xact_lock(hashtext('waf:migrations'));
+             SET LOCAL lock_timeout = '0';",
+        )
+        .execute(&mut *tx)
+        .await?;
         let applied_go = sqlx::query_as::<_, (i64, String, String)>(
             "SELECT id, name, checksum FROM waf_migrations ORDER BY id",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await?;
         for (id, applied_name, applied_checksum) in applied_go {
             if let Some((_, expected_name, expected_checksum)) =
@@ -1072,6 +1080,7 @@ impl Database {
                 )));
             }
         }
+        tx.commit().await?;
 
         for &(version, _, migration) in MIGRATIONS {
             let mut tx = self.pool.begin().await?;
