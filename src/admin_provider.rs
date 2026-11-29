@@ -1281,6 +1281,9 @@ fn query_number(
     else {
         return Ok(default);
     };
+    if value.is_empty() {
+        return Ok(default);
+    }
     let number = value
         .parse::<i64>()
         .map_err(|_| format!("{key} must be between {min} and {max}"))?;
