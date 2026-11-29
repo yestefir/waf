@@ -74,23 +74,39 @@ impl<'de> Deserialize<'de> for Event {
             {
                 let mut event = Event::default();
                 while let Some(key) = map.next_key::<String>()? {
-                    match key.to_ascii_lowercase().as_str() {
-                        "id" => {
+                    let field = [
+                        "id",
+                        "time",
+                        "site",
+                        "ip",
+                        "method",
+                        "path",
+                        "category",
+                        "rule",
+                        "severity",
+                        "action",
+                        "user_agent",
+                        "detail",
+                    ]
+                    .into_iter()
+                    .find(|field| waf::module::go_json_field_eq(&key, field));
+                    match field {
+                        Some("id") => {
                             if let Some(value) = map.next_value::<Option<u64>>()? {
                                 event.id = value;
                             }
                         }
-                        "time" => set_string(&mut event.time, map.next_value()?),
-                        "site" => set_string(&mut event.site, map.next_value()?),
-                        "ip" => set_string(&mut event.ip, map.next_value()?),
-                        "method" => set_string(&mut event.method, map.next_value()?),
-                        "path" => set_string(&mut event.path, map.next_value()?),
-                        "category" => set_string(&mut event.category, map.next_value()?),
-                        "rule" => set_string(&mut event.rule, map.next_value()?),
-                        "severity" => set_string(&mut event.severity, map.next_value()?),
-                        "action" => set_string(&mut event.action, map.next_value()?),
-                        "user_agent" => set_string(&mut event.user_agent, map.next_value()?),
-                        "detail" => set_string(&mut event.detail, map.next_value()?),
+                        Some("time") => set_string(&mut event.time, map.next_value()?),
+                        Some("site") => set_string(&mut event.site, map.next_value()?),
+                        Some("ip") => set_string(&mut event.ip, map.next_value()?),
+                        Some("method") => set_string(&mut event.method, map.next_value()?),
+                        Some("path") => set_string(&mut event.path, map.next_value()?),
+                        Some("category") => set_string(&mut event.category, map.next_value()?),
+                        Some("rule") => set_string(&mut event.rule, map.next_value()?),
+                        Some("severity") => set_string(&mut event.severity, map.next_value()?),
+                        Some("action") => set_string(&mut event.action, map.next_value()?),
+                        Some("user_agent") => set_string(&mut event.user_agent, map.next_value()?),
+                        Some("detail") => set_string(&mut event.detail, map.next_value()?),
                         _ => {
                             map.next_value::<IgnoredAny>()?;
                         }

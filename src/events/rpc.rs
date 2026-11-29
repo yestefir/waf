@@ -11,6 +11,7 @@ use super::{Event, LogWriter, Store};
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Config {
+    #[serde(deserialize_with = "deserialize_null_string")]
     log_file: String,
 }
 
@@ -20,6 +21,13 @@ impl Default for Config {
             log_file: "data/events.jsonl".into(),
         }
     }
+}
+
+fn deserialize_null_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 #[derive(Default)]
@@ -174,7 +182,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
         let stopped = runtime.clone();
         let received = runtime.clone();
         Ok(Hooks {
-            start: Some(Arc::new(move |_| {
+            preflight: Some(Arc::new(move |_| {
                 let runtime = runtime.clone();
                 Box::pin(async move {
                     let (store, writer) = Store::open(runtime.log_path.as_deref(), None)
