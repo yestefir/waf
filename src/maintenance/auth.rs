@@ -26,6 +26,8 @@ pub(super) struct Access {
     #[serde(default)]
     pub allowed: bool,
     pub user: Option<User>,
+    #[serde(skip)]
+    cache_ttl: Option<Duration>,
 }
 
 #[derive(Deserialize)]
@@ -44,13 +46,7 @@ impl Expiry<[u8; 32], Arc<Access>> for Expiration {
         access: &Arc<Access>,
         _: Instant,
     ) -> Option<Duration> {
-        Some(Duration::from_secs(
-            if access.allowed || access.user.is_some() {
-                5
-            } else {
-                2
-            },
-        ))
+        Some(access.cache_ttl.unwrap_or(Duration::from_secs(2)))
     }
 }
 
@@ -199,6 +195,8 @@ impl Authorizer {
             body.extend_from_slice(&chunk);
         }
         let data: WireResponse = serde_json::from_slice(&body).ok()?;
-        Some(data.response.unwrap_or(data.direct))
+        let mut access = data.response.unwrap_or(data.direct);
+        access.cache_ttl = Some(Duration::from_secs(5));
+        Some(access)
     }
 }
