@@ -649,8 +649,8 @@ impl Clients {
             "site": site, "method": request.method().as_str(),
             "uri": request.uri().path_and_query().map_or("/", |uri| uri.as_str()),
             "path": percent_decode_str(request.uri().path()).decode_utf8_lossy(),
-            "content_type": request.headers().get(header::CONTENT_TYPE).and_then(|value| value.to_str().ok()).unwrap_or(""),
-            "next_action": request.headers().get("next-action").is_some_and(|value| !value.is_empty()),
+            "content_type": request.headers().get(header::CONTENT_TYPE).map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned()).unwrap_or_default(),
+            "next_action": request.headers().get("next-action").is_some_and(|value| !String::from_utf8_lossy(value.as_bytes()).trim().is_empty()),
             "length": length, "has_body": body, "header_bytes": header_bytes,
         }))
     }
