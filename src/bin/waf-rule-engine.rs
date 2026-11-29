@@ -347,6 +347,12 @@ impl Inspection {
     fn headers(&self) -> Result<HeaderMap, Status> {
         let mut result = HeaderMap::new();
         for (name, values) in self.header.iter().flatten() {
+            let Some(canonical) = go_canonical_header_name(name) else {
+                continue;
+            };
+            if canonical != *name {
+                continue;
+            }
             let name = HeaderName::from_bytes(name.as_bytes())
                 .map_err(|_| Status::unknown("invalid header name"))?;
             for value in values.iter().flatten() {
@@ -360,6 +366,25 @@ impl Inspection {
         }
         Ok(result)
     }
+}
+
+fn go_canonical_header_name(name: &str) -> Option<String> {
+    HeaderName::from_bytes(name.as_bytes()).ok()?;
+    let mut uppercase = true;
+    Some(
+        name.bytes()
+            .map(|byte| {
+                let result = if uppercase {
+                    byte.to_ascii_uppercase()
+                } else {
+                    byte.to_ascii_lowercase()
+                };
+                uppercase = byte == b'-';
+                result
+            })
+            .map(char::from)
+            .collect(),
+    )
 }
 
 #[derive(Clone, Copy)]
