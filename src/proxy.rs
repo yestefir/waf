@@ -1552,7 +1552,7 @@ async fn module_rejection(
         record_module_blocked(clients, audit, stage, category, rule, reason, emit).await;
     }
     if response_body {
-        return withheld_response(ray.as_deref());
+        return withheld_response();
     }
     let status = decision.status();
     let body = if matches!(
@@ -1834,7 +1834,7 @@ impl Detection<'_> {
                 );
                 response
             }
-            Self::Rule(_) if response => withheld_response(ray.as_deref()),
+            Self::Rule(_) if response => withheld_response(),
             Self::Rule(_) | Self::NextJs(_) => {
                 error(StatusCode::FORBIDDEN, "request blocked by waf")
             }
@@ -1869,10 +1869,10 @@ fn with_ray(mut response: Response<Body>, ray: Option<String>) -> Response<Body>
     response
 }
 
-fn withheld_response(ray: Option<&str>) -> Response<Body> {
+fn withheld_response() -> Response<Body> {
     let mut out = (
         StatusCode::INTERNAL_SERVER_ERROR,
-        axum::Json(serde_json::json!({"error": "response withheld by waf", "ray": ray})),
+        axum::Json(serde_json::json!({"error": "response withheld by waf"})),
     )
         .into_response();
     out.headers_mut()
