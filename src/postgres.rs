@@ -95,11 +95,8 @@ pub(crate) struct MigrationSummary {
 struct MigrationItem {
     id: i64,
     name: String,
-    #[serde(
-        skip_serializing_if = "Option::is_none",
-        with = "::time::serde::rfc3339::option"
-    )]
-    applied_at: Option<::time::OffsetDateTime>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    applied_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     duration_ms: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -108,6 +105,19 @@ struct MigrationItem {
 
 fn migration_checksum(sql: &str) -> ring::digest::Digest {
     ring::digest::digest(&ring::digest::SHA256, sql.replace("\r\n", "\n").as_bytes())
+}
+
+fn go_migration_timestamp(value: ::time::OffsetDateTime) -> String {
+    let value = value.to_offset(::time::UtcOffset::UTC);
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        value.year(),
+        u8::from(value.month()),
+        value.day(),
+        value.hour(),
+        value.minute(),
+        value.second(),
+    )
 }
 
 pub struct Database {
@@ -602,7 +612,7 @@ impl Database {
                 let mut item = MigrationItem {
                     id,
                     name: name.clone(),
-                    applied_at: Some(applied_at),
+                    applied_at: Some(go_migration_timestamp(applied_at)),
                     duration_ms: (duration_ms != 0).then_some(i64::from(duration_ms)),
                     note: None,
                 };
