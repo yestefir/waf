@@ -521,22 +521,22 @@ impl Monitor {
         let epoch = now.div_euclid(BUCKET_MS);
         let index = epoch.rem_euclid(self.buckets.len() as i64) as usize;
         let bucket = &self.buckets[index];
-        if bucket.epoch.load(Ordering::Acquire) != epoch {
+        if bucket.epoch.load(Ordering::SeqCst) != epoch {
             let mut state = self.state.lock().expect("adaptive site");
-            if bucket.epoch.load(Ordering::Acquire) != epoch {
-                bucket.total.store(0, Ordering::Relaxed);
-                bucket.blocked.store(0, Ordering::Relaxed);
+            if bucket.epoch.load(Ordering::SeqCst) != epoch {
+                bucket.total.store(0, Ordering::SeqCst);
+                bucket.blocked.store(0, Ordering::SeqCst);
                 state.offenders[index].clear();
-                bucket.epoch.store(epoch, Ordering::Release);
+                bucket.epoch.store(epoch, Ordering::SeqCst);
             }
         }
-        bucket.total.fetch_add(1, Ordering::Relaxed);
+        bucket.total.fetch_add(1, Ordering::SeqCst);
         if blocked {
-            bucket.blocked.fetch_add(1, Ordering::Relaxed);
+            bucket.blocked.fetch_add(1, Ordering::SeqCst);
             if let Some(ip) = offender {
                 let mut state = self.state.lock().expect("adaptive site");
                 let offenders = &mut state.offenders[index];
-                if bucket.epoch.load(Ordering::Acquire) == epoch
+                if bucket.epoch.load(Ordering::SeqCst) == epoch
                     && (offenders.contains(ip) || offenders.len() < MAX_OFFENDERS)
                 {
                     offenders.insert(ip.to_owned());
@@ -547,15 +547,15 @@ impl Monitor {
     }
 
     fn evaluate(&self, now: i64, config: &Config) {
-        if now < self.next_eval.load(Ordering::Relaxed) {
+        if now < self.next_eval.load(Ordering::SeqCst) {
             return;
         }
         let mut state = self.state.lock().expect("adaptive site");
-        if now < self.next_eval.load(Ordering::Relaxed) {
+        if now < self.next_eval.load(Ordering::SeqCst) {
             return;
         }
         self.next_eval
-            .store(now + config.eval_interval_ms, Ordering::Relaxed);
+            .store(now + config.eval_interval_ms, Ordering::SeqCst);
         state.evaluate(now, &self.buckets, config);
     }
 }
@@ -567,12 +567,12 @@ impl MonitorState {
         let current_epoch = now.div_euclid(BUCKET_MS);
         let oldest = current_epoch - config.window_seconds / 5 + 1;
         for (index, bucket) in buckets.iter().enumerate() {
-            let epoch = bucket.epoch.load(Ordering::Acquire);
+            let epoch = bucket.epoch.load(Ordering::SeqCst);
             if epoch < oldest || epoch > current_epoch {
                 continue;
             }
-            window.total += bucket.total.load(Ordering::Relaxed);
-            window.blocked += bucket.blocked.load(Ordering::Relaxed);
+            window.total += bucket.total.load(Ordering::SeqCst);
+            window.blocked += bucket.blocked.load(Ordering::SeqCst);
             offenders.extend(self.offenders[index].iter().cloned());
         }
         window.offenders = offenders.len();
