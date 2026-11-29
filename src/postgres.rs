@@ -1193,19 +1193,19 @@ impl Database {
         )))
         .fetch_all(&mut *tx)
         .await?;
+        let mut drifted_go = Vec::new();
         for (id, applied_name, applied_checksum) in applied_go {
             match GO_MIGRATIONS.iter().find(|migration| migration.0 == id) {
-                Some((_, expected_name, expected_checksum))
-                    if !applied_name.eq_ignore_ascii_case(expected_name)
-                        || applied_checksum != *expected_checksum =>
-                {
-                    let detail = format!(
-                        "Go migration {id} {expected_name} differs from the applied migration"
-                    );
-                    if self.migrations.allow_drift {
-                        tracing::warn!(%detail, "PostgreSQL migration drift is allowed");
+                Some((_, expected_name, expected_checksum)) => {
+                    let reason = if !applied_name.eq_ignore_ascii_case(expected_name) {
+                        Some(format!("name was {applied_name:?}, now {expected_name:?}"))
+                    } else if applied_checksum != *expected_checksum {
+                        Some("SQL changed after it was applied".to_owned())
                     } else {
-                        return Err(sqlx::Error::Protocol(detail));
+                        None
+                    };
+                    if let Some(reason) = reason {
+                        drifted_go.push((id, applied_name, reason));
                     }
                 }
                 None => tracing::warn!(
@@ -1213,7 +1213,24 @@ impl Database {
                     name = %applied_name,
                     "PostgreSQL migration is recorded but unknown to this build; ignoring"
                 ),
-                _ => {}
+            }
+        }
+        if !drifted_go.is_empty() {
+            let mut details = String::new();
+            for (id, name, reason) in &drifted_go {
+                details.push_str(&format!("\n  {id} {name}: {reason}"));
+            }
+            if self.migrations.allow_drift {
+                tracing::warn!(
+                    "migrate: WARNING: applied migrations were modified (drift allowed):{details}"
+                );
+            } else {
+                return Err(sqlx::Error::Protocol(
+                    format!(
+                        "migrate: applied migration was modified; edit history only through a new migration (WAF_DB_MIGRATIONS_ALLOW_DRIFT=true overrides in development):{details}"
+                    )
+                    .into(),
+                ));
             }
         }
         tx.commit().await?;

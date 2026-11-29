@@ -191,6 +191,7 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 - `migrations_run=false` Rust ledger’ındaki eksik ve drift eden kayıtları da kontrol ediyor; Go uyumlu migration RPC özetini genişletmiyor.
 - PostgreSQL migration runner’ı Rust ledger’ındaki bilinmeyen kayıtları uyarıp yok sayıyor ve out-of-order uygulama için Go gibi uyarı veriyor.
 - PostgreSQL migration ledger `applied_at` alanı Go gibi transaction zamanını (`now()`) kaydediyor.
+- Eski Go migration ledger’ındaki drift hatası tüm name/checksum farklarını Go’nun `migrate:` hata biçiminde listeliyor; drift izni uyarısı da birleştirilmiş ayrıntı taşıyor.
 - gopkg.in/yaml.v3 boolean resolver yalnız true/True/TRUE ve false/False/FALSE değerlerini tanıyor; reputation ve ip-filter artık YAML 1.1 yes/no/on/off stringlerini bool olarak kabul etmiyor.
 - Proxy Start, Go gibi hazır olmayan dependency için modül kimlikli plain-error Unknown kodunu; module/proxy çakışmaları ve request-limits/rule inspection policy doğrulaması da Go startup error’ları gibi Unknown kodunu kullanıyor.
 - Modular proxy listener bind hataları gerçek hata ayrıntısıyla Start çağrısına dönüyor; yalnız başarıyla başladıktan sonraki Serve hataları Go gibi `Host.fail` çağırıyor.
