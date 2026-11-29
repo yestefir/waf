@@ -192,7 +192,7 @@ async fn serve(
             .with_modules(modular.as_ref().map(|runtime| runtime.clients.clone())),
         );
         let mut app = Router::new()
-            .route("/__waf/health", any(health))
+            .route("/__waf/health", any(proxy::health))
             .route("/__waf/ready", get(proxy::ready))
             .fallback(proxy::handle);
         if let Some(runtime) = &modular {
@@ -360,10 +360,6 @@ async fn serve_stop(module_stop: Option<CancellationToken>) {
         Some(stop) => stop.cancelled().await,
         None => shutdown_signal().await,
     }
-}
-
-async fn health() -> impl IntoResponse {
-    (StatusCode::OK, "ok\n")
 }
 
 async fn proxy_metrics() -> impl IntoResponse {
