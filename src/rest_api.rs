@@ -3,8 +3,12 @@ use std::{
     env,
     error::Error,
     ffi::OsString,
+    future::Future,
+    io,
     path::PathBuf,
+    pin::Pin,
     sync::{Arc, RwLock},
+    task::{Context, Poll},
     time::Duration,
 };
 
@@ -19,6 +23,7 @@ use axum::{
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::{net::TcpListener, sync::Mutex, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 use tonic::Status;
@@ -195,11 +200,11 @@ async fn dispatch(State(state): State<HttpState>, request: Request<Body>) -> Res
         };
     }
     let route = route.expect("route checked");
-    let remaining = context
-        .deadline()
-        .map(|deadline| deadline.saturating_duration_since(std::time::Instant::now()))
-        .unwrap_or_default();
-    let body = match tokio::time::timeout(remaining, to_bytes(request.into_body(), 64 * 1024)).await
+    let body = match tokio::time::timeout(
+        Duration::from_secs(10),
+        to_bytes(request.into_body(), 64 * 1024),
+    )
+    .await
     {
         Ok(Ok(body)) => body,
         Ok(Err(_)) | Err(_) => {
@@ -824,13 +829,16 @@ async fn serve_http(
                 let (stream, _) = accepted?;
                 let app = app.clone();
                 let tls = tls.clone();
+                let connection_shutdown = shutdown.clone();
                 connections.spawn(async move {
                     if let Some(tls) = tls {
-                        if let Ok(stream) = tls.accept(stream).await {
-                            serve_connection(stream, app).await;
+                        if let Ok(Ok(stream)) =
+                            tokio::time::timeout(Duration::from_secs(5), tls.accept(stream)).await
+                        {
+                            serve_connection(stream, app, connection_shutdown).await;
                         }
                     } else {
-                        serve_connection(stream, app).await;
+                        serve_connection(stream, app, connection_shutdown).await;
                     }
                 });
             }
@@ -841,7 +849,7 @@ async fn serve_http(
     Ok(())
 }
 
-async fn serve_connection<I>(io: I, app: Router)
+async fn serve_connection<I>(io: I, app: Router, shutdown: CancellationToken)
 where
     I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -856,7 +864,103 @@ where
         .timer(TokioTimer::new())
         .header_read_timeout(Duration::from_secs(5))
         .max_buf_size(16 * 1024);
-    let _ = builder
-        .serve_connection_with_upgrades(TokioIo::new(io), service)
-        .await;
+    let mut connection = Box::pin(builder.serve_connection_with_upgrades(
+        TokioIo::new(TimeoutIo::new(
+            io,
+            Duration::from_secs(30),
+            Duration::from_secs(65),
+        )),
+        service,
+    ));
+    tokio::select! {
+        () = shutdown.cancelled() => {
+            connection.as_mut().graceful_shutdown();
+            let _ = connection.await;
+        }
+        _ = &mut connection => {}
+    }
+}
+
+struct TimeoutIo<T> {
+    inner: T,
+    read_timeout: Duration,
+    write_timeout: Duration,
+    read_deadline: Pin<Box<tokio::time::Sleep>>,
+    write_deadline: Pin<Box<tokio::time::Sleep>>,
+}
+
+impl<T> TimeoutIo<T> {
+    fn new(inner: T, read_timeout: Duration, write_timeout: Duration) -> Self {
+        let now = tokio::time::Instant::now();
+        Self {
+            inner,
+            read_timeout,
+            write_timeout,
+            read_deadline: Box::pin(tokio::time::sleep_until(now + read_timeout)),
+            write_deadline: Box::pin(tokio::time::sleep_until(now + write_timeout)),
+        }
+    }
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for TimeoutIo<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.read_deadline.as_mut().poll(context).is_ready() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "REST API read timeout",
+            )));
+        }
+        let before = buffer.filled().len();
+        let result = Pin::new(&mut self.inner).poll_read(context, buffer);
+        if matches!(&result, Poll::Ready(Ok(())) if buffer.filled().len() > before) {
+            let deadline = tokio::time::Instant::now() + self.read_timeout;
+            self.read_deadline.as_mut().reset(deadline);
+        }
+        result
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for TimeoutIo<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.write_deadline.as_mut().poll(context).is_ready() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "REST API write timeout",
+            )));
+        }
+        let result = Pin::new(&mut self.inner).poll_write(context, buffer);
+        if matches!(&result, Poll::Ready(Ok(written)) if *written > 0) {
+            let deadline = tokio::time::Instant::now() + self.write_timeout;
+            self.write_deadline.as_mut().reset(deadline);
+        }
+        result
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.write_deadline.as_mut().poll(context).is_ready() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "REST API write timeout",
+            )));
+        }
+        Pin::new(&mut self.inner).poll_flush(context)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.write_deadline.as_mut().poll(context).is_ready() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "REST API write timeout",
+            )));
+        }
+        Pin::new(&mut self.inner).poll_shutdown(context)
+    }
 }
