@@ -100,6 +100,9 @@ struct RedisState {
     max_idle_conns: Option<usize>,
     min_idle_conns: usize,
     warming: AtomicBool,
+    max_retries: usize,
+    min_retry_delay: Duration,
+    max_retry_delay: Duration,
     client: redis::Client,
     connection_options: ConnectionManagerConfig,
     script: redis::Script,
@@ -186,6 +189,11 @@ impl RedisPoolLease {
             Instant::now() + jittered_lifetime(lifetime, self.slot.max_lifetime_jitter)
         });
         *self.slot.expires_at.lock().expect("Redis slot expiration") = expires;
+    }
+
+    fn mark_disconnected(&self) {
+        self.slot.connected.store(false, Ordering::Relaxed);
+        *self.slot.expires_at.lock().expect("Redis slot expiration") = None;
     }
 }
 
@@ -323,6 +331,58 @@ impl RedisState {
         }
         while pending.join_next().await.is_some() {}
         self.warming.store(false, Ordering::Release);
+    }
+
+    async fn load_state(&self) -> Option<State> {
+        for attempt in 0..=self.max_retries {
+            let Some(lease) = self.acquire().await else {
+                if attempt == self.max_retries {
+                    return None;
+                }
+                tokio::time::sleep(redis_retry_delay(
+                    attempt + 1,
+                    self.min_retry_delay,
+                    self.max_retry_delay,
+                ))
+                .await;
+                continue;
+            };
+            let mut connection = lease.connection.clone();
+            let result: Result<(Option<String>, Option<String>), redis::RedisError> =
+                redis::cmd("MGET")
+                    .arg(&self.state_key)
+                    .arg(&self.version_key)
+                    .query_async(&mut connection)
+                    .await;
+            match result {
+                Ok((enabled, version)) => {
+                    lease.mark_connected();
+                    let enabled = match enabled.as_deref() {
+                        None | Some("false" | "False" | "FALSE" | "0" | "f" | "F") => false,
+                        Some("true" | "True" | "TRUE" | "1" | "t" | "T") => true,
+                        _ => return None,
+                    };
+                    let version = version.map_or(Some(0), |version| version.parse::<u64>().ok())?;
+                    return Some(State { enabled, version });
+                }
+                Err(error) => {
+                    if error.is_io_error() {
+                        lease.mark_disconnected();
+                    }
+                    if attempt == self.max_retries || !redis_command_should_retry(&error) {
+                        return None;
+                    }
+                    drop(lease);
+                    tokio::time::sleep(redis_retry_delay(
+                        attempt + 1,
+                        self.min_retry_delay,
+                        self.max_retry_delay,
+                    ))
+                    .await;
+                }
+            }
+        }
+        None
     }
 }
 
@@ -527,12 +587,12 @@ impl Maintenance {
             }
             url.set_fragment((url.scheme() == "rediss" && skip_verify).then_some("insecure"));
             let options = ConnectionManagerConfig::new()
-                .set_min_delay(min_retry_delay)
-                .set_max_delay(max_retry_delay)
+                .set_min_delay(Duration::from_millis(100))
+                .set_max_delay(Duration::from_millis(100))
                 .set_exponent_base(2.0)
                 .set_response_timeout(response_timeout)
                 .set_connection_timeout(connection_timeout)
-                .set_number_of_retries(retries);
+                .set_number_of_retries(5);
             let client = redis::Client::open(url).map_err(|_| "invalid maintenance.redis_url")?;
             let now = Instant::now();
             let connections = (0..connection_count)
@@ -562,6 +622,9 @@ impl Maintenance {
                 max_idle_conns,
                 min_idle_conns,
                 warming: AtomicBool::new(false),
+                max_retries: retries,
+                min_retry_delay,
+                max_retry_delay,
                 client,
                 connection_options: options,
                 script: redis::Script::new(SET_STATE),
@@ -624,26 +687,7 @@ impl Maintenance {
         let Some(redis) = &self.redis else {
             return;
         };
-        let read = async {
-            let lease = redis.acquire().await?;
-            let mut connection = lease.connection.clone();
-            let values: (Option<String>, Option<String>) = redis::cmd("MGET")
-                .arg(&redis.state_key)
-                .arg(&redis.version_key)
-                .query_async(&mut connection)
-                .await
-                .ok()?;
-            lease.mark_connected();
-            let (enabled, version) = values;
-            let enabled = match enabled.as_deref() {
-                None | Some("false" | "False" | "FALSE" | "0" | "f" | "F") => false,
-                Some("true" | "True" | "TRUE" | "1" | "t" | "T") => true,
-                _ => return None,
-            };
-            let version = version.map_or(Some(0), |version| version.parse::<u64>().ok())?;
-            Some(State { enabled, version })
-        };
-        let next = timeout(Duration::from_millis(300), read)
+        let next = timeout(Duration::from_millis(300), redis.load_state())
             .await
             .ok()
             .flatten();
@@ -673,22 +717,51 @@ impl Maintenance {
 
     pub async fn set(&self, next: State) -> Result<(), SetError> {
         if let Some(redis) = &self.redis {
-            let lease = redis.acquire().await.ok_or(SetError::Unavailable)?;
-            let mut connection = lease.connection.clone();
-            let mut command = redis.script.prepare_invoke();
-            command
-                .key(&redis.state_key)
-                .key(&redis.version_key)
-                .arg(next.enabled.to_string())
-                .arg(next.version.to_string());
-            let answer = command
-                .invoke_async(&mut connection)
-                .await
-                .map_err(|_| SetError::Unavailable);
-            if answer.is_ok() {
-                lease.mark_connected();
+            let mut answer = None;
+            for attempt in 0..=redis.max_retries {
+                let Some(lease) = redis.acquire().await else {
+                    if attempt == redis.max_retries {
+                        break;
+                    }
+                    tokio::time::sleep(redis_retry_delay(
+                        attempt + 1,
+                        redis.min_retry_delay,
+                        redis.max_retry_delay,
+                    ))
+                    .await;
+                    continue;
+                };
+                let mut connection = lease.connection.clone();
+                let mut command = redis.script.prepare_invoke();
+                command
+                    .key(&redis.state_key)
+                    .key(&redis.version_key)
+                    .arg(next.enabled.to_string())
+                    .arg(next.version.to_string());
+                match command.invoke_async(&mut connection).await {
+                    Ok(value) => {
+                        lease.mark_connected();
+                        answer = Some(value);
+                        break;
+                    }
+                    Err(error) => {
+                        if error.is_io_error() {
+                            lease.mark_disconnected();
+                        }
+                        if attempt == redis.max_retries || !redis_command_should_retry(&error) {
+                            break;
+                        }
+                        drop(lease);
+                        tokio::time::sleep(redis_retry_delay(
+                            attempt + 1,
+                            redis.min_retry_delay,
+                            redis.max_retry_delay,
+                        ))
+                        .await;
+                    }
+                }
             }
-            let answer = answer?;
+            let answer = answer.ok_or(SetError::Unavailable)?;
             if !answer {
                 return Err(SetError::Stale);
             }
@@ -1033,4 +1106,31 @@ fn jittered_lifetime(lifetime: Duration, jitter: Duration) -> Duration {
     let offset = u64::from_ne_bytes(bytes) as u128 % width;
     let nanos = lifetime.as_nanos() as i128 + offset as i128 - jitter_ns as i128;
     Duration::from_nanos(nanos.max(0) as u64)
+}
+
+fn redis_command_should_retry(error: &redis::RedisError) -> bool {
+    matches!(
+        error.retry_method(),
+        redis::RetryMethod::Reconnect
+            | redis::RetryMethod::RetryImmediately
+            | redis::RetryMethod::WaitAndRetry
+    )
+}
+
+fn redis_retry_delay(attempt: usize, min: Duration, max: Duration) -> Duration {
+    if min.is_zero() {
+        return Duration::ZERO;
+    }
+    let min_ns = min.as_nanos();
+    let max_ns = max.as_nanos();
+    let shift = attempt.min(127) as u32;
+    let width = min_ns.checked_shl(shift).unwrap_or(u128::MAX).max(1);
+    let mut bytes = [0; 8];
+    let random = if SystemRandom::new().fill(&mut bytes).is_ok() {
+        u64::from_ne_bytes(bytes) as u128
+    } else {
+        0
+    };
+    let delay = min_ns.saturating_add(random % width).min(max_ns);
+    Duration::from_nanos(delay.min(i64::MAX as u128) as u64)
 }
