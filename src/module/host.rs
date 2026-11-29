@@ -592,8 +592,8 @@ impl Host {
         token: &str,
         shutdown: CancellationToken,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        if local_address(&listener.local_addr()?.to_string()).is_none() {
-            return Err("module listener must use a numeric loopback address".into());
+        if local_address(&listener.local_addr()?.to_string()).is_none() || token.len() < 32 {
+            return Err("runtime requires loopback listener and a per-process token".into());
         }
         let expected = bearer(token)?;
         let authenticate = move |request: Request<()>| {
