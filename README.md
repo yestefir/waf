@@ -388,7 +388,9 @@ sürümle gelen güncelleme 409 alır.
 
 `maintenance.redis_url` ayarlanırsa replikalar Go ile aynı Redis durum
 ve sürüm anahtarlarını kullanır. Diğer replikalar değişikliği yaklaşık
-bir saniyede görür. Redis kesintisinde son bilinen durum uygulanır.
+bir saniyede görür. Redis URL'sindeki `dial_timeout`, `read_timeout` ve
+`write_timeout` bağlantı ve komut socket sürelerini ayarlar. Redis
+kesintisinde son bilinen durum uygulanır.
 İlk durum henüz alınamadıysa proxy 503 döndürür.
 
 Giriş ve oturum uçları, statik kaynaklar ile doğrulanmış crawler’ların
