@@ -599,10 +599,13 @@ async fn dispatch(
         }
         ("GET", "/api/defense") => match services.gear.as_ref() {
             Some(client) => {
-                let state = client
+                let state = match client
                     .call_with_timeout::<_, Value>("challenge.status", json!({}), timeout)
                     .await
-                    .map_err(|_| Status::unavailable("defense status unavailable"))?;
+                {
+                    Ok(state) => state,
+                    Err(_) => return make_response(503, json!({"error":"waf data unavailable"})),
+                };
                 let sites = state["sites"]
                     .as_array()
                     .into_iter()
@@ -642,24 +645,38 @@ async fn dispatch(
             ),
         },
         ("GET", "/metrics") => {
-            let events = optional_call(
+            let events = match optional_call(
                 services.postgres.as_ref(),
                 "postgres.events.stats",
                 json!({}),
                 timeout,
             )
-            .await?
+            .await
+            {
+                Ok(events) => events,
+                Err(_) => {
+                    return make_response(503, json!({"error":"event stats unavailable"}));
+                }
+            }
             .unwrap_or(json!({"total_events":0,"by_category":{}}));
-            let requests = optional_call(
+            let requests = match optional_call(
                 services.postgres.as_ref(),
                 "postgres.requests.stats",
                 json!({}),
                 timeout,
             )
-            .await?
+            .await
+            {
+                Ok(requests) => requests,
+                Err(_) => {
+                    return make_response(503, json!({"error":"event stats unavailable"}));
+                }
+            }
             .unwrap_or(json!(0));
             let rules = optional_call(services.rules.as_ref(), "rules.status", json!({}), timeout)
-                .await?
+                .await
+                .ok()
+                .flatten()
                 .unwrap_or(json!({}));
             let rate = optional_call(
                 services.rate.as_ref(),
@@ -667,11 +684,15 @@ async fn dispatch(
                 json!({}),
                 timeout,
             )
-            .await?
+            .await
+            .ok()
+            .flatten()
             .unwrap_or(json!({}));
             let runtime =
                 optional_call(services.rules.as_ref(), "rules.runtime", json!({}), timeout)
-                    .await?
+                    .await
+                    .ok()
+                    .flatten()
                     .unwrap_or(json!({}));
             let mut body = format!(
                 "# TYPE waf_requests_total counter\nwaf_requests_total {}\n# TYPE waf_events_total counter\nwaf_events_total {}\n# TYPE waf_rule_snapshot_version gauge\nwaf_rule_snapshot_version {}\n# TYPE waf_rule_persistent_version gauge\nwaf_rule_persistent_version {}\n# TYPE waf_rule_request_count gauge\nwaf_rule_request_count {}\n# TYPE waf_rule_response_count gauge\nwaf_rule_response_count {}\n# TYPE waf_rule_reload_attempts_total counter\nwaf_rule_reload_attempts_total {}\n# TYPE waf_rule_reload_successes_total counter\nwaf_rule_reload_successes_total {}\n# TYPE waf_rule_reload_failures_total counter\nwaf_rule_reload_failures_total {}\n# TYPE waf_runtime_applied_version gauge\nwaf_runtime_applied_version {}\n# TYPE waf_rate_limit_enabled gauge\nwaf_rate_limit_enabled {}\n# TYPE waf_rate_limit_configurable gauge\nwaf_rate_limit_configurable {}\n# TYPE waf_rate_limit_fallback gauge\nwaf_rate_limit_fallback {}\n# TYPE waf_rate_limit_redis_errors counter\nwaf_rate_limit_redis_errors {}\n",
@@ -773,17 +794,13 @@ async fn dispatch(
             let Some(client) = services.challenge.as_ref() else {
                 return make_response(503, json!({"error":"challenge yapılandırılmamış"}));
             };
-            (
-                200,
-                client
-                    .call_with_timeout::<_, Value>(
-                        "challenge.sites",
-                        json!({"sites":sites}),
-                        timeout,
-                    )
-                    .await
-                    .map_err(|_| Status::unavailable("waf data unavailable"))?,
-            )
+            match client
+                .call_with_timeout::<_, Value>("challenge.sites", json!({"sites":sites}), timeout)
+                .await
+            {
+                Ok(value) => (200, value),
+                Err(_) => return make_response(503, json!({"error":"waf data unavailable"})),
+            }
         }
         ("PUT", "/internal/challenge/sites") => {
             let Some(client) = services.challenge.as_ref() else {
@@ -818,17 +835,17 @@ async fn dispatch(
             let Some(enabled) = enabled else {
                 return make_response(400, json!({"error":"enabled true, false veya null olmalı"}));
             };
-            (
-                200,
-                client
-                    .call_with_timeout::<_, Value>(
-                        "challenge.site.set",
-                        json!({"site":site,"enabled":enabled}),
-                        timeout,
-                    )
-                    .await
-                    .map_err(|_| Status::unavailable("waf data unavailable"))?,
-            )
+            match client
+                .call_with_timeout::<_, Value>(
+                    "challenge.site.set",
+                    json!({"site":site,"enabled":enabled}),
+                    timeout,
+                )
+                .await
+            {
+                Ok(value) => (200, value),
+                Err(_) => return make_response(503, json!({"error":"waf data unavailable"})),
+            }
         }
         ("PUT", "/internal/maintenance") => {
             let Some(client) = services.maintenance.as_ref() else {
