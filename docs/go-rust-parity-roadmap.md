@@ -116,6 +116,6 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 - Proxy rule-engine body ve response inspection RPC kesintileri Go’daki `body protection unavailable` ve `response protection unavailable` 503 gövdelerini döndürüyor.
 - Go `protectBody` gibi, request body `Content-Type` önce parse ediliyor, non-identity encoding binary içeriklerde de 415 ile reddediliyor ve inspection/read body hata metinleri eşleniyor.
 - Multipart inspection, Go gibi ilk disposition/transfer-encoding başlığını kullanıyor; hatalı disposition’lı ve tanınmayan transfer-encoding’li part içeriğini reddetmeden tarıyor, yalnız `quoted-printable`’ı decode ediyor.
-- Multipart `filename*` çözümlemesi Go MIME parser’ının desteklediği `UTF-8`/`US-ASCII` charset’lerini ve hatalı percent escape fallback’ini izliyor.
+- Multipart `filename*` ve RFC 2231 devam parçaları Go MIME parser’ının `UTF-8`/`US-ASCII` charset, segment sırası ve hatalı percent escape fallback davranışını izliyor.
 - JSON body inspection, Go `json.Decoder.Token` gibi ardışık root JSON değerlerini de tarıyor; parse hatasında ham gövde fallback’i korunuyor.
 - Next.js image target denetimi Go `url.Parse` hatasında alarm üretmiyor; scheme ve hostname sonundaki tek nokta Go ile aynı karşılaştırılıyor.

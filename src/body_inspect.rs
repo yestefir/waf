@@ -429,16 +429,7 @@ fn part_headers(raw: &[u8]) -> Option<(String, Option<String>, bool)> {
         .filter(|metadata| metadata.subtype().as_str() == "form-data")
         .and_then(|metadata| metadata.get_param("name"))
         .map_or_else(String::new, |value| value.as_str().to_owned());
-    let filename = disposition
-        .as_ref()
-        .and_then(|metadata| metadata.get_param("filename*"))
-        .and_then(|value| decode_filename_star(value.as_str()))
-        .or_else(|| {
-            disposition
-                .as_ref()
-                .and_then(|metadata| metadata.get_param("filename"))
-                .map(|value| value.as_str().to_owned())
-        });
+    let filename = disposition.as_ref().and_then(filename_parameter);
     let transfer = fields
         .iter()
         .find(|field| field.name.eq_ignore_ascii_case("content-transfer-encoding"));
@@ -451,14 +442,62 @@ fn part_headers(raw: &[u8]) -> Option<(String, Option<String>, bool)> {
     ))
 }
 
-fn decode_filename_star(value: &str) -> Option<String> {
+fn filename_parameter(metadata: &mime::Mime) -> Option<String> {
+    let parameters = metadata
+        .params()
+        .map(|(name, value)| {
+            (
+                name.as_str().to_ascii_lowercase(),
+                value.as_str().to_owned(),
+            )
+        })
+        .collect::<std::collections::HashMap<_, _>>();
+    let plain = parameters.get("filename").cloned();
+    if let Some(extended) = parameters.get("filename*") {
+        return decode_filename_star(extended)
+            .map(|decoded| String::from_utf8_lossy(&decoded).into_owned())
+            .or(plain);
+    }
+    let mut decoded = Vec::new();
+    let mut found = false;
+    for index in 0usize.. {
+        let plain_key = format!("filename*{index}");
+        let encoded_key = format!("filename*{index}*");
+        if let Some(value) = parameters.get(&plain_key) {
+            decoded.extend_from_slice(value.as_bytes());
+            found = true;
+        } else if let Some(value) = parameters.get(&encoded_key) {
+            found = true;
+            if index == 0 {
+                if let Some(value) = decode_filename_star(value) {
+                    decoded.extend_from_slice(&value);
+                }
+            } else if let Some(value) = percent_hex_unescape(value) {
+                decoded.extend_from_slice(&value);
+            }
+        } else {
+            break;
+        }
+    }
+    if found {
+        Some(String::from_utf8_lossy(&decoded).into_owned())
+    } else {
+        plain
+    }
+}
+
+fn decode_filename_star(value: &str) -> Option<Vec<u8>> {
     let mut parts = value.splitn(3, '\'');
     let charset = parts.next()?.to_ascii_lowercase();
     parts.next()?;
     if !matches!(charset.as_str(), "utf-8" | "us-ascii") {
         return None;
     }
-    let encoded = parts.next()?.as_bytes();
+    percent_hex_unescape(parts.next()?)
+}
+
+fn percent_hex_unescape(value: &str) -> Option<Vec<u8>> {
+    let encoded = value.as_bytes();
     let mut decoded = Vec::with_capacity(encoded.len());
     let mut index = 0;
     while index < encoded.len() {
@@ -472,7 +511,7 @@ fn decode_filename_star(value: &str) -> Option<String> {
             index += 1;
         }
     }
-    Some(String::from_utf8_lossy(&decoded).into_owned())
+    Some(decoded)
 }
 
 fn hex_digit(byte: u8) -> Option<u8> {
