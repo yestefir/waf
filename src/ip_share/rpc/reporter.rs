@@ -22,7 +22,7 @@ use crate::ip_share::push::{
 };
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
-type Marks = BTreeMap<IpAddr, Stamp>;
+type Marks = BTreeMap<String, Stamp>;
 const MAX_STATE: u64 = 16 * 1024 * 1024;
 const RPC_TIMEOUT: Duration = Duration::from_secs(120);
 const VISITOR_PAGE: usize = 1000;
@@ -37,25 +37,76 @@ struct Batch {
     entries: Vec<Entry>,
 }
 
-#[derive(Clone, Default, Deserialize, Serialize)]
-#[serde(default)]
+#[derive(Clone, Default, Serialize)]
 struct State {
     next_seq: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pending: Option<Batch>,
-    #[serde(deserialize_with = "read_marks")]
     ban_marks: Marks,
-    #[serde(
-        deserialize_with = "read_marks",
-        skip_serializing_if = "BTreeMap::is_empty"
-    )]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     offender_marks: Marks,
     #[serde(skip)]
     trust_marks: Marks,
 }
 
-fn read_marks<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Marks, D::Error> {
-    Ok(Option::<Marks>::deserialize(input)?.unwrap_or_default())
+impl<'de> Deserialize<'de> for State {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct StateVisitor;
+
+        impl<'de> DeVisitor<'de> for StateVisitor {
+            type Value = State;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("IP share state")
+            }
+
+            fn visit_unit<E>(self) -> Result<State, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(State::default())
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<State, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut state = State::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    let raw = map.next_value::<Box<serde_json::value::RawValue>>()?;
+                    if key.eq_ignore_ascii_case("next_seq") {
+                        decode_field::<A::Error, _>(&raw, &mut state.next_seq)?;
+                    } else if key.eq_ignore_ascii_case("pending") {
+                        state.pending =
+                            serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)?;
+                    } else if key.eq_ignore_ascii_case("ban_marks") {
+                        merge_marks::<A::Error>(&raw, &mut state.ban_marks)?;
+                    } else if key.eq_ignore_ascii_case("offender_marks") {
+                        merge_marks::<A::Error>(&raw, &mut state.offender_marks)?;
+                    }
+                }
+                Ok(state)
+            }
+        }
+
+        deserializer.deserialize_any(StateVisitor)
+    }
+}
+
+fn merge_marks<E>(raw: &serde_json::value::RawValue, marks: &mut Marks) -> Result<(), E>
+where
+    E: serde::de::Error,
+{
+    if raw.get().trim() == "null" {
+        marks.clear();
+    } else {
+        let decoded: Marks = serde_json::from_str(raw.get()).map_err(E::custom)?;
+        marks.extend(decoded);
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -326,7 +377,7 @@ impl Reporter {
                 .flatten()
                 .filter_map(|ban| {
                     let ip = canonical_ip(&ban.ip)?;
-                    active.insert(ip);
+                    active.insert(ip.to_string());
                     if ban.expires_at.is_some_and(|expires| expires <= now) {
                         return None;
                     }
@@ -368,10 +419,12 @@ impl Reporter {
             }
             if state
                 .ban_marks
-                .get(&ip)
+                .get(&ip.to_string())
                 .is_none_or(|at| at.0 < ban.created_at)
             {
-                state.ban_marks.insert(ip, Stamp(ban.created_at));
+                state
+                    .ban_marks
+                    .insert(ip.to_string(), Stamp(ban.created_at));
                 entries.push(Entry {
                     ip,
                     kind: Kind::Attack,
@@ -415,10 +468,10 @@ impl Reporter {
             if let Some(ip) = canonical_ip(&row.ip)
                 && state
                     .offender_marks
-                    .get(&ip)
+                    .get(&ip.to_string())
                     .is_none_or(|at| now - at.0 >= self.policy.offender_resend)
             {
-                state.offender_marks.insert(ip, Stamp(now));
+                state.offender_marks.insert(ip.to_string(), Stamp(now));
                 entries.push(Entry {
                     ip,
                     kind: Kind::Attack,
@@ -442,7 +495,7 @@ impl Reporter {
                     self.trust_queue.extend(rows.into_iter().filter(|ip| {
                         state
                             .trust_marks
-                            .get(ip)
+                            .get(&ip.to_string())
                             .is_none_or(|at| now - at.0 >= self.policy.trust_refresh)
                     }));
                 }
@@ -455,10 +508,10 @@ impl Reporter {
             };
             if state
                 .trust_marks
-                .get(&ip)
+                .get(&ip.to_string())
                 .is_none_or(|at| now - at.0 >= self.policy.trust_refresh)
             {
-                state.trust_marks.insert(ip, Stamp(now));
+                state.trust_marks.insert(ip.to_string(), Stamp(now));
                 entries.push(Entry {
                     ip,
                     kind: Kind::Trust,
