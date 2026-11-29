@@ -6,7 +6,7 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 
 | Sıra | Go modülü | Rust karşılığı | Durum |
 | ---: | --- | --- | --- |
-| 1 | `sdk` | `src/module/` | Manifest doğrulama sırası/hataları, Go uyumlu zero/null defaults, signed protocol ve typed requirement decode’u; event/envelope ham JSON taşıması, tekrarlı alanlarda son değer kuralı, `handle_raw`, service/event/Stop hook caller context’i; config/stop davranışı, `Fail(err)` ilk hata aktarımı, Windows kaynak snapshot’ında kısmi hata davranışı, immediate Serve teardown, stop sırasında shared client kapatma, lifecycle panic ve deadline hata metinleri eşitlendi; lifecycle ve wire denetimi sürüyor |
+| 1 | `sdk` | `src/module/` | Manifest doğrulama sırası/hataları, Go uyumlu zero/null defaults, signed protocol ve typed requirement decode’u; event/envelope ham JSON taşıması, tekrarlı alanlarda son değer kuralı, `handle_raw`, service/event/Stop hook caller context’i; config dizin hazırlığı, `load_config_file` ve `load_config_with_defaults`, stop davranışı, `Fail(err)` ilk hata aktarımı, Windows kaynak snapshot’ında kısmi hata davranışı, immediate Serve teardown, stop sırasında shared client kapatma, lifecycle panic ve deadline hata metinleri eşitlendi; lifecycle ve wire denetimi sürüyor |
 | 2 | `client-ip` | `src/bin/waf-client-ip.rs`, `src/client_ip.rs` | İlk farklar kapatıldı; tam denetim sürüyor |
 | 3 | `request-limits` | `src/bin/waf-request-limits.rs` | İlk farklar kapatıldı; tam denetim sürüyor |
 | 4 | `ip-filter` | `src/bin/waf-ip-filter.rs` | İlk karşılaştırma yapıldı; regex ve tüm sınır durumları bekliyor |

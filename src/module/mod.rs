@@ -18,7 +18,7 @@ use tonic::{
     transport::{Channel, Endpoint},
 };
 
-pub use config::{create_config, load_config};
+pub use config::{create_config, load_config, load_config_file, load_config_with_defaults};
 pub use host::{Hooks, Host, HostBuilder, run, run_with_args, wait_for_signal};
 
 #[derive(Clone)]
