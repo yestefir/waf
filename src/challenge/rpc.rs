@@ -164,7 +164,7 @@ struct Change {
 }
 
 fn decode<T: DeserializeOwned>(value: Value) -> Result<T, Status> {
-    serde_json::from_value(value).map_err(|_| Status::invalid_argument("invalid challenge request"))
+    serde_json::from_value(value).map_err(|_| Status::unknown("invalid challenge request"))
 }
 
 async fn check_redis(redis: &Client) -> Result<(), Status> {
@@ -174,7 +174,7 @@ async fn check_redis(redis: &Client) -> Result<(), Status> {
     }
     let reply: Reply = redis.call_with_timeout("redis.status", (), TIMEOUT).await?;
     if !reply.ready {
-        return Err(Status::unavailable("challenge Redis storage is not ready"));
+        return Err(Status::unknown("challenge Redis storage is not ready"));
     }
     Ok(())
 }
@@ -182,13 +182,13 @@ async fn check_redis(redis: &Client) -> Result<(), Status> {
 impl Service {
     async fn observe(&self, site: &str, ip: IpAddr, kind: &str) -> Result<(), Status> {
         if site.is_empty() {
-            return Err(Status::invalid_argument("challenge site required"));
+            return Err(Status::unknown("challenge site required"));
         }
         let observation = match kind {
             "clean" => Observation::Clean,
             "blocked" => Observation::Blocked,
             "challenged" => Observation::Challenged,
-            _ => return Err(Status::invalid_argument("invalid challenge observation")),
+            _ => return Err(Status::unknown("invalid challenge observation")),
         };
         if matches!(observation, Observation::Blocked) {
             let now = now_ms();
@@ -261,9 +261,7 @@ impl Service {
                 )
                 .await?;
             if reply.difficulty > 20 {
-                return Err(Status::failed_precondition(
-                    "invalid adaptive challenge difficulty",
-                ));
+                return Err(Status::unknown("invalid adaptive challenge difficulty"));
             }
             decision.required = reply.required;
             if always {
@@ -275,9 +273,7 @@ impl Service {
             && !self.challenge.always_for(site)
             && !self.challenge.sites.contains_key(site)
         {
-            return Err(Status::failed_precondition(
-                "adaptive-only site not configured",
-            ));
+            return Err(Status::unknown("adaptive-only site not configured"));
         }
         Ok(decision)
     }
@@ -290,7 +286,7 @@ impl Service {
                     .and_then(|requested| requested.sites)
                     .unwrap_or_default();
                 if requested.len() > 256 {
-                    return Err(Status::invalid_argument("invalid challenge sites"));
+                    return Err(Status::unknown("too many sites requested"));
                 }
                 let sites = self
                     .challenge
@@ -302,7 +298,7 @@ impl Service {
             "challenge.site.set" => {
                 let change = decode::<Option<Change>>(value)?.unwrap_or_default();
                 if !valid_site_id(&change.site) {
-                    return Err(Status::invalid_argument("invalid challenge site"));
+                    return Err(Status::unknown("invalid site id"));
                 }
                 let updated = if self.gear.is_some() {
                     self.challenge
@@ -311,8 +307,8 @@ impl Service {
                 } else {
                     self.challenge.set_site(&change.site, change.enabled).await
                 };
-                let state = updated
-                    .ok_or_else(|| Status::failed_precondition("challenge site update refused"))?;
+                let state =
+                    updated.ok_or_else(|| Status::unknown("challenge site update refused"))?;
                 return Ok(json!({"sites": {(change.site): state}}));
             }
             "challenge.observe" => {
@@ -320,11 +316,9 @@ impl Service {
                 let ip = event
                     .client_ip
                     .parse::<IpAddr>()
-                    .map_err(|_| Status::invalid_argument("site and valid client_ip required"))?;
+                    .map_err(|_| Status::unknown("site and valid client_ip required"))?;
                 if event.site.is_empty() {
-                    return Err(Status::invalid_argument(
-                        "site and valid client_ip required",
-                    ));
+                    return Err(Status::unknown("site and valid client_ip required"));
                 }
                 self.observe(&event.site, ip.to_canonical(), &event.kind)
                     .await?;
@@ -347,16 +341,14 @@ impl Service {
         let input = decode::<Option<Call>>(value)?.unwrap_or_default();
         let gateway = operation == "challenge.check";
         let ip = input.ip.parse::<IpAddr>().map_err(|_| {
-            Status::invalid_argument(if gateway {
+            Status::unknown(if gateway {
                 "site and valid resolved IP required"
             } else {
                 "invalid client IP"
             })
         })?;
         if gateway && input.site.is_empty() {
-            return Err(Status::invalid_argument(
-                "site and valid resolved IP required",
-            ));
+            return Err(Status::unknown("site and valid resolved IP required"));
         }
         let ip = ip.to_canonical();
         let (method, uri) = if gateway {
@@ -364,12 +356,12 @@ impl Service {
                 .uri
                 .as_deref()
                 .and_then(|uri| uri.parse().ok())
-                .ok_or_else(|| Status::invalid_argument("invalid challenge URI"))?;
+                .ok_or_else(|| Status::unknown("invalid challenge URI"))?;
             let method = input
                 .method
                 .as_deref()
                 .and_then(|method| method.parse::<Method>().ok())
-                .ok_or_else(|| Status::invalid_argument("invalid challenge method"))?;
+                .ok_or_else(|| Status::unknown("invalid challenge method"))?;
             (method, uri)
         } else if operation == "challenge.verify" {
             (Method::POST, Uri::from_static(VERIFY_PATH))
@@ -379,17 +371,15 @@ impl Service {
         let verified = input.verified && matches!(method, Method::GET | Method::HEAD);
         let verification = uri.path() == VERIFY_PATH;
         if operation == "challenge.verify" && input.body.len() > 64 * 1024 {
-            return Err(Status::invalid_argument("verification body exceeds 64 KiB"));
+            return Err(Status::unknown("verification body exceeds 64 KiB"));
         }
         if gateway && verification && input.body.len() > 4096 {
-            return Err(Status::invalid_argument(
-                "verification body exceeds 4096 bytes",
-            ));
+            return Err(Status::unknown("verification body exceeds 4096 bytes"));
         }
         if matches!(operation, "challenge.page" | "challenge.clearance")
             && input.body.len() > 64 * 1024
         {
-            return Err(Status::invalid_argument("request body exceeds 64 KiB"));
+            return Err(Status::unknown("request body exceeds 64 KiB"));
         }
         if gateway && !self.challenge.enabled_for(&input.site).await {
             return Ok(json!({"allowed": true}));

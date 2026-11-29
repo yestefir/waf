@@ -112,9 +112,7 @@ impl Grants {
 
     pub async fn issue(&self, challenge: &Challenge, request: Vouch) -> Result<bool, Status> {
         let invalid = || {
-            Status::invalid_argument(
-                "valid new_ip, optional old_ip and ttl_seconds (1..604800) required",
-            )
+            Status::unknown("valid new_ip, optional old_ip and ttl_seconds (1..604800) required")
         };
         let ip = request
             .new_ip
