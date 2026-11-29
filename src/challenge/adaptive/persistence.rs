@@ -60,6 +60,12 @@ struct InitialLoad {
     deadline: tokio::time::Instant,
 }
 
+enum Refresh {
+    Complete,
+    MoreInitial,
+    MoreChanges,
+}
+
 pub(super) struct History {
     client: Client,
     pub errors: AtomicU64,
@@ -97,8 +103,8 @@ impl History {
                 _ = sync.tick() => {
                     let result = self.refresh(&controller, &mut cursor, &mut continuation, &mut initial).await;
                     match result {
-                        Ok(true) => sync.reset_after(Duration::from_millis(250)),
-                        Ok(false) => sync.reset(),
+                        Ok(Refresh::MoreInitial) => sync.reset_after(Duration::ZERO),
+                        Ok(Refresh::Complete | Refresh::MoreChanges) => sync.reset(),
                         Err(error) => self.failed("refresh", error),
                     }
                 }
@@ -124,7 +130,7 @@ impl History {
         cursor: &mut Option<OffsetDateTime>,
         continuation: &mut Option<(OffsetDateTime, String)>,
         initial: &mut Option<InitialLoad>,
-    ) -> Result<bool, Status> {
+    ) -> Result<Refresh, Status> {
         let Some(start) = *cursor else {
             if initial.is_none() {
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
@@ -164,9 +170,9 @@ impl History {
                 let load = initial.take().expect("visitor load state");
                 controller.merge_records(load.records);
                 *cursor = Some(load.cursor);
-                return Ok(false);
+                return Ok(Refresh::Complete);
             }
-            return Ok(true);
+            return Ok(Refresh::MoreInitial);
         };
         let mut after = continuation.clone().unwrap_or((start, String::new()));
         let deadline = tokio::time::Instant::now() + RPC_TIMEOUT;
@@ -192,7 +198,7 @@ impl History {
                 controller.merge_records(staged);
                 *cursor = Some(next_cursor);
                 *continuation = None;
-                return Ok(false);
+                return Ok(Refresh::Complete);
             }
             if page_records.len() > PAGE {
                 return Err(Status::data_loss("visitor page exceeds the requested size"));
@@ -213,13 +219,13 @@ impl History {
                 controller.merge_records(staged);
                 *cursor = Some(next_cursor);
                 *continuation = None;
-                return Ok(false);
+                return Ok(Refresh::Complete);
             }
         }
         controller.merge_records(staged);
         *cursor = Some(next_cursor);
         *continuation = Some(after);
-        Ok(true)
+        Ok(Refresh::MoreChanges)
     }
 
     async fn load_batch(&self, load: &mut InitialLoad) -> Result<bool, Status> {
