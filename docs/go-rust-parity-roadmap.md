@@ -125,3 +125,4 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 - Multipart quoted-printable hatasında Go `io.Copy` gibi hata öncesi çözülmüş metin denetime teslim ediliyor.
 - JSON body inspection, Go `json.Decoder.Token` gibi ardışık root JSON değerlerini de tarıyor; parse hatasında ham gövde fallback’i korunuyor.
 - Next.js image target denetimi Go `url.Parse` hatasında alarm üretmiyor; scheme ve hostname sonundaki tek nokta Go ile aynı karşılaştırılıyor.
+- SDK bilinmeyen service method için Go’nun `Unimplemented: unknown service method` wire detail’ını döndürüyor.

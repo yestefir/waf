@@ -590,7 +590,7 @@ impl Host {
             .0
             .services
             .get(&message.method)
-            .ok_or_else(|| Status::unimplemented("unknown module method"))?;
+            .ok_or_else(|| Status::unimplemented("unknown service method"))?;
         service(message.payload, call_context).await
     }
 
