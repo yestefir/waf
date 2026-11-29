@@ -80,14 +80,20 @@ struct Policy {
 
 impl Settings {
     fn configure(&self) -> Result<(Option<Arc<Lists>>, Option<Policy>), Box<dyn Error>> {
-        if std::env::var("WAF_SERVICE_API_KEY")
-            .ok()
-            .is_none_or(|key| key.trim().is_empty())
-        {
+        let key = std::env::var("WAF_SERVICE_API_KEY").unwrap_or_default();
+        let key = key.trim();
+        if key.is_empty() {
             return Ok((None, None));
         }
+        if !(32..=1024).contains(&key.len()) || key.contains(['\r', '\n']) {
+            return Err("ip-share: api_key must contain 32..1024 characters".into());
+        }
         let (_, timeout) = duration(&self.timeout, 1)?;
+        if timeout > Duration::from_secs(60) {
+            return Err("ip-share: timeout must be between 1s and 1m".into());
+        }
         let (_, pull) = duration(&self.pull_interval, 1)?;
+        let push_interval = duration(&self.push_interval, 1)?.1;
         let lists = Lists::open_with_timing(
             &Config {
                 mode: self.mode,
@@ -96,17 +102,31 @@ impl Settings {
             timeout,
             pull,
         )?;
-        if !(1..=1000).contains(&self.batch_size)
-            || !(1..=100).contains(&self.ban_weight)
-            || !(1..=100).contains(&self.trust_weight)
-            || !(0..=100).contains(&self.offender_weight)
-            || self.trust_min_clean < 1
-        {
-            return Err("invalid IP share reporting policy".into());
+        if !(1..=1000).contains(&self.batch_size) {
+            return Err("ip-share: batch_size must be between 1 and 1000".into());
         }
-        let (offender_window_hours, offender_scan, offender_resend) = if self.offender_weight > 0 {
-            if self.offender_min_events < 1 || self.offender_min_days < 1 {
-                return Err("invalid IP share reporting policy".into());
+        if !(1..=100).contains(&self.ban_weight) || !(1..=100).contains(&self.trust_weight) {
+            return Err("ip-share: ban_weight and trust_weight must be between 1 and 100".into());
+        }
+        if self.trust_min_clean < 1
+            || duration(&self.trust_min_age, 3600).is_err()
+            || duration(&self.trust_scan_interval, 60).is_err()
+            || duration(&self.trust_refresh, 3600).is_err()
+        {
+            return Err("ip-share: invalid trusted visitor policy".into());
+        }
+        let (offender_window_hours, offender_scan, offender_resend) = if self.offender_weight < 0
+            || self.offender_weight > 100
+        {
+            return Err("ip-share: offender_weight must be between 0 and 100".into());
+        } else if self.offender_weight > 0 {
+            if self.offender_min_events < 1
+                || self.offender_min_days < 1
+                || duration(&self.offender_window, 3600).is_err()
+                || duration(&self.offender_scan_interval, 60).is_err()
+                || duration(&self.offender_resend, 3600).is_err()
+            {
+                return Err("ip-share: invalid offender policy".into());
             }
             (
                 duration(&self.offender_window, 3600)?.1.as_secs() / 3600,
@@ -123,7 +143,7 @@ impl Settings {
         Ok((
             lists,
             Some(Policy {
-                interval: duration(&self.push_interval, 1)?.1,
+                interval: push_interval,
                 batch_size: self.batch_size,
                 ban_weight: self.ban_weight,
                 trust_weight: self.trust_weight,
