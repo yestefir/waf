@@ -564,7 +564,7 @@ impl Host {
         }
         if message.method == "event.deliver" {
             let event = serde_json::from_str::<Option<Event>>(message.payload.get())
-                .map_err(|_| Status::invalid_argument("invalid module event"))?;
+                .map_err(|_| Status::invalid_argument("invalid event"))?;
             let event = event.unwrap_or_default();
             if !self.manifest().subscriptions.contains(&event.name) {
                 return Err(Status::invalid_argument("event not subscribed"));
@@ -656,14 +656,14 @@ impl Runtime for Host {
             .await
             .map_err(|_| Status::internal("module handler failed"))??;
         let data = serde_json::to_vec(&response)
-            .map_err(|_| Status::internal("module response serialization failed"))?;
+            .map_err(|_| Status::internal("response serialization failed"))?;
         Ok(Response::new(data))
     }
 }
 
 fn encode(value: impl Serialize) -> Result<Value, Status> {
     serde_json::to_value(value)
-        .map_err(|_| Status::internal("module response serialization failed"))
+        .map_err(|_| Status::internal("response serialization failed"))
 }
 
 fn grpc_deadline(request: &Request<Vec<u8>>) -> Option<Instant> {
