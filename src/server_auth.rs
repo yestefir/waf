@@ -214,9 +214,12 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
     module::run_with_args(manifest, args, |host| {
         let config: Config = module::load_config(host.directory())?;
         let identities = Arc::new(load(config)?);
-        host.handle_raw("server-auth.authorize", move |raw| {
+        host.handle_raw_with_presence("server-auth.authorize", move |raw, payload_present| {
             let identities = identities.clone();
             async move {
+                if !payload_present {
+                    return Err(Status::unknown("unexpected end of JSON input"));
+                }
                 let request = serde_json::from_str::<Option<AuthRequest>>(raw.get())
                     .map_err(|error| Status::unknown(error.to_string()))?
                     .unwrap_or_default();

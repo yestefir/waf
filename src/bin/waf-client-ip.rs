@@ -112,9 +112,14 @@ async fn main() -> std::process::ExitCode {
             &config.trusted_proxies,
             &config.cloudflare_proxies,
         ));
-        host.handle_raw("client-ip.resolve", move |value| {
+        host.handle_raw_with_presence("client-ip.resolve", move |value, payload_present| {
             let resolver = resolver.clone();
-            async move { resolve(&resolver, value) }
+            async move {
+                if !payload_present {
+                    return Err(Status::unknown("unexpected end of JSON input"));
+                }
+                resolve(&resolver, value)
+            }
         })?;
         Ok(Hooks::default())
     }))

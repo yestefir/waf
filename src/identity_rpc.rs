@@ -208,14 +208,25 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
             last_warning: AtomicI64::new(0),
         });
         let asserting = service.clone();
-        host.handle_raw_with_context("identity.assert", move |context, input| {
-            let service = asserting.clone();
-            async move { assertion(&service, &context, input).await }
-        })?;
+        host.handle_raw_with_context_presence(
+            "identity.assert",
+            move |context, input, payload_present| {
+                let service = asserting.clone();
+                async move {
+                    if !payload_present {
+                        return Err(Status::unknown("unexpected end of JSON input"));
+                    }
+                    assertion(&service, &context, input).await
+                }
+            },
+        )?;
         let verifying = service.clone();
-        host.handle_raw("identity.verify", move |input| {
+        host.handle_raw_with_presence("identity.verify", move |input, payload_present| {
             let service = verifying.clone();
             async move {
+                if !payload_present {
+                    return Err(Status::unknown("unexpected end of JSON input"));
+                }
                 let request: VerifyRequest = serde_json::from_str(input.get())
                     .map_err(|error| Status::unknown(error.to_string()))?;
                 let claims = service

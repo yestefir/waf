@@ -326,30 +326,36 @@ async fn main() -> std::process::ExitCode {
             let settings = settings.clone();
             async move { Ok(settings) }
         })?;
-        host.handle_raw_with_context("request-limits.check", move |context, input| {
-            let policy = policy.clone();
-            async move {
-                if context.is_cancelled() {
-                    return Err(
-                        if context
-                            .deadline()
-                            .is_some_and(|deadline| deadline <= Instant::now())
-                        {
-                            Status::deadline_exceeded("context deadline exceeded")
-                        } else {
-                            Status::cancelled("context canceled")
-                        },
-                    );
+        host.handle_raw_with_context_presence(
+            "request-limits.check",
+            move |context, input, payload_present| {
+                let policy = policy.clone();
+                async move {
+                    if context.is_cancelled() {
+                        return Err(
+                            if context
+                                .deadline()
+                                .is_some_and(|deadline| deadline <= Instant::now())
+                            {
+                                Status::deadline_exceeded("context deadline exceeded")
+                            } else {
+                                Status::cancelled("context canceled")
+                            },
+                        );
+                    }
+                    if !payload_present {
+                        return Err(Status::unknown("unexpected end of JSON input"));
+                    }
+                    let request = serde_json::from_str::<Option<Request>>(input.get())
+                        .map_err(|error| Status::unknown(error.to_string()))?
+                        .unwrap_or_default();
+                    if request.site.is_empty() {
+                        return Err(Status::unknown("site required"));
+                    }
+                    Ok(policy.check(request))
                 }
-                let request = serde_json::from_str::<Option<Request>>(input.get())
-                    .map_err(|error| Status::unknown(error.to_string()))?
-                    .unwrap_or_default();
-                if request.site.is_empty() {
-                    return Err(Status::unknown("site required"));
-                }
-                Ok(policy.check(request))
-            }
-        })?;
+            },
+        )?;
         Ok(Hooks::default())
     }))
     .await

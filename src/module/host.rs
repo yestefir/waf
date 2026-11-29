@@ -187,6 +187,26 @@ impl HostBuilder {
         )
     }
 
+    pub fn handle_raw_with_context_presence<F, Fut, R>(
+        &mut self,
+        method: &str,
+        handler: F,
+    ) -> Result<(), String>
+    where
+        F: Fn(CallContext, Box<RawValue>, bool) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<R, Status>> + Send + 'static,
+        R: Serialize + 'static,
+    {
+        let handler = Arc::new(handler);
+        self.register(
+            method,
+            Arc::new(move |raw, payload_present, context| {
+                let handler = handler.clone();
+                Box::pin(async move { encode(handler(context, raw, payload_present).await?) })
+            }),
+        )
+    }
+
     fn register(&mut self, method: &str, service: Service) -> Result<(), String> {
         if method.is_empty() || method.starts_with("runtime.") || method == "event.deliver" {
             return Err(format!("invalid service method {method:?}"));

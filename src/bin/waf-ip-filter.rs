@@ -245,10 +245,18 @@ async fn main() -> std::process::ExitCode {
     }));
     module::run_and_exit(module::run(manifest, |host| {
         let filter = Arc::new(Filter::new(module::load_config(host.directory())?)?);
-        host.handle_raw_with_context("ipfilter.inspect", move |context, input| {
-            let filter = filter.clone();
-            async move { filter.inspect(input, context) }
-        })?;
+        host.handle_raw_with_context_presence(
+            "ipfilter.inspect",
+            move |context, input, payload_present| {
+                let filter = filter.clone();
+                async move {
+                    if !payload_present {
+                        return Err(Status::unknown("unexpected end of JSON input"));
+                    }
+                    filter.inspect(input, context)
+                }
+            },
+        )?;
         Ok(Hooks::default())
     }))
     .await

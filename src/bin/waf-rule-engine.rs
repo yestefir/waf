@@ -792,10 +792,15 @@ async fn main() -> std::process::ExitCode {
         );
         for (method, phase) in INSPECTIONS {
             let engine = engine.clone();
-            host.handle_raw(method, move |input| {
+            host.handle_raw_with_presence(method, move |input, payload_present| {
                 let engine = engine.clone();
                 let input = input.get().to_owned();
-                async move { engine.inspect(phase, &input).await }
+                async move {
+                    if !payload_present {
+                        return Err(Status::unknown("unexpected end of JSON input"));
+                    }
+                    engine.inspect(phase, &input).await
+                }
             })?;
         }
         let limit = engine.max_inspect_bytes;

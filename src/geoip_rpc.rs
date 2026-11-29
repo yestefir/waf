@@ -187,10 +187,13 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
             resolver,
             last_warning: AtomicU64::new(0),
         });
-        host.handle_raw_with_context("geo.lookup", move |context, input| {
-            let service = service.clone();
-            async move { lookup(&service, context, input).await }
-        })?;
+        host.handle_raw_with_context_presence(
+            "geo.lookup",
+            move |context, input, payload_present| {
+                let service = service.clone();
+                async move { lookup(&service, context, input, payload_present).await }
+            },
+        )?;
         Ok(Hooks::default())
     })
     .await
@@ -200,9 +203,13 @@ async fn lookup(
     service: &Service,
     context: CallContext,
     input: Box<RawValue>,
+    payload_present: bool,
 ) -> Result<LookupResult, Status> {
     if let Some(error) = context_error(&context) {
         return Err(error);
+    }
+    if !payload_present {
+        return Err(Status::unknown("unexpected end of JSON input"));
     }
     let request: LookupRequest =
         serde_json::from_str(input.get()).map_err(|error| Status::unknown(error.to_string()))?;

@@ -201,3 +201,4 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 - `ipshare.inspect` Go SDK `Request` struct’ının tamamını decode ediyor; kullanılmayan `site`/`method`/`uri`/`header` alanlarındaki geçersiz tipler de Go gibi `Unknown` decode hatası veriyor.
 - SDK envelope eksik `payload` bilgisini saklıyor; ancak normal Rust service handler’larına bu durumda `null` iletiliyor. Go `json.RawMessage` handler’ları `nil` alır; boş payload’u kabul eden ve JSON decode eden endpointler için farklar tek tek eşitlenmeli.
 - SDK raw service kaydı payload varlığını handler’a aktarabiliyor; `ipshare.inspect`, payload eksik olduğunda Go’nun `json.Unmarshal(nil, &Request)` EOF hatasını döndürüyor.
+- Aynı EOF davranışı `client-ip.resolve`, `ipfilter.inspect`, `request-limits.check`, `identity.assert`/`identity.verify`, `geo.lookup`, `rules.inspect*` ve `server-auth.authorize` için de eşitlendi; diğer doğrudan decode handler’ları hâlâ taranıyor.
