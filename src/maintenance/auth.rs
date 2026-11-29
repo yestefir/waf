@@ -145,12 +145,7 @@ impl Authorizer {
     }
 
     pub async fn authorize_token(&self, token: &str) -> Arc<Access> {
-        if token.is_empty()
-            || token.len() > 4096
-            || !token
-                .bytes()
-                .all(|byte| byte.is_ascii_graphic() && !matches!(byte, b',' | b'"' | b'\\'))
-        {
+        if token.trim().is_empty() {
             return Arc::default();
         }
         let key: [u8; 32] = digest(&SHA256, token.as_bytes())
