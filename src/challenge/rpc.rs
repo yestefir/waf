@@ -886,10 +886,9 @@ impl Service {
             return Err(Status::unknown("verification body exceeds 4096 bytes"));
         }
         let headers = decode_go_headers(input.header.unwrap_or_default())?;
-        let scheme = if headers
-            .get("x-forwarded-proto")
-            .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"https"))
-        {
+        let scheme = if headers.get("x-forwarded-proto").is_some_and(|value| {
+            waf::module::go_json_field_eq(&String::from_utf8_lossy(value.as_bytes()), "https")
+        }) {
             "https"
         } else {
             "http"

@@ -117,6 +117,7 @@ pub struct Config {
     mode: ProofMode,
     ttl_seconds: i64,
     trust_seconds: i64,
+    #[serde(deserialize_with = "default_on_null")]
     max_replay_entries: usize,
     exempt_paths: Option<AllowedPaths>,
     sites: BTreeMap<String, SitePolicy>,
@@ -187,6 +188,7 @@ pub struct Challenge {
     attempts: AtomicU64,
     verified: AtomicU64,
     storage_errors: AtomicU64,
+    nonce_retry_at: AtomicU64,
     rejected: Mutex<BTreeMap<String, u64>>,
     solve_sum_ns: AtomicU64,
     solve_buckets: [AtomicU64; 9],
@@ -629,7 +631,7 @@ impl Challenge {
         if !(1..=20).contains(&config.difficulty)
             || !(1..=2_591_940).contains(&config.ttl_seconds)
             || !(1..=2_591_940).contains(&config.trust_seconds)
-            || !(1..=1_000_000).contains(&config.max_replay_entries)
+            || config.max_replay_entries > 1_000_000
         {
             return Err("invalid challenge difficulty, TTL or replay limit".into());
         }
@@ -715,7 +717,11 @@ impl Challenge {
             risky_ttl: config.risk.risky_ttl_seconds,
             clean_difficulty_cap: config.risk.clean_difficulty_cap,
             reputation,
-            max_entries: config.max_replay_entries,
+            max_entries: if config.max_replay_entries == 0 {
+                Config::default().max_replay_entries
+            } else {
+                config.max_replay_entries
+            },
             redis,
             pending_risk: Arc::new(Semaphore::new(64)),
             local: Mutex::default(),
@@ -723,6 +729,7 @@ impl Challenge {
             attempts: AtomicU64::new(0),
             verified: AtomicU64::new(0),
             storage_errors: AtomicU64::new(0),
+            nonce_retry_at: AtomicU64::new(0),
             rejected: Mutex::default(),
             solve_sum_ns: AtomicU64::new(0),
             solve_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
@@ -1185,7 +1192,8 @@ impl Challenge {
                     );
                 }
             };
-        let Ok(proof) = serde_json::from_slice::<Submission>(&body) else {
+        let normalized = waf::module::go_json_lossy_bytes(&body);
+        let Ok(proof) = serde_json::from_slice::<Submission>(&normalized) else {
             return reject(StatusCode::BAD_REQUEST, "body", "bad request");
         };
         match self
@@ -1377,20 +1385,39 @@ impl Challenge {
             local.expiry.push(Reverse((expiry, hash)));
         }
         if let Some(redis) = &self.redis {
-            let consumed = redis
-                .compare_and_swap_for(
-                    context,
-                    &format!("{}:nonce:{}", self.prefix, hex(&hash)),
-                    None,
-                    "used",
-                    REPLAY_TTL,
-                )
-                .await
-                .map_err(|_| {
+            let direct = redis.is_direct();
+            let now_ns = OffsetDateTime::now_utc().unix_timestamp_nanos() as u64;
+            if direct && now_ns < self.nonce_retry_at.load(Relaxed) {
+                return Ok(());
+            }
+            let key = format!("{}:nonce:{}", self.prefix, hex(&hash));
+            let request = redis.compare_and_swap_for(context, &key, None, "used", REPLAY_TTL);
+            let consumed = if direct {
+                match tokio::time::timeout(Duration::from_millis(200), request).await {
+                    Ok(Ok(consumed)) => Some(consumed),
+                    _ => None,
+                }
+            } else {
+                match request.await {
+                    Ok(consumed) => Some(consumed),
+                    Err(_) => None,
+                }
+            };
+            match consumed {
+                Some(true) => return Ok(()),
+                Some(false) => return Err(replay()),
+                None if direct => {
+                    self.nonce_retry_at.store(
+                        (OffsetDateTime::now_utc().unix_timestamp_nanos() + 1_000_000_000) as u64,
+                        Relaxed,
+                    );
                     self.record_storage_error();
-                    storage_error()
-                })?;
-            return if consumed { Ok(()) } else { Err(replay()) };
+                }
+                None => {
+                    self.record_storage_error();
+                    return Err(storage_error());
+                }
+            }
         }
         Ok(())
     }

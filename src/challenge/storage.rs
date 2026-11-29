@@ -16,6 +16,10 @@ pub(super) enum Storage {
 }
 
 impl Storage {
+    pub fn is_direct(&self) -> bool {
+        matches!(self, Self::Direct(_))
+    }
+
     pub async fn get(&self, key: &str) -> Result<Option<String>, StorageError> {
         match self {
             Self::Direct(store) => Ok(store.get(key).await?),

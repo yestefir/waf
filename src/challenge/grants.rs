@@ -1,7 +1,10 @@
 use std::{cmp::max, collections::HashMap, sync::Mutex, time::Duration};
 
 use ring::digest::{SHA256, digest};
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{Error as DeError, IgnoredAny, MapAccess, Visitor},
+};
 use time::OffsetDateTime;
 use tonic::Status;
 use waf::module::CallContext;
@@ -16,30 +19,15 @@ struct Grant {
     risk_at: i64,
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Clone, Copy, Serialize)]
 struct TrustState {
-    #[serde(
-        rename = "Until",
-        alias = "until",
-        default = "zero_time",
-        with = "time::serde::rfc3339"
-    )]
+    #[serde(rename = "Until", with = "time::serde::rfc3339")]
     until: OffsetDateTime,
-    #[serde(
-        rename = "RiskAt",
-        alias = "risk_at",
-        default = "zero_time",
-        with = "time::serde::rfc3339"
-    )]
+    #[serde(rename = "RiskAt", with = "time::serde::rfc3339")]
     risk_at: OffsetDateTime,
-    #[serde(
-        rename = "Expires",
-        alias = "expires",
-        default = "zero_time",
-        with = "time::serde::rfc3339"
-    )]
+    #[serde(rename = "Expires", with = "time::serde::rfc3339")]
     expires: OffsetDateTime,
-    #[serde(rename = "Vouched", alias = "vouched", default)]
+    #[serde(rename = "Vouched")]
     vouched: bool,
 }
 
@@ -52,6 +40,70 @@ impl TrustState {
             expires: zero,
             vouched: false,
         }
+    }
+}
+
+impl<'de> Deserialize<'de> for TrustState {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct TrustStateVisitor;
+
+        impl<'de> Visitor<'de> for TrustStateVisitor {
+            type Value = TrustState;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a challenge trust state")
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(TrustState::empty())
+            }
+
+            fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+            where
+                M: MapAccess<'de>,
+            {
+                let mut state = TrustState::empty();
+                while let Some(key) = map.next_key::<String>()? {
+                    if waf::module::go_json_field_eq(&key, "Until") {
+                        if let Some(value) = map.next_value::<Option<String>>()? {
+                            state.until = OffsetDateTime::parse(
+                                &value,
+                                &time::format_description::well_known::Rfc3339,
+                            )
+                            .map_err(M::Error::custom)?;
+                        }
+                    } else if waf::module::go_json_field_eq(&key, "RiskAt") {
+                        if let Some(value) = map.next_value::<Option<String>>()? {
+                            state.risk_at = OffsetDateTime::parse(
+                                &value,
+                                &time::format_description::well_known::Rfc3339,
+                            )
+                            .map_err(M::Error::custom)?;
+                        }
+                    } else if waf::module::go_json_field_eq(&key, "Expires") {
+                        if let Some(value) = map.next_value::<Option<String>>()? {
+                            state.expires = OffsetDateTime::parse(
+                                &value,
+                                &time::format_description::well_known::Rfc3339,
+                            )
+                            .map_err(M::Error::custom)?;
+                        }
+                    } else if waf::module::go_json_field_eq(&key, "Vouched") {
+                        if let Some(value) = map.next_value::<Option<bool>>()? {
+                            state.vouched = value;
+                        }
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(state)
+            }
+        }
+
+        deserializer.deserialize_any(TrustStateVisitor)
     }
 }
 
@@ -415,14 +467,15 @@ async fn read_shared_optional(
     let Some(store) = &challenge.redis else {
         return Ok(None);
     };
-    store
+    let state = store
         .get_for(context, &trust_key(challenge, raw_ip))
         .await
         .map_err(|_| store_unavailable(challenge))?
         .as_deref()
         .map(decode_state)
         .transpose()
-        .map_err(|_| store_unavailable(challenge))
+        .map_err(|_| store_unavailable(challenge))?;
+    Ok(state.filter(|state| state.expires > OffsetDateTime::now_utc()))
 }
 
 fn decode_state(value: &str) -> Result<TrustState, Status> {
