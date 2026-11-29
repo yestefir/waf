@@ -337,43 +337,11 @@ fn canonical_ip(input: &str) -> Option<String> {
 
 pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
     let mut manifest = Manifest::new("postgres", "1.1.0");
-    manifest.description = "PostgreSQL persistence and query services".into();
-    manifest.capabilities = [
-        "storage.postgres",
-        "postgres.status",
-        "postgres.events.add",
-        "postgres.requests.add",
-        "postgres.requests.stats",
-        "postgres.events.stats",
-        "postgres.events.history",
-        "postgres.events.top-ips",
-        "postgres.bans.list",
-        "postgres.bans.check",
-        "postgres.bans.add",
-        "postgres.bans.remove",
-        "postgres.bans.candidates",
-        "postgres.events.offenders",
-        "postgres.visitors.touch",
-        "postgres.visitors.load",
-        "postgres.visitors.changes",
-        "postgres.visitors.save",
-        "postgres.visitors.purge",
-        "postgres.visitors.cursor",
-        "postgres.visitors.load-page",
-        "postgres.visitors.changes-page",
-        "postgres.identity.link",
-        "postgres.rules.state",
-        "postgres.rules.snapshots",
-        "postgres.rules.activate",
-        "postgres.migrations",
-    ]
-    .into_iter()
-    .map(str::to_owned)
-    .collect();
-    manifest.requirements = Some(
-        json!({"module":"postgres", "name":"PostgreSQL persistence", "provides":manifest.capabilities,
-        "dependencies":[], "consumers":["admin", "events", "identity", "reputation", "proxy", "rest-api"]}),
-    );
+    manifest.capabilities = vec!["storage.postgres".into()];
+    manifest.requirements = Some(json!({"module":"postgres", "name":"PostgreSQL Persistence",
+        "description":"Relational database storage, audit log archiving and schema migrations",
+        "provides":manifest.capabilities, "dependencies":[],
+        "consumers":["events", "identity", "reputation", "proxy", "rest-api"]}));
     module::run_with_args(manifest, args, |host| {
         let cfg: Config = module::load_config(host.directory())?;
         let retention_days = if cfg.retention_days <= 0 {
