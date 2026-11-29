@@ -86,8 +86,6 @@ struct Snapshot {
 #[derive(Deserialize)]
 struct Page {
     #[serde(default)]
-    full: bool,
-    #[serde(default)]
     more: bool,
     cursor: u64,
     add: Option<Vec<String>>,
@@ -232,30 +230,25 @@ impl Lists {
     async fn refresh(&self, name: &str, list: &ArcSwap<Snapshot>) -> Result<(), &'static str> {
         let previous = list.load_full();
         let mut cursor = previous.cursor;
-        let mut staging = None;
-        for index in 0..MAX_PAGES {
+        let full = cursor == 0;
+        let mut staging = full.then(Snapshot::default);
+        for _ in 0..MAX_PAGES {
             let page = self.fetch(name, cursor).await?;
-            let full = index == 0 && (cursor == 0 || page.full);
-            if (page.cursor < cursor && !full) || (page.more && page.cursor == cursor) {
+            if (!full && page.cursor < cursor) || (page.more && page.cursor == cursor) {
                 return Err("invalid shared list cursor");
             }
             if full {
-                staging = Some(Snapshot::default());
-            }
-            if page.add.as_ref().is_some_and(|ips| !ips.is_empty())
-                || page.remove.as_ref().is_some_and(|ips| !ips.is_empty())
-                || staging.is_some()
-                || page.cursor != cursor
-            {
-                let next = staging.get_or_insert_with(|| (*previous).clone());
+                let next = staging.as_mut().expect("full sync has staging snapshot");
+                next.ips.extend(addresses(page.add));
+                next.cursor = page.cursor;
+            } else {
+                let mut next = (*list.load_full()).clone();
                 next.ips.extend(addresses(page.add));
                 for ip in addresses(page.remove) {
                     next.ips.remove(&ip);
                 }
-                if next.ips.len() > MAX_PAGES * PAGE_SIZE {
-                    return Err("shared list exceeds entry limit");
-                }
                 next.cursor = page.cursor;
+                list.store(Arc::new(next));
             }
             cursor = page.cursor;
             if !page.more {
