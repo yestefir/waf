@@ -126,8 +126,8 @@ pub(crate) struct DnsReport<'a> {
     pub inconclusive: bool,
 }
 
-impl<'a> From<Claim<'a>> for DnsReport<'a> {
-    fn from(claim: Claim<'a>) -> Self {
+impl<'a> From<Claim> for DnsReport<'a> {
+    fn from(claim: Claim) -> Self {
         match claim {
             Claim::Verified { name, fresh } => Self {
                 name: name.into(),

@@ -219,7 +219,7 @@ impl AppState {
         if self.categories.get(crawler::FAKE).copied().unwrap_or(true) {
             match verifier.check(ua, ip).await {
                 crawler::Claim::Verified { name, fresh: true } => {
-                    audit.record("verified_crawler", name, "medium", "allowed", "");
+                    audit.record("verified_crawler", &name, "medium", "allowed", "");
                 }
                 crawler::Claim::Mismatch { .. } => {
                     if let Some(response) = self.crawler_denial(

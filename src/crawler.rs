@@ -1,6 +1,5 @@
 use std::{
     collections::HashMap,
-    hash::{DefaultHasher, Hash, Hasher},
     net::{IpAddr, SocketAddr},
     sync::{Arc, LazyLock, Mutex},
     time::{Duration, Instant},
@@ -142,40 +141,19 @@ pub struct Verifier {
     ranges: Vec<IpNet>,
     timeout: Duration,
     ttl: Duration,
-    cache: [CacheShard; 64],
+    cache: Arc<CacheShard>,
     pub published: ranges::Registry,
     budget: CrawlerBudget,
     pub allow_ai_crawlers: bool,
 }
 
-type CacheKey = (IpAddr, usize);
+type CacheKey = IpAddr;
 type CacheShard = Mutex<CachedShard>;
 
 #[derive(Default)]
 struct CachedShard {
     entries: HashMap<CacheKey, Cached>,
-    in_flight: HashMap<CacheKey, watch::Sender<bool>>,
-}
-
-struct InFlightGuard<'a> {
-    shard: &'a CacheShard,
-    key: CacheKey,
-    active: bool,
-}
-
-impl Drop for InFlightGuard<'_> {
-    fn drop(&mut self) {
-        if self.active
-            && let Some(sender) = self
-                .shard
-                .lock()
-                .expect("crawler cache")
-                .in_flight
-                .remove(&self.key)
-        {
-            sender.send_replace(true);
-        }
-    }
+    in_flight: HashMap<CacheKey, watch::Sender<Option<Cached>>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -185,13 +163,15 @@ enum Outcome {
     Unavailable,
 }
 
+#[derive(Clone)]
 struct Cached {
     outcome: Outcome,
+    name: String,
     expiry: Instant,
 }
 
-pub enum Claim<'a> {
-    Verified { name: &'a str, fresh: bool },
+pub enum Claim {
+    Verified { name: String, fresh: bool },
     Mismatch { fresh: bool },
     Unverified { fresh: bool, inconclusive: bool },
 }
@@ -243,14 +223,32 @@ impl Verifier {
         } else {
             None
         };
+        let published = ranges::Registry::new(config)?;
+        let cache: Arc<CacheShard> = Arc::new(Mutex::default());
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let janitor_cache = cache.clone();
+            runtime.spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_secs(10 * 60));
+                tick.tick().await;
+                loop {
+                    tick.tick().await;
+                    let now = Instant::now();
+                    janitor_cache
+                        .lock()
+                        .expect("crawler cache")
+                        .entries
+                        .retain(|_, entry| entry.expiry >= now);
+                }
+            });
+        }
         Ok(Some(Arc::new(Self {
             dns,
             rules,
             ranges: config.verified_ranges.clone(),
             timeout,
             ttl: config.cache_ttl,
-            cache: std::array::from_fn(|_| Mutex::default()),
-            published: ranges::Registry::new(config)?,
+            cache,
+            published,
             budget: CrawlerBudget::new(redis),
             allow_ai_crawlers: config.allow_ai_crawlers,
         })))
@@ -292,11 +290,11 @@ impl Verifier {
                 && matches!(self.published.finding(ua, ip), ranges::Finding::Verified))
     }
 
-    pub async fn check(&self, ua: &str, ip: IpAddr) -> Claim<'_> {
+    pub async fn check(&self, ua: &str, ip: IpAddr) -> Claim {
         let ip = ip.to_canonical();
         if crate::client_ip::contains(&self.ranges, ip) {
             return Claim::Verified {
-                name: "verified-range",
+                name: "verified-range".into(),
                 fresh: false,
             };
         }
@@ -306,44 +304,32 @@ impl Verifier {
                 inconclusive: true,
             };
         };
-        let Some((index, rule)) = self
-            .rules
-            .iter()
-            .enumerate()
-            .find(|(_, rule)| rule.ua.is_match(ua))
-        else {
+        let Some(rule) = self.rules.iter().find(|rule| rule.ua.is_match(ua)) else {
             return Claim::Unverified {
                 fresh: false,
                 inconclusive: false,
             };
         };
-        let key = (ip, index);
-        let deadline = tokio::time::Instant::now() + self.timeout;
-        let mut hasher = DefaultHasher::new();
-        key.hash(&mut hasher);
-        let shard = &self.cache[hasher.finish() as usize % self.cache.len()];
-        let (completed, mut receiver) = {
-            let mut cache = shard.lock().expect("crawler cache");
+        let key = ip;
+        let (leader, mut receiver) = {
+            let mut cache = self.cache.lock().expect("crawler cache");
             if let Some(hit) = cache
                 .entries
                 .get(&key)
                 .filter(|hit| hit.expiry > Instant::now())
             {
-                return claim(hit.outcome, &rule.name, false);
+                return claim(hit.outcome, hit.name.clone(), false);
             }
             if let Some(sender) = cache.in_flight.get(&key) {
                 (false, sender.subscribe())
             } else {
-                let (sender, receiver) = watch::channel(false);
+                let (sender, receiver) = watch::channel(None);
                 cache.in_flight.insert(key, sender);
                 (true, receiver)
             }
         };
-        if !completed {
-            if tokio::time::timeout_at(deadline, receiver.wait_for(|ready| *ready))
-                .await
-                .is_err()
-            {
+        if !leader {
+            if receiver.wait_for(Option::is_some).await.is_err() {
                 return Claim::Unverified {
                     fresh: false,
                     inconclusive: true,
@@ -351,41 +337,43 @@ impl Verifier {
             }
             return Box::pin(self.check(ua, ip)).await;
         }
-        let mut flight = InFlightGuard {
-            shard,
-            key,
-            active: true,
-        };
-        let outcome = tokio::time::timeout_at(deadline, Self::confirm(dns, rule, ip))
-            .await
-            .unwrap_or(Outcome::Unavailable);
-        let mut cache = shard.lock().expect("crawler cache");
-        if cache.entries.len() >= 128
-            && let Some(old) = cache
-                .entries
-                .iter()
-                .min_by_key(|(_, value)| value.expiry)
-                .map(|(key, _)| *key)
-        {
-            cache.entries.remove(&old);
-        }
-        let ttl = if outcome == Outcome::Unavailable {
-            self.ttl.min(Duration::from_secs(30))
-        } else {
-            self.ttl
-        };
-        cache.entries.insert(
-            key,
-            Cached {
+        let cache = self.cache.clone();
+        let dns = dns.clone();
+        let rule = rule.clone();
+        let timeout = self.timeout;
+        let ttl = self.ttl;
+        tokio::spawn(async move {
+            let outcome = tokio::time::timeout(timeout, Self::confirm(&dns, &rule, ip))
+                .await
+                .unwrap_or(Outcome::Unavailable);
+            let ttl = if outcome == Outcome::Unavailable {
+                ttl.min(Duration::from_secs(30))
+            } else {
+                ttl
+            };
+            let result = Cached {
                 outcome,
+                name: if outcome == Outcome::Verified {
+                    rule.name
+                } else {
+                    String::new()
+                },
                 expiry: Instant::now() + ttl,
-            },
-        );
-        if let Some(sender) = cache.in_flight.remove(&key) {
-            sender.send_replace(true);
+            };
+            let mut cache = cache.lock().expect("crawler cache");
+            cache.entries.insert(key, result.clone());
+            if let Some(sender) = cache.in_flight.remove(&key) {
+                sender.send_replace(Some(result));
+            }
+        });
+        if receiver.wait_for(Option::is_some).await.is_err() {
+            return Claim::Unverified {
+                fresh: false,
+                inconclusive: true,
+            };
         }
-        flight.active = false;
-        claim(outcome, &rule.name, true)
+        let result = receiver.borrow().as_ref().expect("crawler result").clone();
+        claim(result.outcome, result.name, true)
     }
 
     async fn confirm(dns: &TokioResolver, rule: &Rule, ip: IpAddr) -> Outcome {
@@ -419,7 +407,7 @@ impl Verifier {
     }
 }
 
-fn claim(outcome: Outcome, name: &str, fresh: bool) -> Claim<'_> {
+fn claim(outcome: Outcome, name: String, fresh: bool) -> Claim {
     match outcome {
         Outcome::Verified => Claim::Verified { name, fresh },
         Outcome::Mismatch => Claim::Mismatch { fresh },
