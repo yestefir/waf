@@ -325,7 +325,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
             {"module": "reputation", "version": "^1.0.0", "required": false, "active_when_missing": true,
              "fallback_behavior": "no_attacker_reports", "capabilities_used": ["reputation.bans.list"]},
             {"module": "postgres", "version": "^1.0.0", "required": false, "active_when_missing": true,
-             "fallback_behavior": "no_visitor_reports", "capabilities_used": ["postgres.visitors.load-page", "postgres.events.offenders"]},
+             "fallback_behavior": "no_trusted_reports", "capabilities_used": ["storage.postgres"]},
         ], "consumers": ["proxy", "rest-api"],
     }));
     module::run_with_args(manifest, args, |host| {
