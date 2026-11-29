@@ -403,15 +403,12 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
             let db = db.clone();
             let lifecycle = lifecycle_status.clone();
             async move {
-                with_call_context(context, async move {
-                    let stopped = lifecycle.read().await;
-                    if *stopped {
-                        return Err(Status::unknown("PostgreSQL module stopped"));
-                    }
-                    decode_request(normalize_request(raw.as_ref())?)?;
-                    Ok(json!({"ready":db.ping().await}))
-                })
-                .await
+                let stopped = lifecycle.read().await;
+                if *stopped {
+                    return Err(Status::unknown("PostgreSQL module stopped"));
+                }
+                decode_request(normalize_request(raw.as_ref())?)?;
+                Ok(json!({"ready":status_ready(&db, &context).await}))
             }
         })?;
         for op in [
@@ -837,6 +834,25 @@ fn decode_request(value: Value) -> Result<Request, Status> {
 
 fn internal(error: impl std::fmt::Display) -> Status {
     Status::unknown(error.to_string())
+}
+
+async fn status_ready(database: &Database, context: &module::CallContext) -> bool {
+    if let Some(deadline) = context.deadline() {
+        tokio::select! {
+            biased;
+            () = context.cancelled() => false,
+            result = tokio::time::timeout(
+                deadline.saturating_duration_since(std::time::Instant::now()),
+                database.ping(),
+            ) => result.unwrap_or(false),
+        }
+    } else {
+        tokio::select! {
+            biased;
+            () = context.cancelled() => false,
+            ready = database.ping() => ready,
+        }
+    }
 }
 
 fn zero_time() -> ::time::OffsetDateTime {
