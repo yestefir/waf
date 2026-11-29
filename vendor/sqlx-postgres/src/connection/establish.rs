@@ -55,7 +55,7 @@ impl PgConnection {
         let mut last_error = None;
         let mut not_preferred = None;
         for candidate in candidates {
-            match Self::establish_single_with_allow_fallback(&candidate).await {
+            match Self::establish_single_with_ssl_fallback(&candidate).await {
                 Ok(mut connection) => match validate_target_session_attrs(&mut connection, target).await {
                     Ok(true) => return Ok(connection),
                     Ok(false) => not_preferred = Some(candidate),
@@ -65,27 +65,34 @@ impl PgConnection {
             }
         }
         if let Some(candidate) = not_preferred {
-            return Self::establish_single_with_allow_fallback(&candidate).await;
+            return Self::establish_single_with_ssl_fallback(&candidate).await;
         }
         Err(last_error.expect("host candidate list is non-empty"))
     }
 
-    async fn establish_single_with_allow_fallback(
-        options: &PgConnectOptions,
-    ) -> Result<Self, Error> {
-        if !matches!(options.ssl_options.ssl_mode, crate::PgSslMode::Allow) {
-            return Self::establish_single(options).await;
-        }
-
-        match Self::establish_single(options).await {
-            Ok(connection) => Ok(connection),
-            Err(error) if !Self::stop_ssl_fallback(&error) => {
-                let mut tls_options = options.clone();
-                tls_options.ssl_options.ssl_mode = crate::PgSslMode::Require;
-                tls_options.ssl_options.cached_connector = Arc::new(OnceLock::new());
-                Self::establish_single(&tls_options).await
-            }
-            Err(error) => Err(error),
+    async fn establish_single_with_ssl_fallback(options: &PgConnectOptions) -> Result<Self, Error> {
+        match options.ssl_options.ssl_mode {
+            crate::PgSslMode::Allow => match Self::establish_single(options).await {
+                Ok(connection) => Ok(connection),
+                Err(error) if !Self::stop_ssl_fallback(&error) => {
+                    let mut tls_options = options.clone();
+                    tls_options.ssl_options.ssl_mode = crate::PgSslMode::Require;
+                    tls_options.ssl_options.cached_connector = Arc::new(OnceLock::new());
+                    Self::establish_single(&tls_options).await
+                }
+                Err(error) => Err(error),
+            },
+            crate::PgSslMode::Prefer => match Self::establish_single(options).await {
+                Ok(connection) => Ok(connection),
+                Err(error) if !Self::stop_ssl_fallback(&error) => {
+                    let mut plain_options = options.clone();
+                    plain_options.ssl_options.ssl_mode = crate::PgSslMode::Disable;
+                    plain_options.ssl_options.cached_connector = Arc::new(OnceLock::new());
+                    Self::establish_single(&plain_options).await
+                }
+                Err(error) => Err(error),
+            },
+            _ => Self::establish_single(options).await,
         }
     }
 
