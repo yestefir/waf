@@ -62,6 +62,7 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 - SDK RPC hata sözleşmesinde `event.deliver` decode ve response serialization hata metinleri Go ile hizalandı.
 - `Host.Emit`, event JSON serialization’ını Go gibi context cancellation kontrolünden önce yapıyor; iki hata aynı anda oluştuğunda Go ile aynı hata önceliği korunuyor.
 - SDK event publisher’ı kapanış ve bekleyen event için Go `select` gibi iki hazır kol arasında rastgele seçim yapıyor.
+- Challenge manifest açıklaması Go modülündeki harici challenge page özelliğini de belirtiyor.
 - SDK `run_with_args`, Go `Run` gibi kısa tokenı `module must be launched by the core` hatasına eşliyor.
 - SDK `Service` ve `OptionalService` bağımlılık erişim hataları Go’daki dependency kimlikli hata metinleri ve plain error’dan türeyen `Unknown` koduyla dönüyor.
 - SDK config defaults yüklemesi `config.yml` dosyasını Go gibi doğrudan exclusive create ile kuruyor.

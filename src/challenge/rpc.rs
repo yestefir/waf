@@ -791,7 +791,8 @@ async fn page_result(gateway: bool, response: Response<Body>) -> Result<Value, S
 
 pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
     let mut manifest = Manifest::new("challenge", "1.4.0");
-    manifest.description = "Scoped browser proof and proxy challenge gate".into();
+    manifest.description =
+        "Scoped browser proof, proxy gate and externally supplied challenge page".into();
     manifest.capabilities = OPERATIONS.map(str::to_owned).into();
     for id in ["challenge-agear", "redis"] {
         manifest.optional.insert(id.into(), "^1.0.0".into());
