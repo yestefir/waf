@@ -16,6 +16,8 @@ pub fn go_regex_pattern(pattern: &str) -> String {
     let mut output = String::with_capacity(pattern.len());
     let mut chars = pattern.chars().peekable();
     let mut in_class = false;
+    let mut in_posix_class = false;
+    let mut previous_unescaped = None;
     while let Some(ch) = chars.next() {
         if ch == '\\' {
             let Some(next) = chars.next() else {
@@ -43,6 +45,7 @@ pub fn go_regex_pattern(pattern: &str) -> String {
                 for ch in quoted.chars() {
                     output.push_str(&format!(r"\x{{{:X}}}", ch as u32));
                 }
+                previous_unescaped = None;
                 continue;
             }
             if !in_class {
@@ -59,6 +62,7 @@ pub fn go_regex_pattern(pattern: &str) -> String {
                 };
                 if let Some(replacement) = replacement {
                     output.push_str(replacement);
+                    previous_unescaped = None;
                     continue;
                 }
             } else {
@@ -74,19 +78,30 @@ pub fn go_regex_pattern(pattern: &str) -> String {
                 };
                 if let Some(replacement) = replacement {
                     output.push_str(replacement);
+                    previous_unescaped = None;
                     continue;
                 }
             }
             output.push('\\');
             output.push(next);
+            previous_unescaped = None;
             continue;
         }
         if ch == '[' {
-            in_class = true;
+            if in_class && chars.peek() == Some(&':') {
+                in_posix_class = true;
+            } else if !in_class {
+                in_class = true;
+            }
         } else if ch == ']' {
-            in_class = false;
+            if in_posix_class && previous_unescaped == Some(':') {
+                in_posix_class = false;
+            } else if in_class {
+                in_class = false;
+            }
         }
         output.push(ch);
+        previous_unescaped = Some(ch);
     }
     output
 }
