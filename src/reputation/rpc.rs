@@ -246,6 +246,23 @@ struct Candidate {
 }
 
 impl Service {
+    async fn call_for_request<T: Serialize, R: DeserializeOwned>(
+        &self,
+        context: &CallContext,
+        method: &str,
+        payload: T,
+    ) -> Result<R, Status> {
+        if context.deadline().is_some() {
+            self.postgres
+                .call_with_caller_context(context, method, payload)
+                .await
+        } else {
+            self.postgres
+                .call_with_context_timeout(context, method, payload, Duration::from_secs(5))
+                .await
+        }
+    }
+
     async fn list(&self) -> Result<Vec<Ban>, Status> {
         let records: Option<Vec<Ban>> = self
             .postgres
@@ -256,15 +273,13 @@ impl Service {
 
     async fn list_for(&self, context: &CallContext) -> Result<Vec<Ban>, Status> {
         let records: Option<Vec<Ban>> = self
-            .postgres
-            .call_with_caller_context(context, "postgres.bans.list", ())
+            .call_for_request(context, "postgres.bans.list", ())
             .await?;
         Ok(records.unwrap_or_default())
     }
 
     async fn score(&self, context: &CallContext, ip: IpAddr) -> Result<Score, Status> {
-        self.postgres
-            .call_with_caller_context(context, "postgres.bans.check", json!({"ip": ip}))
+        self.call_for_request(context, "postgres.bans.check", json!({"ip": ip}))
             .await
     }
 
@@ -328,8 +343,7 @@ impl Service {
             "ip": ip, "reason": reason, "source": source, "expires_at": expiry.map(timestamp).transpose()?,
         });
         if let Some(context) = context {
-            self.postgres
-                .call_with_caller_context::<_, Value>(context, "postgres.bans.add", request)
+            self.call_for_request::<_, Value>(context, "postgres.bans.add", request)
                 .await?;
         } else {
             self.postgres
@@ -453,22 +467,21 @@ impl Service {
                 if !(0..=8760).contains(&request.hours) {
                     return Err(Status::unknown("invalid ban duration"));
                 }
-                let mut bans = self.bans.lock().await;
                 let expiry = self
                     .ban(Some(context), ip, &request.reason, "manual", request.hours)
                     .await?;
+                let mut bans = self.bans.lock().await;
                 bans.bans.insert(ip, expiry);
                 bans.validated_at.remove(&ip);
             }
             "reputation.bans.remove" => {
+                self.call_for_request::<_, Value>(
+                    context,
+                    "postgres.bans.remove",
+                    json!({"ip": ip}),
+                )
+                .await?;
                 let mut bans = self.bans.lock().await;
-                self.postgres
-                    .call_with_caller_context::<_, Value>(
-                        context,
-                        "postgres.bans.remove",
-                        json!({"ip": ip}),
-                    )
-                    .await?;
                 bans.bans.remove(&ip);
                 bans.validated_at.remove(&ip);
             }
@@ -476,7 +489,7 @@ impl Service {
                 if request.rule.is_empty() || request.category.is_empty() {
                     return Err(Status::unknown("rule and category required"));
                 }
-                self.postgres.call_with_caller_context::<_, Value>(context, "postgres.events.add", json!({"event": {
+                self.call_for_request::<_, Value>(context, "postgres.events.add", json!({"event": {
                     "ip": ip, "site": request.site, "category": request.category, "rule": request.rule,
                     "action": "blocked", "time": timestamp(OffsetDateTime::now_utc())?,
                 }})).await?;
