@@ -303,7 +303,7 @@ struct Inspection {
     _client_ip: IpAddr,
     method: Option<String>,
     uri: String,
-    header: Option<HashMap<String, Option<Vec<String>>>>,
+    header: Option<HashMap<String, Option<Vec<Option<String>>>>>,
     body: Option<String>,
     status: Option<i64>,
 }
@@ -315,6 +315,7 @@ impl Inspection {
             let name = HeaderName::from_bytes(name.as_bytes())
                 .map_err(|_| Status::unknown("invalid header name"))?;
             for value in values.iter().flatten() {
+                let value = value.as_deref().unwrap_or_default();
                 result.append(
                     name.clone(),
                     HeaderValue::from_str(value)

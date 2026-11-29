@@ -563,6 +563,9 @@ impl RuleSet {
         for name in names {
             for value in headers.get_all(name) {
                 let value = String::from_utf8_lossy(value.as_bytes());
+                if value.is_empty() {
+                    continue;
+                }
                 inputs.push((Target::Headers, decode(&format!("{name}: {value}"))));
             }
         }
