@@ -1,6 +1,5 @@
 use std::{
     collections::HashMap,
-    hash::{BuildHasher, RandomState},
     net::IpAddr,
     sync::{
         Arc, Mutex, OnceLock,
@@ -74,7 +73,6 @@ type Shard = Mutex<HashMap<String, Bucket>>;
 
 struct Limiter {
     config: Config,
-    hash: RandomState,
     shards: [Shard; SHARDS],
     ban: Duration,
     shared: SharedWindow,
@@ -87,7 +85,6 @@ struct Limiter {
 impl Limiter {
     fn new(config: Config) -> Self {
         Self {
-            hash: RandomState::new(),
             shards: std::array::from_fn(|_| Mutex::default()),
             ban: Duration::from_secs(config.ban_seconds as u64),
             shared: SharedWindow::new(&config),
@@ -100,7 +97,12 @@ impl Limiter {
     }
 
     fn shard(&self, key: &str) -> &Shard {
-        &self.shards[self.hash.hash_one(key) as usize % SHARDS]
+        let mut hash = 2_166_136_261_u32;
+        for byte in key.bytes() {
+            hash ^= u32::from(byte);
+            hash = hash.wrapping_mul(16_777_619);
+        }
+        &self.shards[hash as usize % SHARDS]
     }
 
     fn local_retry_after(&self, key: &str, now: Instant) -> Option<u64> {
