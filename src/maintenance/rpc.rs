@@ -349,7 +349,7 @@ async fn state(
     store
         .current_state(operation_deadline)
         .await
-        .ok_or_else(|| Status::unavailable("maintenance state unavailable"))
+        .ok_or_else(|| Status::unknown("maintenance state unavailable"))
 }
 
 async fn check(
@@ -360,7 +360,7 @@ async fn check(
     let uri = request
         .uri
         .parse::<Uri>()
-        .map_err(|_| Status::invalid_argument("invalid request URI"))?;
+        .map_err(|error| Status::unknown(error.to_string()))?;
     if !state(store, operation_deadline).await?.enabled || store.exempt(&request.method, uri.path())
     {
         return Ok(Gate {
@@ -404,7 +404,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
             let store = service.clone();
             async move {
                 let request = serde_json::from_str::<module::Request>(raw.get())
-                    .map_err(|_| Status::invalid_argument("invalid maintenance request"))?;
+                    .map_err(|error| Status::unknown(error.to_string()))?;
                 let request = Check {
                     method: request.method,
                     uri: request.uri,
@@ -433,7 +433,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
             let store = service.clone();
             async move {
                 let request = serde_json::from_str::<Option<SetRequest>>(raw.get())
-                    .map_err(|_| Status::invalid_argument("invalid maintenance request"))?
+                    .map_err(|error| Status::unknown(error.to_string()))?
                     .unwrap_or_default();
                 let next = State {
                     enabled: request.enabled,
@@ -445,11 +445,9 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                         .set(next, deadline)
                         .await
                         .map_err(|error| match error {
-                            SetError::Stale => {
-                                Status::failed_precondition("stale maintenance version")
-                            }
+                            SetError::Stale => Status::unknown("stale maintenance version"),
                             SetError::Unavailable => {
-                                Status::unavailable("maintenance state unavailable")
+                                Status::unknown("maintenance state unavailable")
                             }
                         })?;
                     Ok(json!({}))
@@ -462,7 +460,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
             let store = service.clone();
             async move {
                 let request = serde_json::from_str::<Option<PageRequest>>(raw.get())
-                    .map_err(|_| Status::invalid_argument("invalid maintenance request"))?
+                    .map_err(|error| Status::unknown(error.to_string()))?
                     .unwrap_or_default();
                 Page::capture(store.render(request.user.as_ref())).await
             }
@@ -472,7 +470,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
             let store = service.clone();
             async move {
                 let request = serde_json::from_str::<Option<Authorize>>(raw.get())
-                    .map_err(|_| Status::invalid_argument("invalid maintenance request"))?
+                    .map_err(|error| Status::unknown(error.to_string()))?
                     .unwrap_or_default();
                 with_call_context(context, async move {
                     let result = match &store.authorizer {
