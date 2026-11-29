@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     net::IpAddr,
@@ -98,7 +98,8 @@ pub(super) struct Reporter {
     postgres: Option<Client>,
     state: State,
     offenders: Scan<Offender>,
-    visitors: Scan<IpAddr>,
+    visitor_due: OffsetDateTime,
+    trust_queue: VecDeque<IpAddr>,
 }
 
 impl Reporter {
@@ -147,7 +148,8 @@ impl Reporter {
             postgres,
             state,
             offenders: Scan::default(),
-            visitors: Scan::default(),
+            visitor_due: OffsetDateTime::UNIX_EPOCH,
+            trust_queue: VecDeque::new(),
         })
     }
 
@@ -189,40 +191,36 @@ impl Reporter {
             self.send().await?;
             budget -= 1;
         }
-        let now = OffsetDateTime::now_utc();
-        let bans = match &self.reputation {
-            Some(peer) => Some(peer.list().await),
-            None => None,
-        };
-        self.refresh_scans(now).await;
-        let mut active = BTreeSet::new();
-        let new_bans: Vec<_> = bans
-            .as_ref()
-            .and_then(|result| result.as_ref().ok())
-            .into_iter()
-            .flatten()
-            .filter_map(|ban| {
-                let ip = canonical_ip(&ban.ip)?;
-                if ban.expires_at.is_some_and(|expires| expires <= now) {
-                    return None;
-                }
-                active.insert(ip);
-                Some((ip, ban))
-            })
-            .collect();
         for _ in 0..budget {
-            let mut state = self.state.clone();
+            let now = OffsetDateTime::now_utc();
+            let bans = match &self.reputation {
+                Some(peer) => Some(peer.list().await),
+                None => None,
+            };
+            let mut active = BTreeSet::new();
+            let new_bans: Vec<_> = bans
+                .as_ref()
+                .and_then(|result| result.as_ref().ok())
+                .into_iter()
+                .flatten()
+                .filter_map(|ban| {
+                    let ip = canonical_ip(&ban.ip)?;
+                    active.insert(ip);
+                    if ban.expires_at.is_some_and(|expires| expires <= now) {
+                        return None;
+                    }
+                    Some((ip, ban))
+                })
+                .collect();
             if bans.as_ref().is_some_and(Result::is_ok) {
-                state.ban_marks.retain(|ip, _| active.contains(ip));
+                self.state.ban_marks.retain(|ip, _| active.contains(ip));
+            } else if let Some(Err(error)) = &bans {
+                tracing::warn!(%error, "IP-share active ban refresh failed");
             }
-            state
-                .offender_marks
-                .retain(|_, at| now - at.0 <= self.policy.offender_resend.saturating_mul(2));
-            state
-                .trust_marks
-                .retain(|_, at| now - at.0 <= self.policy.trust_refresh.saturating_mul(2));
-            let entries = self.collect(&mut state, &new_bans, now);
+            let mut state = self.state.clone();
+            let entries = self.collect(&mut state, &new_bans, now).await;
             if entries.is_empty() {
+                self.state = state;
                 break;
             }
             state.pending = Some(Batch {
@@ -232,14 +230,11 @@ impl Reporter {
             self.save(state)?;
             self.send().await?;
         }
-        if let Some(Err(error)) = bans {
-            tracing::warn!(%error, "IP-share active ban refresh failed");
-        }
         Ok(())
     }
 
-    fn collect(
-        &self,
+    async fn collect(
+        &mut self,
         state: &mut State,
         bans: &[(IpAddr, &reputation::Ban)],
         now: OffsetDateTime,
@@ -265,6 +260,33 @@ impl Reporter {
                 });
             }
         }
+        if entries.len() < limit
+            && self.policy.offender_weight > 0
+            && now >= self.offenders.due
+            && let Some(client) = self.postgres.clone()
+        {
+            self.offenders.due = now.saturating_add(self.policy.offender_scan);
+            let rows: Result<Option<Vec<Offender>>, _> = client
+                .call_with_timeout(
+                    "postgres.events.offenders",
+                    json!({
+                        "hours": self.policy.offender_window_hours,
+                        "threshold": self.policy.offender_min_events,
+                        "days": self.policy.offender_min_days,
+                    }),
+                    RPC_TIMEOUT,
+                )
+                .await;
+            match rows {
+                Ok(rows) => {
+                    self.offenders.rows = rows.unwrap_or_default();
+                    state.offender_marks.retain(|_, at| {
+                        now - at.0 <= self.policy.offender_resend.saturating_mul(2)
+                    });
+                }
+                Err(error) => tracing::warn!(%error, "IP-share offender refresh failed"),
+            }
+        }
         for row in &self.offenders.rows {
             if entries.len() == limit {
                 return entries;
@@ -285,10 +307,31 @@ impl Reporter {
                 });
             }
         }
-        for &ip in &self.visitors.rows {
-            if entries.len() == limit {
-                break;
+        if entries.len() < limit
+            && self.trust_queue.is_empty()
+            && now >= self.visitor_due
+            && let Some(client) = self.postgres.clone()
+        {
+            self.visitor_due = now.saturating_add(self.policy.trust_scan);
+            match trusted_visitors(&client, &self.policy, now).await {
+                Ok(rows) => {
+                    state
+                        .trust_marks
+                        .retain(|_, at| now - at.0 <= self.policy.trust_refresh.saturating_mul(2));
+                    self.trust_queue.extend(rows.into_iter().filter(|ip| {
+                        state
+                            .trust_marks
+                            .get(ip)
+                            .is_none_or(|at| now - at.0 >= self.policy.trust_refresh)
+                    }));
+                }
+                Err(error) => tracing::warn!(%error, "IP-share visitor refresh failed"),
             }
+        }
+        while entries.len() < limit {
+            let Some(ip) = self.trust_queue.pop_front() else {
+                break;
+            };
             if state
                 .trust_marks
                 .get(&ip)
@@ -305,30 +348,6 @@ impl Reporter {
             }
         }
         entries
-    }
-
-    async fn refresh_scans(&mut self, now: OffsetDateTime) {
-        let Some(client) = &self.postgres else {
-            return;
-        };
-        if self.policy.offender_weight > 0 && now >= self.offenders.due {
-            self.offenders.due = now.saturating_add(self.policy.offender_scan);
-            let rows: Result<Option<Vec<Offender>>, _> = client.call_with_timeout("postgres.events.offenders", json!({
-                "hours": self.policy.offender_window_hours, "threshold": self.policy.offender_min_events,
-                "days": self.policy.offender_min_days,
-            }), RPC_TIMEOUT).await;
-            match rows {
-                Ok(rows) => self.offenders.rows = rows.unwrap_or_default(),
-                Err(error) => tracing::warn!(%error, "IP-share offender refresh failed"),
-            }
-        }
-        if now >= self.visitors.due {
-            self.visitors.due = now.saturating_add(self.policy.trust_scan);
-            match trusted_visitors(client, &self.policy, now).await {
-                Ok(rows) => self.visitors.rows = rows,
-                Err(error) => tracing::warn!(%error, "IP-share visitor refresh failed"),
-            }
-        }
     }
 
     async fn send(&mut self) -> Result<(), Error> {
