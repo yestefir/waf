@@ -10,7 +10,7 @@ use hickory_resolver::{
     config::{LookupIpStrategy, NameServerConfig, ResolverConfig},
     net::runtime::TokioRuntimeProvider,
 };
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(any(unix, windows)))]
 use hickory_resolver::{
     net::{DnsError, NetError},
     proto::{
@@ -381,7 +381,7 @@ impl Verifier {
     }
 
     async fn confirm(_dns: &TokioResolver, rule: &Rule, ip: IpAddr) -> Outcome {
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         let hosts = match system_reverse_lookup(ip).await {
             Ok(hosts) => hosts,
             Err(outcome) => return outcome,
@@ -391,7 +391,7 @@ impl Verifier {
             Ok(hosts) => hosts,
             Err(outcome) => return outcome,
         };
-        #[cfg(not(any(target_os = "linux", windows)))]
+        #[cfg(not(any(unix, windows)))]
         let hosts = match _dns.reverse_lookup(Name::from(ip)).await {
             Ok(records) => records
                 .answers()
@@ -422,7 +422,7 @@ impl Verifier {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 async fn system_reverse_lookup(ip: IpAddr) -> Result<Vec<String>, Outcome> {
     tokio::task::spawn_blocking(move || {
         use std::mem::size_of;
@@ -590,7 +590,7 @@ fn claim(outcome: Outcome, name: String, fresh: bool) -> Claim {
     }
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(any(unix, windows)))]
 fn dns_failure(error: &NetError) -> Outcome {
     match error {
         NetError::Dns(DnsError::NoRecordsFound(records))
