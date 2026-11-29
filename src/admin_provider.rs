@@ -371,7 +371,7 @@ async fn dispatch(
                 return make_response(503, json!({"error":"waf data unavailable"}));
             };
             match client
-                .call_with_context_timeout::<_, Value>(
+                .call_with_context_timeout::<_, Box<RawValue>>(
                     &context,
                     "rules.categories",
                     json!({}),
@@ -379,7 +379,7 @@ async fn dispatch(
                 )
                 .await
             {
-                Ok(value) => (200, value),
+                Ok(value) => return make_raw_response(200, value),
                 Err(_) => return make_response(503, json!({"error":"waf data unavailable"})),
             }
         }
@@ -388,10 +388,15 @@ async fn dispatch(
                 return make_response(503, json!({"error":"waf data unavailable"}));
             };
             match client
-                .call_with_context_timeout::<_, Value>(&context, "rules.status", json!({}), timeout)
+                .call_with_context_timeout::<_, Box<RawValue>>(
+                    &context,
+                    "rules.status",
+                    json!({}),
+                    timeout,
+                )
                 .await
             {
-                Ok(value) => (200, value),
+                Ok(value) => return make_raw_response(200, value),
                 Err(_) => return make_response(503, json!({"error":"waf data unavailable"})),
             }
         }
@@ -471,34 +476,34 @@ async fn dispatch(
             None => (200, json!({"enabled":false})),
         },
         ("GET", "/api/bans") => {
-            pass(
+            return pass(
                 &context,
                 services.reputation.as_ref(),
                 "reputation.bans.list",
                 timeout,
                 json!({"error":"reputation kapalı"}),
             )
-            .await?
+            .await;
         }
         ("GET", "/api/challenge") => {
-            pass(
+            return pass(
                 &context,
                 services.challenge.as_ref(),
                 "challenge.status",
                 timeout,
                 json!({"error":"challenge yapılandırılmamış"}),
             )
-            .await?
+            .await;
         }
         ("GET", "/api/maintenance") => {
-            pass(
+            return pass(
                 &context,
                 services.maintenance.as_ref(),
                 "maintenance.state",
                 timeout,
                 json!({"error":"maintenance state unavailable"}),
             )
-            .await?
+            .await;
         }
         ("GET", "/api/migrations") => match services.postgres.as_ref() {
             Some(client) => {
@@ -564,7 +569,7 @@ async fn dispatch(
                 return make_response(200, json!([]));
             };
             let data = match client
-                .call_with_context_timeout::<_, Value>(&context, rpc, input, timeout)
+                .call_with_context_timeout::<_, Box<RawValue>>(&context, rpc, input, timeout)
                 .await
             {
                 Ok(data) => data,
@@ -573,7 +578,7 @@ async fn dispatch(
                 }
                 Err(_) => return make_response(503, json!({"error":"event history unavailable"})),
             };
-            (200, data)
+            return make_raw_response(200, data);
         }
         ("POST", "/api/bans") => {
             let Some(client) = services.reputation.as_ref() else {
@@ -879,7 +884,7 @@ async fn dispatch(
                 return make_response(503, json!({"error":"challenge yapılandırılmamış"}));
             };
             match client
-                .call_with_context_timeout::<_, Value>(
+                .call_with_context_timeout::<_, Box<RawValue>>(
                     &context,
                     "challenge.sites",
                     json!({"sites":sites}),
@@ -887,7 +892,7 @@ async fn dispatch(
                 )
                 .await
             {
-                Ok(value) => (200, value),
+                Ok(value) => return make_raw_response(200, value),
                 Err(_) => return make_response(503, json!({"error":"waf data unavailable"})),
             }
         }
@@ -925,7 +930,7 @@ async fn dispatch(
                 return make_response(400, json!({"error":"enabled true, false veya null olmalı"}));
             };
             match client
-                .call_with_context_timeout::<_, Value>(
+                .call_with_context_timeout::<_, Box<RawValue>>(
                     &context,
                     "challenge.site.set",
                     json!({"site":site,"enabled":enabled}),
@@ -933,7 +938,7 @@ async fn dispatch(
                 )
                 .await
             {
-                Ok(value) => (200, value),
+                Ok(value) => return make_raw_response(200, value),
                 Err(_) => return make_response(503, json!({"error":"waf data unavailable"})),
             }
         }
@@ -1067,6 +1072,16 @@ fn make_response(status: u16, body: Value) -> Result<Response, Status> {
     })
 }
 
+fn make_raw_response(status: u16, body: Box<RawValue>) -> Result<Response, Status> {
+    let mut bytes = body.get().as_bytes().to_vec();
+    bytes.push(b'\n');
+    Ok(Response {
+        status,
+        header: BTreeMap::from([("Content-Type".into(), vec!["application/json".into()])]),
+        body: bytes,
+    })
+}
+
 fn make_text_response(status: u16, body: String) -> Result<Response, Status> {
     Ok(Response {
         status,
@@ -1084,25 +1099,25 @@ async fn pass(
     method: &str,
     timeout: Duration,
     fallback: Value,
-) -> Result<(u16, Value), Status> {
+) -> Result<Response, Status> {
     let Some(client) = client else {
         if fallback.get("error").is_some() {
-            return Ok((503, fallback));
+            return make_response(503, fallback);
         }
-        return Ok((200, fallback));
+        return make_response(200, fallback);
     };
     match client
-        .call_with_context_timeout::<_, Value>(context, method, json!({}), timeout)
+        .call_with_context_timeout::<_, Box<RawValue>>(context, method, json!({}), timeout)
         .await
     {
-        Ok(value) => Ok((200, value)),
+        Ok(value) => make_raw_response(200, value),
         Err(_) => {
             let message = if method == "maintenance.state" {
                 "maintenance state unavailable"
             } else {
                 "waf data unavailable"
             };
-            Ok((503, json!({"error":message})))
+            make_response(503, json!({"error":message}))
         }
     }
 }
