@@ -357,6 +357,23 @@ async fn check_redis_for(redis: &Client, context: &CallContext) -> Result<(), St
     Ok(())
 }
 
+fn request_uri(raw: &str) -> Result<Uri, Status> {
+    if raw == "*" || raw.starts_with('/') {
+        return Uri::builder()
+            .path_and_query(raw)
+            .build()
+            .map_err(|_| Status::unknown("invalid challenge URI"));
+    }
+    let uri = raw
+        .parse::<Uri>()
+        .map_err(|_| Status::unknown("invalid challenge URI"))?;
+    if uri.scheme().is_some() {
+        Ok(uri)
+    } else {
+        Err(Status::unknown("invalid challenge URI"))
+    }
+}
+
 fn storage_error(error: Status) -> Status {
     let code = match error.code() {
         tonic::Code::Ok => "OK",
@@ -646,11 +663,7 @@ impl Service {
         }
         let ip = ip.to_canonical();
         let (method, uri) = if gateway {
-            let uri: Uri = input
-                .uri
-                .as_deref()
-                .and_then(|uri| uri.parse().ok())
-                .ok_or_else(|| Status::unknown("invalid challenge URI"))?;
+            let uri = request_uri(input.uri.as_deref().unwrap_or_default())?;
             if input.method.as_deref().unwrap_or_default().is_empty() {
                 return Err(Status::unknown("method required"));
             }
