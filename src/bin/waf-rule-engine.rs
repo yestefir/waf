@@ -25,7 +25,7 @@ use waf::{
     module::{self, Hooks, Manifest},
     nextjs,
     rules::{
-        Exclusion, GO_REGEX_NEST_LIMIT, GO_REGEX_SIZE_LIMIT, Rule, RuleSet, Scope,
+        Exclusion, GO_REGEX_NEST_LIMIT, GO_REGEX_SIZE_LIMIT, Rule, RuleSet, Scope, go_regex_error,
         go_regex_pattern, read_files,
     },
 };
@@ -320,7 +320,12 @@ impl RuleEngine {
                     .nest_limit(GO_REGEX_NEST_LIMIT)
                     .size_limit(GO_REGEX_SIZE_LIMIT)
                     .build()
-                    .map_err(|err| std::io::Error::other(format!("skip_paths {pattern:?}: {err}")))
+                    .map_err(|err| {
+                        std::io::Error::other(format!(
+                            "skip_paths {pattern:?}: {}",
+                            go_regex_error(pattern, err)
+                        ))
+                    })
             })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {

@@ -2959,6 +2959,7 @@ dependencies = [
  "protoc-bin-vendored",
  "redis",
  "regex",
+ "regex-syntax",
  "reqwest",
  "ring",
  "rustls",

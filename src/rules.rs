@@ -232,6 +232,103 @@ fn normalize_go_unicode_version(pattern: &str) -> String {
     output
 }
 
+pub fn go_regex_error(pattern: &str, error: regex::Error) -> String {
+    let normalized = go_regex_pattern(pattern);
+    if normalized != pattern {
+        return error.to_string();
+    }
+    if matches!(&error, regex::Error::CompiledTooBig(_)) {
+        return format!("error parsing regexp: expression too large: `{pattern}`");
+    }
+    let mut parser = regex_syntax::ParserBuilder::new();
+    parser.octal(true).nest_limit(GO_REGEX_NEST_LIMIT);
+    match parser.build().parse(pattern) {
+        Err(regex_syntax::Error::Parse(error)) => {
+            let code = match error.kind() {
+                regex_syntax::ast::ErrorKind::ClassEscapeInvalid
+                | regex_syntax::ast::ErrorKind::EscapeHexEmpty
+                | regex_syntax::ast::ErrorKind::EscapeHexInvalid
+                | regex_syntax::ast::ErrorKind::EscapeHexInvalidDigit
+                | regex_syntax::ast::ErrorKind::EscapeUnexpectedEof
+                | regex_syntax::ast::ErrorKind::EscapeUnrecognized => "invalid escape sequence",
+                regex_syntax::ast::ErrorKind::ClassRangeInvalid
+                | regex_syntax::ast::ErrorKind::ClassRangeLiteral => {
+                    "invalid character class range"
+                }
+                regex_syntax::ast::ErrorKind::ClassUnclosed => "missing closing ]",
+                regex_syntax::ast::ErrorKind::DecimalEmpty
+                | regex_syntax::ast::ErrorKind::DecimalInvalid
+                | regex_syntax::ast::ErrorKind::RepetitionCountInvalid
+                | regex_syntax::ast::ErrorKind::RepetitionCountDecimalEmpty
+                | regex_syntax::ast::ErrorKind::RepetitionCountUnclosed => "invalid repeat count",
+                regex_syntax::ast::ErrorKind::FlagDanglingNegation
+                | regex_syntax::ast::ErrorKind::FlagDuplicate { .. }
+                | regex_syntax::ast::ErrorKind::FlagRepeatedNegation { .. }
+                | regex_syntax::ast::ErrorKind::FlagUnexpectedEof
+                | regex_syntax::ast::ErrorKind::FlagUnrecognized
+                | regex_syntax::ast::ErrorKind::UnsupportedLookAround => {
+                    "invalid or unsupported Perl syntax"
+                }
+                regex_syntax::ast::ErrorKind::GroupNameDuplicate { .. }
+                | regex_syntax::ast::ErrorKind::GroupNameEmpty
+                | regex_syntax::ast::ErrorKind::GroupNameInvalid
+                | regex_syntax::ast::ErrorKind::GroupNameUnexpectedEof => "invalid named capture",
+                regex_syntax::ast::ErrorKind::GroupUnclosed => "missing closing )",
+                regex_syntax::ast::ErrorKind::GroupUnopened => "unexpected )",
+                regex_syntax::ast::ErrorKind::NestLimitExceeded(_) => "expression nests too deeply",
+                regex_syntax::ast::ErrorKind::RepetitionMissing => {
+                    "missing argument to repetition operator"
+                }
+                regex_syntax::ast::ErrorKind::SpecialWordBoundaryUnclosed
+                | regex_syntax::ast::ErrorKind::SpecialWordBoundaryUnrecognized
+                | regex_syntax::ast::ErrorKind::SpecialWordOrRepetitionUnexpectedEof
+                | regex_syntax::ast::ErrorKind::UnsupportedBackreference => {
+                    "invalid escape sequence"
+                }
+                regex_syntax::ast::ErrorKind::CaptureLimitExceeded => "expression too large",
+                _ => return error.to_string(),
+            };
+            let expression = if matches!(
+                error.kind(),
+                regex_syntax::ast::ErrorKind::GroupUnclosed
+                    | regex_syntax::ast::ErrorKind::GroupUnopened
+                    | regex_syntax::ast::ErrorKind::NestLimitExceeded(_)
+                    | regex_syntax::ast::ErrorKind::CaptureLimitExceeded
+            ) {
+                pattern
+            } else if matches!(
+                error.kind(),
+                regex_syntax::ast::ErrorKind::EscapeUnexpectedEof
+            ) {
+                ""
+            } else {
+                let span = error.span();
+                pattern
+                    .get(span.start.offset..span.end.offset)
+                    .unwrap_or(pattern)
+            };
+            return format!("error parsing regexp: {code}: `{expression}`");
+        }
+        Err(regex_syntax::Error::Translate(error)) => {
+            let code = match error.kind() {
+                regex_syntax::hir::ErrorKind::InvalidUtf8 => "invalid UTF-8",
+                regex_syntax::hir::ErrorKind::UnicodePropertyNotFound
+                | regex_syntax::hir::ErrorKind::UnicodePropertyValueNotFound => {
+                    "invalid character class"
+                }
+                _ => return error.to_string(),
+            };
+            let span = error.span();
+            let expression = pattern
+                .get(span.start.offset..span.end.offset)
+                .unwrap_or(pattern);
+            return format!("error parsing regexp: {code}: `{expression}`");
+        }
+        Err(_) => return error.to_string(),
+        Ok(_) => return error.to_string(),
+    }
+}
+
 fn has_invalid_go_unicode_properties(pattern: &str) -> bool {
     let chars = pattern.chars().collect::<Vec<_>>();
     let mut index = 0;
@@ -909,7 +1006,12 @@ fn deserialize_regex<'de, D: de::Deserializer<'de>>(deserializer: D) -> Result<R
         .nest_limit(GO_REGEX_NEST_LIMIT)
         .size_limit(GO_REGEX_SIZE_LIMIT)
         .build()
-        .map_err(|err| de::Error::custom(format!("exclusions path {pattern:?}: {err}")))
+        .map_err(|err| {
+            de::Error::custom(format!(
+                "exclusions path {pattern:?}: {}",
+                go_regex_error(&pattern, err)
+            ))
+        })
 }
 
 fn deserialize_methods<'de, D: de::Deserializer<'de>>(
@@ -1193,7 +1295,12 @@ impl RuleSet {
                 .nest_limit(GO_REGEX_NEST_LIMIT)
                 .size_limit(GO_REGEX_SIZE_LIMIT)
                 .build()
-                .map_err(|err| error(format!("invalid regex: {err}")))?;
+                .map_err(|err| {
+                    error(format!(
+                        "invalid regex: {}",
+                        go_regex_error(&source_pattern, err)
+                    ))
+                })?;
             if pattern.min_status != 0 && !(100..=599).contains(&pattern.min_status) {
                 return Err(error("min_status must be an HTTP status code".into()).into());
             }
