@@ -202,6 +202,11 @@ async fn health() -> Json<Value> {
 
 async fn response_policy(request: Request<Body>, next: Next) -> Response {
     let head_request = request.method() == axum::http::Method::HEAD;
+    let content_length_buffer = match request.version() {
+        axum::http::Version::HTTP_10 | axum::http::Version::HTTP_11 => 2048,
+        axum::http::Version::HTTP_2 => 4096,
+        _ => usize::MAX,
+    };
     let mut response = next.run(request).await;
     response.headers_mut().insert(
         header::CACHE_CONTROL,
@@ -223,13 +228,25 @@ async fn response_policy(request: Request<Body>, next: Next) -> Response {
                 .body()
                 .size_hint()
                 .exact()
-                .filter(|length| *length > 0)
+                .filter(|length| *length > 0 && *length <= content_length_buffer as u64)
         {
             response
                 .headers_mut()
                 .insert(header::CONTENT_LENGTH, length.into());
         }
         *response.body_mut() = Body::empty();
+    } else if response.status().as_u16() >= 200
+        && response.status() != StatusCode::NO_CONTENT
+        && response.status() != StatusCode::NOT_MODIFIED
+        && !response.headers().contains_key(header::CONTENT_LENGTH)
+        && response
+            .body()
+            .size_hint()
+            .exact()
+            .is_some_and(|length| length > content_length_buffer as u64)
+    {
+        let body = std::mem::replace(response.body_mut(), Body::empty());
+        *response.body_mut() = Body::from_stream(body.into_data_stream());
     }
     response
 }
