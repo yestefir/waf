@@ -6,15 +6,16 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
-use serde_json::{Value, json};
+use serde::{Deserialize, Deserializer, Serialize, de::IgnoredAny};
+use serde_json::{json, value::RawValue};
 use tonic::Status;
 use waf::{
     geoip::{Config as ResolverConfig, Info, Network, Resolver},
-    module::{self, Hooks, Manifest},
+    modruntime::parse_duration,
+    module::{self, CallContext, Hooks, Manifest},
 };
 
 const API_URL: &str = "https://api.yestefir.com/v1/geoip";
@@ -37,19 +38,49 @@ impl Default for Config {
     }
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default)]
+#[derive(Default)]
 struct LookupRequest {
-    #[serde(deserialize_with = "null_default")]
     ip: String,
 }
 
-fn null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
-where
-    D: Deserializer<'de>,
-    T: DeserializeOwned + Default,
-{
-    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+impl<'de> Deserialize<'de> for LookupRequest {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct RequestVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for RequestVisitor {
+            type Value = LookupRequest;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a GeoIP lookup request")
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(LookupRequest::default())
+            }
+
+            fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+            where
+                M: serde::de::MapAccess<'de>,
+            {
+                let mut request = LookupRequest::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    if key.eq_ignore_ascii_case("ip") {
+                        if let Some(value) = map.next_value::<Option<String>>()? {
+                            request.ip = value;
+                        }
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(request)
+            }
+        }
+
+        deserializer.deserialize_any(RequestVisitor)
+    }
 }
 
 #[derive(Serialize)]
@@ -155,26 +186,36 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
             resolver,
             last_warning: AtomicU64::new(0),
         });
-        host.handle("geo.lookup", move |value| {
+        host.handle_raw_with_context("geo.lookup", move |context, input| {
             let service = service.clone();
-            async move { lookup(&service, value).await }
+            async move { lookup(&service, context, input).await }
         })?;
         Ok(Hooks::default())
     })
     .await
 }
 
-async fn lookup(service: &Service, value: Value) -> Result<LookupResult, Status> {
-    let request = serde_json::from_value::<Option<LookupRequest>>(value)
-        .map_err(|_| Status::invalid_argument("invalid GeoIP lookup request"))?
-        .unwrap_or_default();
+async fn lookup(
+    service: &Service,
+    context: CallContext,
+    input: Box<RawValue>,
+) -> Result<LookupResult, Status> {
+    if let Some(error) = context_error(&context) {
+        return Err(error);
+    }
+    let request: LookupRequest =
+        serde_json::from_str(input.get()).map_err(|error| Status::unknown(error.to_string()))?;
     let ip = request
         .ip
         .parse::<IpAddr>()
-        .map_err(|_| Status::invalid_argument("invalid IP address"))?
+        .map_err(|_| Status::unknown("invalid IP address"))?
         .to_canonical();
     let info = match &service.resolver {
-        Some(resolver) => match resolver.lookup(ip).await {
+        Some(resolver) => match tokio::select! {
+            biased;
+            _ = context_cancelled(&context) => return Err(context_error(&context).unwrap_or_else(|| Status::cancelled("context canceled"))),
+            result = resolver.lookup(ip) => result,
+        } {
             Ok(info) => info,
             Err(error) => {
                 warn_rate_limited(service, error);
@@ -188,6 +229,30 @@ async fn lookup(service: &Service, value: Value) -> Result<LookupResult, Status>
         has_location: info.location.is_some(),
         organization: info.organization.clone().unwrap_or_default(),
     })
+}
+
+async fn context_cancelled(context: &CallContext) {
+    if let Some(deadline) = context.deadline() {
+        tokio::select! {
+            () = context.cancelled() => {},
+            () = tokio::time::sleep_until(deadline.into()) => {},
+        }
+    } else {
+        context.cancelled().await;
+    }
+}
+
+fn context_error(context: &CallContext) -> Option<Status> {
+    if context
+        .deadline()
+        .is_some_and(|deadline| deadline <= Instant::now())
+    {
+        Some(Status::deadline_exceeded("context deadline exceeded"))
+    } else if context.is_cancelled() {
+        Some(Status::cancelled("context canceled"))
+    } else {
+        None
+    }
 }
 
 fn warn_rate_limited(service: &Service, error: &str) {
@@ -204,46 +269,4 @@ fn warn_rate_limited(service: &Service, error: &str) {
     {
         tracing::warn!(%error, "GeoIP service unavailable or invalid response; using unknown metadata");
     }
-}
-
-fn parse_duration(value: &str) -> Option<Duration> {
-    let mut chars = value.chars().peekable();
-    let mut total_nanos = 0.0;
-    while chars.peek().is_some() {
-        let mut number = String::new();
-        while chars
-            .peek()
-            .is_some_and(|character| character.is_ascii_digit() || *character == '.')
-        {
-            number.push(chars.next()?);
-        }
-        if number.is_empty() {
-            return None;
-        }
-        let amount = number.parse::<f64>().ok()?;
-        let mut unit = String::new();
-        while chars
-            .peek()
-            .is_some_and(|character| character.is_ascii_alphabetic() || *character == 'µ')
-        {
-            unit.push(chars.next()?);
-        }
-        let multiplier = match unit.as_str() {
-            "ns" => 1.0,
-            "us" | "µs" => 1_000.0,
-            "ms" => 1_000_000.0,
-            "s" => 1_000_000_000.0,
-            "m" => 60_000_000_000.0,
-            "h" => 3_600_000_000_000.0,
-            _ => return None,
-        };
-        if !amount.is_finite() || amount < 0.0 {
-            return None;
-        }
-        total_nanos += amount * multiplier;
-        if !total_nanos.is_finite() || total_nanos > u64::MAX as f64 {
-            return None;
-        }
-    }
-    Some(Duration::from_nanos(total_nanos as u64))
 }

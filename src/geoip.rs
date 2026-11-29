@@ -168,14 +168,14 @@ impl Resolver {
         let ip = ip.to_canonical();
         self.cache
             .try_get_with(ip, async {
-                let _permit = self
-                    .pending
-                    .try_acquire()
-                    .map_err(|_| "GeoIP request limit reached")?;
                 if (self.started.elapsed().as_millis() as u64) < self.retry_at.load(Relaxed) {
                     return Err("GeoIP service temporarily unavailable");
                 }
-                let result = self.fetch(ip).await;
+                let result = if let Ok(_permit) = self.pending.try_acquire() {
+                    self.fetch(ip).await
+                } else {
+                    return Err("GeoIP service temporarily unavailable");
+                };
                 if result.is_err() {
                     self.retry_at
                         .fetch_max(self.started.elapsed().as_millis() as u64 + 5000, Relaxed);
