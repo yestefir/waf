@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, fmt, net::IpAddr, sync::Arc};
+use std::{collections::BTreeMap, fmt, net::IpAddr, sync::Arc, time::Instant};
 
 use ipnet::IpNet;
 use serde::{
@@ -112,15 +112,30 @@ async fn main() -> std::process::ExitCode {
             &config.trusted_proxies,
             &config.cloudflare_proxies,
         ));
-        host.handle_raw_with_presence("client-ip.resolve", move |value, payload_present| {
-            let resolver = resolver.clone();
-            async move {
-                if !payload_present {
-                    return Err(Status::unknown("unexpected end of JSON input"));
+        host.handle_raw_with_context_presence(
+            "client-ip.resolve",
+            move |context, value, payload_present| {
+                let resolver = resolver.clone();
+                async move {
+                    if context.is_cancelled() {
+                        return Err(
+                            if context
+                                .deadline()
+                                .is_some_and(|deadline| deadline <= Instant::now())
+                            {
+                                Status::deadline_exceeded("context deadline exceeded")
+                            } else {
+                                Status::cancelled("context canceled")
+                            },
+                        );
+                    }
+                    if !payload_present {
+                        return Err(Status::unknown("unexpected end of JSON input"));
+                    }
+                    resolve(&resolver, value)
                 }
-                resolve(&resolver, value)
-            }
-        })?;
+            },
+        )?;
         Ok(Hooks::default())
     }))
     .await

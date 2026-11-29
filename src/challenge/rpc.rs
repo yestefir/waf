@@ -584,6 +584,7 @@ impl Service {
         context: &CallContext,
         operation: &str,
         raw: Box<RawValue>,
+        payload_present: bool,
     ) -> Result<Value, Status> {
         match operation {
             "challenge.status" => return Ok(self.challenge.stats()),
@@ -605,6 +606,9 @@ impl Service {
                 return Ok(json!({"sites": sites}));
             }
             "challenge.site.set" => {
+                if !payload_present {
+                    return Err(Status::unknown("unexpected end of JSON input"));
+                }
                 let change = decode_raw::<Option<Change>>(
                     raw.as_ref(),
                     &[
@@ -645,6 +649,9 @@ impl Service {
                 return Ok(json!({"sites": sites}));
             }
             "challenge.observe" => {
+                if !payload_present {
+                    return Err(Status::unknown("unexpected end of JSON input"));
+                }
                 let event = decode_raw::<Option<Event>>(
                     raw.as_ref(),
                     &[
@@ -673,6 +680,9 @@ impl Service {
                 return Ok(json!({}));
             }
             "challenge.vouch" => {
+                if !payload_present {
+                    return Err(Status::unknown("unexpected end of JSON input"));
+                }
                 let request = decode_raw::<Option<super::grants::Vouch>>(
                     raw.as_ref(),
                     &[
@@ -708,6 +718,9 @@ impl Service {
                     },
                 );
             }
+        }
+        if !payload_present {
+            return Err(Status::unknown("unexpected end of JSON input"));
         }
         let input = decode_raw::<Option<Call>>(
             raw.as_ref(),
@@ -936,13 +949,13 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
         let service = Arc::new(OnceLock::<Service>::new());
         for method in OPERATIONS {
             let service = service.clone();
-            host.handle_raw_with_context(method, move |context, raw| {
+            host.handle_raw_with_context_presence(method, move |context, raw, payload_present| {
                 let service = service.clone();
                 async move {
                     service
                         .get()
                         .ok_or_else(|| Status::unavailable("challenge unavailable"))?
-                        .dispatch(&context, method, raw)
+                        .dispatch(&context, method, raw, payload_present)
                         .await
                 }
             })?;
