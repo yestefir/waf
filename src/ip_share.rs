@@ -127,9 +127,7 @@ impl Lists {
         }
         let mut key = HeaderValue::from_str(raw_key).map_err(|_| "invalid WAF_SERVICE_API_KEY")?;
         key.set_sensitive(true);
-        if !(1..=60).contains(&cfg.timeout_seconds)
-            || !(1..=86400).contains(&cfg.pull_interval_seconds)
-        {
+        if !(1..=60).contains(&cfg.timeout_seconds) || cfg.pull_interval_seconds == 0 {
             return Err("invalid ip_share timing".into());
         }
         let client = Client::builder()
