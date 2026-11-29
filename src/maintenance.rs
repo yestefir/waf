@@ -362,11 +362,19 @@ impl Maintenance {
             if !answer {
                 return Err(SetError::Stale);
             }
-        } else if self
-            .state()
-            .is_some_and(|current| current.version > next.version)
-        {
-            return Err(SetError::Stale);
+        } else {
+            let mut cached = self.cached.write().expect("maintenance state");
+            if cached
+                .state
+                .is_some_and(|current| current.version > next.version)
+            {
+                return Err(SetError::Stale);
+            }
+            *cached = Cached {
+                state: Some(next),
+                stale: false,
+            };
+            return Ok(());
         }
         *self.cached.write().expect("maintenance state") = Cached {
             state: Some(next),
