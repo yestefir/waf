@@ -6,8 +6,11 @@ use std::{
     time::Duration,
 };
 
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{MapAccess, Visitor},
+};
+use serde_json::{Value, json, value::RawValue};
 use tonic::Status;
 use waf::module::{self, Client, Hooks, Manifest, Peer};
 
@@ -519,10 +522,17 @@ async fn dispatch(
             let Some(client) = services.reputation.as_ref() else {
                 return make_response(503, json!({"error":"reputation kapalı"}));
             };
-            let input = match strict_json(&request.body, &["ip", "reason", "hours"]) {
+            let input = match strict_json(&request.body, &["ip", "reason", "hours"], &[]) {
                 Ok(v) => v,
                 Err(_) => return make_response(400, json!({"error":"ip gerekli"})),
             };
+            if input.get("reason").is_some_and(|value| !value.is_string())
+                || input
+                    .get("hours")
+                    .is_some_and(|value| value.as_i64().is_none())
+            {
+                return make_response(400, json!({"error":"ip gerekli"}));
+            }
             let Some(raw_ip) = input.get("ip").and_then(Value::as_str) else {
                 return make_response(400, json!({"error":"ip gerekli"}));
             };
@@ -779,7 +789,7 @@ async fn dispatch(
             let Some(client) = services.challenge.as_ref() else {
                 return make_response(503, json!({"error":"challenge yapılandırılmamış"}));
             };
-            let input = match strict_json(&request.body, &["site", "enabled"]) {
+            let input = match strict_json(&request.body, &["site", "enabled"], &["enabled"]) {
                 Ok(v) => v,
                 Err(_) => {
                     return make_response(
@@ -824,7 +834,7 @@ async fn dispatch(
             let Some(client) = services.maintenance.as_ref() else {
                 return make_response(503, json!({"error":"maintenance state unavailable"}));
             };
-            let input = match strict_json(&request.body, &["enabled", "version"]) {
+            let input = match strict_json(&request.body, &["enabled", "version"], &["enabled"]) {
                 Ok(v) => v,
                 Err(_) => {
                     return make_response(
@@ -858,7 +868,8 @@ async fn dispatch(
             let Some(client) = services.challenge.as_ref() else {
                 return make_response(503, json!({"error":"identity linking is not enabled"}));
             };
-            let input = match strict_json(&request.body, &["account_ref", "old_ip", "new_ip"]) {
+            let input = match strict_json(&request.body, &["account_ref", "old_ip", "new_ip"], &[])
+            {
                 Ok(v) => v,
                 Err(_) => {
                     return make_response(
@@ -867,6 +878,12 @@ async fn dispatch(
                     );
                 }
             };
+            if ["account_ref", "old_ip", "new_ip"]
+                .iter()
+                .any(|field| input.get(*field).is_some_and(|value| !value.is_string()))
+            {
+                return make_response(400, json!({"error":"account_ref and new_ip are required"}));
+            }
             let account = input["account_ref"]
                 .as_str()
                 .filter(|v| valid_account_ref(v))
@@ -927,7 +944,7 @@ async fn dispatch(
 fn make_response(status: u16, body: Value) -> Result<Response, Status> {
     let mut headers = BTreeMap::new();
     headers.insert("Content-Type".into(), vec!["application/json".into()]);
-    let mut body = serde_json::to_vec(&body)
+    let mut body = module::go_json_to_vec(&body)
         .map_err(|_| Status::internal("admin response serialization failed"))?;
     body.push(b'\n');
     Ok(Response {
@@ -991,15 +1008,58 @@ async fn optional_call(
         .map(Some)
 }
 
-fn strict_json(body: &[u8], fields: &[&str]) -> Result<Value, ()> {
-    let mut decoder = serde_json::Deserializer::from_slice(body);
-    let value = Value::deserialize(&mut decoder).map_err(|_| ())?;
-    decoder.end().map_err(|_| ())?;
-    let object = value.as_object().ok_or(())?;
-    if object.keys().any(|key| !fields.contains(&key.as_str())) {
-        return Err(());
+#[derive(Default)]
+struct RawObject(Vec<(String, Box<RawValue>)>);
+
+impl<'de> Deserialize<'de> for RawObject {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct RawObjectVisitor;
+
+        impl<'de> Visitor<'de> for RawObjectVisitor {
+            type Value = RawObject;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+
+            fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+            where
+                M: MapAccess<'de>,
+            {
+                let mut fields = Vec::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    fields.push((key, map.next_value::<Box<RawValue>>()?));
+                }
+                Ok(RawObject(fields))
+            }
+        }
+
+        deserializer.deserialize_map(RawObjectVisitor)
     }
-    Ok(value)
+}
+
+fn strict_json(body: &[u8], fields: &[&str], null_fields: &[&str]) -> Result<Value, ()> {
+    let mut decoder = serde_json::Deserializer::from_slice(body);
+    let object = RawObject::deserialize(&mut decoder).map_err(|_| ())?;
+    decoder.end().map_err(|_| ())?;
+    let mut value = serde_json::Map::new();
+    for (key, raw) in object.0 {
+        let field = fields
+            .iter()
+            .find(|field| module::go_json_field_eq(&key, field))
+            .ok_or(())?;
+        if raw.get() == "null" && !null_fields.contains(field) {
+            continue;
+        }
+        value.insert(
+            (*field).to_owned(),
+            serde_json::from_str(raw.get()).map_err(|_| ())?,
+        );
+    }
+    Ok(Value::Object(value))
 }
 
 fn canonical_ip(ip: std::net::IpAddr) -> String {

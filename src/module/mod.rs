@@ -1301,7 +1301,7 @@ fn raw_null() -> Box<RawValue> {
     RawValue::from_string("null".into()).expect("valid JSON null")
 }
 
-pub(crate) fn go_json_to_vec(value: &impl Serialize) -> Result<Vec<u8>, serde_json::Error> {
+pub fn go_json_to_vec(value: &impl Serialize) -> Result<Vec<u8>, serde_json::Error> {
     let json = serde_json::to_vec(value)?;
     let mut output = Vec::with_capacity(json.len());
     let mut in_string = false;
