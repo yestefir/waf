@@ -8,7 +8,6 @@ use std::{
     time::Duration,
 };
 
-use moka::future::Cache;
 use serde::{Deserialize, Deserializer, Serialize};
 use sqlx::{PgPool, types::Json};
 use time::OffsetDateTime;
@@ -167,7 +166,6 @@ pub(crate) struct KnownPolicy {
 
 pub struct History {
     database: Arc<Database>,
-    first_seen: Cache<IpAddr, OffsetDateTime>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -249,29 +247,30 @@ where
 
 impl History {
     pub fn new(database: Arc<Database>) -> Self {
-        Self {
-            database,
-            first_seen: Cache::builder()
-                .max_capacity(50_000)
-                .time_to_live(Duration::from_secs(30))
-                .build(),
-        }
+        Self { database }
     }
 
     pub async fn touch(&self, ip: IpAddr) -> Result<OffsetDateTime, &'static str> {
         let ip = ip.to_canonical();
-        self.first_seen.try_get_with(ip, async {
-            let pool = self.database.migrated_pool().map_err(|_| "visitor history unavailable")?;
-            timeout(Duration::from_millis(500), sqlx::query_scalar::<_, OffsetDateTime>(
+        let pool = self
+            .database
+            .migrated_pool()
+            .map_err(|_| "visitor history unavailable")?;
+        timeout(
+            Duration::from_millis(500),
+            sqlx::query_scalar::<_, OffsetDateTime>(
                 "INSERT INTO waf_known_visitors AS v (ip, first_seen, last_seen)
-                 VALUES ($1, statement_timestamp(), statement_timestamp())
+                 VALUES ($1, clock_timestamp(), clock_timestamp())
                  ON CONFLICT (ip) DO UPDATE SET
                      last_seen = GREATEST(v.last_seen, EXCLUDED.last_seen), updated_at = clock_timestamp()
                  RETURNING first_seen",
-            ).bind(ip.to_string()).fetch_one(pool)).await
-                .map_err(|_| "visitor history timed out")?
-                .map_err(|_| "visitor history unavailable")
-        }).await.map_err(|error| *error)
+            )
+            .bind(ip.to_string())
+            .fetch_one(pool),
+        )
+        .await
+        .map_err(|_| "visitor history timed out")?
+        .map_err(|_| "visitor history unavailable")
     }
 
     pub async fn load_module(
