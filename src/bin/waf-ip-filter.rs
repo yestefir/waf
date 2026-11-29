@@ -73,6 +73,7 @@ impl Filter {
             .iter()
             .map(|pattern| {
                 RegexBuilder::new(&go_regex_pattern(pattern))
+                    .octal(true)
                     .size_limit(GO_REGEX_SIZE_LIMIT)
                     .nest_limit(GO_REGEX_NEST_LIMIT)
                     .build()
