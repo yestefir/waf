@@ -730,21 +730,6 @@ async fn dispatch(
             ),
         },
         ("GET", "/metrics") => {
-            let events = match optional_call(
-                &context,
-                services.postgres.as_ref(),
-                "postgres.events.stats",
-                json!({}),
-                timeout,
-            )
-            .await
-            {
-                Ok(events) => events,
-                Err(_) => {
-                    return make_response(503, json!({"error":"event stats unavailable"}));
-                }
-            }
-            .unwrap_or(json!({"total_events":0,"by_category":{}}));
             let requests = match optional_call(
                 &context,
                 services.postgres.as_ref(),
@@ -760,6 +745,21 @@ async fn dispatch(
                 }
             }
             .unwrap_or(json!(0));
+            let events = match optional_call(
+                &context,
+                services.postgres.as_ref(),
+                "postgres.events.stats",
+                json!({}),
+                timeout,
+            )
+            .await
+            {
+                Ok(events) => events,
+                Err(_) => {
+                    return make_response(503, json!({"error":"event stats unavailable"}));
+                }
+            }
+            .unwrap_or(json!({"total_events":0,"by_category":{}}));
             let rules = optional_call(
                 &context,
                 services.rules.as_ref(),
@@ -771,10 +771,10 @@ async fn dispatch(
             .ok()
             .flatten()
             .unwrap_or(json!({}));
-            let rate = optional_call(
+            let runtime = optional_call(
                 &context,
-                services.rate.as_ref(),
-                "rate-limit.status",
+                services.rules.as_ref(),
+                "rules.runtime",
                 json!({}),
                 timeout,
             )
@@ -782,10 +782,10 @@ async fn dispatch(
             .ok()
             .flatten()
             .unwrap_or(json!({}));
-            let runtime = optional_call(
+            let rate = optional_call(
                 &context,
-                services.rules.as_ref(),
-                "rules.runtime",
+                services.rate.as_ref(),
+                "rate-limit.status",
                 json!({}),
                 timeout,
             )
