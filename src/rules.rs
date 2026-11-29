@@ -428,8 +428,7 @@ fn invalid_go_unicode_property(pattern: &str) -> Option<(usize, String)> {
                 } else if let Some(&name) = chars.get(index + 2) {
                     (index + 3, name.to_string())
                 } else {
-                    index += 2;
-                    continue;
+                    return Some((index, chars[index..].iter().collect()));
                 };
                 let name = name.strip_prefix('^').unwrap_or(&name);
                 if !valid_go_unicode_property(name) {

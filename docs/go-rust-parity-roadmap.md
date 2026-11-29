@@ -106,3 +106,4 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 - Derleme ve Clippy yerel statik kanıt sağlar; davranış eşitliği için yeterli değildir.
 - Go Unicode property doğrulaması kategori/script adlarının case-sensitive tam eşleşmesini ve kategori alias’larının Go `canonicalName` kurallarını izliyor; dönüştürme öncesi kabul kümesi Go kaynak tablolarıyla eşit.
 - Dönüştürülmüş regex derlemesi hata verdiğinde Go parser hata sınıfı/konumu eşlemesi artık özgün pattern üzerinde de çalışıyor; parserın kabul ettiği desenlerde backend hata metni fallback’i korunuyor.
+- Tek başına kalan `\\p`/`\\P` kaçışı Go gibi `invalid character class range` hatası ve özgün escape ifadesini üretiyor.
