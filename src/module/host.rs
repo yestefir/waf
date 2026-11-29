@@ -528,7 +528,7 @@ impl Host {
                             .await
                             .unwrap_or_else(|panic| {
                                 log_handler_panic(&*panic);
-                                Err(Status::internal("module stop handler failed"))
+                                Err(Status::internal("module handler failed"))
                             });
                     if let Some(timer) = timer {
                         timer.abort();
@@ -544,7 +544,7 @@ impl Host {
                         Ok(Ok(result)) => result,
                         Ok(Err(panic)) => {
                             log_handler_panic(&*panic);
-                            Err(Status::internal("module stop handler failed"))
+                            Err(Status::internal("module handler failed"))
                         }
                         Err(_) => Err(Status::deadline_exceeded("context deadline exceeded")),
                     }

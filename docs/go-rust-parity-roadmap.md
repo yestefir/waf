@@ -166,3 +166,4 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 - REST API HTTP/1 `MaxHeaderBytes` hesabı Go `net/http` gibi request-line ve header satırı ayraçlarını içeriyor; HTTP/2 sınırı transport header-list parser’ında uygulanıyor.
 - SDK client çağrıları Go `Client.Call` gibi cancellation/deadline yarışı başlamadan önce request ve JSON envelope serialization’ını tamamlıyor; timeout başlangıcı serialization öncesi mutlak deadline olarak korunup RPC’ye kalan süre aktarılıyor.
 - SDK `Client.close()` bekleyen RPC’leri iptal edip paylaşılan tonic channel’ını bırakıyor; Go `Client.Close()` kapanış davranışıyla hizalı.
+- SDK Stop hook panic’leri Go `call` recover sınırındaki gibi `Internal: module handler failed` mesajını kullanıyor.
