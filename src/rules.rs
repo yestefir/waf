@@ -339,6 +339,12 @@ impl Rule {
         self.regex.is_match(input)
     }
 
+    fn matches_nonempty(&self, input: &str) -> bool {
+        self.regex
+            .find(input)
+            .is_some_and(|matched| !matched.as_str().is_empty())
+    }
+
     fn targets(&self, target: Target) -> bool {
         self.targets.is_empty() || self.targets.contains(&target)
     }
@@ -624,7 +630,7 @@ impl RuleSet {
         self.responses.iter().find(|rule| {
             (status <= 0 || status >= i64::from(rule.min_status))
                 && scope.permits(rule, None)
-                && rule.matches(&text)
+                && rule.matches_nonempty(&text)
         })
     }
 }
