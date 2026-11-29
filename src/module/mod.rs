@@ -6,7 +6,7 @@ mod resources;
 use std::{collections::BTreeMap, net::SocketAddr, time::Duration};
 
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
-use serde_json::Value;
+use serde_json::{Value, value::RawValue};
 use tonic::{
     Request, Status,
     metadata::MetadataValue,
@@ -299,14 +299,15 @@ pub struct ModuleStatus {
     pub ready: bool,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(default)]
 pub struct Event {
     #[serde(deserialize_with = "null_string")]
     pub name: String,
     #[serde(deserialize_with = "null_string")]
     pub source: String,
-    pub data: Value,
+    #[serde(default = "raw_null")]
+    pub data: Box<RawValue>,
 }
 
 fn null_string<'de, D>(deserializer: D) -> Result<String, D::Error>
@@ -347,12 +348,36 @@ where
     )
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(default)]
 struct Envelope {
     #[serde(deserialize_with = "null_string")]
     method: String,
-    payload: Value,
+    #[serde(default = "raw_null")]
+    payload: Box<RawValue>,
+}
+
+impl Default for Envelope {
+    fn default() -> Self {
+        Self {
+            method: String::new(),
+            payload: raw_null(),
+        }
+    }
+}
+
+impl Default for Event {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            source: String::new(),
+            data: raw_null(),
+        }
+    }
+}
+
+fn raw_null() -> Box<RawValue> {
+    RawValue::from_string("null".into()).expect("valid JSON null")
 }
 
 pub fn local_address(address: &str) -> Option<SocketAddr> {
@@ -427,7 +452,7 @@ impl Client {
     ) -> Result<R, Status> {
         let message = Envelope {
             method: method.into(),
-            payload: serde_json::to_value(payload)
+            payload: serde_json::value::to_raw_value(&payload)
                 .map_err(|_| Status::invalid_argument("invalid module payload"))?,
         };
         let mut request = Request::new(

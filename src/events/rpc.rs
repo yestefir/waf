@@ -173,7 +173,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                         .await
                         .clone()
                         .ok_or_else(|| Status::unavailable("event store is starting"))?;
-                    let event: Event = serde_json::from_value(event.data)
+                    let event: Event = serde_json::from_str(event.data.get())
                         .map_err(|_| Status::invalid_argument("invalid security event"))?;
                     store
                         .add_module_event(event)

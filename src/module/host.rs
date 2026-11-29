@@ -14,7 +14,7 @@ use std::{
 
 use futures_util::{FutureExt, future::BoxFuture};
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 use subtle::ConstantTimeEq;
 use tokio::{
     net::TcpListener,
@@ -32,7 +32,8 @@ use super::{
     wire::runtime_server::{Runtime, RuntimeServer},
 };
 
-type Service = Arc<dyn Fn(Value) -> BoxFuture<'static, Result<Value, Status>> + Send + Sync>;
+type Service =
+    Arc<dyn Fn(Box<RawValue>) -> BoxFuture<'static, Result<Value, Status>> + Send + Sync>;
 type LifecycleHook = Arc<dyn Fn(Host) -> BoxFuture<'static, Result<(), Status>> + Send + Sync>;
 type EventHook = Arc<dyn Fn(Event) -> BoxFuture<'static, Result<(), Status>> + Send + Sync>;
 
@@ -76,11 +77,40 @@ impl HostBuilder {
         {
             return Err("invalid or duplicate module method".into());
         }
+        let handler = Arc::new(handler);
         self.services.insert(
             method.into(),
-            Arc::new(move |value| {
-                let future = handler(value);
-                Box::pin(async move { encode(future.await?) })
+            Arc::new(move |raw| {
+                let handler = handler.clone();
+                Box::pin(async move {
+                    let value = serde_json::from_str::<Value>(raw.get())
+                        .map_err(|_| Status::invalid_argument("invalid module payload"))?;
+                    encode(handler(value).await?)
+                })
+            }),
+        );
+        Ok(())
+    }
+
+    pub fn handle_raw<F, Fut, R>(&mut self, method: &str, handler: F) -> Result<(), String>
+    where
+        F: Fn(Box<RawValue>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<R, Status>> + Send + 'static,
+        R: Serialize + 'static,
+    {
+        if method.is_empty()
+            || method.starts_with("runtime.")
+            || method == "event.deliver"
+            || self.services.contains_key(method)
+        {
+            return Err("invalid or duplicate module method".into());
+        }
+        let handler = Arc::new(handler);
+        self.services.insert(
+            method.into(),
+            Arc::new(move |raw| {
+                let handler = handler.clone();
+                Box::pin(async move { encode(handler(raw).await?) })
             }),
         );
         Ok(())
@@ -243,7 +273,8 @@ impl Host {
         let event = Event {
             name: name.into(),
             source: self.manifest().id.clone(),
-            data: encode(data)?,
+            data: serde_json::value::to_raw_value(&data)
+                .map_err(|_| Status::internal("module event serialization failed"))?,
         };
         self.0
             .events
@@ -300,8 +331,8 @@ impl Host {
         }
     }
 
-    fn configure(&self, value: Value) -> Result<Value, Status> {
-        let config = serde_json::from_value::<Option<Configuration>>(value)
+    fn configure(&self, value: &serde_json::value::RawValue) -> Result<Value, Status> {
+        let config = serde_json::from_str::<Option<Configuration>>(value.get())
             .map_err(|_| Status::invalid_argument("invalid module configuration"))?
             .unwrap_or_default();
         let mut state = self.0.state.lock().expect("module state");
@@ -412,7 +443,7 @@ impl Host {
 
     async fn dispatch(&self, message: Envelope) -> Result<Value, Status> {
         match message.method.as_str() {
-            "runtime.configure" => return self.configure(message.payload),
+            "runtime.configure" => return self.configure(&message.payload),
             "runtime.start" => return self.start().await,
             "runtime.status" => return encode(self.status()),
             "runtime.resources" => return encode(resources::snapshot()),
@@ -426,7 +457,7 @@ impl Host {
             return Err(Status::unavailable("module is not ready"));
         }
         if message.method == "event.deliver" {
-            let event = serde_json::from_value::<Option<Event>>(message.payload)
+            let event = serde_json::from_str::<Option<Event>>(message.payload.get())
                 .map_err(|_| Status::invalid_argument("invalid module event"))?;
             let event = event.unwrap_or_default();
             let callback = self
