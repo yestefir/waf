@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize, Serializer, de};
 pub type Files = Vec<(PathBuf, Vec<u8>)>;
 
 const GO_UNICODE_PROPERTY_NAMES: &str = "adlam ahom anatolianhieroglyphs any arabic armenian ascii assigned avestan balinese bamum bassavah batak bengali bhaiksuki bopomofo brahmi braille buginese buhid c canadianaboriginal carian casedletter caucasianalbanian cc cf chakma cham cherokee chorasmian closepunctuation cn cntrl co combiningmark common connectorpunctuation control coptic cs cuneiform currencysymbol cypriot cyprominoan cyrillic dashpunctuation decimalnumber deseret devanagari digit divesakuru dogra duployan egyptianhieroglyphs elbasan elymaic enclosingmark ethiopic finalpunctuation format georgian glagolitic gothic grantha greek gujarati gunjalagondi gurmukhi han hangul hanifirohingya hanunoo hatran hebrew hiragana imperialaramaic inherited initialpunctuation inscriptionalpahlavi inscriptionalparthian javanese kaithi kannada katakana kawi kayahli kharoshthi khitansmallscript khmer khojki khudawadi l lao latin lc lepcha letter letternumber limbu lineara linearb lineseparator lisu ll lm lo lowercaseletter lt lu lycian lydian m mahajani makasar malayalam mandaic manichaean marchen mark masaramgondi mathsymbol mc me medefaidrin meeteimayek mendekikakui meroiticcursive meroitichieroglyphs miao mn modi modifierletter modifiersymbol mongolian mro multani myanmar n nabataean nagmundari nandinagari nd newa newtailue nko nl no nonspacingmark number nushu nyiakengpuachuehmong ogham olchiki oldhungarian olditalic oldnortharabian oldpermic oldpersian oldsogdian oldsoutharabian oldturkic olduyghur openpunctuation oriya osage osmanya other otherletter othernumber otherpunctuation othersymbol p pahawhhmong palmyrene paragraphseparator paucinhau pc pd pe pf phagspa phoenician pi po privateuse ps psalterpahlavi punct punctuation rejang runic s samaritan saurashtra sc separator sharada shavian siddham signwriting sinhala sk sm so sogdian sorasompeng soyombo spacingmark sundanese surrogate sylotinagri symbol syriac tagalog tagbanwa taile taitham taiviet takri tamil tangsa tangut telugu thaana thai tibetan tifinagh tirhuta titlecaseletter toto ugaritic unassigned uppercaseletter vai vithkuqi wancho warangciti yezidi yi z zanabazarsquare zl zp zs";
+const GO_UNICODE_15_REST: &str = "[[\\P{Age=15.1}]&&[\\P{Age=16.0}]]";
 
 pub fn go_regex_pattern(pattern: &str) -> String {
     let (pattern, invalid_capture_name) = normalize_go_capture_names(pattern);
@@ -114,6 +115,91 @@ pub fn go_regex_pattern(pattern: &str) -> String {
     }
     if invalid_syntax {
         output.push_str("\\");
+    }
+    normalize_go_unicode_version(&output)
+}
+
+fn normalize_go_unicode_version(pattern: &str) -> String {
+    let chars = pattern.chars().collect::<Vec<_>>();
+    let mut output = String::with_capacity(pattern.len());
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index] != '\\' {
+            output.push(chars[index]);
+            index += 1;
+            continue;
+        }
+        let Some(&kind) = chars.get(index + 1) else {
+            output.push('\\');
+            break;
+        };
+        if !matches!(kind, 'p' | 'P') {
+            output.push('\\');
+            output.push(kind);
+            index += 2;
+            if kind == 'x' && chars.get(index) == Some(&'{') {
+                while index < chars.len() {
+                    output.push(chars[index]);
+                    index += 1;
+                    if chars[index - 1] == '}' {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        let (raw_name, next_index) = if chars.get(index + 2) == Some(&'{') {
+            let start = index + 3;
+            let Some(offset) = chars[start..].iter().position(|&ch| ch == '}') else {
+                output.extend(chars[index..].iter());
+                break;
+            };
+            (
+                chars[start..start + offset].iter().collect::<String>(),
+                start + offset + 1,
+            )
+        } else if let Some(&name) = chars.get(index + 2) {
+            (name.to_string(), index + 3)
+        } else {
+            output.extend(chars[index..].iter());
+            break;
+        };
+        let starts_negated = raw_name.starts_with('^');
+        let name = raw_name.strip_prefix('^').unwrap_or(&raw_name);
+        let canonical = name
+            .chars()
+            .filter(|&ch| !matches!(ch, '_' | '-' | ' '))
+            .map(|ch| ch.to_ascii_lowercase())
+            .collect::<String>();
+        let negated = (kind == 'P') ^ starts_negated;
+        if matches!(canonical.as_str(), "any" | "ascii") {
+            output.push_str(if negated { r"\P{" } else { r"\p{" });
+            output.push_str(&canonical);
+            output.push('}');
+        } else if matches!(canonical.as_str(), "c" | "cn" | "other" | "unassigned") {
+            if negated {
+                output.push_str("[[\\P{");
+                output.push_str(&canonical);
+                output.push_str("}]&&");
+                output.push_str(GO_UNICODE_15_REST);
+                output.push(']');
+            } else {
+                output.push_str("[\\p{");
+                output.push_str(&canonical);
+                output.push_str("}\\p{Age=15.1}\\p{Age=16.0}]");
+            }
+        } else if negated {
+            output.push_str("[\\P{");
+            output.push_str(&canonical);
+            output.push_str("}\\p{Age=15.1}\\p{Age=16.0}]");
+        } else {
+            output.push_str("[[\\p{");
+            output.push_str(&canonical);
+            output.push_str("}]&&");
+            output.push_str(GO_UNICODE_15_REST);
+            output.push(']');
+        }
+        index = next_index;
     }
     output
 }
