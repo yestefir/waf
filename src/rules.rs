@@ -215,8 +215,20 @@ pub struct Pattern {
     severity: Option<String>,
     #[serde(alias = "description", serialize_with = "serialize_empty_string")]
     description: Option<String>,
-    #[serde(alias = "min_status", default)]
-    min_status: u16,
+    #[serde(
+        alias = "min_status",
+        default,
+        deserialize_with = "deserialize_default_on_null"
+    )]
+    min_status: i64,
+}
+
+fn deserialize_default_on_null<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: de::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 fn serialize_empty_string<S>(value: &Option<String>, serializer: S) -> Result<S::Ok, S::Error>
@@ -363,7 +375,7 @@ impl RuleSet {
                 severity,
                 regex,
                 targets,
-                min_status: pattern.min_status,
+                min_status: pattern.min_status as u16,
                 description: pattern.description,
             });
         }
@@ -405,7 +417,7 @@ impl RuleSet {
                         ),
                         severity: Some(rule.severity.clone()),
                         description: Some(rule.description.clone().unwrap_or_default()),
-                        min_status: rule.min_status,
+                        min_status: i64::from(rule.min_status),
                     })
                     .collect(),
             )
