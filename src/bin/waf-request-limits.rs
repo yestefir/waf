@@ -55,23 +55,27 @@ impl SiteLimits {
     fn body_limit(&self, request: &Request) -> (i64, bool) {
         let content_type = request.content_type.to_ascii_lowercase();
         let multipart = content_type.starts_with("multipart/");
-        if self.max_chunk_bytes > 0
-            && (multipart || content_type.starts_with("application/octet-stream"))
+        let mut limit = self.max_body_bytes;
+        let mut upload = false;
+        if request.next_action && self.max_action_bytes > 0 {
+            limit = self.max_action_bytes;
+        }
+        if multipart && self.max_upload_bytes > 0 {
+            limit = self.max_upload_bytes;
+            upload = true;
+        }
+        if (multipart || content_type.starts_with("application/octet-stream"))
+            && self.max_chunk_bytes > 0
             && self
                 .chunk_paths
                 .iter()
                 .flatten()
                 .any(|marker| !marker.is_empty() && request.path.contains(marker))
         {
-            return (self.max_chunk_bytes, true);
+            limit = self.max_chunk_bytes;
+            upload = true;
         }
-        if multipart && self.max_upload_bytes > 0 {
-            return (self.max_upload_bytes, true);
-        }
-        if request.next_action {
-            return (self.max_action_bytes, false);
-        }
-        (self.max_body_bytes, false)
+        (limit, upload)
     }
 }
 
