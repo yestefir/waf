@@ -59,6 +59,7 @@ impl PgConnectOptions {
             match &*key {
                 "sslmode" | "ssl-mode" => {
                     options = options.ssl_mode(value.parse().map_err(Error::config)?);
+                    options.ssl_mode_error = None;
                 }
 
                 "sslrootcert" | "ssl-root-cert" | "ssl-ca" => {
@@ -249,6 +250,12 @@ impl PgConnectOptions {
                     "unknown target_session_attrs value: {}",
                     options.target_session_attrs
                 ),
+            )));
+        }
+        if let Some(value) = options.ssl_mode_error.take() {
+            return Err(Error::config(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("invalid sslmode: {value}"),
             )));
         }
 

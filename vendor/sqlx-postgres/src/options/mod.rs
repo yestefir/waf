@@ -27,6 +27,7 @@ pub struct PgConnectOptions {
     pub(crate) password: Option<String>,
     pub(crate) database: Option<String>,
     pub(crate) ssl_options: SslOptions,
+    pub(crate) ssl_mode_error: Option<String>,
     pub(crate) statement_cache_capacity: usize,
     pub(crate) application_name: Option<String>,
     pub(crate) log_settings: LogSettings,
@@ -144,6 +145,11 @@ impl PgConnectOptions {
         };
 
         let database = env_nonempty("PGDATABASE");
+        let ssl_mode_setting = env_nonempty("PGSSLMODE");
+        let ssl_mode = ssl_mode_setting
+            .as_deref()
+            .and_then(|value| value.parse().ok());
+        let ssl_mode_error = ssl_mode_setting.filter(|_| ssl_mode.is_none());
 
         PgConnectOptions {
             port,
@@ -168,11 +174,10 @@ impl PgConnectOptions {
                 ssl_client_key: env_nonempty("PGSSLKEY")
                     .map(CertificateInput::from)
                     .or_else(|| default_ssl_client_key.map(CertificateInput::File)),
-                ssl_mode: env_nonempty("PGSSLMODE")
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or_default(),
+                ssl_mode: ssl_mode.unwrap_or_default(),
                 cached_connector: Arc::new(OnceLock::new()),
             },
+            ssl_mode_error,
             statement_cache_capacity: 100,
             application_name: env_nonempty("PGAPPNAME"),
             extra_float_digits: Some("2".into()),
