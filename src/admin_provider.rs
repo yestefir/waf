@@ -1115,7 +1115,7 @@ fn make_text_response(status: u16, body: String) -> Result<Response, Status> {
         status,
         header: BTreeMap::from([(
             "Content-Type".into(),
-            vec!["text/plain; version=0.0.4; charset=utf-8".into()],
+            vec!["text/plain; version=0.0.4".into()],
         )]),
         body: body.into_bytes(),
     })
