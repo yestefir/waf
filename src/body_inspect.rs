@@ -38,6 +38,10 @@ fn zip_candidate(data: &[u8]) -> bool {
         })
 }
 
+pub fn is_zip_candidate(data: &[u8]) -> bool {
+    zip_candidate(data)
+}
+
 #[derive(Debug)]
 pub enum ArchiveError {
     Invalid,

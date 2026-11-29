@@ -1170,6 +1170,10 @@ pub async fn handle(
         && body_present
         && (modules.is_some() || rules.has_request_body_rules(&scope));
     let mut boundary = None;
+    let archive_body = matches!(
+        media.as_str(),
+        "application/zip" | "application/x-zip-compressed"
+    );
     if inspect_requests && body_present {
         if parts.headers.get_all(header::CONTENT_TYPE).iter().count() > 1
             || parts
@@ -1241,7 +1245,8 @@ pub async fn handle(
     } else {
         false
     };
-    let requires_full_body_scan = requires_full_body_scan || (inspect_body && boundary.is_some());
+    let requires_full_body_scan =
+        requires_full_body_scan || (inspect_body && (boundary.is_some() || archive_body));
     let body_scan_limit = if requires_full_body_scan {
         modules.map_or(limit, |clients| limit.min(clients.sample_bytes))
     } else {
@@ -1274,6 +1279,7 @@ pub async fn handle(
     }
     let request_inspection_memory = if inspect_body {
         let buffers_body = boundary.is_some()
+            || archive_body
             || requires_full_body_scan
             || content_length.is_some_and(|length| length <= body_scan_limit as u64)
             || (content_length.is_none() && structured);
@@ -1348,6 +1354,7 @@ pub async fn handle(
     }
     let buffer_body = inspect_body
         && (complete_body_buffered
+            || archive_body
             || content_length.map_or(structured, |length| length <= limit as u64)
             || multipart_buffered);
     let stream_body = inspect_body && !buffer_body;
@@ -1473,6 +1480,11 @@ pub async fn handle(
                     return error(StatusCode::BAD_REQUEST, "could not read request body");
                 }
             };
+        let zip_body =
+            archive_body || (boundary.is_none() && body_inspect::is_zip_candidate(&bytes));
+        if zip_body && let Err(response) = inspect_archive(bytes.clone()).await {
+            return *response;
+        }
         if boundary.is_some() {
             let inspection = if requires_full_body_scan {
                 body_inspect::inspect_buffered_multipart(
