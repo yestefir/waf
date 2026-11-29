@@ -583,7 +583,7 @@ impl RuleSet {
                 inputs.iter().any(|(target, value)| {
                     rule.targets(*target)
                         && scope.permits(rule, Some(*target))
-                        && rule.matches(value)
+                        && rule.matches_nonempty(value)
                 })
             })
             .or_else(|| {
@@ -616,7 +616,7 @@ impl RuleSet {
             .find(|rule| {
                 rule.targets(Target::Body)
                     && scope.permits(rule, Some(Target::Body))
-                    && rule.matches(&decoded)
+                    && rule.matches_nonempty(&decoded)
             })
             .or_else(|| self.stored_leak(&text, scope))
     }
