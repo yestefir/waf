@@ -113,3 +113,4 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 - Response inspection, boş `Content-Encoding` değerini Go `Header.Get` gibi yok sayıyor; stream, CSS ve mixed-replace yanıtlarını Go’nun tam başlıkta yaptığı case-insensitive alt dize kontrolleriyle bypass ediyor.
 - Response body inspection pencereleri Go’daki sabit 4 KiB örtüşmeyi ve küçük rule-engine örnek bütçelerinde `4097` byte minimum pencereyi kullanıyor; request body pencereleri kendi Go bütçe/örtüşme kuralını koruyor.
 - Response rule match, Go `withholdResponse` gibi yalnızca `error` alanlı 500 JSON üretir; Go’da bulunmayan ray alanı gövdeden kaldırıldı.
+- Proxy rule-engine body ve response inspection RPC kesintileri Go’daki `body protection unavailable` ve `response protection unavailable` 503 gövdelerini döndürüyor.

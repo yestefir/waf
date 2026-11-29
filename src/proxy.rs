@@ -574,7 +574,8 @@ pub async fn handle(
         modules.map(|_| Inspection::new(&site.site.name, client_ip, &request, &target_uri));
     if let (Some(clients), Some(inspection)) = (modules, modular_inspection.as_ref()) {
         let rate = clients.rate(inspection).await;
-        if let Some(response) = module_gate(clients, &audit, "rate-limit", rate, false).await {
+        if let Some(response) = module_gate(clients, &audit, "rate-limit", rate, false, false).await
+        {
             return response;
         }
         if let Some(response) = module_gate(
@@ -582,6 +583,7 @@ pub async fn handle(
             &audit,
             "ip-filter",
             clients.filter(inspection).await,
+            false,
             false,
         )
         .await
@@ -650,6 +652,7 @@ pub async fn handle(
                 "rule-engine",
                 clients.inspect(&original, &[], None).await,
                 false,
+                false,
             )
             .await
             {
@@ -661,6 +664,7 @@ pub async fn handle(
             &audit,
             "rule-engine",
             clients.inspect(inspection, &[], None).await,
+            false,
             false,
         )
         .await
@@ -1129,7 +1133,7 @@ pub async fn handle(
             if let (Some(clients), Some(inspection)) = (modules, inspect) {
                 let result = clients.windows(inspection, SamplePhase::Body, &bytes).await;
                 if let Some(response) =
-                    module_gate(clients, audit_ref, "rule-engine", result, false).await
+                    module_gate(clients, audit_ref, "rule-engine", result, false, true).await
                 {
                     return Err(Box::new(response));
                 }
@@ -1178,7 +1182,8 @@ pub async fn handle(
                     .windows(inspection, SamplePhase::Body, text.as_bytes())
                     .await
             };
-            if let Some(response) = module_gate(clients, &audit, "rule-engine", result, false).await
+            if let Some(response) =
+                module_gate(clients, &audit, "rule-engine", result, false, true).await
             {
                 return response;
             }
@@ -1442,7 +1447,7 @@ pub async fn handle(
                         )
                         .await;
                     if let Some(response) =
-                        module_gate(clients, &audit, "rule-engine", result, true).await
+                        module_gate(clients, &audit, "rule-engine", result, true, false).await
                     {
                         return response;
                     }
@@ -1504,6 +1509,7 @@ async fn module_gate(
     stage: &str,
     result: Result<modular_proxy::Decision, tonic::Status>,
     response_body: bool,
+    body_inspection: bool,
 ) -> Option<Response<Body>> {
     match result {
         Ok(decision) if decision.allowed => None,
@@ -1533,6 +1539,14 @@ async fn module_gate(
             }
             Some(module_rejection(audit, stage, &decision, response_body, Some(clients)).await)
         }
+        Err(_status) if response_body => Some(error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "response protection unavailable",
+        )),
+        Err(_status) if body_inspection => Some(error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "body protection unavailable",
+        )),
         Err(error) => Some(module_unavailable(stage, error)),
     }
 }
