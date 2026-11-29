@@ -119,7 +119,7 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 - Multipart disposition parametreleri Go MIME parser’ı gibi escaped quoted değerleri ve eşit/çakışan duplicate alanları çözüyor; `filename*` ve RFC 2231 devam parçaları charset, segment sırası ve hatalı percent escape fallback’ini izliyor.
 - Multipart part header’ları Go `textproto` gibi katlanmış satırları tek boşlukla birleştiriyor.
 - Multipart part header byte ve field sınırları Go `mime/multipart` varsayılan 10 MiB / 10.000 değerleriyle eşitlendi.
-- Multipart boundary parametresi Go `multipart.NewReader` gibi boş değilse MIME RFC biçim/uzunluk denetimi olmadan kullanılıyor.
+- Multipart Content-Type boundary parametresi Go `mime.ParseMediaType` gibi quoted escape, duplicate ve RFC 2231 çözümlemesinden geçiyor; `multipart.NewReader` boş değilse ek RFC uzunluk denetimi yapmıyor.
 - Multipart ilk delimiter satırında Go `mime/multipart` gibi LF-only satır sonunu algılayıp sonraki boundary’leri aynı modda tarıyor.
 - Multipart quoted-printable hatasında Go `io.Copy` gibi hata öncesi çözülmüş metin denetime teslim ediliyor.
 - JSON body inspection, Go `json.Decoder.Token` gibi ardışık root JSON değerlerini de tarıyor; parse hatasında ham gövde fallback’i korunuyor.

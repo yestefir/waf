@@ -90,9 +90,9 @@ pub async fn inspect_stream_async<E, F: Future<Output = Result<(), E>>>(
 }
 
 pub fn multipart_boundary(content_type: &str) -> Option<String> {
-    let media = content_type.parse::<mime::Mime>().ok()?;
-    let boundary = media.get_param(mime::BOUNDARY)?.as_str();
-    (!boundary.is_empty()).then(|| boundary.to_owned())
+    let (_, parameters) = parse_mime_value(content_type)?;
+    let boundary = disposition_parameter(&parameters, "boundary")?;
+    (!boundary.is_empty()).then_some(boundary)
 }
 
 enum Scanner {
@@ -489,7 +489,7 @@ fn part_headers(raw: &[u8], newline: &[u8]) -> Option<(String, Option<String>, b
         .iter()
         .find(|field| field.name.eq_ignore_ascii_case("content-disposition"))
         .and_then(|field| std::str::from_utf8(trim_mime_space(field.value)).ok())
-        .and_then(parse_disposition);
+        .and_then(parse_mime_value);
     let name = disposition
         .as_ref()
         .filter(|(kind, _)| kind == "form-data")
@@ -556,7 +556,7 @@ fn trim_mime_space(mut value: &[u8]) -> &[u8] {
     value
 }
 
-fn parse_disposition(raw: &str) -> Option<(String, std::collections::HashMap<String, String>)> {
+fn parse_mime_value(raw: &str) -> Option<(String, std::collections::HashMap<String, String>)> {
     let end = raw.find(';').unwrap_or(raw.len());
     let kind = raw[..end].trim();
     if !valid_disposition_kind(kind) {
