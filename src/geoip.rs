@@ -1,16 +1,13 @@
 use std::{
+    collections::HashMap,
     net::IpAddr,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering::Relaxed},
-    },
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
-use moka::future::Cache;
 use reqwest::{Client, StatusCode, Url, header::HeaderValue};
 use serde::{Deserialize, Serialize};
-use tokio::sync::Semaphore;
+use tokio::sync::watch;
 
 const MAX_BODY: usize = 65_536;
 
@@ -98,10 +95,103 @@ pub struct Resolver {
     client: Client,
     endpoint: Url,
     key: HeaderValue,
-    cache: Cache<IpAddr, Arc<Info>>,
-    pending: Semaphore,
-    started: Instant,
-    retry_at: AtomicU64,
+    cache: Mutex<CacheState>,
+    ttl: Duration,
+}
+
+struct CacheState {
+    entries: HashMap<IpAddr, CacheEntry>,
+    head: Option<IpAddr>,
+    tail: Option<IpAddr>,
+    in_flight: HashMap<IpAddr, watch::Sender<Option<Result<Arc<Info>, &'static str>>>>,
+    retry_at: Option<Instant>,
+    capacity: usize,
+}
+
+struct CacheEntry {
+    info: Arc<Info>,
+    expires_at: Instant,
+    prev: Option<IpAddr>,
+    next: Option<IpAddr>,
+}
+
+impl CacheState {
+    fn remove(&mut self, ip: IpAddr) -> Option<CacheEntry> {
+        let entry = self.entries.remove(&ip)?;
+        if let Some(prev) = entry.prev {
+            self.entries.get_mut(&prev).expect("cache prev entry").next = entry.next;
+        } else {
+            self.head = entry.next;
+        }
+        if let Some(next) = entry.next {
+            self.entries.get_mut(&next).expect("cache next entry").prev = entry.prev;
+        } else {
+            self.tail = entry.prev;
+        }
+        Some(entry)
+    }
+
+    fn insert_front(&mut self, ip: IpAddr, mut entry: CacheEntry) {
+        entry.prev = None;
+        entry.next = self.head;
+        if let Some(head) = self.head {
+            self.entries.get_mut(&head).expect("cache head entry").prev = Some(ip);
+        } else {
+            self.tail = Some(ip);
+        }
+        self.head = Some(ip);
+        self.entries.insert(ip, entry);
+    }
+
+    fn touch(&mut self, ip: IpAddr) {
+        if self.head == Some(ip) {
+            return;
+        }
+        if let Some(entry) = self.remove(ip) {
+            self.insert_front(ip, entry);
+        }
+    }
+
+    fn insert(&mut self, ip: IpAddr, info: Arc<Info>, ttl: Duration) {
+        if self.entries.contains_key(&ip) {
+            self.remove(ip);
+        } else if self.entries.len() >= self.capacity
+            && let Some(tail) = self.tail
+        {
+            self.remove(tail);
+        }
+        self.insert_front(
+            ip,
+            CacheEntry {
+                info,
+                expires_at: Instant::now() + ttl,
+                prev: None,
+                next: None,
+            },
+        );
+    }
+}
+
+struct FlightLeader<'a> {
+    resolver: &'a Resolver,
+    ip: IpAddr,
+    sender: watch::Sender<Option<Result<Arc<Info>, &'static str>>>,
+    completed: bool,
+}
+
+impl Drop for FlightLeader<'_> {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        self.resolver
+            .cache
+            .lock()
+            .expect("GeoIP cache mutex poisoned")
+            .in_flight
+            .remove(&self.ip);
+        self.sender.send_replace(Some(Err("GeoIP request failed")));
+    }
 }
 
 impl Resolver {
@@ -155,38 +245,76 @@ impl Resolver {
             client,
             endpoint,
             key,
-            cache: Cache::builder()
-                .max_capacity(config.cache_entries)
-                .time_to_live(cache_ttl)
-                .build(),
-            pending: Semaphore::new(32),
-            started: Instant::now(),
-            retry_at: AtomicU64::new(0),
+            cache: Mutex::new(CacheState {
+                entries: HashMap::new(),
+                head: None,
+                tail: None,
+                in_flight: HashMap::new(),
+                retry_at: None,
+                capacity: config.cache_entries as usize,
+            }),
+            ttl: cache_ttl,
         }))
     }
 
     pub async fn lookup(&self, ip: IpAddr) -> Result<Arc<Info>, &'static str> {
         let ip = ip.to_canonical();
-        self.cache
-            .try_get_with(ip, async {
-                if (self.started.elapsed().as_nanos() as u64) < self.retry_at.load(Relaxed) {
+        let (sender, receiver) = {
+            let now = Instant::now();
+            let mut state = self.cache.lock().expect("GeoIP cache mutex poisoned");
+            if let Some(entry) = state.entries.get(&ip) {
+                if now < entry.expires_at {
+                    let info = entry.info.clone();
+                    state.touch(ip);
+                    return Ok(info);
+                }
+                state.remove(ip);
+            }
+            if let Some(sender) = state.in_flight.get(&ip) {
+                (None, sender.subscribe())
+            } else {
+                if state.retry_at.is_some_and(|retry_at| now < retry_at)
+                    || state.in_flight.len() >= 32
+                {
                     return Err("GeoIP service temporarily unavailable");
                 }
-                let result = if let Ok(_permit) = self.pending.try_acquire() {
-                    self.fetch(ip).await
+                let (sender, receiver) = watch::channel(None);
+                state.in_flight.insert(ip, sender.clone());
+                (Some(sender), receiver)
+            }
+        };
+
+        if let Some(sender) = sender {
+            let mut leader = FlightLeader {
+                resolver: self,
+                ip,
+                sender: sender.clone(),
+                completed: false,
+            };
+            let response = self.fetch(ip).await.map(Arc::new);
+            {
+                let mut state = self.cache.lock().expect("GeoIP cache mutex poisoned");
+                if let Ok(info) = &response {
+                    state.insert(ip, info.clone(), self.ttl);
                 } else {
-                    return Err("GeoIP service temporarily unavailable");
-                };
-                if result.is_err() {
-                    self.retry_at.fetch_max(
-                        self.started.elapsed().as_nanos() as u64 + 5_000_000_000,
-                        Relaxed,
-                    );
+                    state.retry_at = Some(Instant::now() + Duration::from_secs(5));
                 }
-                result.map(Arc::new)
-            })
-            .await
-            .map_err(|err| *err)
+                state.in_flight.remove(&ip);
+            }
+            sender.send_replace(Some(response.clone()));
+            leader.completed = true;
+            return response;
+        }
+
+        let mut receiver = receiver;
+        loop {
+            if let Some(result) = receiver.borrow_and_update().clone() {
+                return result;
+            }
+            if receiver.changed().await.is_err() {
+                return Err("GeoIP request failed");
+            }
+        }
     }
 
     async fn fetch(&self, ip: IpAddr) -> Result<Info, &'static str> {
