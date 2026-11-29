@@ -49,10 +49,12 @@ async fn maybe_upgrade<S: Socket>(
     let connector = if let Some(c) = options.ssl_options.cached_connector.get() {
         c
     } else {
-        let accept_invalid_certs = !matches!(
+        let verify_ca = matches!(
             options.ssl_options.ssl_mode,
             PgSslMode::VerifyCa | PgSslMode::VerifyFull
-        );
+        ) || (matches!(options.ssl_options.ssl_mode, PgSslMode::Require)
+            && options.ssl_options.ssl_root_cert.is_some());
+        let accept_invalid_certs = !verify_ca;
         let accept_invalid_hostnames =
             !matches!(options.ssl_options.ssl_mode, PgSslMode::VerifyFull);
 

@@ -152,6 +152,7 @@ impl PgConnection {
                 Err(error) if !Self::stop_ssl_fallback(&error) => {
                     let mut tls_options = options.clone();
                     tls_options.ssl_options.ssl_mode = crate::PgSslMode::Require;
+                    tls_options.ssl_options.ssl_root_cert = None;
                     tls_options.ssl_options.cached_connector = Arc::new(OnceLock::new());
                     Self::establish_single(&tls_options).await
                 }

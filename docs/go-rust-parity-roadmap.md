@@ -87,6 +87,7 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 - PostgreSQL servis dosyası varsayılanı pgx v5.11 gibi Windows'ta `%USERPROFILE%\\.pg_service.conf` yolunu kullanıyor; APPDATA yalnız passfile ve TLS dosyası varsayılanları için kullanılıyor.
 - PostgreSQL pgx gibi boş bağlantı env değerlerini yok sayıyor, PGTZ'yi `timezone` startup parametresine taşıyor ve mevcut platform varsayılan SSL root/certificate/key dosyalarını yüklüyor; client certificate ile key yalnız ikisi de mevcutsa seçiliyor.
 - PostgreSQL `PGSSLSNI`/`sslsni` URL ve env ayarları TLS SNI davranışını belirliyor; `verify-full` Go pgx gibi host adını doğrulama ve SNI için koruyor.
+- PostgreSQL `sslmode=require` yapılandırılmış root CA dosyası varsa Go pgx gibi CA zincirini doğruluyor; `allow` fallback'i ise pgx gibi doğrulama yapmıyor.
 - PostgreSQL bağlantı portları Go pgx gibi 1–65535 aralığında doğrulanıyor; açık boş port öğeleri varsayılan 5432'ye dönüyor.
 - PostgreSQL boş olmayan, geçersiz `PGSSLMODE` env değerini Go pgx gibi reddediyor; URL veya service-file `sslmode` değeri env'i gölgeler.
 - PostgreSQL `options` parametresinde URL/service-file değeri `PGOPTIONS` env varsayılanını gölgeler; tekrarlanan URL değerlerinde son değer kullanılır.
