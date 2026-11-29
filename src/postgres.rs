@@ -640,8 +640,10 @@ impl Database {
     async fn migrate(&self) -> Result<(), sqlx::Error> {
         let mut tx = self.pool.begin().await?;
         sqlx::raw_sql(
-            "SET LOCAL statement_timeout = '10min';
+            "SET LOCAL lock_timeout = '60s';
              SELECT pg_advisory_xact_lock(hashtext('waf:migrations'));
+             SET LOCAL lock_timeout = '0';
+             SET LOCAL statement_timeout = '10min';
              CREATE TABLE IF NOT EXISTS waf_rust_migrations (
                  version BIGINT PRIMARY KEY,
                  checksum BYTEA NOT NULL
