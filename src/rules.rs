@@ -169,6 +169,24 @@ impl Target {
     }
 }
 
+fn canonical_header_name(name: &str) -> String {
+    let mut capitalize = true;
+    name.bytes()
+        .map(|byte| {
+            if byte == b'-' {
+                capitalize = true;
+                byte
+            } else if capitalize {
+                capitalize = false;
+                byte.to_ascii_uppercase()
+            } else {
+                byte.to_ascii_lowercase()
+            }
+        })
+        .map(char::from)
+        .collect()
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Exclusion {
@@ -612,12 +630,13 @@ impl RuleSet {
         let mut names = headers.keys().collect::<Vec<_>>();
         names.sort_unstable_by_key(|name| name.as_str());
         for name in names {
+            let canonical = canonical_header_name(name.as_str());
             for value in headers.get_all(name) {
                 let value = String::from_utf8_lossy(value.as_bytes());
                 if value.is_empty() {
                     continue;
                 }
-                inputs.push((Target::Headers, decode(&format!("{name}: {value}"))));
+                inputs.push((Target::Headers, decode(&format!("{canonical}: {value}"))));
             }
         }
         if let Some(body) = &body {
