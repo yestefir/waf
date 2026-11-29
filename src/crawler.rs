@@ -391,16 +391,14 @@ impl Verifier {
                 continue;
             }
             name.set_fqdn(false);
-            match dns.lookup_ip(name).await {
+            match tokio::net::lookup_host((name.to_utf8(), 0)).await {
                 Ok(confirmed) => {
-                    if confirmed.iter().any(|address| ip == address.to_canonical()) {
+                    if confirmed.any(|address| ip == address.ip().to_canonical()) {
                         return Outcome::Verified;
                     }
                 }
-                Err(error) if dns_failure(&error) == Outcome::Unavailable => {
-                    outcome = Outcome::Unavailable
-                }
-                Err(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => outcome = Outcome::Unavailable,
             }
         }
         outcome
