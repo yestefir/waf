@@ -9,7 +9,7 @@ use std::{
 };
 
 use reqwest::{Method, StatusCode};
-use ring::{digest, rand};
+use ring::rand;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -39,7 +39,6 @@ struct Batch {
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 struct State {
-    stream: String,
     next_seq: i64,
     pending: Option<Batch>,
     #[serde(deserialize_with = "read_marks")]
@@ -118,7 +117,7 @@ impl Reporter {
             .open(path.with_extension("lock"))?;
         lock.try_lock()
             .map_err(|_| "IP share state is already locked")?;
-        let mut state: State = match File::open(&path) {
+        let state: State = match File::open(&path) {
             Ok(file) => {
                 let mut data = Vec::new();
                 file.take(MAX_STATE + 1).read_to_end(&mut data)?;
@@ -139,22 +138,6 @@ impl Reporter {
         {
             return Err("invalid IP share state sequence or pending batch".into());
         }
-        let mut digest = digest::Context::new(&digest::SHA256);
-        digest.update(lists.base.as_str().trim_end_matches('/').as_bytes());
-        digest.update(b"\0");
-        digest.update(lists.key.as_bytes());
-        let stream: String = digest
-            .finish()
-            .as_ref()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        if !state.stream.is_empty() && state.stream != stream {
-            return Err(
-                "IP share state belongs to a different endpoint or project credential".into(),
-            );
-        }
-        state.stream = stream;
         Ok(Self {
             path,
             _lock: lock,
