@@ -742,7 +742,10 @@ impl Clients {
         phase: SamplePhase<'_>,
         mut bytes: &[u8],
     ) -> Result<Decision, Status> {
-        let overlap = 4096.min(self.sample_bytes / 2);
+        let (window_size, overlap) = match phase {
+            SamplePhase::Body => (self.sample_bytes, 4096.min(self.sample_bytes / 2)),
+            SamplePhase::Response(_, _) => (self.sample_bytes.max(4097), 4096),
+        };
         let mut input =
             serde_json::to_value(inspect).map_err(|_| Status::internal("invalid rule payload"))?;
         let method = match phase {
@@ -764,7 +767,7 @@ impl Clients {
             }
         };
         loop {
-            let end = self.sample_bytes.min(bytes.len());
+            let end = window_size.min(bytes.len());
             input["body"] = Value::String(STANDARD.encode(&bytes[..end]));
             let decision: Decision = self
                 .rules
