@@ -522,7 +522,7 @@ impl Service {
                 ("body", JsonFieldType::String),
                 ("verified", JsonFieldType::Boolean),
             ],
-            &["site", "method", "uri", "ip", "host", "body", "verified"],
+            &[],
         )?
         .unwrap_or_default();
         let gateway = operation == "challenge.check";
