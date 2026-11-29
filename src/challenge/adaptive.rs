@@ -392,7 +392,14 @@ impl Controller {
 
     pub fn status(&self, store_errors: Option<u64>) -> serde_json::Value {
         let now = now_ms();
-        let monitors = self.monitors.read().expect("adaptive sites").clone();
+        let mut monitors: Vec<_> = self
+            .monitors
+            .read()
+            .expect("adaptive sites")
+            .clone()
+            .into_iter()
+            .collect();
+        monitors.sort_unstable_by(|left, right| left.0.cmp(&right.0));
         let sites: Vec<_> = monitors
             .iter()
             .map(|(site, monitor)| {
