@@ -291,11 +291,9 @@ async fn assertion(
                 claims.city = result.info.city.filter(|value| !value.is_empty());
                 claims.asn = result.info.asn.filter(|value| *value != 0).map(u64::from);
                 claims.network = result.info.net.filter(|value| !value.is_empty());
-                if result.has_location {
-                    claims.lat = result.info.lat;
-                    claims.lon = result.info.lon;
-                    claims.has_location = true;
-                }
+                claims.lat = result.info.lat;
+                claims.lon = result.info.lon;
+                claims.has_location = result.has_location;
             }
             Err(error) => dependency_failure(service, "geoip", error)?,
         }
@@ -332,7 +330,7 @@ async fn assertion(
         }
     }
     claims.ts = OffsetDateTime::now_utc().unix_timestamp();
-    let assertion = service.signer.sign(&claims).map_err(Status::internal)?;
+    let assertion = service.signer.sign(&claims).map_err(Status::unknown)?;
     Ok(json!({"assertion":assertion}))
 }
 
