@@ -14,7 +14,6 @@ use serde_json::{Value, json, value::RawValue};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tonic::Status;
 use waf::{
-    geoip::Network,
     identity::{Claims, Signer},
     modruntime::parse_duration,
     module::{self, CallContext, Client, Hooks, Manifest},
@@ -146,7 +145,7 @@ struct GeoInfo {
     lat: f64,
     lon: f64,
     asn: Option<u32>,
-    net: Option<Network>,
+    net: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -303,10 +302,7 @@ async fn assertion(
                 claims.country = result.info.cc.filter(|value| !value.is_empty());
                 claims.city = result.info.city.filter(|value| !value.is_empty());
                 claims.asn = result.info.asn.filter(|value| *value != 0).map(u64::from);
-                claims.network = result.info.net.map(|network| match network {
-                    Network::Hosting => "hosting".into(),
-                    Network::Unknown => "unknown".into(),
-                });
+                claims.network = result.info.net.filter(|value| !value.is_empty());
                 if result.has_location {
                     claims.lat = result.info.lat;
                     claims.lon = result.info.lon;
@@ -354,7 +350,7 @@ async fn assertion(
 }
 
 fn validate_geo(result: GeoLookup) -> Result<GeoLookup, Status> {
-    if result.info.net.is_none()
+    if result.info.net.as_deref().is_none_or(str::is_empty)
         || result.has_location
             && (!result.info.lat.is_finite()
                 || !result.info.lon.is_finite()
