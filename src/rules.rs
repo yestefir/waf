@@ -531,10 +531,12 @@ impl RuleSet {
         let requests_present = patterns.requests.is_some();
         let responses_present = patterns.responses.is_some();
         let user_agents_present = patterns.user_agents.is_some();
-        let mut set = Self::default();
-        set.request_patterns_present = requests_present;
-        set.response_patterns_present = responses_present;
-        set.user_agent_patterns_present = user_agents_present;
+        let mut set = Self {
+            request_patterns_present: requests_present,
+            response_patterns_present: responses_present,
+            user_agent_patterns_present: user_agents_present,
+            ..Self::default()
+        };
         let mut seen = HashSet::new();
         for (kind, entries) in [
             (Kind::Request, patterns.requests),
