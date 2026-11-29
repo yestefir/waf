@@ -9,7 +9,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use futures_util::{FutureExt, future::BoxFuture};
@@ -27,21 +27,26 @@ use tonic::{
 };
 
 use super::{
-    Bootstrap, Client, Configuration, Envelope, Event, MAX_MESSAGE, Manifest, ModuleStatus,
-    PROTOCOL_VERSION, Peer, bearer, compatible, local_address, resources,
+    Bootstrap, CallContext, CancelCallContextOnDrop, Client, Configuration, Envelope, Event,
+    MAX_MESSAGE, Manifest, ModuleStatus, PROTOCOL_VERSION, Peer, bearer, compatible, local_address,
+    resources,
     wire::runtime_server::{Runtime, RuntimeServer},
 };
 
-type Service =
-    Arc<dyn Fn(Box<RawValue>) -> BoxFuture<'static, Result<Value, Status>> + Send + Sync>;
+type Service = Arc<
+    dyn Fn(Box<RawValue>, CallContext) -> BoxFuture<'static, Result<Value, Status>> + Send + Sync,
+>;
 type LifecycleHook = Arc<dyn Fn(Host) -> BoxFuture<'static, Result<(), Status>> + Send + Sync>;
 type EventHook = Arc<dyn Fn(Event) -> BoxFuture<'static, Result<(), Status>> + Send + Sync>;
+type ContextEventHook =
+    Arc<dyn Fn(Event, CallContext) -> BoxFuture<'static, Result<(), Status>> + Send + Sync>;
 
 #[derive(Default)]
 pub struct Hooks {
     pub start: Option<LifecycleHook>,
     pub stop: Option<LifecycleHook>,
     pub event: Option<EventHook>,
+    pub event_with_context: Option<ContextEventHook>,
 }
 
 pub struct HostBuilder {
@@ -70,17 +75,10 @@ impl HostBuilder {
         Fut: Future<Output = Result<R, Status>> + Send + 'static,
         R: Serialize + 'static,
     {
-        if method.is_empty()
-            || method.starts_with("runtime.")
-            || method == "event.deliver"
-            || self.services.contains_key(method)
-        {
-            return Err("invalid or duplicate module method".into());
-        }
         let handler = Arc::new(handler);
-        self.services.insert(
-            method.into(),
-            Arc::new(move |raw| {
+        self.register(
+            method,
+            Arc::new(move |raw, _context| {
                 let handler = handler.clone();
                 Box::pin(async move {
                     let value = serde_json::from_str::<Value>(raw.get())
@@ -88,8 +86,7 @@ impl HostBuilder {
                     encode(handler(value).await?)
                 })
             }),
-        );
-        Ok(())
+        )
     }
 
     pub fn handle_raw<F, Fut, R>(&mut self, method: &str, handler: F) -> Result<(), String>
@@ -98,6 +95,57 @@ impl HostBuilder {
         Fut: Future<Output = Result<R, Status>> + Send + 'static,
         R: Serialize + 'static,
     {
+        let handler = Arc::new(handler);
+        self.register(
+            method,
+            Arc::new(move |raw, _context| {
+                let handler = handler.clone();
+                Box::pin(async move { encode(handler(raw).await?) })
+            }),
+        )
+    }
+
+    pub fn handle_with_context<F, Fut, R>(&mut self, method: &str, handler: F) -> Result<(), String>
+    where
+        F: Fn(CallContext, Value) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<R, Status>> + Send + 'static,
+        R: Serialize + 'static,
+    {
+        let handler = Arc::new(handler);
+        self.register(
+            method,
+            Arc::new(move |raw, context| {
+                let handler = handler.clone();
+                Box::pin(async move {
+                    let value = serde_json::from_str::<Value>(raw.get())
+                        .map_err(|_| Status::invalid_argument("invalid module payload"))?;
+                    encode(handler(context, value).await?)
+                })
+            }),
+        )
+    }
+
+    pub fn handle_raw_with_context<F, Fut, R>(
+        &mut self,
+        method: &str,
+        handler: F,
+    ) -> Result<(), String>
+    where
+        F: Fn(CallContext, Box<RawValue>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<R, Status>> + Send + 'static,
+        R: Serialize + 'static,
+    {
+        let handler = Arc::new(handler);
+        self.register(
+            method,
+            Arc::new(move |raw, context| {
+                let handler = handler.clone();
+                Box::pin(async move { encode(handler(context, raw).await?) })
+            }),
+        )
+    }
+
+    fn register(&mut self, method: &str, service: Service) -> Result<(), String> {
         if method.is_empty()
             || method.starts_with("runtime.")
             || method == "event.deliver"
@@ -105,14 +153,7 @@ impl HostBuilder {
         {
             return Err("invalid or duplicate module method".into());
         }
-        let handler = Arc::new(handler);
-        self.services.insert(
-            method.into(),
-            Arc::new(move |raw| {
-                let handler = handler.clone();
-                Box::pin(async move { encode(handler(raw).await?) })
-            }),
-        );
+        self.services.insert(method.into(), service);
         Ok(())
     }
 
@@ -443,7 +484,11 @@ impl Host {
         result.as_ref().expect("stop result").clone()
     }
 
-    async fn dispatch(&self, message: Envelope) -> Result<Value, Status> {
+    async fn dispatch(
+        &self,
+        message: Envelope,
+        call_context: CallContext,
+    ) -> Result<Value, Status> {
         match message.method.as_str() {
             "runtime.configure" => return self.configure(&message.payload),
             "runtime.start" => return self.start().await,
@@ -462,16 +507,16 @@ impl Host {
             let event = serde_json::from_str::<Option<Event>>(message.payload.get())
                 .map_err(|_| Status::invalid_argument("invalid module event"))?;
             let event = event.unwrap_or_default();
-            let callback = self
-                .0
-                .hooks
-                .event
-                .as_ref()
-                .ok_or_else(|| Status::unimplemented("no event handler"))?;
             if !self.manifest().subscriptions.contains(&event.name) {
                 return Err(Status::invalid_argument("event not subscribed"));
             }
-            callback(event).await?;
+            if let Some(callback) = &self.0.hooks.event_with_context {
+                callback(event, call_context).await?;
+            } else if let Some(callback) = &self.0.hooks.event {
+                callback(event).await?;
+            } else {
+                return Err(Status::unimplemented("no event handler"));
+            }
             return Ok(json!({}));
         }
         let service = self
@@ -479,7 +524,7 @@ impl Host {
             .services
             .get(&message.method)
             .ok_or_else(|| Status::unimplemented("unknown module method"))?;
-        service(message.payload).await
+        service(message.payload, call_context).await
     }
 
     pub async fn serve(
@@ -537,10 +582,13 @@ impl Host {
 #[tonic::async_trait]
 impl Runtime for Host {
     async fn call(&self, request: Request<Vec<u8>>) -> Result<Response<Vec<u8>>, Status> {
+        let cancellation = CancellationToken::new();
+        let call_context = CallContext::new(cancellation.clone(), grpc_deadline(&request));
+        let _cancel_context = CancelCallContextOnDrop(cancellation);
         let message = serde_json::from_slice::<Option<Envelope>>(&request.into_inner())
             .map_err(|_| Status::invalid_argument("invalid API envelope"))?
             .unwrap_or_default();
-        let response = AssertUnwindSafe(self.dispatch(message))
+        let response = AssertUnwindSafe(self.dispatch(message, call_context))
             .catch_unwind()
             .await
             .map_err(|_| Status::internal("module handler failed"))??;
@@ -553,6 +601,25 @@ impl Runtime for Host {
 fn encode(value: impl Serialize) -> Result<Value, Status> {
     serde_json::to_value(value)
         .map_err(|_| Status::internal("module response serialization failed"))
+}
+
+fn grpc_deadline(request: &Request<Vec<u8>>) -> Option<Instant> {
+    let timeout = request.metadata().get("grpc-timeout")?.to_str().ok()?;
+    let (number, unit) = timeout.split_at(timeout.len().checked_sub(1)?);
+    if number.is_empty() || number.len() > 8 {
+        return None;
+    }
+    let number = number.parse::<u64>().ok()?;
+    let duration = match unit {
+        "H" => Duration::from_secs(number.checked_mul(60 * 60)?),
+        "M" => Duration::from_secs(number.checked_mul(60)?),
+        "S" => Duration::from_secs(number),
+        "m" => Duration::from_millis(number),
+        "u" => Duration::from_micros(number),
+        "n" => Duration::from_nanos(number),
+        _ => return None,
+    };
+    Instant::now().checked_add(duration)
 }
 
 pub async fn run(

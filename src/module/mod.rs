@@ -10,7 +10,7 @@ use serde::{
     de::{DeserializeOwned, IgnoredAny, MapAccess, Visitor},
 };
 use serde_json::{Value, value::RawValue};
-use std::fmt;
+use std::{fmt, time::Instant};
 use tokio_util::sync::CancellationToken;
 use tonic::{
     Request, Status,
@@ -20,6 +20,41 @@ use tonic::{
 
 pub use config::{create_config, load_config};
 pub use host::{Hooks, Host, HostBuilder, run, run_with_args, wait_for_signal};
+
+#[derive(Clone)]
+pub struct CallContext {
+    cancellation: CancellationToken,
+    deadline: Option<Instant>,
+}
+
+impl CallContext {
+    pub fn is_cancelled(&self) -> bool {
+        self.cancellation.is_cancelled()
+    }
+
+    pub fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
+    pub async fn cancelled(&self) {
+        self.cancellation.cancelled().await;
+    }
+
+    fn new(cancellation: CancellationToken, deadline: Option<Instant>) -> Self {
+        Self {
+            cancellation,
+            deadline,
+        }
+    }
+}
+
+struct CancelCallContextOnDrop(CancellationToken);
+
+impl Drop for CancelCallContextOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
 
 mod wire {
     tonic::include_proto!("waf.module.v1");
