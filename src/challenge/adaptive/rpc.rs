@@ -5,7 +5,10 @@ use std::{
     sync::{Arc, OnceLock, atomic::Ordering},
 };
 
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{DeserializeOwned, IgnoredAny, MapAccess, Visitor},
+};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use tonic::Status;
@@ -122,17 +125,64 @@ struct Service {
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default)]
+#[derive(Default)]
 struct Request {
-    #[serde(deserialize_with = "super::super::default_on_null")]
     site: String,
-    #[serde(deserialize_with = "super::super::default_on_null")]
     client_ip: String,
-    #[serde(deserialize_with = "super::super::default_on_null")]
     always_challenge: bool,
-    #[serde(rename = "type", deserialize_with = "super::super::default_on_null")]
     kind: String,
+}
+
+impl<'de> Deserialize<'de> for Request {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct RequestVisitor;
+
+        impl<'de> Visitor<'de> for RequestVisitor {
+            type Value = Request;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("an adaptive challenge request object")
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(Request::default())
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut request = Request::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    if key.eq_ignore_ascii_case("site") {
+                        if let Some(value) = map.next_value::<Option<String>>()? {
+                            request.site = value;
+                        }
+                    } else if key.eq_ignore_ascii_case("client_ip") {
+                        if let Some(value) = map.next_value::<Option<String>>()? {
+                            request.client_ip = value;
+                        }
+                    } else if key.eq_ignore_ascii_case("always_challenge") {
+                        if let Some(value) = map.next_value::<Option<bool>>()? {
+                            request.always_challenge = value;
+                        }
+                    } else if key.eq_ignore_ascii_case("type") {
+                        if let Some(value) = map.next_value::<Option<String>>()? {
+                            request.kind = value;
+                        }
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(request)
+            }
+        }
+
+        deserializer.deserialize_any(RequestVisitor)
+    }
 }
 
 impl Request {
@@ -145,15 +195,6 @@ impl Request {
             .map(|ip| Some(ip.to_canonical()))
             .map_err(|_| Status::unknown("invalid client_ip"))
     }
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct BlockedEvent {
-    #[serde(deserialize_with = "super::super::default_on_null")]
-    site: String,
-    #[serde(deserialize_with = "super::super::default_on_null")]
-    client_ip: String,
 }
 
 #[derive(Serialize)]
@@ -269,8 +310,7 @@ impl Service {
 }
 
 fn input<T: DeserializeOwned>(value: Value) -> Result<T, Status> {
-    serde_json::from_value(value)
-        .map_err(|_| Status::unknown("invalid adaptive challenge request"))
+    serde_json::from_value(value).map_err(|_| Status::unknown("invalid adaptive challenge request"))
 }
 
 pub(crate) async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
@@ -353,7 +393,7 @@ pub(crate) async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<
                         && event.source != "proxy"
                         && let Some(service) = service.get()
                         && let Ok(value) = serde_json::from_str::<Value>(event.data.get())
-                        && let Ok(event) = input::<BlockedEvent>(value)
+                        && let Ok(event) = input::<Request>(value)
                         && !event.site.is_empty()
                     {
                         service.observe(event.site, event.client_ip, Observation::Blocked)?;
