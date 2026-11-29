@@ -49,4 +49,5 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 
 - Commitler tek davranış değişikliği veya tek dar metadata düzeltmesi etrafında tutuluyor.
 - Önceki kullanıcı değişiklikleri özellikle `src/ip_share/rpc.rs` dosyasında ayrı tutulmalı ve bu migration commitlerine eklenmemeli.
+- Go regex parser/derleyici sınırları Rust tarafında 1000 nesting ve her regex için 128 MiB olarak uygulanıyor; `skip_paths` her desen için ayrı derleniyor.
 - Derleme ve Clippy yerel statik kanıt sağlar; davranış eşitliği için yeterli değildir.

@@ -11,7 +11,7 @@ use axum::body::Body;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Uri, header};
 use percent_encoding::percent_decode_str;
-use regex::RegexSetBuilder;
+use regex::{Regex, RegexBuilder};
 use ring::digest::{Context, SHA256};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -21,7 +21,10 @@ use waf::{
     body_inspect,
     module::{self, Hooks, Manifest},
     nextjs,
-    rules::{Exclusion, Rule, RuleSet, Scope, go_regex_pattern, read_files},
+    rules::{
+        Exclusion, GO_REGEX_NEST_LIMIT, GO_REGEX_SIZE_LIMIT, Rule, RuleSet, Scope,
+        go_regex_pattern, read_files,
+    },
 };
 
 const HISTORY_LIMIT: usize = 5;
@@ -97,7 +100,7 @@ struct RuleEngine {
     directory: PathBuf,
     max_inspect_bytes: usize,
     exclusions: Vec<Exclusion>,
-    skip_paths: RegexSet,
+    skip_paths: Vec<Regex>,
     snapshot: ArcSwap<Snapshot>,
     reloads: Mutex<Reloads>,
 }
@@ -109,21 +112,23 @@ impl RuleEngine {
         }
         let directory = module_dir.join(config.rules_dir);
         let snapshot = Snapshot::load(&directory, &config.categories.unwrap_or_default(), 1)?;
+        let skip_paths = config
+            .skip_paths
+            .unwrap_or_default()
+            .iter()
+            .map(|pattern| {
+                RegexBuilder::new(&go_regex_pattern(pattern))
+                    .octal(true)
+                    .nest_limit(GO_REGEX_NEST_LIMIT)
+                    .size_limit(GO_REGEX_SIZE_LIMIT)
+                    .build()
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
             directory,
             max_inspect_bytes: config.max_inspect_bytes,
             exclusions: config.exclusions.unwrap_or_default(),
-            skip_paths: {
-                let mut builder = RegexSetBuilder::new(
-                    config
-                        .skip_paths
-                        .unwrap_or_default()
-                        .iter()
-                        .map(|pattern| go_regex_pattern(pattern)),
-                );
-                builder.octal(true);
-                builder.build()?
-            },
+            skip_paths,
             snapshot: ArcSwap::from_pointee(snapshot),
             reloads: Mutex::default(),
         })
@@ -208,7 +213,7 @@ impl RuleEngine {
         let scope = Scope::decoded(&current.categories, &self.exclusions, &method, &path);
         if matches!(phase, Phase::Body) {
             return Ok(Decision::from_rule(
-                (!body.is_empty() && !self.skip_paths.is_match(&path))
+                (!body.is_empty() && !self.skip_paths.iter().any(|regex| regex.is_match(&path)))
                     .then(|| current.rules.request_body(&body, "", &scope))
                     .flatten(),
             ));

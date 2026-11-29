@@ -11,6 +11,8 @@ use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize, Serializer, de};
 
 pub type Files = Vec<(PathBuf, Vec<u8>)>;
+pub const GO_REGEX_NEST_LIMIT: u32 = 1000;
+pub const GO_REGEX_SIZE_LIMIT: usize = 128 << 20;
 
 const GO_UNICODE_PROPERTY_NAMES: &str = "adlam ahom anatolianhieroglyphs any arabic armenian ascii assigned avestan balinese bamum bassavah batak bengali bhaiksuki bopomofo brahmi braille buginese buhid c canadianaboriginal carian casedletter caucasianalbanian cc cf chakma cham cherokee chorasmian closepunctuation cn cntrl co combiningmark common connectorpunctuation control coptic cs cuneiform currencysymbol cypriot cyprominoan cyrillic dashpunctuation decimalnumber deseret devanagari digit divesakuru dogra duployan egyptianhieroglyphs elbasan elymaic enclosingmark ethiopic finalpunctuation format georgian glagolitic gothic grantha greek gujarati gunjalagondi gurmukhi han hangul hanifirohingya hanunoo hatran hebrew hiragana imperialaramaic inherited initialpunctuation inscriptionalpahlavi inscriptionalparthian javanese kaithi kannada katakana kawi kayahli kharoshthi khitansmallscript khmer khojki khudawadi l lao latin lc lepcha letter letternumber limbu lineara linearb lineseparator lisu ll lm lo lowercaseletter lt lu lycian lydian m mahajani makasar malayalam mandaic manichaean marchen mark masaramgondi mathsymbol mc me medefaidrin meeteimayek mendekikakui meroiticcursive meroitichieroglyphs miao mn modi modifierletter modifiersymbol mongolian mro multani myanmar n nabataean nagmundari nandinagari nd newa newtailue nko nl no nonspacingmark number nushu nyiakengpuachuehmong ogham olchiki oldhungarian olditalic oldnortharabian oldpermic oldpersian oldsogdian oldsoutharabian oldturkic olduyghur openpunctuation oriya osage osmanya other otherletter othernumber otherpunctuation othersymbol p pahawhhmong palmyrene paragraphseparator paucinhau pc pd pe pf phagspa phoenician pi po privateuse ps psalterpahlavi punct punctuation rejang runic s samaritan saurashtra sc separator sharada shavian siddham signwriting sinhala sk sm so sogdian sorasompeng soyombo spacingmark sundanese surrogate sylotinagri symbol syriac tagalog tagbanwa taile taitham taiviet takri tamil tangsa tangut telugu thaana thai tibetan tifinagh tirhuta titlecaseletter toto ugaritic unassigned uppercaseletter vai vithkuqi wancho warangciti yezidi yi z zanabazarsquare zl zp zs";
 const GO_UNICODE_15_REST: &str = "[[\\P{Age=15.1}]&&[\\P{Age=16.0}]]";
@@ -901,6 +903,8 @@ fn deserialize_regex<'de, D: de::Deserializer<'de>>(deserializer: D) -> Result<R
     let pattern = String::deserialize(deserializer)?;
     RegexBuilder::new(&go_regex_pattern(&pattern))
         .octal(true)
+        .nest_limit(GO_REGEX_NEST_LIMIT)
+        .size_limit(GO_REGEX_SIZE_LIMIT)
         .build()
         .map_err(de::Error::custom)
 }
@@ -1180,6 +1184,8 @@ impl RuleSet {
             let source_pattern = pattern.pattern.clone();
             let regex = RegexBuilder::new(&go_regex_pattern(&source_pattern))
                 .octal(true)
+                .nest_limit(GO_REGEX_NEST_LIMIT)
+                .size_limit(GO_REGEX_SIZE_LIMIT)
                 .build()
                 .map_err(|err| error(format!("invalid regex: {err}")))?;
             if pattern.min_status != 0 && !(100..=599).contains(&pattern.min_status) {
