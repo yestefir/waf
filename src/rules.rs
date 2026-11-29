@@ -7,7 +7,7 @@ use std::{
 
 use http::{HeaderMap, Method, Uri};
 use percent_encoding::{percent_decode, percent_decode_str};
-use regex::bytes::{Regex, RegexBuilder};
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize, Serializer, de};
 
 pub type Files = Vec<(PathBuf, Vec<u8>)>;
@@ -109,7 +109,6 @@ pub struct Exclusion {
 fn deserialize_regex<'de, D: de::Deserializer<'de>>(deserializer: D) -> Result<Regex, D::Error> {
     let pattern = String::deserialize(deserializer)?;
     RegexBuilder::new(&pattern)
-        .unicode(false)
         .build()
         .map_err(de::Error::custom)
 }
@@ -151,7 +150,7 @@ impl<'a> Scope<'a> {
     ) -> Self {
         let matched = exclusions
             .iter()
-            .filter(|exclusion| exclusion.path.is_match(path.as_bytes()))
+            .filter(|exclusion| exclusion.path.is_match(path))
             .collect();
         Self {
             categories,
@@ -258,9 +257,7 @@ pub struct Rule {
 
 impl Rule {
     fn matches(&self, input: &str) -> bool {
-        self.regex
-            .find(input.as_bytes())
-            .is_some_and(|matched| !matched.is_empty())
+        self.regex.is_match(input)
     }
 
     fn targets(&self, target: Target) -> bool {
@@ -361,7 +358,6 @@ impl RuleSet {
                 return Err(error(format!("unsupported severity {severity:?}")).into());
             }
             let regex = RegexBuilder::new(&pattern.pattern)
-                .unicode(false)
                 .build()
                 .map_err(|err| error(format!("invalid regex: {err}")))?;
             if pattern.min_status != 0 && !(100..=599).contains(&pattern.min_status) {
