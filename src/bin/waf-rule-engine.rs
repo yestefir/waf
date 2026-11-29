@@ -33,11 +33,8 @@ use waf::{
 const HISTORY_LIMIT: usize = 5;
 type RuleError = Box<dyn Error + Send + Sync>;
 
-fn go_request_uri_has_valid_escapes(uri: &str) -> bool {
-    let path_and_authority = uri
-        .split_once('?')
-        .map_or(uri, |(before_query, _)| before_query);
-    let bytes = path_and_authority.as_bytes();
+fn has_valid_percent_escapes(value: &str) -> bool {
+    let bytes = value.as_bytes();
     let mut index = 0;
     while index < bytes.len() {
         if bytes[index] == b'%' {
@@ -53,6 +50,21 @@ fn go_request_uri_has_valid_escapes(uri: &str) -> bool {
         }
     }
     true
+}
+
+fn go_request_uri_has_valid_escapes(uri: &str, phase: Phase) -> bool {
+    if matches!(phase, Phase::Request) {
+        let (before_fragment, fragment) = uri.split_once('#').unwrap_or((uri, ""));
+        let path_and_authority = before_fragment
+            .split_once('?')
+            .map_or(before_fragment, |(before_query, _)| before_query);
+        return has_valid_percent_escapes(path_and_authority)
+            && has_valid_percent_escapes(fragment);
+    }
+    let path_and_authority = uri
+        .split_once('?')
+        .map_or(uri, |(before_query, _)| before_query);
+    has_valid_percent_escapes(path_and_authority)
 }
 
 fn go_decode_uri_path(path: &str) -> String {
@@ -290,7 +302,7 @@ impl RuleEngine {
         } else {
             None
         };
-        if !go_request_uri_has_valid_escapes(&request.uri) {
+        if !go_request_uri_has_valid_escapes(&request.uri, phase) {
             return Err(Status::unknown("invalid request URI"));
         }
         let uri: Uri = request
