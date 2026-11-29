@@ -1,7 +1,7 @@
 use std::{error::Error, ffi::OsString, path::PathBuf, sync::Arc};
 
-use serde::Deserialize;
-use serde_json::json;
+use serde::{Deserialize, Deserializer, de::IgnoredAny};
+use serde_json::{json, value::RawValue};
 use tokio::sync::{Mutex, RwLock};
 use tonic::Status;
 use waf::module::{self, Event as ModuleEvent, Hooks, Manifest};
@@ -22,10 +22,49 @@ impl Default for Config {
     }
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default)]
+#[derive(Default)]
 struct RecentRequest {
     limit: i64,
+}
+
+impl<'de> Deserialize<'de> for RecentRequest {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct RecentRequestVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for RecentRequestVisitor {
+            type Value = RecentRequest;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a recent events request")
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(RecentRequest::default())
+            }
+
+            fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+            where
+                M: serde::de::MapAccess<'de>,
+            {
+                let mut request = RecentRequest::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    if key.eq_ignore_ascii_case("limit") {
+                        if let Some(value) = map.next_value::<Option<i64>>()? {
+                            request.limit = value;
+                        }
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(request)
+            }
+        }
+
+        deserializer.deserialize_any(RecentRequestVisitor)
+    }
 }
 
 struct Runtime {
@@ -81,7 +120,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
             "events.recent",
         ] {
             let runtime = runtime.clone();
-            host.handle(method, move |input| {
+            host.handle_raw(method, move |input: Box<RawValue>| {
                 let runtime = runtime.clone();
                 let method = method.to_owned();
                 async move {
@@ -97,7 +136,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                         .ok_or_else(|| Status::unavailable("event store is starting"))?;
                     match method.as_str() {
                         "events.add" => {
-                            let event: Event = serde_json::from_value(input)
+                            let event: Event = serde_json::from_str(input.get())
                                 .map_err(|_| Status::invalid_argument("invalid event"))?;
                             store
                                 .add_module_event(event)
@@ -111,8 +150,8 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                         "events.stats" => serde_json::to_value(store.stats())
                             .map_err(|_| Status::internal("event statistics unavailable")),
                         "events.recent" => {
-                            let request: RecentRequest =
-                                serde_json::from_value(input).map_err(|_| {
+                            let request: RecentRequest = serde_json::from_str(input.get())
+                                .map_err(|_| {
                                     Status::invalid_argument("invalid recent events request")
                                 })?;
                             if !(1..=1000).contains(&request.limit) {
@@ -173,9 +212,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                         .await
                         .clone()
                         .ok_or_else(|| Status::unavailable("event store is starting"))?;
-                    let value = serde_json::from_str::<serde_json::Value>(event.data.get())
-                        .map_err(|_| Status::invalid_argument("invalid security event"))?;
-                    let event: Event = serde_json::from_value(value)
+                    let event: Event = serde_json::from_str(event.data.get())
                         .map_err(|_| Status::invalid_argument("invalid security event"))?;
                     store
                         .add_module_event(event)

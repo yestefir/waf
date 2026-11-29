@@ -11,7 +11,7 @@ use std::{
 
 use http::{HeaderValue, Request, Uri, header};
 use ring::rand::{SecureRandom, SystemRandom};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::IgnoredAny};
 use serde_json::{Value, json};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::{
@@ -34,47 +34,82 @@ const LOG_QUEUE: usize = 8192;
 const FIELD_BYTES: usize = 512;
 const MAX_QUERY_PARAMS: usize = 10_000;
 
-#[derive(Clone, Default, Deserialize, Serialize)]
-#[serde(default)]
+#[derive(Clone, Default, Serialize)]
 pub struct Event {
-    #[serde(alias = "ID", deserialize_with = "zero_on_null")]
     id: u64,
-    #[serde(alias = "Time", deserialize_with = "empty_on_null")]
     time: String,
-    #[serde(alias = "Site", deserialize_with = "empty_on_null")]
     site: String,
-    #[serde(alias = "IP", alias = "Ip", deserialize_with = "empty_on_null")]
     ip: String,
-    #[serde(alias = "Method", deserialize_with = "empty_on_null")]
     method: String,
-    #[serde(alias = "Path", deserialize_with = "empty_on_null")]
     path: String,
-    #[serde(alias = "Category", deserialize_with = "empty_on_null")]
     category: String,
-    #[serde(alias = "Rule", deserialize_with = "empty_on_null")]
     rule: String,
-    #[serde(alias = "Severity", deserialize_with = "empty_on_null")]
     severity: String,
-    #[serde(alias = "Action", deserialize_with = "empty_on_null")]
     action: String,
-    #[serde(alias = "USER_AGENT", deserialize_with = "empty_on_null")]
     user_agent: String,
-    #[serde(alias = "Detail", deserialize_with = "empty_on_null")]
     detail: String,
 }
 
-fn zero_on_null<'de, D>(deserializer: D) -> Result<u64, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    Ok(Option::<u64>::deserialize(deserializer)?.unwrap_or_default())
+impl<'de> Deserialize<'de> for Event {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct EventVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for EventVisitor {
+            type Value = Event;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("an event object")
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(Event::default())
+            }
+
+            fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+            where
+                M: serde::de::MapAccess<'de>,
+            {
+                let mut event = Event::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.to_ascii_lowercase().as_str() {
+                        "id" => {
+                            if let Some(value) = map.next_value::<Option<u64>>()? {
+                                event.id = value;
+                            }
+                        }
+                        "time" => set_string(&mut event.time, map.next_value()?),
+                        "site" => set_string(&mut event.site, map.next_value()?),
+                        "ip" => set_string(&mut event.ip, map.next_value()?),
+                        "method" => set_string(&mut event.method, map.next_value()?),
+                        "path" => set_string(&mut event.path, map.next_value()?),
+                        "category" => set_string(&mut event.category, map.next_value()?),
+                        "rule" => set_string(&mut event.rule, map.next_value()?),
+                        "severity" => set_string(&mut event.severity, map.next_value()?),
+                        "action" => set_string(&mut event.action, map.next_value()?),
+                        "user_agent" | "useragent" => {
+                            set_string(&mut event.user_agent, map.next_value()?)
+                        }
+                        "detail" => set_string(&mut event.detail, map.next_value()?),
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(event)
+            }
+        }
+
+        deserializer.deserialize_any(EventVisitor)
+    }
 }
 
-fn empty_on_null<'de, D>(deserializer: D) -> Result<String, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+fn set_string(target: &mut String, value: Option<String>) {
+    if let Some(value) = value {
+        *target = value;
+    }
 }
 
 impl Event {
