@@ -133,7 +133,7 @@ impl RuleEngine {
             Ok(next) => next,
             Err(error) => {
                 reloads.failures += 1;
-                return Err(Status::failed_precondition(error.to_string()));
+                return Err(Status::unknown(error.to_string()));
             }
         };
         if reloads.history.len() == HISTORY_LIMIT {
@@ -169,16 +169,16 @@ impl RuleEngine {
 
     async fn inspect(&self, phase: Phase, input: serde_json::Value) -> Result<Decision, Status> {
         let request: Inspection = serde_json::from_value(input)
-            .map_err(|_| Status::invalid_argument("invalid rule inspection request"))?;
+            .map_err(|_| Status::unknown("invalid rule inspection request"))?;
         let body = request.body.as_deref().unwrap_or_default();
         if body.len() > self.max_inspect_bytes.div_ceil(3) * 4 {
-            return Err(Status::invalid_argument("inspection sample exceeds limit"));
+            return Err(Status::unknown("inspection sample exceeds limit"));
         }
         let body = STANDARD
             .decode(body)
-            .map_err(|_| Status::invalid_argument("invalid base64 sample"))?;
+            .map_err(|_| Status::unknown("invalid base64 sample"))?;
         if body.len() > self.max_inspect_bytes {
-            return Err(Status::invalid_argument("inspection sample exceeds limit"));
+            return Err(Status::unknown("inspection sample exceeds limit"));
         }
         let current = self.snapshot.load_full();
         let method = request
@@ -187,7 +187,7 @@ impl RuleEngine {
             .filter(|method| !method.is_empty())
             .unwrap_or("GET")
             .parse::<Method>()
-            .map_err(|_| Status::invalid_argument("invalid request method"))?;
+            .map_err(|_| Status::unknown("invalid request method"))?;
         if matches!(phase, Phase::Response) {
             let scope =
                 Scope::decoded(&current.categories, &self.exclusions, &method, &request.uri);
@@ -202,7 +202,7 @@ impl RuleEngine {
         let uri: Uri = request
             .uri
             .parse()
-            .map_err(|_| Status::invalid_argument("invalid request URI"))?;
+            .map_err(|_| Status::unknown("invalid request URI"))?;
         let path = percent_decode_str(uri.path()).decode_utf8_lossy();
         let scope = Scope::decoded(&current.categories, &self.exclusions, &method, &path);
         if matches!(phase, Phase::Body) {
@@ -316,12 +316,12 @@ impl Inspection {
         let mut result = HeaderMap::new();
         for (name, values) in self.header.iter().flatten() {
             let name = HeaderName::from_bytes(name.as_bytes())
-                .map_err(|_| Status::invalid_argument("invalid header name"))?;
+                .map_err(|_| Status::unknown("invalid header name"))?;
             for value in values.iter().flatten() {
                 result.append(
                     name.clone(),
                     HeaderValue::from_str(value)
-                        .map_err(|_| Status::invalid_argument("invalid header value"))?,
+                        .map_err(|_| Status::unknown("invalid header value"))?,
                 );
             }
         }
