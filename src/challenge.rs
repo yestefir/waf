@@ -1065,12 +1065,18 @@ impl Challenge {
                 .await
             {
                 Ok(Ok(body)) => body,
-                Ok(Err(_)) => {
-                    return reject(
-                        StatusCode::PAYLOAD_TOO_LARGE,
-                        "body_size",
-                        "verification body too large",
-                    );
+                Ok(Err(error)) => {
+                    let too_large = std::error::Error::source(&error)
+                        .is_some_and(|source| source.is::<http_body_util::LengthLimitError>());
+                    return if too_large {
+                        reject(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            "body_size",
+                            "verification body too large",
+                        )
+                    } else {
+                        reject(StatusCode::BAD_REQUEST, "body", "bad request")
+                    };
                 }
                 Err(_) => {
                     return reject(
