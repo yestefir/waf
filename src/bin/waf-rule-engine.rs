@@ -55,6 +55,31 @@ fn go_request_uri_has_valid_escapes(uri: &str) -> bool {
     true
 }
 
+fn go_decode_uri_path(path: &str) -> String {
+    let bytes = percent_decode_str(path).collect::<Vec<_>>();
+    let mut decoded = String::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match std::str::from_utf8(&bytes[index..]) {
+            Ok(valid) => {
+                decoded.push_str(valid);
+                break;
+            }
+            Err(error) => {
+                let valid_end = index + error.valid_up_to();
+                if valid_end > index {
+                    decoded.push_str(
+                        std::str::from_utf8(&bytes[index..valid_end]).expect("valid UTF-8 prefix"),
+                    );
+                }
+                decoded.push('\u{fffd}');
+                index = valid_end + 1;
+            }
+        }
+    }
+    decoded
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
@@ -249,7 +274,7 @@ impl RuleEngine {
             .uri
             .parse()
             .map_err(|_| Status::unknown("invalid request URI"))?;
-        let path = percent_decode_str(uri.path()).decode_utf8_lossy();
+        let path = go_decode_uri_path(uri.path());
         if matches!(phase, Phase::Body) {
             let method = request.method.as_str();
             let scope = Scope::decoded(&current.categories, &self.exclusions, method, &path);
