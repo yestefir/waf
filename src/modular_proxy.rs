@@ -232,7 +232,7 @@ fn validate_metrics_listen(address: &str) -> Result<(), Box<dyn Error>> {
 pub struct Serving {
     pub clients: Arc<Clients>,
     pub stop: CancellationToken,
-    pub ready: oneshot::Sender<()>,
+    pub ready: Arc<std::sync::Mutex<Option<oneshot::Sender<Result<(), String>>>>>,
     pub host: Host,
     pub admin_token: Option<String>,
     pub timeouts: ProxyTimeoutOverrides,
@@ -384,6 +384,8 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                         ));
                     }
                     let (ready, started) = oneshot::channel();
+                    let ready = Arc::new(std::sync::Mutex::new(Some(ready)));
+                    let startup = ready.clone();
                     let stop = host.context();
                     if stop.is_cancelled() {
                         return Err(Status::unavailable("proxy stopping"));
@@ -401,12 +403,21 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                     *task.lock().await = Some(tokio::spawn(async move {
                         if let Err(error) = crate::serve(config, None, Some(serving)).await {
                             tracing::error!(%error, "proxy failed");
-                            host.fail(error);
+                            let startup_sender = startup
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .take();
+                            if let Some(startup_sender) = startup_sender {
+                                let _ = startup_sender.send(Err(error.to_string()));
+                            } else {
+                                host.fail(error);
+                            }
                         }
                     }));
                     started
                         .await
-                        .map_err(|_| Status::unknown("proxy failed to start"))
+                        .map_err(|_| Status::unknown("proxy failed to start"))?
+                        .map_err(Status::unknown)
                 })
             })),
             stop_with_context: Some(Arc::new(move |_, context| {

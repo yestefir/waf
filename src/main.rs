@@ -304,7 +304,14 @@ async fn serve(
     }
 
     let module_stop = modular.map(|runtime| {
-        let _ = runtime.ready.send(());
+        let ready = runtime
+            .ready
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(ready) = ready {
+            let _ = ready.send(Ok(()));
+        }
         runtime.stop
     });
     let unexpected_exit = tokio::select! {
