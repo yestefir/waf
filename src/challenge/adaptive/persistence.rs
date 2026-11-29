@@ -385,6 +385,9 @@ impl Controller {
     fn merge_records(&self, records: Vec<Record>) {
         let now = now_ms();
         for record in records {
+            if record.ip.is_empty() {
+                continue;
+            }
             let last = millis(record.last).div_euclid(1_000) * 1_000;
             let ip = record.ip.clone();
             let mut visitors = self.visitors(&ip);

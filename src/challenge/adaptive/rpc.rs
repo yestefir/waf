@@ -2,7 +2,7 @@ use std::{
     error::Error,
     ffi::OsString,
     net::IpAddr,
-    sync::{Arc, OnceLock, atomic::Ordering},
+    sync::{Arc, atomic::Ordering},
 };
 
 use serde::{
@@ -10,7 +10,7 @@ use serde::{
     de::{DeserializeOwned, IgnoredAny, MapAccess, Visitor},
 };
 use serde_json::{Value, json, value::RawValue};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
 use tonic::Status;
 use waf::module::{self, Hooks, Manifest};
 
@@ -387,7 +387,7 @@ pub(crate) async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<
         let mut config = settings.into_config();
         config.normalize();
         config.validate()?;
-        let service = Arc::new(OnceLock::<Service>::new());
+        let service = Arc::new(RwLock::<Option<Arc<Service>>>::new(None));
         for method in METHODS {
             let service = service.clone();
             host.handle_raw_with_context_presence(method, move |context, raw, payload_present| {
@@ -403,7 +403,9 @@ pub(crate) async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<
                         return Err(Status::cancelled("context canceled"));
                     }
                     let service = service
-                        .get()
+                        .read()
+                        .await
+                        .clone()
                         .ok_or_else(|| Status::unknown("challenge-agear is not started"))?;
                     if method == "challenge.status" {
                         return service.dispatch(method, None);
@@ -428,30 +430,33 @@ pub(crate) async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<
                     let mut controller = Controller::new(config);
                     controller.persistence = history.is_some();
                     let controller = Arc::new(controller);
+                    let mut current = service.write().await;
+                    if current.is_some() {
+                        return Err(Status::failed_precondition(
+                            "adaptive challenge already started",
+                        ));
+                    }
                     let task = history.as_ref().map(|history| {
                         let (history, controller, cancel) =
                             (history.clone(), controller.clone(), host.context());
                         tokio::spawn(async move { history.run(controller, cancel).await })
                     });
-                    service
-                        .set(Service {
-                            controller,
-                            history,
-                            task: Mutex::new(task),
-                        })
-                        .map_err(|_| {
-                            Status::failed_precondition("adaptive challenge already started")
-                        })
+                    *current = Some(Arc::new(Service {
+                        controller,
+                        history,
+                        task: Mutex::new(task),
+                    }));
+                    Ok(())
                 })
             })),
             stop: Some(Arc::new(move |_| {
                 let service = for_stop.clone();
                 Box::pin(async move {
-                    if let Some(service) = service.get()
-                        && let Some(task) = service.task.lock().await.take()
-                    {
-                        task.await
-                            .map_err(|_| Status::internal("visitor history task failed"))?;
+                    if let Some(service) = service.write().await.take() {
+                        if let Some(task) = service.task.lock().await.take() {
+                            task.await
+                                .map_err(|_| Status::internal("visitor history task failed"))?;
+                        }
                     }
                     Ok(())
                 })
@@ -459,13 +464,14 @@ pub(crate) async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<
             event: Some(Arc::new(move |event| {
                 let service = service.clone();
                 Box::pin(async move {
-                    if event.name == "request.blocked"
-                        && event.source != "proxy"
-                        && let Some(service) = service.get()
-                        && let Ok(event) = input::<Request>(&event.data)
-                        && !event.site.is_empty()
-                    {
-                        service.observe(event.site, event.client_ip, Observation::Blocked)?;
+                    if event.name == "request.blocked" && event.source != "proxy" {
+                        let current = service.read().await.clone();
+                        if let Some(service) = current
+                            && let Ok(event) = input::<Request>(&event.data)
+                            && !event.site.is_empty()
+                        {
+                            service.observe(event.site, event.client_ip, Observation::Blocked)?;
+                        }
                     }
                     Ok(())
                 })
