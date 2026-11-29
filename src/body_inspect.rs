@@ -8,7 +8,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::rules::MAX_RULE_PATTERN_BYTES;
 
-const STEP: usize = 32 * 1024;
+pub const MIN_STREAM_SAMPLE_BYTES: usize = 32 * 1024;
+const STEP: usize = MIN_STREAM_SAMPLE_BYTES;
 const HEADER_LIMIT: usize = 64 * 1024;
 const MAX_PART_HEADERS: usize = 10_000;
 const WINDOW: usize = 256 * 1024;

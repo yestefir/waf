@@ -8,6 +8,7 @@ mod events;
 mod geoip_rpc;
 mod identity_rpc;
 mod ingress;
+mod inspection_memory;
 mod ip_share;
 mod legacy_config;
 mod maintenance;

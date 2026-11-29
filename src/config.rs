@@ -627,8 +627,11 @@ impl Config {
             || self.limits.max_action_bytes == 0
             || self.limits.max_concurrent_requests == 0
             || self.limits.max_concurrent_requests > tokio::sync::Semaphore::MAX_PERMITS
-            || self.limits.max_inspection_memory_bytes < 1024
-            || self.limits.max_inspection_memory_bytes.div_ceil(1024)
+            || self.limits.max_inspection_memory_bytes < crate::inspection_memory::UNIT_BYTES
+            || self
+                .limits
+                .max_inspection_memory_bytes
+                .div_ceil(crate::inspection_memory::UNIT_BYTES)
                 > tokio::sync::Semaphore::MAX_PERMITS as usize
         {
             return Err(

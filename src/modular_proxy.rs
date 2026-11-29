@@ -701,7 +701,9 @@ impl Clients {
         let settings: RuleSettings = rules
             .call_with_timeout("rules.settings", (), timeout)
             .await?;
-        if !(1..=256 * 1024).contains(&settings.max_inspect_bytes) {
+        if !(crate::body_inspect::MIN_STREAM_SAMPLE_BYTES..=256 * 1024)
+            .contains(&settings.max_inspect_bytes)
+        {
             return Err(Status::unknown("invalid rule inspection limit"));
         }
         let mut limit: LimitSettings = limits

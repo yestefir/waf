@@ -23,13 +23,14 @@ use tokio_util::task::TaskTracker;
 use crate::{
     config::{Mode, Site},
     events::Store,
+    inspection_memory::InspectionMemory,
     modular_proxy::Clients,
     path_policy::canonical_path,
     rules::{Exclusion, RuleSet, Scope},
 };
 
 const MAX_FRAME_SIZE: usize = 256 * 1024;
-const MAX_MESSAGE_SIZE: usize = 1024 * 1024;
+pub(crate) const MAX_MESSAGE_SIZE: usize = 1024 * 1024;
 
 const KEY: HeaderName = HeaderName::from_static("sec-websocket-key");
 const VERSION: HeaderName = HeaderName::from_static("sec-websocket-version");
@@ -52,6 +53,7 @@ pub struct Inspector {
     events: Arc<Store>,
     modules: Option<Arc<Clients>>,
     uri: Uri,
+    memory: InspectionMemory,
 }
 
 impl Inspector {
@@ -65,6 +67,7 @@ impl Inspector {
         client_ip: IpAddr,
         mode: Mode,
         events: Arc<Store>,
+        memory: InspectionMemory,
     ) -> Self {
         let uri = path.parse().unwrap_or_else(|_| Uri::from_static("/"));
         Self {
@@ -79,6 +82,7 @@ impl Inspector {
             events,
             modules: None,
             uri,
+            memory,
         }
     }
 
@@ -91,6 +95,7 @@ impl Inspector {
         uri: Uri,
         mode: Mode,
         events: Arc<Store>,
+        memory: InspectionMemory,
     ) -> Self {
         Self {
             rules: RuleSet::default(),
@@ -104,6 +109,7 @@ impl Inspector {
             events,
             modules: Some(modules),
             uri,
+            memory,
         }
     }
 
@@ -114,6 +120,18 @@ impl Inspector {
     }
 
     async fn inspect(&self, message: &[u8], response: bool, record_event: bool) -> Option<bool> {
+        let _memory = match self
+            .memory
+            .reserve_message_with_tunnel_buffer(message.len())
+        {
+            Ok(permit) => permit,
+            Err(()) => {
+                if record_event {
+                    self.record_match("rule-engine", "inspection-capacity-exhausted", "high");
+                }
+                return Some(true);
+            }
+        };
         if let Some(modules) = &self.modules {
             return match modules
                 .inspect_websocket(

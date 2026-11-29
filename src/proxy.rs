@@ -15,10 +15,7 @@ use axum::{
 use futures_util::{Stream, StreamExt, stream};
 use ipnet::IpNet;
 use reqwest::Url;
-use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore},
-    time::timeout,
-};
+use tokio::{sync::Semaphore, time::timeout};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::warn;
@@ -31,6 +28,7 @@ use crate::{
     crawler,
     events::{Audit, Store},
     ingress::Peer,
+    inspection_memory::InspectionMemory,
     ip_share, maintenance,
     modular_proxy::{self, Admission, Clients, Inspection, SamplePhase},
     nextjs,
@@ -43,9 +41,6 @@ use crate::{
     visitors,
     websocket::{self, Handshake},
 };
-
-const INSPECTION_MEMORY_UNIT_BYTES: usize = 1024;
-const INSPECTION_MEMORY_MULTIPLIER: usize = 8;
 
 struct SiteRuntime {
     site: Site,
@@ -61,7 +56,7 @@ pub struct AppState {
     block_empty_user_agent: bool,
     limits: Limits,
     inspection_timeout: Duration,
-    inspection_memory: Arc<Semaphore>,
+    inspection_memory: InspectionMemory,
     upstream_timeout: Duration,
     read_timeout: Option<Duration>,
     ingress_tls: bool,
@@ -114,9 +109,7 @@ impl AppState {
             block_empty_user_agent: cfg.ip_filter.block_empty_user_agent,
             limits: cfg.limits.clone(),
             inspection_timeout: Duration::from_secs(cfg.timeouts.request_body_seconds.max(1)),
-            inspection_memory: Arc::new(Semaphore::new(
-                cfg.limits.max_inspection_memory_bytes / INSPECTION_MEMORY_UNIT_BYTES,
-            )),
+            inspection_memory: InspectionMemory::new(cfg.limits.max_inspection_memory_bytes),
             upstream_timeout: Duration::from_secs(cfg.timeouts.upstream_seconds.max(1)),
             read_timeout: duration(cfg.timeouts.read_seconds),
             ingress_tls: cfg.tls.enabled,
@@ -1292,7 +1285,7 @@ pub async fn handle(
         } else {
             modules.map_or(256 * 1024, |clients| clients.sample_bytes)
         };
-        match reserve_inspection_memory(&state, bytes) {
+        match state.inspection_memory.reserve(bytes) {
             Ok(permit) => Some(permit),
             Err(()) => return inspection_memory_unavailable(&audit),
         }
@@ -1304,7 +1297,10 @@ pub async fn handle(
         && !state.paths.skip_response(target_uri.path())
         && (modules.is_some() || rules.has_response_rules(599, &scope));
     let response_inspection_memory = if response_inspection_possible {
-        match reserve_inspection_memory(&state, state.limits.response_inspection_bytes) {
+        match state
+            .inspection_memory
+            .reserve(state.limits.response_inspection_bytes)
+        {
             Ok(permit) => Some(permit),
             Err(()) => return inspection_memory_unavailable(&audit),
         }
@@ -1517,6 +1513,18 @@ pub async fn handle(
     } else {
         None
     };
+    let websocket_inspection_enabled =
+        !allowed_ip && (modules.is_some() || !has_detection || state.mode == Mode::Monitor);
+    let websocket_memory = if handshake.is_some() && websocket_inspection_enabled {
+        let max_message =
+            modules.map_or(websocket::MAX_MESSAGE_SIZE, |clients| clients.sample_bytes);
+        match state.inspection_memory.reserve_buffer(max_message) {
+            Ok(permit) => Some(permit),
+            Err(()) => return inspection_memory_unavailable(&audit),
+        }
+    } else {
+        None
+    };
     let Ok(upstream_permit) = state.upstreams.acquire(&target) else {
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1528,6 +1536,7 @@ pub async fn handle(
         upstream_permit,
         request_inspection_memory,
         response_inspection_memory,
+        websocket_memory,
     );
     let (upstream_input, inspection) = if stream_body {
         let (sender, checked) = body_inspect::channel();
@@ -1739,6 +1748,7 @@ pub async fn handle(
                 target_uri.clone(),
                 state.mode,
                 state.events.clone(),
+                state.inspection_memory.clone(),
             ))
         } else if !has_detection || state.mode == Mode::Monitor {
             Some(websocket::Inspector::new(
@@ -1751,6 +1761,7 @@ pub async fn handle(
                 client_ip,
                 state.mode,
                 state.events.clone(),
+                state.inspection_memory.clone(),
             ))
         } else {
             None
@@ -2157,22 +2168,6 @@ fn request_content_length(headers: &HeaderMap) -> Result<Option<u64>, ()> {
                 .map_err(|_| ())
         })
         .transpose()
-}
-
-fn reserve_inspection_memory(
-    state: &AppState,
-    body_bytes: usize,
-) -> Result<OwnedSemaphorePermit, ()> {
-    let permits = body_bytes
-        .saturating_mul(INSPECTION_MEMORY_MULTIPLIER)
-        .div_ceil(INSPECTION_MEMORY_UNIT_BYTES)
-        .max(1);
-    let permits = u32::try_from(permits).map_err(|_| ())?;
-    state
-        .inspection_memory
-        .clone()
-        .try_acquire_many_owned(permits)
-        .map_err(|_| ())
 }
 
 fn inspection_memory_unavailable(audit: &Audit<'_>) -> Response<Body> {

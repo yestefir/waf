@@ -308,8 +308,9 @@ struct RuleEngine {
 impl RuleEngine {
     fn new(config: Config, module_dir: &Path) -> Result<Self, RuleError> {
         let max_inspect_bytes = config.max_inspect_bytes.unwrap_or_default();
-        if !(1..=256 * 1024).contains(&max_inspect_bytes) {
-            return Err("max_inspect_bytes must be 1..262144".into());
+        if !(body_inspect::MIN_STREAM_SAMPLE_BYTES as i64..=256 * 1024).contains(&max_inspect_bytes)
+        {
+            return Err("max_inspect_bytes must be 32768..262144".into());
         }
         let directory = module_dir.join(config.rules_dir.unwrap_or_default());
         let snapshot = Snapshot::load(&directory, &config.categories.unwrap_or_default(), 1)?;

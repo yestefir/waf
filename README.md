@@ -590,6 +590,8 @@ başlatmada SDK, `config.yml` yoksa şablonu kopyalar.
   ayarları aynı olmalıdır.
 - `rule-engine` istek metadatasını ve sınırlı istek/yanıt gövde örneklerini
   denetler. Modülün `rules_dir` ayarı kendi dizinine göredir.
+  `max_inspect_bytes` 32 KiB ile 256 KiB arasında olmalıdır; alt sınır küçük
+  gövde pencerelerinin binlerce RPC oluşturmasını önler.
   `rules.reload` yeni dosyaları doğruladıktan sonra etkin kuralları değiştirir.
 
 `cargo build --release --bin waf-core --bin waf` modül gözeticisini ve HTTP
