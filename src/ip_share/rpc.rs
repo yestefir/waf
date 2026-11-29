@@ -172,10 +172,53 @@ pub struct Inspection {
     pub mode: ShareMode,
 }
 
-#[derive(Deserialize)]
-struct Request {
-    #[serde(default)]
-    client_ip: String,
+struct RawFields(Vec<(String, Box<serde_json::value::RawValue>)>);
+
+impl<'de> Deserialize<'de> for RawFields {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct FieldsVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for FieldsVisitor {
+            type Value = RawFields;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut fields = Vec::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    fields.push((key, map.next_value()?));
+                }
+                Ok(RawFields(fields))
+            }
+        }
+
+        deserializer.deserialize_map(FieldsVisitor)
+    }
+}
+
+fn decode_client_ip(raw: &serde_json::value::RawValue) -> Result<String, Status> {
+    if raw.get().trim() == "null" {
+        return Ok(String::new());
+    }
+
+    let fields: RawFields =
+        serde_json::from_str(raw.get()).map_err(|_| Status::unknown("invalid IP share request"))?;
+    let mut client_ip = String::new();
+    for (key, value) in fields.0 {
+        if key.eq_ignore_ascii_case("client_ip") && value.get().trim() != "null" {
+            client_ip = serde_json::from_str(value.get())
+                .map_err(|_| Status::unknown("invalid IP share request"))?;
+        }
+    }
+    Ok(client_ip)
 }
 
 struct Service {
@@ -283,13 +326,9 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
             tasks: Mutex::default(),
         });
         let inspect = state.clone();
-        host.handle("ipshare.inspect", move |value| {
+        host.handle_raw("ipshare.inspect", move |raw| {
             let inspect = inspect.clone();
-            async move {
-                let request: Request = serde_json::from_value(value)
-                    .map_err(|_| Status::invalid_argument("invalid IP share request"))?;
-                Ok(inspect.inspect(request.client_ip.parse().ok()))
-            }
+            async move { Ok(inspect.inspect(decode_client_ip(&raw)?.parse().ok())) }
         })?;
         let service = state.clone();
         host.handle("ipshare.status", move |_| {
