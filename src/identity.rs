@@ -205,14 +205,14 @@ pub struct Signer(hmac::Key);
 impl Signer {
     pub fn new(secret: &str) -> Result<Self, &'static str> {
         if secret.len() < 32 {
-            return Err("WAF_ASSERTION_SECRET must contain at least 32 bytes");
+            return Err("identity: assertion secret must be at least 32 characters");
         }
         Ok(Self(hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes())))
     }
 
     pub fn from_callback_secret(secret: &str) -> Result<Self, &'static str> {
         if secret.len() < 32 {
-            return Err("identity requires a signing or callback secret of at least 32 bytes");
+            return Err("identity needs a signing or callback secret of at least 32 bytes");
         }
         let key = hkdf::Salt::new(hkdf::HKDF_SHA256, &[]).extract(secret.as_bytes());
         let info = [b"mangatr/waf-client-assertion/v1".as_slice()];
@@ -241,8 +241,8 @@ impl Signer {
     }
 
     pub fn verify(&self, token: &str, now: i64, skew: Duration) -> Result<Claims, &'static str> {
-        let now =
-            OffsetDateTime::from_unix_timestamp(now).map_err(|_| "malformed identity assertion")?;
+        let now = OffsetDateTime::from_unix_timestamp(now)
+            .map_err(|_| "identity: assertion outside the allowed clock skew")?;
         self.verify_at(token, now, skew)
     }
 
@@ -252,11 +252,11 @@ impl Signer {
         now: OffsetDateTime,
         skew: Duration,
     ) -> Result<Claims, &'static str> {
-        let invalid = "malformed identity assertion";
+        let invalid = "identity: malformed assertion";
         let (prefix, mac) = token.rsplit_once('.').ok_or(invalid)?;
         let payload = prefix.strip_prefix("v1.").ok_or(invalid)?;
         let mac = URL_SAFE_NO_PAD.decode(mac).map_err(|_| invalid)?;
-        hmac::verify(&self.0, prefix.as_bytes(), &mac).map_err(|_| "bad identity signature")?;
+        hmac::verify(&self.0, prefix.as_bytes(), &mac).map_err(|_| "identity: bad signature")?;
         let payload = URL_SAFE_NO_PAD.decode(payload).map_err(|_| invalid)?;
         let claims: Claims = serde_json::from_slice(&payload).map_err(|_| invalid)?;
         if claims.ip.is_empty() {
@@ -267,7 +267,7 @@ impl Signer {
             .abs_diff(i128::from(claims.ts) * 1_000_000_000)
             > skew.as_nanos()
         {
-            return Err("identity assertion outside allowed clock skew");
+            return Err("identity: assertion outside the allowed clock skew");
         }
         Ok(claims)
     }
