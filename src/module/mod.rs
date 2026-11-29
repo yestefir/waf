@@ -753,6 +753,29 @@ impl Client {
             .await
     }
 
+    pub async fn call_with_context<T: Serialize, R: DeserializeOwned>(
+        &self,
+        context: &CallContext,
+        method: &str,
+        payload: T,
+    ) -> Result<R, Status> {
+        let deadline = context.deadline.map_or(Duration::from_secs(5), |deadline| {
+            deadline.saturating_duration_since(Instant::now())
+        });
+        tokio::select! {
+            biased;
+            () = self.closed.cancelled() => Err(Status::unavailable("module client connection is closed")),
+            () = context.cancelled() => Err(if context.deadline.is_some_and(|deadline| deadline <= Instant::now()) {
+                Status::deadline_exceeded("context deadline exceeded")
+            } else {
+                Status::cancelled("context canceled")
+            }),
+            result = tokio::time::timeout(deadline, self.send(method, payload, deadline)) => {
+                result.map_err(|_| Status::deadline_exceeded("context deadline exceeded"))?
+            }
+        }
+    }
+
     pub async fn call_with_timeout<T: Serialize, R: DeserializeOwned>(
         &self,
         method: &str,
