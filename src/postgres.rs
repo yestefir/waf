@@ -123,6 +123,7 @@ fn go_migration_timestamp(value: ::time::OffsetDateTime) -> String {
 
 pub struct Database {
     pool: PgPool,
+    connect_timeout: Duration,
     queue: mpsc::Sender<Arc<Event>>,
     pending_requests: AtomicU64,
     migrated: AtomicBool,
@@ -187,7 +188,12 @@ pub struct Writer {
     startup: Option<oneshot::Receiver<Result<(), String>>>,
 }
 
-pub fn options(cfg: &config::Postgres) -> Result<Option<PgConnectOptions>, &'static str> {
+pub struct ConnectionOptions {
+    options: PgConnectOptions,
+    connect_timeout: Option<Duration>,
+}
+
+pub fn options(cfg: &config::Postgres) -> Result<Option<ConnectionOptions>, &'static str> {
     if cfg.url.is_empty() {
         return Ok(None);
     }
@@ -197,19 +203,41 @@ pub fn options(cfg: &config::Postgres) -> Result<Option<PgConnectOptions>, &'sta
         return Err(invalid);
     }
     let parsed = PgConnectOptions::from_url(&url).map_err(|_| invalid)?;
-    Ok(Some(parsed))
+    let connect_timeout = url
+        .query_pairs()
+        .filter(|(key, _)| key == "connect_timeout")
+        .map(|(_, value)| value.into_owned())
+        .last()
+        .or_else(|| std::env::var("PGCONNECT_TIMEOUT").ok())
+        .map(|value| {
+            let seconds = value.parse::<i64>().map_err(|_| invalid)?;
+            if seconds < 0 {
+                return Err(invalid);
+            }
+            Ok(Duration::from_secs(seconds as u64))
+        })
+        .transpose()?;
+    Ok(Some(ConnectionOptions {
+        options: parsed,
+        connect_timeout,
+    }))
 }
 
 impl Database {
-    pub fn start(options: PgConnectOptions, cfg: &config::Postgres) -> (Arc<Self>, Writer) {
+    pub fn start(options: ConnectionOptions, cfg: &config::Postgres) -> (Arc<Self>, Writer) {
+        let connect_timeout = options
+            .connect_timeout
+            .filter(|timeout| !timeout.is_zero())
+            .unwrap_or(Duration::from_secs(10));
         let pool = PgPoolOptions::new()
             .max_connections(8)
-            .acquire_timeout(Duration::from_secs(10))
-            .connect_lazy_with(options);
+            .acquire_timeout(connect_timeout)
+            .connect_lazy_with(options.options);
         let (queue, rx) = mpsc::channel(8192);
         let (startup_tx, startup_rx) = oneshot::channel();
         let db = Arc::new(Self {
             pool,
+            connect_timeout,
             queue,
             pending_requests: AtomicU64::new(0),
             migrated: AtomicBool::new(false),
@@ -786,7 +814,7 @@ impl Database {
                 let _ = startup.send(Err("PostgreSQL startup cancelled".to_owned()));
                 return;
             }
-            result = time::timeout(Duration::from_secs(10), self.ping()) => match result {
+            result = time::timeout(self.connect_timeout.min(Duration::from_secs(10)), self.ping()) => match result {
                 Ok(true) => Ok(()),
                 Ok(false) => Err("PostgreSQL connection failed".to_owned()),
                 Err(_) => Err("PostgreSQL connection timed out".to_owned()),
