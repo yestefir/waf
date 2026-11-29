@@ -14,7 +14,7 @@ pub type Files = Vec<(PathBuf, Vec<u8>)>;
 
 pub fn go_regex_pattern(pattern: &str) -> String {
     let mut output = String::with_capacity(pattern.len());
-    let invalid_repeat_size = has_go_repeat_overflow(pattern);
+    let invalid_syntax = has_go_repeat_overflow(pattern) || has_rust_only_inline_flags(pattern);
     let mut chars = pattern.chars().peekable();
     let mut in_class = false;
     let mut in_posix_class = false;
@@ -104,10 +104,71 @@ pub fn go_regex_pattern(pattern: &str) -> String {
         output.push(ch);
         previous_unescaped = Some(ch);
     }
-    if invalid_repeat_size {
+    if invalid_syntax {
         output.push_str("\\");
     }
     output
+}
+
+fn has_rust_only_inline_flags(pattern: &str) -> bool {
+    let chars = pattern.chars().collect::<Vec<_>>();
+    let mut index = 0;
+    let mut in_class = false;
+    let mut in_posix_class = false;
+    let mut previous_unescaped = None;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch == '\\' {
+            if chars.get(index + 1) == Some(&'Q') {
+                index += 2;
+                while index < chars.len() {
+                    if chars[index] == '\\' && chars.get(index + 1) == Some(&'E') {
+                        index += 2;
+                        break;
+                    }
+                    index += 1;
+                }
+                previous_unescaped = None;
+                continue;
+            }
+            index += 2;
+            previous_unescaped = None;
+            continue;
+        }
+        if !in_class && ch == '(' && chars.get(index + 1) == Some(&'?') {
+            let mut flag_index = index + 2;
+            let mut flags = String::new();
+            while let Some(&flag) = chars.get(flag_index) {
+                if flag == ':' || flag == ')' {
+                    if flags.chars().any(|flag| matches!(flag, 'u' | 'R' | 'x')) {
+                        return true;
+                    }
+                    break;
+                }
+                if !matches!(flag, 'i' | 'm' | 's' | 'U' | 'u' | 'R' | 'x' | '-') {
+                    break;
+                }
+                flags.push(flag);
+                flag_index += 1;
+            }
+        }
+        if ch == '[' {
+            if in_class && chars.get(index + 1) == Some(&':') {
+                in_posix_class = true;
+            } else if !in_class {
+                in_class = true;
+            }
+        } else if ch == ']' {
+            if in_posix_class && previous_unescaped == Some(':') {
+                in_posix_class = false;
+            } else if in_class {
+                in_class = false;
+            }
+        }
+        previous_unescaped = Some(ch);
+        index += 1;
+    }
+    false
 }
 
 fn has_go_repeat_overflow(pattern: &str) -> bool {
