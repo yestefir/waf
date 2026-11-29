@@ -271,22 +271,20 @@ impl Host {
     pub fn service(&self, id: &str) -> Result<Client, Status> {
         if !self.manifest().requires.contains_key(id) && !self.manifest().optional.contains_key(id)
         {
-            return Err(Status::failed_precondition(format!(
-                "undeclared dependency {id:?}"
-            )));
+            return Err(Status::unknown(format!("undeclared dependency {id:?}")));
         }
         self.connection(id)?
-            .ok_or_else(|| Status::unavailable(format!("dependency {id:?} is unavailable")))
+            .ok_or_else(|| Status::unknown(format!("dependency {id:?} is unavailable")))
     }
 
     pub fn optional_service(&self, id: &str) -> Result<Option<Client>, Status> {
         if !self.manifest().optional.contains_key(id) {
-            return Err(Status::failed_precondition(format!(
+            return Err(Status::unknown(format!(
                 "undeclared optional dependency {id:?}"
             )));
         }
         if self.0.state.lock().expect("module state").peers.is_none() {
-            return Err(Status::failed_precondition("module is not configured"));
+            return Err(Status::unknown("module is not configured"));
         }
         self.connection(id)
     }
