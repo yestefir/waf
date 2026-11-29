@@ -675,9 +675,13 @@ fn version_error(text: &str) -> Result<(), String> {
         if part.is_empty()
             || (part.len() > 1 && part.starts_with('0'))
             || !part.bytes().all(|byte| byte.is_ascii_digit())
-            || part.parse::<i64>().is_err()
         {
             return Err(format!("invalid version {quoted}"));
+        }
+        if part.parse::<i64>().is_err() {
+            return Err(format!(
+                "strconv.Atoi: parsing {part:?}: value out of range"
+            ));
         }
     }
     Ok(())
