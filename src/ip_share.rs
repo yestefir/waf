@@ -10,7 +10,8 @@ use std::{
 
 use arc_swap::ArcSwap;
 use reqwest::{Client, Url, header::HeaderValue};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::MapAccess, de::Visitor};
+use serde_json::value::RawValue;
 use tokio::sync::watch;
 
 use crate::config::Mode;
@@ -79,17 +80,80 @@ pub struct Lists {
 
 #[derive(Default, Clone)]
 struct Snapshot {
-    cursor: u64,
+    cursor: i64,
     ips: HashSet<IpAddr>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default)]
 struct Page {
-    #[serde(default)]
+    _full: bool,
     more: bool,
-    cursor: u64,
+    cursor: i64,
     add: Option<Vec<String>>,
     remove: Option<Vec<String>>,
+}
+
+impl<'de> Deserialize<'de> for Page {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct PageVisitor;
+
+        impl<'de> Visitor<'de> for PageVisitor {
+            type Value = Page;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a shared IP list page")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Page, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut page = Page::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    let raw = map.next_value::<Box<RawValue>>()?;
+                    if key.eq_ignore_ascii_case("full") {
+                        decode_page_bool::<A::Error>(&raw, &mut page._full)?;
+                    } else if key.eq_ignore_ascii_case("more") {
+                        decode_page_bool::<A::Error>(&raw, &mut page.more)?;
+                    } else if key.eq_ignore_ascii_case("cursor") {
+                        decode_page_i64::<A::Error>(&raw, &mut page.cursor)?;
+                    } else if key.eq_ignore_ascii_case("add") {
+                        page.add =
+                            serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)?;
+                    } else if key.eq_ignore_ascii_case("remove") {
+                        page.remove =
+                            serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)?;
+                    }
+                }
+                Ok(page)
+            }
+        }
+
+        deserializer.deserialize_map(PageVisitor)
+    }
+}
+
+fn decode_page_bool<E>(raw: &RawValue, value: &mut bool) -> Result<(), E>
+where
+    E: serde::de::Error,
+{
+    if raw.get().trim() != "null" {
+        *value = serde_json::from_str(raw.get()).map_err(E::custom)?;
+    }
+    Ok(())
+}
+
+fn decode_page_i64<E>(raw: &RawValue, value: &mut i64) -> Result<(), E>
+where
+    E: serde::de::Error,
+{
+    if raw.get().trim() != "null" {
+        *value = serde_json::from_str(raw.get()).map_err(E::custom)?;
+    }
+    Ok(())
 }
 
 impl Lists {
@@ -205,7 +269,7 @@ impl Lists {
                     attackers.and(trusted)
                 })
                 .await
-                .unwrap_or(Err("shared list refresh timed out"));
+                .unwrap_or_else(|_| Err("shared list refresh timed out".into()));
                 let now = time::OffsetDateTime::now_utc().unix_timestamp() as u64;
                 if let Err(reason) = result {
                     self.last_error.store(now, Relaxed);
@@ -227,16 +291,13 @@ impl Lists {
         }
     }
 
-    async fn refresh(&self, name: &str, list: &ArcSwap<Snapshot>) -> Result<(), &'static str> {
+    async fn refresh(&self, name: &str, list: &ArcSwap<Snapshot>) -> Result<(), String> {
         let previous = list.load_full();
         let mut cursor = previous.cursor;
         let full = cursor == 0;
         let mut staging = full.then(Snapshot::default);
         for _ in 0..MAX_PAGES {
             let page = self.fetch(name, cursor).await?;
-            if (!full && page.cursor < cursor) || (page.more && page.cursor == cursor) {
-                return Err("invalid shared list cursor");
-            }
             if full {
                 let next = staging.as_mut().expect("full sync has staging snapshot");
                 next.ips.extend(addresses(page.add));
@@ -258,20 +319,26 @@ impl Lists {
                 return Ok(());
             }
         }
-        Err("shared list exceeds page limit")
+        Err(format!("ip-share: {name} list exceeds {MAX_PAGES} pages"))
     }
 
-    async fn fetch(&self, name: &str, cursor: u64) -> Result<Page, &'static str> {
+    async fn fetch(&self, name: &str, cursor: i64) -> Result<Page, &'static str> {
         let (status, bytes) = self
             .response(
                 self.request(reqwest::Method::GET, &format!("/v1/lists/{name}"))
-                    .query(&[("cursor", cursor), ("limit", PAGE_SIZE as u64)]),
+                    .query(&[("cursor", cursor), ("limit", PAGE_SIZE as i64)]),
             )
             .await?;
         if status != reqwest::StatusCode::OK {
             return Err("shared list request rejected");
         }
-        serde_json::from_slice(&bytes).map_err(|_| "invalid shared list response")
+        let raw: Box<RawValue> =
+            serde_json::from_slice(&bytes).map_err(|_| "invalid shared list response")?;
+        if raw.get().trim() == "null" {
+            Ok(Page::default())
+        } else {
+            serde_json::from_str(raw.get()).map_err(|_| "invalid shared list response")
+        }
     }
 
     fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
