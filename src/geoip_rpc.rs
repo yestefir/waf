@@ -238,6 +238,11 @@ async fn lookup(
         },
         None => Arc::new(Info::default()),
     };
+    if service.resolver.is_some()
+        && let Some(error) = context_error(&context)
+    {
+        return Err(error);
+    }
     Ok(LookupResult {
         info: WireInfo::from(info.as_ref()),
         has_location: info.location.is_some(),
