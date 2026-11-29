@@ -301,8 +301,16 @@ impl Signer {
     }
 
     pub fn sign(&self, claims: &Claims) -> Result<String, &'static str> {
-        if !claims.lat.is_finite() || !claims.lon.is_finite() {
-            return Err("invalid identity coordinates");
+        for coordinate in [claims.lat, claims.lon] {
+            if coordinate.is_nan() {
+                return Err("json: unsupported value: NaN");
+            }
+            if coordinate == f64::INFINITY {
+                return Err("json: unsupported value: +Inf");
+            }
+            if coordinate == f64::NEG_INFINITY {
+                return Err("json: unsupported value: -Inf");
+            }
         }
         let json = serde_json::to_vec(claims).map_err(|_| "invalid identity claims")?;
         let prefix = format!("v1.{}", GO_RAW_URL.encode(json));
