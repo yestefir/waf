@@ -366,7 +366,7 @@ async fn dispatch(
             let by_category = category_totals(&events["by_category"]);
             (
                 200,
-                json!({"stats":{"total_requests":total_requests,"total_events":total_events,"by_category":by_category},"mode":runtime["mode"].as_str().unwrap_or("block"),"db":services.postgres.is_some(),"capabilities":{"database":services.postgres.is_some(),"reputation":services.reputation.is_some(),"challenge":services.challenge.is_some(),"maintenance":services.maintenance.is_some()},"rate_limit":rate,"rules":rules}),
+                json!({"stats":{"total_requests":total_requests,"total_events":total_events,"by_category":by_category},"mode":runtime["mode"].as_str().filter(|mode| !mode.is_empty()).unwrap_or("block"),"db":services.postgres.is_some(),"capabilities":{"database":services.postgres.is_some(),"reputation":services.reputation.is_some(),"challenge":services.challenge.is_some(),"maintenance":services.maintenance.is_some()},"rate_limit":rate,"rules":rules}),
             )
         }
         ("GET", "/api/rules") => {
