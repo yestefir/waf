@@ -255,7 +255,6 @@ impl Host {
         {
             let mut state = self.0.state.lock().expect("module state");
             state.ready = false;
-            self.0.context.cancel();
         }
         self.0.failure.cancel();
     }
