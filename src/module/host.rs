@@ -709,6 +709,9 @@ pub async fn run_with_args(
         .map(PathBuf::from)
         .filter(|dir| dir.is_absolute())
         .ok_or("module must be launched by the core")?;
+    if token.len() < 32 {
+        return Err("module must be launched by the core".into());
+    }
     bearer(&token)?;
     let shutdown = CancellationToken::new();
     let signal = shutdown.clone();
