@@ -1389,10 +1389,11 @@ impl Database {
         if requests == 0 {
             return;
         }
+        let deadline = time::Instant::now() + FLUSH_TIMEOUT;
         let mut last_error = None;
         for attempt in 1..=FLUSH_ATTEMPTS {
-            let result = time::timeout(
-                FLUSH_TIMEOUT,
+            let result = time::timeout_at(
+                deadline,
                 sqlx::query(
                     "UPDATE waf_request_stats SET total_requests = total_requests + $1,
                      updated_at = now() WHERE id",
