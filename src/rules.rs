@@ -141,6 +141,9 @@ pub fn go_regex_pattern(pattern: &str) -> String {
         }
         previous_unescaped = Some(ch);
     }
+    if !invalid_syntax && has_invalid_nested_repeat_size(&output) {
+        invalid_syntax = true;
+    }
     if invalid_syntax {
         output.push_str("\\");
     }
@@ -235,6 +238,8 @@ fn normalize_go_unicode_version(pattern: &str) -> String {
 pub fn go_regex_error(pattern: &str, error: regex::Error) -> String {
     let mut rewrite_errors = [
         go_invalid_repeat_size(pattern)
+            .map(|(offset, expression)| (offset, "invalid repeat count", expression)),
+        invalid_go_nested_repeat_size(pattern)
             .map(|(offset, expression)| (offset, "invalid repeat count", expression)),
         invalid_go_unicode_property(pattern)
             .map(|(offset, expression)| (offset, "invalid character class range", expression)),
@@ -1110,6 +1115,167 @@ fn go_regex_class_scalar(chars: &[char], index: usize) -> Option<(u32, usize)> {
         ch if ch.is_ascii() && !ch.is_ascii_alphanumeric() => Some((ch as u32, index + 2)),
         _ => None,
     }
+}
+
+fn invalid_go_nested_repeat_size(pattern: &str) -> Option<(usize, String)> {
+    let source_repeats = go_counted_repeat_spans(pattern);
+    if source_repeats.len() < 2 {
+        return None;
+    }
+    let normalized = go_regex_pattern(pattern);
+    let ast = parse_regex_ast(&normalized)
+        .or_else(|| normalized.strip_suffix('\\').and_then(parse_regex_ast))?;
+    let mut repeat_index = 0;
+    let invalid_repeat = find_invalid_nested_repeat(&ast, &mut repeat_index)?;
+    let (start, end) = *source_repeats.get(invalid_repeat)?;
+    Some((
+        start,
+        pattern.chars().skip(start).take(end - start).collect(),
+    ))
+}
+
+fn has_invalid_nested_repeat_size(pattern: &str) -> bool {
+    if go_counted_repeat_spans(pattern).len() < 2 {
+        return false;
+    }
+    let Some(ast) = parse_regex_ast(pattern) else {
+        return false;
+    };
+    find_invalid_nested_repeat(&ast, &mut 0).is_some()
+}
+
+fn parse_regex_ast(pattern: &str) -> Option<regex_syntax::ast::Ast> {
+    let mut parser = regex_syntax::ast::parse::ParserBuilder::new();
+    parser.octal(true).nest_limit(GO_REGEX_NEST_LIMIT);
+    parser.build().parse(pattern).ok()
+}
+
+fn find_invalid_nested_repeat(
+    ast: &regex_syntax::ast::Ast,
+    repeat_index: &mut usize,
+) -> Option<usize> {
+    use regex_syntax::ast::{Ast, RepetitionKind};
+    match ast {
+        Ast::Repetition(repetition) => {
+            if let Some(index) = find_invalid_nested_repeat(&repetition.ast, repeat_index) {
+                return Some(index);
+            }
+            if matches!(repetition.op.kind, RepetitionKind::Range(_)) {
+                let index = *repeat_index;
+                *repeat_index += 1;
+                if !repeat_tree_valid(ast, 1000) {
+                    return Some(index);
+                }
+            }
+        }
+        Ast::Group(group) => return find_invalid_nested_repeat(&group.ast, repeat_index),
+        Ast::Alternation(alternation) => {
+            for ast in &alternation.asts {
+                if let Some(index) = find_invalid_nested_repeat(ast, repeat_index) {
+                    return Some(index);
+                }
+            }
+        }
+        Ast::Concat(concat) => {
+            for ast in &concat.asts {
+                if let Some(index) = find_invalid_nested_repeat(ast, repeat_index) {
+                    return Some(index);
+                }
+            }
+        }
+        _ => {}
+    }
+    None
+}
+
+fn repeat_tree_valid(ast: &regex_syntax::ast::Ast, budget: u64) -> bool {
+    use regex_syntax::ast::{Ast, RepetitionKind, RepetitionRange};
+    match ast {
+        Ast::Repetition(repetition) => {
+            let (is_counted, count) = match &repetition.op.kind {
+                RepetitionKind::Range(RepetitionRange::Exactly(value)) => (true, *value as u64),
+                RepetitionKind::Range(RepetitionRange::AtLeast(min)) => (true, *min as u64),
+                RepetitionKind::Range(RepetitionRange::Bounded(_, max)) => (true, *max as u64),
+                _ => (false, 1),
+            };
+            let count = count.max(1);
+            if is_counted && count > budget {
+                return false;
+            }
+            repeat_tree_valid(
+                &repetition.ast,
+                if is_counted { budget / count } else { budget },
+            )
+        }
+        Ast::Group(group) => repeat_tree_valid(&group.ast, budget),
+        Ast::Alternation(alternation) => alternation
+            .asts
+            .iter()
+            .all(|ast| repeat_tree_valid(ast, budget)),
+        Ast::Concat(concat) => concat.asts.iter().all(|ast| repeat_tree_valid(ast, budget)),
+        _ => true,
+    }
+}
+
+fn go_counted_repeat_spans(pattern: &str) -> Vec<(usize, usize)> {
+    let chars = pattern.chars().collect::<Vec<_>>();
+    let mut spans = Vec::new();
+    let mut index = 0;
+    let mut in_class = false;
+    let mut in_posix_class = false;
+    let mut class_first = false;
+    let mut previous_unescaped = None;
+    while index < chars.len() {
+        if chars[index] == '\\' {
+            if chars.get(index + 1) == Some(&'Q') && !in_class {
+                index += 2;
+                while index < chars.len() {
+                    if chars[index] == '\\' && chars.get(index + 1) == Some(&'E') {
+                        index += 2;
+                        break;
+                    }
+                    index += 1;
+                }
+            } else {
+                index += 2;
+            }
+            previous_unescaped = None;
+            continue;
+        }
+        if chars[index] == '[' {
+            if in_class && chars.get(index + 1) == Some(&':') {
+                in_posix_class = true;
+            } else if !in_class {
+                in_class = true;
+                class_first = true;
+            }
+        } else if chars[index] == ']' {
+            if in_posix_class && previous_unescaped == Some(':') {
+                in_posix_class = false;
+                class_first = false;
+            } else if in_class && class_first {
+                class_first = false;
+            } else if in_class {
+                in_class = false;
+                class_first = false;
+            }
+        }
+        if !in_class
+            && chars[index] == '{'
+            && let Some((end, _, _)) = go_repeat_bounds(&chars, index)
+        {
+            spans.push((index, end));
+            index = end;
+            previous_unescaped = None;
+            continue;
+        }
+        if in_class && !(class_first && chars[index] == '^') {
+            class_first = false;
+        }
+        previous_unescaped = Some(chars[index]);
+        index += 1;
+    }
+    spans
 }
 
 fn go_invalid_repeat_size(pattern: &str) -> Option<(usize, String)> {
