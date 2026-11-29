@@ -543,19 +543,20 @@ impl<'de> Deserialize<'de> for Event {
             {
                 let (mut name, mut source, mut data) = (String::new(), String::new(), None);
                 while let Some(key) = map.next_key::<String>()? {
-                    match key.as_str() {
-                        "name" => decode_string_field(
+                    if key.eq_ignore_ascii_case("name") {
+                        decode_string_field(
                             map.next_value::<Box<RawValue>>()?.as_ref(),
                             &mut name,
-                        )?,
-                        "source" => decode_string_field(
+                        )?;
+                    } else if key.eq_ignore_ascii_case("source") {
+                        decode_string_field(
                             map.next_value::<Box<RawValue>>()?.as_ref(),
                             &mut source,
-                        )?,
-                        "data" => data = Some(map.next_value()?),
-                        _ => {
-                            map.next_value::<IgnoredAny>()?;
-                        }
+                        )?;
+                    } else if key.eq_ignore_ascii_case("data") {
+                        data = Some(map.next_value()?);
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
                     }
                 }
                 Ok(Event {
@@ -668,15 +669,15 @@ impl<'de> Deserialize<'de> for Envelope {
             {
                 let (mut method, mut payload) = (String::new(), None);
                 while let Some(key) = map.next_key::<String>()? {
-                    match key.as_str() {
-                        "method" => decode_string_field(
+                    if key.eq_ignore_ascii_case("method") {
+                        decode_string_field(
                             map.next_value::<Box<RawValue>>()?.as_ref(),
                             &mut method,
-                        )?,
-                        "payload" => payload = Some(map.next_value()?),
-                        _ => {
-                            map.next_value::<IgnoredAny>()?;
-                        }
+                        )?;
+                    } else if key.eq_ignore_ascii_case("payload") {
+                        payload = Some(map.next_value()?);
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
                     }
                 }
                 Ok(Envelope {
