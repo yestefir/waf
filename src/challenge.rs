@@ -881,8 +881,18 @@ impl Challenge {
         })
     }
 
+    fn record_rejection(&self, reason: &str) {
+        *self
+            .rejected
+            .lock()
+            .expect("challenge stats")
+            .entry(reason.into())
+            .or_default() += 1;
+    }
+
     pub fn page(&self, scope: &Scope, ray: &str, assessment: &Assessment) -> Response<Body> {
         let Ok(target) = random_hex() else {
+            self.record_rejection("entropy");
             return reject(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "entropy",
@@ -909,6 +919,7 @@ impl Challenge {
             ("__WAF_RISK__", level),
         ] {
             let Some(next) = page_assets::replace(&html, marker, value, MAX_PAGE_BYTES) else {
+                self.record_rejection("page");
                 return reject(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "page",
@@ -1013,12 +1024,7 @@ impl Challenge {
             .get("x-waf-challenge-failure")
             .and_then(|value| value.to_str().ok())
         {
-            *self
-                .rejected
-                .lock()
-                .expect("challenge stats")
-                .entry(reason.into())
-                .or_default() += 1;
+            self.record_rejection(reason);
         }
         response
     }
