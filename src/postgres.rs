@@ -79,7 +79,7 @@ const FLUSH_ATTEMPTS: usize = 3;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(10);
 const RETENTION_TIMEOUT: Duration = Duration::from_secs(30);
-const MIGRATION_TIMEOUT: Duration = Duration::from_secs(40);
+const MIGRATION_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Serialize)]
 pub(crate) struct MigrationSummary {
@@ -640,7 +640,7 @@ impl Database {
     async fn migrate(&self) -> Result<(), sqlx::Error> {
         let mut tx = self.pool.begin().await?;
         sqlx::raw_sql(
-            "SET LOCAL statement_timeout = '30s';
+            "SET LOCAL statement_timeout = '10min';
              SELECT pg_advisory_xact_lock(hashtext('waf:migrations'));
              CREATE TABLE IF NOT EXISTS waf_rust_migrations (
                  version BIGINT PRIMARY KEY,
