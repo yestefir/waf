@@ -260,7 +260,7 @@ impl Service {
                 "pull": {"last_ok": 0, "last_error": 0, "failures": 0}}),
             |lists| lists.status(),
         );
-        status["push"] = self.push.json(self.lists.is_some());
+        status["push"] = self.push.module_json();
         status
     }
 }

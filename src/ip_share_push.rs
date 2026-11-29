@@ -82,6 +82,14 @@ impl Status {
         })
     }
 
+    pub(super) fn module_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "last_ok": self.last_ok.load(Relaxed),
+            "last_error": self.last_error.load(Relaxed),
+            "failures": self.failures.load(Relaxed)
+        })
+    }
+
     pub(super) fn record(&self, result: Result<(), Box<dyn std::error::Error + Send + Sync>>) {
         let now = OffsetDateTime::now_utc().unix_timestamp() as u64;
         if result.is_ok() {
