@@ -117,8 +117,21 @@ struct Access<'a> {
 }
 
 fn input<T: DeserializeOwned>(value: Value) -> Result<T, Status> {
-    serde_json::from_value(value)
+    serde_json::from_value(normalize_keys(value))
         .map_err(|_| Status::invalid_argument("invalid maintenance request"))
+}
+
+fn normalize_keys(value: Value) -> Value {
+    match value {
+        Value::Object(fields) => Value::Object(
+            fields
+                .into_iter()
+                .map(|(key, value)| (key.to_ascii_lowercase(), normalize_keys(value)))
+                .collect(),
+        ),
+        Value::Array(values) => Value::Array(values.into_iter().map(normalize_keys).collect()),
+        value => value,
+    }
 }
 
 fn state(store: &Maintenance) -> Result<State, Status> {
