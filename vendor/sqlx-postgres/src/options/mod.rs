@@ -33,6 +33,7 @@ pub struct PgConnectOptions {
     pub(crate) extra_float_digits: Option<Cow<'static, str>>,
     pub(crate) options: Option<String>,
     pub(crate) host_candidates: Vec<PgHostCandidate>,
+    pub(crate) target_session_attrs: String,
 }
 
 #[derive(Debug, Clone)]
@@ -40,6 +41,30 @@ pub(crate) struct PgHostCandidate {
     pub(crate) host: UrlHost,
     pub(crate) port: u16,
     pub(crate) hostaddr: Option<IpAddr>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TargetSessionAttrs {
+    Any,
+    ReadWrite,
+    ReadOnly,
+    Primary,
+    Standby,
+    PreferStandby,
+}
+
+impl TargetSessionAttrs {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        match value {
+            "" | "any" => Some(Self::Any),
+            "read-write" => Some(Self::ReadWrite),
+            "read-only" => Some(Self::ReadOnly),
+            "primary" => Some(Self::Primary),
+            "standby" => Some(Self::Standby),
+            "prefer-standby" => Some(Self::PreferStandby),
+            _ => None,
+        }
+    }
 }
 
 impl Default for PgConnectOptions {
@@ -120,6 +145,7 @@ impl PgConnectOptions {
             log_settings: Default::default(),
             options: var("PGOPTIONS").ok(),
             host_candidates: Vec::new(),
+            target_session_attrs: var("PGTARGETSESSIONATTRS").unwrap_or_else(|_| "any".into()),
         }
     }
 

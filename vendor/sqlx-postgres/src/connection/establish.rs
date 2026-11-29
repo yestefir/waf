@@ -8,6 +8,9 @@ use crate::message::{
     Authentication, BackendKeyData, BackendMessageFormat, Password, ReadyForQuery, Startup,
 };
 use crate::{PgConnectOptions, PgConnection};
+use crate::options::TargetSessionAttrs;
+use sqlx_core::executor::Executor;
+use sqlx_core::row::Row;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
@@ -18,27 +21,51 @@ use super::PgConnectionInner;
 
 impl PgConnection {
     pub(crate) async fn establish(options: &PgConnectOptions) -> Result<Self, Error> {
-        if options.host_candidates.is_empty() {
-            return Self::establish_single(options).await;
-        }
-
+        let target = TargetSessionAttrs::parse(&options.target_session_attrs).ok_or_else(|| {
+            Error::config(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "unknown target_session_attrs value: {}",
+                    options.target_session_attrs
+                ),
+            ))
+        })?;
+        let candidates = if options.host_candidates.is_empty() {
+            vec![options.clone()]
+        } else {
+            options
+                .host_candidates
+                .iter()
+                .map(|host| {
+                    let mut candidate = options.clone();
+                    candidate.host = host.host.clone();
+                    candidate.port = host.port;
+                    candidate.hostaddr = host.hostaddr;
+                    candidate.socket = candidate
+                        .host
+                        .original()
+                        .starts_with('/')
+                        .then(|| PathBuf::from(candidate.host.original()));
+                    candidate.host_candidates.clear();
+                    candidate.ssl_options.cached_connector = Arc::new(OnceLock::new());
+                    candidate
+                })
+                .collect()
+        };
         let mut last_error = None;
-        for host in &options.host_candidates {
-            let mut candidate = options.clone();
-            candidate.host = host.host.clone();
-            candidate.port = host.port;
-            candidate.hostaddr = host.hostaddr;
-            candidate.socket = candidate
-                .host
-                .original()
-                .starts_with('/')
-                .then(|| PathBuf::from(candidate.host.original()));
-            candidate.host_candidates.clear();
-            candidate.ssl_options.cached_connector = Arc::new(OnceLock::new());
+        let mut not_preferred = None;
+        for candidate in candidates {
             match Self::establish_single(&candidate).await {
-                Ok(connection) => return Ok(connection),
+                Ok(mut connection) => match validate_target_session_attrs(&mut connection, target).await {
+                    Ok(true) => return Ok(connection),
+                    Ok(false) => not_preferred = Some(candidate),
+                    Err(error) => last_error = Some(error),
+                },
                 Err(error) => last_error = Some(error),
             }
+        }
+        if let Some(candidate) = not_preferred {
+            return Self::establish_single(&candidate).await;
         }
         Err(last_error.expect("host candidate list is non-empty"))
     }
@@ -181,4 +208,49 @@ impl PgConnection {
             }),
         })
     }
+}
+
+async fn validate_target_session_attrs(
+    connection: &mut PgConnection,
+    target: TargetSessionAttrs,
+) -> Result<bool, Error> {
+    match target {
+        TargetSessionAttrs::Any => Ok(true),
+        TargetSessionAttrs::ReadWrite | TargetSessionAttrs::ReadOnly => {
+            let row = connection
+                .fetch_one("SHOW transaction_read_only")
+                .await?;
+            let read_only: String = row.try_get(0)?;
+            match (target, read_only.as_str()) {
+                (TargetSessionAttrs::ReadWrite, "on") => Err(target_error("read only connection")),
+                (TargetSessionAttrs::ReadOnly, "on") => Ok(true),
+                (TargetSessionAttrs::ReadOnly, _) => {
+                    Err(target_error("connection is not read only"))
+                }
+                _ => Ok(true),
+            }
+        }
+        TargetSessionAttrs::Primary
+        | TargetSessionAttrs::Standby
+        | TargetSessionAttrs::PreferStandby => {
+            let row = connection
+                .fetch_one("SELECT pg_is_in_recovery()")
+                .await?;
+            let in_recovery: bool = row.try_get(0)?;
+            match (target, in_recovery) {
+                (TargetSessionAttrs::Primary, true) => {
+                    Err(target_error("server is in standby mode"))
+                }
+                (TargetSessionAttrs::Standby, false) => {
+                    Err(target_error("server is not in hot standby mode"))
+                }
+                (TargetSessionAttrs::PreferStandby, false) => Ok(false),
+                _ => Ok(true),
+            }
+        }
+    }
+}
+
+fn target_error(message: &'static str) -> Error {
+    Error::config(std::io::Error::other(message))
 }

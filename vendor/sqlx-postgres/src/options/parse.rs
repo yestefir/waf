@@ -1,5 +1,5 @@
 use crate::error::Error;
-use super::PgHostCandidate;
+use super::{PgHostCandidate, TargetSessionAttrs};
 use crate::{PgConnectOptions, PgSslMode};
 use sqlx_core::net::UrlHost;
 use sqlx_core::percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
@@ -23,7 +23,11 @@ impl PgConnectOptions {
             options = options.port(port);
         }
         let default_port = options.port;
-        let default_host = options.host.original().to_owned();
+        let default_host = options
+            .socket
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_else(|| options.host.original().to_owned());
 
         let username = url.username();
         if !username.is_empty() {
@@ -103,6 +107,8 @@ impl PgConnectOptions {
 
                 "application_name" => options = options.application_name(&value),
 
+                "target_session_attrs" => options.target_session_attrs = value.into_owned(),
+
                 "options" => {
                     if let Some(options) = options.options.as_mut() {
                         options.push(' ');
@@ -127,7 +133,7 @@ impl PgConnectOptions {
             .filter(|(key, _)| key == "host")
             .map(|(_, value)| value.into_owned())
             .last()
-            .unwrap_or_else(|| options.host.original().to_owned());
+            .unwrap_or_else(|| default_host.clone());
         let hosts = hosts.split(',').collect::<Vec<_>>();
         let port_values = url
             .query_pairs()
@@ -210,6 +216,15 @@ impl PgConnectOptions {
             options.port = first.port;
             options.hostaddr = first.hostaddr;
         }
+        if TargetSessionAttrs::parse(&options.target_session_attrs).is_none() {
+            return Err(Error::config(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "unknown target_session_attrs value: {}",
+                    options.target_session_attrs
+                ),
+            )));
+        }
 
         let options = options.apply_pgpass();
 
@@ -274,6 +289,10 @@ impl PgConnectOptions {
             "statement-cache-capacity",
             &self.statement_cache_capacity.to_string(),
         );
+
+        if !self.target_session_attrs.is_empty() && self.target_session_attrs != "any" {
+            url_query.append_pair("target_session_attrs", &self.target_session_attrs);
+        }
 
         url_query.finish();
 
