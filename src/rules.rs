@@ -200,14 +200,14 @@ struct RuleFile {
     disable: Vec<String>,
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "PascalCase")]
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default, rename_all = "PascalCase")]
 pub struct Pattern {
-    #[serde(alias = "name")]
+    #[serde(alias = "name", deserialize_with = "deserialize_default_on_null")]
     name: String,
-    #[serde(alias = "category")]
+    #[serde(alias = "category", deserialize_with = "deserialize_default_on_null")]
     category: String,
-    #[serde(alias = "pattern")]
+    #[serde(alias = "pattern", deserialize_with = "deserialize_default_on_null")]
     pattern: String,
     #[serde(alias = "targets")]
     targets: Option<Vec<String>>,
