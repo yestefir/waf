@@ -93,6 +93,11 @@ impl Settings {
             if let Ok(secret) = std::env::var(name)
                 && !secret.is_empty()
             {
+                if secret.trim().is_empty() {
+                    return Err(
+                        "challenge secret is required (config or WAF_CHALLENGE_SECRET)".into(),
+                    );
+                }
                 return Ok(secret);
             }
         }
