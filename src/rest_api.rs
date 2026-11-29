@@ -16,7 +16,7 @@ use axum::{
     Json, Router,
     body::{Body, HttpBody},
     extract::State,
-    http::{Request, StatusCode, header},
+    http::{HeaderValue, Request, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
 };
@@ -511,9 +511,13 @@ fn provider_response(result: ProviderResponse) -> Response {
             .and_then(|headers| headers.get(name.as_str()))
         {
             for value in values {
-                response = response.header(&name, value);
                 if name == header::CONTENT_TYPE {
                     has_content_type = true;
+                }
+                let value = value.replace(['\r', '\n'], " ");
+                let value = value.trim_matches([' ', '\t', '\r', '\n']);
+                if let Ok(value) = HeaderValue::from_str(value) {
+                    response = response.header(&name, value);
                 }
             }
         }
@@ -521,13 +525,11 @@ fn provider_response(result: ProviderResponse) -> Response {
     let body_allowed = status.as_u16() >= 200
         && status != StatusCode::NO_CONTENT
         && status != StatusCode::NOT_MODIFIED;
-    let body = if body_allowed && !has_content_type && !result.body.is_empty() {
-        let content_type = go_detect_content_type(&result.body);
+    let body = result.body;
+    if body_allowed && !has_content_type && !body.is_empty() {
+        let content_type = go_detect_content_type(&body);
         response = response.header(header::CONTENT_TYPE, content_type);
-        result.body
-    } else {
-        result.body
-    };
+    }
     response
         .body(Body::from(body))
         .unwrap_or_else(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error"))
