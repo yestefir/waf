@@ -78,6 +78,7 @@ const BATCH_SIZE: usize = 200;
 const FLUSH_ATTEMPTS: usize = 3;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(10);
+const RETENTION_TIMEOUT: Duration = Duration::from_secs(30);
 const MIGRATION_TIMEOUT: Duration = Duration::from_secs(40);
 
 #[derive(Serialize)]
@@ -770,7 +771,7 @@ impl Database {
                     self.visitors.flush(&self.pool, &mut visitors).await;
                 },
                 _ = purge.tick() => {
-                    match time::timeout(MIGRATION_TIMEOUT, self.purge(retention_days)).await {
+                    match time::timeout(RETENTION_TIMEOUT, self.purge(retention_days)).await {
                         Ok(Ok(())) => {}
                         Ok(Err(err)) => tracing::warn!(%err, "PostgreSQL event retention failed"),
                         Err(_) => tracing::warn!("PostgreSQL event retention timed out"),
@@ -876,14 +877,17 @@ impl Database {
 
     async fn purge(&self, retention_days: i32) -> Result<(), sqlx::Error> {
         let mut tx = self.pool.begin().await?;
-        sqlx::raw_sql(
-            "SET LOCAL statement_timeout = '30s';
-             LOCK TABLE waf_events IN SHARE ROW EXCLUSIVE MODE;",
-        )
-        .execute(&mut *tx)
-        .await?;
+        sqlx::raw_sql("SET LOCAL statement_timeout = '30s';")
+            .execute(&mut *tx)
+            .await?;
         sqlx::query("DELETE FROM waf_events WHERE ts < now() - make_interval(days => $1)")
             .bind(retention_days)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+
+        let mut tx = self.pool.begin().await?;
+        sqlx::raw_sql("SET LOCAL statement_timeout = '30s';")
             .execute(&mut *tx)
             .await?;
         sqlx::query(
@@ -892,6 +896,12 @@ impl Database {
         .bind(retention_days)
         .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
+
+        let mut tx = self.pool.begin().await?;
+        sqlx::raw_sql("SET LOCAL statement_timeout = '30s';")
+            .execute(&mut *tx)
+            .await?;
         sqlx::query(
             "DELETE FROM waf_rust_visitor_slots WHERE slot < floor(EXTRACT(EPOCH FROM now() - make_interval(days => $1)) / 300)",
         )
