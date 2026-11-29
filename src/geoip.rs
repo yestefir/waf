@@ -169,7 +169,7 @@ impl Resolver {
         let ip = ip.to_canonical();
         self.cache
             .try_get_with(ip, async {
-                if (self.started.elapsed().as_millis() as u64) < self.retry_at.load(Relaxed) {
+                if (self.started.elapsed().as_nanos() as u64) < self.retry_at.load(Relaxed) {
                     return Err("GeoIP service temporarily unavailable");
                 }
                 let result = if let Ok(_permit) = self.pending.try_acquire() {
@@ -178,8 +178,10 @@ impl Resolver {
                     return Err("GeoIP service temporarily unavailable");
                 };
                 if result.is_err() {
-                    self.retry_at
-                        .fetch_max(self.started.elapsed().as_millis() as u64 + 5000, Relaxed);
+                    self.retry_at.fetch_max(
+                        self.started.elapsed().as_nanos() as u64 + 5_000_000_000,
+                        Relaxed,
+                    );
                 }
                 result.map(Arc::new)
             })
