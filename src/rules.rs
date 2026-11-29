@@ -897,7 +897,7 @@ pub struct Exclusion {
     #[serde(default)]
     rules: HashSet<String>,
     #[serde(default, deserialize_with = "deserialize_methods")]
-    methods: HashSet<Method>,
+    methods: HashSet<String>,
     #[serde(default)]
     targets: Vec<Target>,
 }
@@ -914,20 +914,17 @@ fn deserialize_regex<'de, D: de::Deserializer<'de>>(deserializer: D) -> Result<R
 
 fn deserialize_methods<'de, D: de::Deserializer<'de>>(
     deserializer: D,
-) -> Result<HashSet<Method>, D::Error> {
-    Vec::<String>::deserialize(deserializer)?
+) -> Result<HashSet<String>, D::Error> {
+    Ok(Vec::<String>::deserialize(deserializer)?
         .into_iter()
-        .map(|method| {
-            Method::from_bytes(method.trim().to_ascii_uppercase().as_bytes())
-                .map_err(de::Error::custom)
-        })
-        .collect()
+        .map(|method| method.trim().to_ascii_uppercase())
+        .collect())
 }
 
 pub struct Scope<'a> {
     categories: &'a HashMap<String, bool>,
     matched: Vec<&'a Exclusion>,
-    method: &'a Method,
+    method: &'a str,
 }
 
 impl<'a> Scope<'a> {
@@ -938,13 +935,13 @@ impl<'a> Scope<'a> {
         path: &str,
     ) -> Self {
         let path = percent_decode_str(path).decode_utf8_lossy();
-        Self::decoded(categories, exclusions, method, &path)
+        Self::decoded(categories, exclusions, method.as_str(), &path)
     }
 
     pub fn decoded(
         categories: &'a HashMap<String, bool>,
         exclusions: &'a [Exclusion],
-        method: &'a Method,
+        method: &'a str,
         path: &str,
     ) -> Self {
         let matched = exclusions

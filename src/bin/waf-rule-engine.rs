@@ -188,16 +188,8 @@ impl RuleEngine {
             return Err(Status::unknown("inspection sample exceeds limit"));
         }
         let current = self.snapshot.load_full();
-        let method = request
-            .method
-            .as_deref()
-            .filter(|method| !method.is_empty())
-            .unwrap_or("GET")
-            .parse::<Method>()
-            .map_err(|_| Status::unknown("invalid request method"))?;
         if matches!(phase, Phase::Response) {
-            let scope =
-                Scope::decoded(&current.categories, &self.exclusions, &method, &request.uri);
+            let scope = Scope::decoded(&current.categories, &self.exclusions, "", &request.uri);
             let status = request.status.unwrap_or_default();
             return Ok(Decision::from_rule(
                 current.rules.response_body(status, &body, &scope),
@@ -208,14 +200,28 @@ impl RuleEngine {
             .parse()
             .map_err(|_| Status::unknown("invalid request URI"))?;
         let path = percent_decode_str(uri.path()).decode_utf8_lossy();
-        let scope = Scope::decoded(&current.categories, &self.exclusions, &method, &path);
         if matches!(phase, Phase::Body) {
+            let method = request.method.as_deref().unwrap_or("");
+            let scope = Scope::decoded(&current.categories, &self.exclusions, method, &path);
             return Ok(Decision::from_rule(
                 (!body.is_empty() && !self.skip_paths.iter().any(|regex| regex.is_match(&path)))
                     .then(|| current.rules.request_body(&body, "", &scope))
                     .flatten(),
             ));
         }
+        let method = request
+            .method
+            .as_deref()
+            .filter(|method| !method.is_empty())
+            .unwrap_or("GET")
+            .parse::<Method>()
+            .map_err(|_| Status::unknown("invalid request method"))?;
+        let scope = Scope::decoded(
+            &current.categories,
+            &self.exclusions,
+            method.as_str(),
+            &path,
+        );
         let mut headers = request.headers()?;
         if !body.is_empty()
             && headers
@@ -233,8 +239,12 @@ impl RuleEngine {
             return Ok(Decision::from_rule(Some(rule)));
         }
         let normalized = nextjs::path(&uri);
-        let next_scope =
-            Scope::decoded(&current.categories, &self.exclusions, &method, &normalized);
+        let next_scope = Scope::decoded(
+            &current.categories,
+            &self.exclusions,
+            method.as_str(),
+            &normalized,
+        );
         if let Some(rule) = nextjs::inspect(
             &uri,
             &normalized,

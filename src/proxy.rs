@@ -728,8 +728,9 @@ pub async fn handle(
         }
         if scope.category_enabled(nextjs::CATEGORY) {
             let path = nextjs::path(&target_uri);
-            let normalized_scope = (path != target_uri.path())
-                .then(|| Scope::decoded(&state.categories, &state.exclusions, &method, &path));
+            let normalized_scope = (path != target_uri.path()).then(|| {
+                Scope::decoded(&state.categories, &state.exclusions, method.as_str(), &path)
+            });
             if let Some(name) = nextjs::inspect(
                 &target_uri,
                 &path,
