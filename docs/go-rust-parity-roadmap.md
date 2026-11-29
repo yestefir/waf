@@ -240,3 +240,4 @@
 - CONNECT tüneli, TRACE/TRACK yöntemleri ve origin’in WAF denetlediği hedefi değiştirebilecek method/path override başlıkları varsayılan olarak engellenir; monitor kipinde olay kaydedilir.
 - Proxy ingress, bağlantı ve çalışan istek/yanıt sayılarını dinleyici başına sınırlar; idle timeout ilk isteği bekleyen HTTP/2 bağlantılarını da kapsar.
 - Path allowlist ve shield korumaları çift decode ile farklı route’a dönüşebilecek iç içe yüzde kodlamalarını ve traversal yollarını reddeder.
+- Gövde regex'lerinin azami eşleşme genişliği hesaplanır; uzun/sınırsız veya modülde bilinmeyen genişlik tek örnek olarak taranır, inceleme bütçesini aşan gövde reddedilir ve modül rule snapshot değişimi pencere taramasını fail-closed durdurur.

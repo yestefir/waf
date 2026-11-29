@@ -66,6 +66,27 @@ pub async fn inspect_stream_async_with_length<E, F: Future<Output = Result<(), E
     .await
 }
 
+pub async fn inspect_buffered_multipart<E, F: Future<Output = Result<(), E>>>(
+    body: Bytes,
+    boundary: &str,
+    mut inspect: impl FnMut(Bytes) -> F,
+) -> Result<(), Failure<E>> {
+    let mut parser = Multipart::with_full_window(boundary, body.len().saturating_add(1).max(1));
+    let mut windows = Vec::new();
+    parser
+        .push(&body, true, &mut |sample| {
+            windows.push(Bytes::copy_from_slice(sample));
+            Ok::<_, ()>(())
+        })
+        .map_err(|failure| match failure {
+            Failure::Invalid | Failure::Blocked(()) => Failure::Invalid,
+        })?;
+    for window in windows {
+        inspect(window).await.map_err(Failure::Blocked)?;
+    }
+    Ok(())
+}
+
 pub async fn inspect_stream_async_with_length_and_sample_limit<
     E,
     F: Future<Output = Result<(), E>>,
@@ -183,6 +204,15 @@ impl Default for Window {
 }
 
 impl Window {
+    fn complete(limit: usize) -> Self {
+        Self {
+            data: Vec::new(),
+            new_data: false,
+            limit: limit.max(1),
+            overlap: 0,
+        }
+    }
+
     fn streaming(sample_limit: usize) -> Self {
         let overlap = (sample_limit / 2).min(OVERLAP);
         let chunk = (sample_limit / 2 + 1).min(STEP);
@@ -235,6 +265,7 @@ struct Multipart {
     first_pending: bool,
     state: PartState,
     text: Option<TextPart>,
+    full_window_limit: Option<usize>,
 }
 
 #[derive(Default)]
@@ -316,7 +347,14 @@ impl Multipart {
             first_pending: true,
             state: PartState::Preamble,
             text: None,
+            full_window_limit: None,
         }
+    }
+
+    fn with_full_window(boundary: &str, limit: usize) -> Self {
+        let mut parser = Self::new(boundary);
+        parser.full_window_limit = Some(limit);
+        parser
     }
 
     fn push<E>(
@@ -420,7 +458,9 @@ impl Multipart {
                         let text = format!("{name}= filename={filename}");
                         inspect(text.as_bytes()).map_err(Failure::Blocked)?;
                     } else {
-                        let mut window = Window::default();
+                        let mut window = self
+                            .full_window_limit
+                            .map_or_else(Window::default, Window::complete);
                         if !name.is_empty() {
                             window.push(format!("{name}=").as_bytes(), inspect)?;
                         }

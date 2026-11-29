@@ -405,6 +405,14 @@ impl RuleEngine {
             return Err(Status::unknown("valid client_ip required"));
         }
         let current = self.snapshot.load_full();
+        if request
+            .rules_version
+            .is_some_and(|version| version != current.version)
+        {
+            return Err(Status::failed_precondition(
+                "rule snapshot changed during inspection",
+            ));
+        }
         if matches!(phase, Phase::Response) {
             let scope = Scope::decoded(&current.categories, &self.exclusions, "", &request.uri);
             let status = request.status;
@@ -579,6 +587,7 @@ struct Inspection {
     header: Option<HashMap<String, Option<Vec<Option<String>>>>>,
     body: Option<String>,
     status: i64,
+    rules_version: Option<u64>,
 }
 
 impl<'de> Deserialize<'de> for Inspection {
@@ -605,9 +614,17 @@ impl<'de> Deserialize<'de> for Inspection {
             {
                 let mut request = Inspection::default();
                 while let Some(key) = fields.next_key::<String>()? {
-                    let field = ["client_ip", "method", "uri", "header", "body", "status"]
-                        .into_iter()
-                        .find(|field| waf::module::go_json_field_eq(&key, field));
+                    let field = [
+                        "client_ip",
+                        "method",
+                        "uri",
+                        "header",
+                        "body",
+                        "status",
+                        "rules_version",
+                    ]
+                    .into_iter()
+                    .find(|field| waf::module::go_json_field_eq(&key, field));
                     match field {
                         Some("client_ip") => {
                             if let Some(value) = fields.next_value::<Option<String>>()? {
@@ -644,6 +661,9 @@ impl<'de> Deserialize<'de> for Inspection {
                             if let Some(value) = fields.next_value::<Option<i64>>()? {
                                 request.status = value;
                             }
+                        }
+                        Some("rules_version") => {
+                            request.rules_version = fields.next_value::<Option<u64>>()?;
                         }
                         _ => {
                             let _: IgnoredAny = fields.next_value()?;
@@ -809,9 +829,18 @@ async fn main() -> std::process::ExitCode {
                 }
             })?;
         }
-        let limit = engine.max_inspect_bytes;
-        host.handle("rules.settings", move |_| async move {
-            Ok(json!({"max_inspect_bytes": limit}))
+        let settings = engine.clone();
+        host.handle("rules.settings", move |_| {
+            let engine = settings.clone();
+            async move {
+                let snapshot = engine.snapshot.load();
+                Ok(json!({
+                    "max_inspect_bytes": engine.max_inspect_bytes,
+                    "max_request_body_match_bytes": snapshot.rules.max_request_body_match_bytes(),
+                    "max_response_body_match_bytes": snapshot.rules.max_response_body_match_bytes(),
+                    "rules_version": snapshot.version,
+                }))
+            }
         })?;
         let status = engine.clone();
         host.handle("rules.status", move |_| {

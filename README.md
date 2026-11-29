@@ -68,7 +68,10 @@ devam eder. Bir istek ve yanıtı aynı kural sürümüyle değerlendirilir.
   pencerelerle taranır. Dosya baytları değişmeden akar. Büyük düz metin
   gövdeleri de pencerelerle taranır. Upstream erken yanıt verirse WAF, denetim
   bitene kadar yanıtı istemciye iletmez. Büyük bir yükleme sonradan reddedilirse
-  upstream yüklemenin bir kısmını almış olabilir.
+  upstream yüklemenin bir kısmını almış olabilir. Uzun veya sınırsız eşleşme
+  genişliği olan kurallar tam gövde taraması gerektirir; gövde inceleme bütçesini
+  aşarsa WAF 413 döndürür. Modüler rule-engine span bilgisi yoksa da aynı sınır
+  uygulanır.
 - Next.js denetimi iç middleware başlıklarını, geliştirme uçlarını,
   GET/HEAD gövdelerini, action boyutunu ve görsel uçlarındaki özel ağ
   hedeflerini kontrol eder. Görsel hedef denetimi URL’deki ana makineye
@@ -84,7 +87,8 @@ devam eder. Bir istek ve yanıtı aynı kural sürümüyle değerlendirilir.
   SSE, NDJSON, sıkıştırılmış ve ikili yanıtlar akış olarak aktarılır.
   `paths.no_inspect` eşleşen yolların yanıt gövdesi taramasını kapatır.
   Varsayılan yollar `/_next/static/` ve `/_next/image` önekleridir.
-  WAF upstream'den sıkıştırılmamış yanıt ister.
+  WAF upstream'den sıkıştırılmamış yanıt ister. Modüler rule-engine yanıt örneği
+  sınırı aşılır ve eşleşme genişliği bilinmiyorsa/uzunsa yanıt `502` ile reddedilir.
 
 ## Giriş TLS’i
 

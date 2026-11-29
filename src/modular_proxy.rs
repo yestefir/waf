@@ -487,6 +487,12 @@ async fn timed_call<T: DeserializeOwned>(
 #[derive(Deserialize)]
 struct RuleSettings {
     max_inspect_bytes: usize,
+    #[serde(default)]
+    max_request_body_match_bytes: Option<usize>,
+    #[serde(default)]
+    max_response_body_match_bytes: Option<usize>,
+    #[serde(default)]
+    rules_version: Option<u64>,
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -616,6 +622,8 @@ pub struct Inspection<'a> {
     uri: String,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     header: Headers,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rules_version: Option<u64>,
 }
 
 impl<'a> Inspection<'a> {
@@ -629,7 +637,12 @@ impl<'a> Inspection<'a> {
                 .map_or("/", |uri| uri.as_str())
                 .into(),
             header: encode_headers(request.headers(), |_| true),
+            rules_version: None,
         }
+    }
+
+    pub fn set_rules_version(&mut self, version: Option<u64>) {
+        self.rules_version = version;
     }
 }
 
@@ -937,6 +950,7 @@ impl Clients {
             method: method.into(),
             uri: uri.to_string(),
             header: Headers::default(),
+            rules_version: None,
         };
         let mut input =
             serde_json::to_value(&inspect).map_err(|_| Status::internal("invalid rule payload"))?;
@@ -1004,6 +1018,24 @@ impl Clients {
             }
             bytes = &bytes[end - overlap..];
         }
+    }
+
+    pub async fn rule_scan_settings(
+        &self,
+    ) -> Result<(Option<usize>, Option<usize>, Option<u64>), Status> {
+        let settings: RuleSettings = timed_call(
+            "rule-engine",
+            &self.rules,
+            "rules.settings",
+            (),
+            self.timeout,
+        )
+        .await?;
+        Ok((
+            settings.max_request_body_match_bytes,
+            settings.max_response_body_match_bytes,
+            settings.rules_version,
+        ))
     }
 
     pub async fn ready(&self) -> bool {

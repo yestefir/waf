@@ -8,6 +8,7 @@ use std::{
 use http::{HeaderMap, Method, Uri};
 use percent_encoding::{percent_decode, percent_decode_str};
 use regex::{Regex, RegexBuilder};
+use regex_syntax::ParserBuilder;
 use serde::{Deserialize, Serialize, Serializer, de};
 
 pub type Files = Vec<(PathBuf, Vec<u8>)>;
@@ -2264,6 +2265,7 @@ pub struct Rule {
     pub severity: String,
     source_pattern: String,
     regex: Regex,
+    maximum_match_bytes: Option<usize>,
     targets: Vec<Target>,
     targets_present: bool,
     min_status: u16,
@@ -2405,7 +2407,16 @@ impl RuleSet {
                 return Err(error(format!("unsupported severity {severity:?}")).into());
             }
             let source_pattern = pattern.pattern.clone();
-            let regex = RegexBuilder::new(&go_regex_pattern(&source_pattern))
+            let translated_pattern = go_regex_pattern(&source_pattern);
+            let mut parser = ParserBuilder::new();
+            let maximum_match_bytes = parser
+                .octal(true)
+                .nest_limit(GO_REGEX_NEST_LIMIT)
+                .build()
+                .parse(&translated_pattern)
+                .ok()
+                .and_then(|hir| hir.properties().maximum_len());
+            let regex = RegexBuilder::new(&translated_pattern)
                 .octal(true)
                 .nest_limit(GO_REGEX_NEST_LIMIT)
                 .size_limit(GO_REGEX_SIZE_LIMIT)
@@ -2449,6 +2460,7 @@ impl RuleSet {
                 severity,
                 source_pattern,
                 regex,
+                maximum_match_bytes,
                 targets,
                 targets_present,
                 min_status: pattern.min_status as u16,
@@ -2624,6 +2636,48 @@ impl RuleSet {
                 .responses
                 .iter()
                 .any(|rule| rule.min_status == 0 && scope.permits(rule, None))
+    }
+
+    pub fn request_body_requires_full_buffer(&self, scope: &Scope<'_>) -> bool {
+        self.requests.iter().any(|rule| {
+            rule.targets(Target::Body)
+                && scope.permits(rule, Some(Target::Body))
+                && rule
+                    .maximum_match_bytes
+                    .is_none_or(|width| width > MAX_RULE_PATTERN_BYTES)
+        }) || self.responses.iter().any(|rule| {
+            rule.min_status == 0
+                && scope.permits(rule, None)
+                && rule
+                    .maximum_match_bytes
+                    .is_none_or(|width| width > MAX_RULE_PATTERN_BYTES)
+        })
+    }
+
+    pub fn max_request_body_match_bytes(&self) -> Option<usize> {
+        let mut maximum = Some(0);
+        for rule in self
+            .requests
+            .iter()
+            .filter(|rule| rule.targets(Target::Body))
+            .chain(self.responses.iter().filter(|rule| rule.min_status == 0))
+        {
+            maximum = maximum
+                .zip(rule.maximum_match_bytes)
+                .map(|(left, right)| left.max(right));
+            if maximum.is_none() {
+                break;
+            }
+        }
+        maximum
+    }
+
+    pub fn max_response_body_match_bytes(&self) -> Option<usize> {
+        self.responses.iter().fold(Some(0), |maximum, rule| {
+            maximum
+                .zip(rule.maximum_match_bytes)
+                .map(|(left, right)| left.max(right))
+        })
     }
 
     pub fn request_body(&self, body: &[u8], media: &str, scope: &Scope<'_>) -> Option<&Rule> {

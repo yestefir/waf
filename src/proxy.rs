@@ -645,6 +645,7 @@ pub async fn handle(
     };
     let modular_inspection =
         modules.map(|_| Inspection::new(&site.site.name, client_ip, &request, &target_uri));
+    let mut module_rule_settings: Option<(Option<usize>, Option<usize>, Option<u64>)> = None;
     if let (Some(clients), Some(inspection)) = (modules, modular_inspection.as_ref()) {
         let rate = clients.rate(inspection).await;
         if let Some(response) = module_gate(
@@ -733,8 +734,15 @@ pub async fn handle(
                 Err(error) => return module_unavailable("ip-share", error),
             }
         }
+        let rule_settings = match clients.rule_scan_settings().await {
+            Ok(settings) => settings,
+            Err(status) => return module_unavailable("rule-engine", status),
+        };
+        let mut request_inspection = inspection.clone();
+        request_inspection.set_rules_version(rule_settings.2);
         if &target_uri != request.uri() {
-            let original = Inspection::new(&site.site.name, client_ip, &request, request.uri());
+            let mut original = Inspection::new(&site.site.name, client_ip, &request, request.uri());
+            original.set_rules_version(rule_settings.2);
             if let Some(response) = module_gate(
                 clients,
                 &audit,
@@ -754,7 +762,7 @@ pub async fn handle(
             &audit,
             "rule-engine",
             state.mode,
-            clients.inspect(inspection, &[], None).await,
+            clients.inspect(&request_inspection, &[], None).await,
             false,
             false,
         )
@@ -762,6 +770,7 @@ pub async fn handle(
         {
             return response;
         }
+        module_rule_settings = Some(rule_settings);
     }
     let allowed_ip = modules.is_none() && contains(&state.allow, client_ip);
     let snapshot = state.rules.snapshot();
@@ -1203,6 +1212,27 @@ pub async fn handle(
     let structured = media.contains("json")
         || media.contains("xml")
         || media == "application/x-www-form-urlencoded";
+    let requires_full_body_scan = if inspect_body {
+        if let Some(clients) = modules {
+            let stream_threshold = limit.min(clients.sample_bytes) as u64;
+            if content_length.is_none_or(|length| length > stream_threshold) {
+                let (width, _, version) = module_rule_settings.unwrap_or_default();
+                let overlap = crate::rules::MAX_RULE_PATTERN_BYTES.min(clients.sample_bytes / 2);
+                version.is_none() || width.is_none_or(|width| width > overlap.saturating_add(1))
+            } else {
+                false
+            }
+        } else {
+            rules.request_body_requires_full_buffer(&scope)
+        }
+    } else {
+        false
+    };
+    let body_scan_limit = if requires_full_body_scan {
+        modules.map_or(limit, |clients| limit.min(clients.sample_bytes))
+    } else {
+        limit
+    };
     if inspect_body && structured && content_length.is_some_and(|length| length > limit as u64) {
         return blocked(
             &audit,
@@ -1214,19 +1244,49 @@ pub async fn handle(
             ),
         );
     }
+    if inspect_body
+        && requires_full_body_scan
+        && content_length.is_some_and(|length| length > body_scan_limit as u64)
+    {
+        return blocked(
+            &audit,
+            "limit",
+            "inspection-body-too-large",
+            error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "body exceeds complete inspection limit",
+            ),
+        );
+    }
     let mut multipart_buffered = false;
-    if inspect_body && boundary.is_some() && content_length.is_none() {
+    let mut complete_body_buffered = false;
+    if inspect_body && content_length.is_none() && (boundary.is_some() || requires_full_body_scan) {
         let inspection_deadline = tokio::time::Instant::now() + state.inspection_timeout;
         let deadline = read_deadline.map_or(inspection_deadline, |at| at.min(inspection_deadline));
-        match tokio::time::timeout_at(deadline, upstream::buffer_body_prefix(incoming_body, limit))
-            .await
+        match tokio::time::timeout_at(
+            deadline,
+            upstream::buffer_body_prefix(incoming_body, body_scan_limit),
+        )
+        .await
         {
             Ok(Ok((bytes, replay, exceeded))) => {
                 if exceeded {
+                    if requires_full_body_scan {
+                        return blocked(
+                            &audit,
+                            "limit",
+                            "inspection-body-too-large",
+                            error(
+                                StatusCode::PAYLOAD_TOO_LARGE,
+                                "body exceeds complete inspection limit",
+                            ),
+                        );
+                    }
                     incoming_body = replay;
                 } else {
                     incoming_body = Body::from(bytes);
-                    multipart_buffered = true;
+                    multipart_buffered = boundary.is_some();
+                    complete_body_buffered = requires_full_body_scan;
                 }
             }
             Ok(Err(_)) if body_limit_exceeded.load(std::sync::atomic::Ordering::Acquire) => {
@@ -1238,11 +1298,16 @@ pub async fn handle(
         }
     }
     let buffer_body = inspect_body
-        && (content_length.map_or(structured, |length| length <= limit as u64)
+        && (complete_body_buffered
+            || content_length.map_or(structured, |length| length <= limit as u64)
             || multipart_buffered);
     let stream_body = inspect_body && !buffer_body;
+    let mut body_inspection = modular_inspection.clone();
+    if let Some(inspection) = body_inspection.as_mut() {
+        inspection.set_rules_version(module_rule_settings.and_then(|(_, _, version)| version));
+    }
     let mut observed = false;
-    let inspect = modular_inspection.as_ref();
+    let inspect = body_inspection.as_ref();
     let mode = state.mode;
     let audit_ref = &audit;
     let mut inspect_window = |bytes: Bytes| {
@@ -1271,36 +1336,47 @@ pub async fn handle(
     let outgoing_body = if buffer_body {
         let inspection_deadline = tokio::time::Instant::now() + state.inspection_timeout;
         let deadline = read_deadline.map_or(inspection_deadline, |at| at.min(inspection_deadline));
-        let bytes = match tokio::time::timeout_at(deadline, to_bytes(incoming_body, limit)).await {
-            Ok(Ok(bytes)) => bytes,
-            Ok(Err(_)) if body_limit_exceeded.load(std::sync::atomic::Ordering::Acquire) => {
-                return blocked(&audit, "limit", "body-too-large", body_too_large());
-            }
-            Ok(Err(_)) if content_length.is_none() && structured => {
-                return blocked(
-                    &audit,
-                    "limit",
-                    "inspection-body-too-large",
-                    error(
-                        StatusCode::PAYLOAD_TOO_LARGE,
-                        "structured body exceeds inspection limit",
-                    ),
-                );
-            }
-            Ok(Err(_)) | Err(_) => {
-                return error(StatusCode::BAD_REQUEST, "could not read request body");
-            }
-        };
-        if boundary.is_some() {
-            if let Err(failure) = body_inspect::inspect_stream_async(
-                Body::from(bytes.clone()),
-                bytes.len() as u64,
-                boundary.as_deref(),
-                None,
-                &mut inspect_window,
-            )
-            .await
+        let bytes =
+            match tokio::time::timeout_at(deadline, to_bytes(incoming_body, body_scan_limit)).await
             {
+                Ok(Ok(bytes)) => bytes,
+                Ok(Err(_)) if body_limit_exceeded.load(std::sync::atomic::Ordering::Acquire) => {
+                    return blocked(&audit, "limit", "body-too-large", body_too_large());
+                }
+                Ok(Err(_)) if content_length.is_none() && structured => {
+                    return blocked(
+                        &audit,
+                        "limit",
+                        "inspection-body-too-large",
+                        error(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            "structured body exceeds inspection limit",
+                        ),
+                    );
+                }
+                Ok(Err(_)) | Err(_) => {
+                    return error(StatusCode::BAD_REQUEST, "could not read request body");
+                }
+            };
+        if boundary.is_some() {
+            let inspection = if requires_full_body_scan {
+                body_inspect::inspect_buffered_multipart(
+                    bytes.clone(),
+                    boundary.as_deref().unwrap_or_default(),
+                    &mut inspect_window,
+                )
+                .await
+            } else {
+                body_inspect::inspect_stream_async(
+                    Body::from(bytes.clone()),
+                    bytes.len() as u64,
+                    boundary.as_deref(),
+                    None,
+                    &mut inspect_window,
+                )
+                .await
+            };
+            if let Err(failure) = inspection {
                 return inspection_failure(failure);
             }
         } else if let (Some(clients), Some(inspection)) = (modules, inspect) {
@@ -1708,10 +1784,35 @@ pub async fn handle(
                         ),
                     );
                 }
-                if let (Some(clients), Some(inspection)) = (modules, inspect) {
+                if let Some(clients) = modules {
+                    let Some(mut response_inspection) = modular_inspection.clone() else {
+                        return module_unavailable(
+                            "rule-engine",
+                            tonic::Status::failed_precondition("missing inspection context"),
+                        );
+                    };
+                    let (_, response_width, version) = module_rule_settings.unwrap_or_default();
+                    response_inspection.set_rules_version(version);
+                    if prefix.len() > clients.sample_bytes {
+                        let window = clients.sample_bytes.max(4097);
+                        let overlap = crate::rules::MAX_RULE_PATTERN_BYTES.min(window - 1);
+                        if version.is_none()
+                            || response_width.is_none_or(|width| width > overlap.saturating_add(1))
+                        {
+                            return blocked(
+                                &audit,
+                                "limit",
+                                "response-inspection-limit",
+                                error(
+                                    StatusCode::BAD_GATEWAY,
+                                    "response cannot be fully inspected within module limits",
+                                ),
+                            );
+                        }
+                    }
                     let result = clients
                         .windows(
-                            inspection,
+                            &response_inspection,
                             SamplePhase::Response(status, &target_uri),
                             &prefix,
                         )
