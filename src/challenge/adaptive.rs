@@ -521,13 +521,13 @@ impl Monitor {
         let epoch = now.div_euclid(BUCKET_MS);
         let index = epoch.rem_euclid(self.buckets.len() as i64) as usize;
         let bucket = &self.buckets[index];
-        if bucket.epoch.load(Ordering::Relaxed) != epoch {
+        if bucket.epoch.load(Ordering::Acquire) != epoch {
             let mut state = self.state.lock().expect("adaptive site");
-            if bucket.epoch.load(Ordering::Relaxed) != epoch {
+            if bucket.epoch.load(Ordering::Acquire) != epoch {
                 bucket.total.store(0, Ordering::Relaxed);
                 bucket.blocked.store(0, Ordering::Relaxed);
                 state.offenders[index].clear();
-                bucket.epoch.store(epoch, Ordering::Relaxed);
+                bucket.epoch.store(epoch, Ordering::Release);
             }
         }
         bucket.total.fetch_add(1, Ordering::Relaxed);
@@ -536,7 +536,7 @@ impl Monitor {
             if let Some(ip) = offender {
                 let mut state = self.state.lock().expect("adaptive site");
                 let offenders = &mut state.offenders[index];
-                if bucket.epoch.load(Ordering::Relaxed) == epoch
+                if bucket.epoch.load(Ordering::Acquire) == epoch
                     && (offenders.contains(ip) || offenders.len() < MAX_OFFENDERS)
                 {
                     offenders.insert(ip.to_owned());
@@ -567,7 +567,7 @@ impl MonitorState {
         let current_epoch = now.div_euclid(BUCKET_MS);
         let oldest = current_epoch - config.window_seconds / 5 + 1;
         for (index, bucket) in buckets.iter().enumerate() {
-            let epoch = bucket.epoch.load(Ordering::Relaxed);
+            let epoch = bucket.epoch.load(Ordering::Acquire);
             if epoch < oldest || epoch > current_epoch {
                 continue;
             }
