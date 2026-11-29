@@ -167,7 +167,7 @@ impl<'de> Deserialize<'de> for Claims {
                 while let Some(key) = map.next_key::<String>()? {
                     match key.to_ascii_lowercase().as_str() {
                         "ip" => assign_string(&mut claims.ip, map.next_value()?),
-                        "cc" | "country" => {
+                        "cc" => {
                             if let Some(value) = map.next_value::<Option<String>>()? {
                                 claims.country = Some(value);
                             }
@@ -179,9 +179,7 @@ impl<'de> Deserialize<'de> for Claims {
                         }
                         "lat" => assign_float(&mut claims.lat, map.next_value()?),
                         "lon" => assign_float(&mut claims.lon, map.next_value()?),
-                        "loc" | "hasloc" => {
-                            assign_bool(&mut claims.has_location, map.next_value()?)
-                        }
+                        "loc" => assign_bool(&mut claims.has_location, map.next_value()?),
                         "asn" => {
                             if let Some(value) = map.next_value::<Option<u64>>()? {
                                 claims.asn = Some(value);
@@ -192,12 +190,12 @@ impl<'de> Deserialize<'de> for Claims {
                                 claims.network = Some(value);
                             }
                         }
-                        "first_seen" | "firstseen" => {
+                        "first_seen" => {
                             if let Some(value) = map.next_value::<Option<i64>>()? {
                                 claims.first_seen = Some(value);
                             }
                         }
-                        "seen_days" | "seendays" => {
+                        "seen_days" => {
                             if let Some(value) = map.next_value::<Option<i64>>()? {
                                 claims.seen_days = Some(value);
                             }
