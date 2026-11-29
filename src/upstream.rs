@@ -164,6 +164,42 @@ pub fn limit_request_body(body: Body, limit: u64) -> (Body, Arc<AtomicBool>) {
     (Body::from_stream(stream), exceeded)
 }
 
+pub async fn buffer_body_prefix(
+    body: Body,
+    limit: usize,
+) -> Result<(Bytes, Body, bool), io::Error> {
+    let mut input = body.into_data_stream();
+    let probe_limit = limit.saturating_add(1);
+    let mut prefix = Vec::with_capacity(probe_limit);
+    let mut tail = None;
+    let mut exceeded = false;
+
+    while prefix.len() < probe_limit {
+        let Some(item) = input.next().await else {
+            break;
+        };
+        let bytes = item.map_err(io::Error::other)?;
+        let needed = probe_limit - prefix.len();
+        if bytes.len() > needed {
+            prefix.extend_from_slice(&bytes[..needed]);
+            tail = Some(bytes.slice(needed..));
+            exceeded = true;
+            break;
+        }
+        prefix.extend_from_slice(&bytes);
+        if prefix.len() > limit {
+            exceeded = true;
+            break;
+        }
+    }
+
+    let prefix = Bytes::from(prefix);
+    let continuation = stream::iter(tail.into_iter().map(Ok::<Bytes, io::Error>))
+        .chain(input.map(|item| item.map_err(io::Error::other)));
+    let replay = stream::iter(std::iter::once(Ok(prefix.clone()))).chain(continuation);
+    Ok((prefix, Body::from_stream(replay), exceeded))
+}
+
 pub async fn send(
     request: RequestBuilder,
     complete: Option<oneshot::Receiver<Result<(), ()>>>,

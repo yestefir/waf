@@ -1064,7 +1064,7 @@ pub async fn handle(
 
     let body_present = request.body().size_hint().exact() != Some(0);
     let (mut parts, incoming_body) = request.into_parts();
-    let (incoming_body, body_limit_exceeded) =
+    let (mut incoming_body, body_limit_exceeded) =
         upstream::limit_request_body(incoming_body, body_limit);
     let path_and_query = target_uri
         .path_and_query()
@@ -1139,8 +1139,32 @@ pub async fn handle(
             ),
         );
     }
-    let buffer_body =
-        inspect_body && content_length.map_or(structured, |length| length <= limit as u64);
+    let mut multipart_buffered = false;
+    if inspect_body && boundary.is_some() && content_length.is_none() {
+        let inspection_deadline = tokio::time::Instant::now() + state.inspection_timeout;
+        let deadline = read_deadline.map_or(inspection_deadline, |at| at.min(inspection_deadline));
+        match tokio::time::timeout_at(deadline, upstream::buffer_body_prefix(incoming_body, limit))
+            .await
+        {
+            Ok(Ok((bytes, replay, exceeded))) => {
+                if exceeded {
+                    incoming_body = replay;
+                } else {
+                    incoming_body = Body::from(bytes);
+                    multipart_buffered = true;
+                }
+            }
+            Ok(Err(_)) if body_limit_exceeded.load(std::sync::atomic::Ordering::Acquire) => {
+                return blocked(&audit, "limit", "body-too-large", body_too_large());
+            }
+            Ok(Err(_)) | Err(_) => {
+                return error(StatusCode::BAD_REQUEST, "could not read request body");
+            }
+        }
+    }
+    let buffer_body = inspect_body
+        && (content_length.map_or(structured, |length| length <= limit as u64)
+            || multipart_buffered);
     let stream_body = inspect_body && !buffer_body;
     let mut observed = false;
     let inspect = modular_inspection.as_ref();
