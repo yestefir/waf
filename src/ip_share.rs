@@ -201,12 +201,15 @@ impl Lists {
                 _ = tick.tick() => {}
             }
             let refresh = async {
-                let (attackers, trusted) = tokio::join!(
-                    self.refresh_bounded("attackers", &self.attackers),
-                    self.refresh_bounded("trusted", &self.trusted),
-                );
+                let result = tokio::time::timeout(Duration::from_secs(120), async {
+                    let attackers = self.refresh("attackers", &self.attackers).await;
+                    let trusted = self.refresh("trusted", &self.trusted).await;
+                    attackers.and(trusted)
+                })
+                .await
+                .unwrap_or(Err("shared list refresh timed out"));
                 let now = time::OffsetDateTime::now_utc().unix_timestamp() as u64;
-                if let Err(reason) = attackers.and(trusted) {
+                if let Err(reason) = result {
                     self.last_error.store(now, Relaxed);
                     self.failures.fetch_add(1, Relaxed);
                     tracing::debug!(reason, "shared IP list refresh failed");
@@ -215,20 +218,15 @@ impl Lists {
                 }
             };
             tokio::select! {
-                _ = stop.wait_for(|stop| *stop) => return,
+                _ = stop.wait_for(|stop| *stop) => {
+                    let now = time::OffsetDateTime::now_utc().unix_timestamp() as u64;
+                    self.last_error.store(now, Relaxed);
+                    self.failures.fetch_add(1, Relaxed);
+                    return;
+                }
                 () = refresh => {}
             }
         }
-    }
-
-    async fn refresh_bounded(
-        &self,
-        name: &str,
-        list: &ArcSwap<Snapshot>,
-    ) -> Result<(), &'static str> {
-        tokio::time::timeout(Duration::from_secs(120), self.refresh(name, list))
-            .await
-            .map_err(|_| "shared list refresh timed out")?
     }
 
     async fn refresh(&self, name: &str, list: &ArcSwap<Snapshot>) -> Result<(), &'static str> {
