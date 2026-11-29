@@ -24,7 +24,8 @@ pub fn go_regex_pattern(pattern: &str) -> String {
         || invalid_inline_flags
         || invalid_repeat_size
         || has_invalid_go_unicode_properties(&pattern)
-        || has_invalid_go_octal_escapes(&pattern);
+        || has_invalid_go_octal_escapes(&pattern)
+        || has_rust_only_unicode_escapes(&pattern);
     let mut chars = pattern.chars().peekable();
     let mut in_class = false;
     let mut in_posix_class = false;
@@ -296,6 +297,36 @@ fn has_invalid_go_octal_escapes(pattern: &str) -> bool {
                 .get(index + 2)
                 .is_some_and(|ch| matches!(ch, '0'..='7'))
         {
+            return true;
+        }
+        index += 2;
+    }
+    false
+}
+
+fn has_rust_only_unicode_escapes(pattern: &str) -> bool {
+    let chars = pattern.chars().collect::<Vec<_>>();
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index] != '\\' {
+            index += 1;
+            continue;
+        }
+        let Some(&escaped) = chars.get(index + 1) else {
+            return false;
+        };
+        if escaped == 'Q' {
+            index += 2;
+            while index < chars.len() {
+                if chars[index] == '\\' && chars.get(index + 1) == Some(&'E') {
+                    index += 2;
+                    break;
+                }
+                index += 1;
+            }
+            continue;
+        }
+        if matches!(escaped, 'u' | 'U') {
             return true;
         }
         index += 2;
