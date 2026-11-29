@@ -333,20 +333,18 @@ impl Host {
 
     fn configure(&self, value: &serde_json::value::RawValue) -> Result<Value, Status> {
         let config = serde_json::from_str::<Option<Configuration>>(value.get())
-            .map_err(|_| Status::invalid_argument("invalid module configuration"))?
+            .map_err(|_| Status::invalid_argument("invalid configuration"))?
             .unwrap_or_default();
         let mut state = self.0.state.lock().expect("module state");
-        if state.peers.is_some() || state.started || self.0.context.is_cancelled() {
-            return Err(Status::failed_precondition(
-                "module is already configured or stopping",
-            ));
+        if state.peers.is_some() || state.started {
+            return Err(Status::failed_precondition("already configured"));
         }
         for (id, peer) in &config.peers {
             if id != &peer.manifest.id
                 || local_address(&peer.address).is_none()
-                || bearer(&peer.token).is_err()
+                || peer.token.len() < 32
             {
-                return Err(Status::invalid_argument("invalid module peer"));
+                return Err(Status::invalid_argument("invalid peer"));
             }
             peer.manifest.validate().map_err(Status::invalid_argument)?;
         }
@@ -379,9 +377,9 @@ impl Host {
     async fn start(&self) -> Result<Value, Status> {
         {
             let mut state = self.0.state.lock().expect("module state");
-            if state.peers.is_none() || state.started || self.0.context.is_cancelled() {
+            if state.peers.is_none() || state.started {
                 return Err(Status::failed_precondition(
-                    "module is not configured or already started or stopping",
+                    "not configured or already started",
                 ));
             }
             state.started = true;
@@ -398,7 +396,7 @@ impl Host {
         {
             let mut state = self.0.state.lock().expect("module state");
             if self.0.context.is_cancelled() {
-                return Err(Status::unavailable("module is stopping"));
+                return Err(Status::cancelled("context canceled"));
             }
             state.ready = true;
         }
