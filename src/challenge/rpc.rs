@@ -13,13 +13,13 @@ use axum::{
 };
 use ring::hkdf;
 use serde::{
-    Deserialize, Deserializer,
+    Deserialize, Deserializer, Serialize,
     de::{DeserializeOwned, MapAccess, Visitor},
 };
 use serde_json::{Value, json, value::RawValue};
 use tonic::Status;
 use waf::module::{
-    self, Client, Hooks, Manifest, ModuleStatus,
+    self, CallContext, Client, Hooks, Manifest, ModuleStatus,
     http_wire::{Gate, Headers, Page, decode_headers},
 };
 
@@ -29,7 +29,7 @@ use super::{
     valid_site_id,
 };
 
-const TIMEOUT: Duration = Duration::from_millis(500);
+const TIMEOUT: Duration = Duration::from_secs(5);
 const OPERATIONS: [&str; 9] = [
     "challenge.check",
     "challenge.observe",
@@ -253,6 +253,23 @@ fn decode_raw<T: DeserializeOwned>(
         .map_err(|_| Status::unknown("invalid challenge request"))
 }
 
+async fn peer_call<T: Serialize, R: DeserializeOwned>(
+    client: &Client,
+    context: &CallContext,
+    method: &str,
+    payload: T,
+) -> Result<R, Status> {
+    if context.deadline().is_some() {
+        client
+            .call_with_caller_context(context, method, payload)
+            .await
+    } else {
+        client
+            .call_with_context_timeout(context, method, payload, TIMEOUT)
+            .await
+    }
+}
+
 async fn check_redis(redis: &Client) -> Result<(), Status> {
     #[derive(Deserialize)]
     struct Reply {
@@ -265,9 +282,22 @@ async fn check_redis(redis: &Client) -> Result<(), Status> {
     Ok(())
 }
 
+async fn check_redis_for(redis: &Client, context: &CallContext) -> Result<(), Status> {
+    #[derive(Deserialize)]
+    struct Reply {
+        ready: bool,
+    }
+    let reply: Reply = peer_call(redis, context, "redis.status", ()).await?;
+    if !reply.ready {
+        return Err(Status::unknown("challenge Redis storage is not ready"));
+    }
+    Ok(())
+}
+
 impl Service {
     async fn observe(
         &self,
+        context: &CallContext,
         site: &str,
         ip: IpAddr,
         client_ip: &str,
@@ -316,12 +346,13 @@ impl Service {
             adaptive.observe_raw(site, client_ip, observation);
         }
         if let Some(gear) = &self.gear {
-            gear.call_with_timeout::<_, Value>(
+            peer_call::<_, Value>(
+                gear,
+                context,
                 "challenge.observe",
                 json!({
                     "site": site, "client_ip": client_ip, "type": kind,
                 }),
-                TIMEOUT,
             )
             .await?;
         }
@@ -330,6 +361,7 @@ impl Service {
 
     async fn decision(
         &self,
+        context: &CallContext,
         site: &str,
         client_ip: &str,
         gateway: bool,
@@ -338,15 +370,15 @@ impl Service {
         if gateway && let Some(gear) = &self.gear {
             let always = self.challenge.always_for(site);
             decision = super::Decision::fixed(always, self.challenge.difficulty);
-            let reply: Value = gear
-                .call_with_timeout(
-                    "challenge.gear",
-                    json!({
-                        "site": site, "client_ip": client_ip, "always_challenge": always,
-                    }),
-                    TIMEOUT,
-                )
-                .await?;
+            let reply: Value = peer_call(
+                gear,
+                context,
+                "challenge.gear",
+                json!({
+                    "site": site, "client_ip": client_ip, "always_challenge": always,
+                }),
+            )
+            .await?;
             let fields = reply
                 .as_object()
                 .ok_or_else(|| Status::internal("invalid module response"))?;
@@ -390,7 +422,12 @@ impl Service {
         Ok(decision)
     }
 
-    async fn dispatch(&self, operation: &str, raw: Box<RawValue>) -> Result<Value, Status> {
+    async fn dispatch(
+        &self,
+        context: &CallContext,
+        operation: &str,
+        raw: Box<RawValue>,
+    ) -> Result<Value, Status> {
         match operation {
             "challenge.status" => return Ok(self.challenge.stats()),
             "challenge.sites" => {
@@ -458,6 +495,7 @@ impl Service {
                     return Err(Status::unknown("site and valid client_ip required"));
                 }
                 self.observe(
+                    context,
                     &event.site,
                     ip.to_canonical(),
                     &event.client_ip,
@@ -484,7 +522,7 @@ impl Service {
         }
         if operation == "challenge.check"
             && let Some(redis) = &self.redis
-            && let Err(error) = check_redis(redis).await
+            && let Err(error) = check_redis_for(redis, context).await
         {
             self.challenge.record_storage_error();
             return Err(error);
@@ -549,7 +587,9 @@ impl Service {
         if gateway && !self.challenge.enabled_for(&input.site).await {
             return Ok(json!({"allowed": true}));
         }
-        let decision = self.decision(&input.site, &input.ip, gateway).await?;
+        let decision = self
+            .decision(context, &input.site, &input.ip, gateway)
+            .await?;
         if gateway
             && !verification
             && (verified
@@ -588,6 +628,7 @@ impl Service {
                         )
                     });
                 self.observe(
+                    context,
                     &input.site,
                     ip,
                     &input.ip,
@@ -615,7 +656,7 @@ impl Service {
                 return Ok(json!({"allowed": cleared}));
             }
             if gateway {
-                self.observe(&input.site, ip, &input.ip, "challenged")
+                self.observe(context, &input.site, ip, &input.ip, "challenged")
                     .await?;
             }
             self.challenge
@@ -682,13 +723,13 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
         let service = Arc::new(OnceLock::<Service>::new());
         for method in OPERATIONS {
             let service = service.clone();
-            host.handle_raw(method, move |raw| {
+            host.handle_raw_with_context(method, move |context, raw| {
                 let service = service.clone();
                 async move {
                     service
                         .get()
                         .ok_or_else(|| Status::unavailable("challenge unavailable"))?
-                        .dispatch(method, raw)
+                        .dispatch(&context, method, raw)
                         .await
                 }
             })?;
