@@ -19,7 +19,7 @@ struct Config {
     #[serde(deserialize_with = "deserialize_networks")]
     block: Vec<IpNet>,
     blocked_user_agents: Option<Vec<String>>,
-    block_empty_user_agent: bool,
+    block_empty_user_agent: Option<bool>,
 }
 
 struct NetworkIndex(Vec<(u128, u128)>);
@@ -89,7 +89,7 @@ impl Filter {
             allow: NetworkIndex::new(config.allow),
             block: NetworkIndex::new(config.block),
             blocked_user_agents,
-            block_empty_user_agent: config.block_empty_user_agent,
+            block_empty_user_agent: config.block_empty_user_agent.unwrap_or_default(),
         })
     }
 
