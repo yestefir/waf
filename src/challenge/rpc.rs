@@ -798,14 +798,23 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
         manifest.optional.insert(id.into(), "^1.0.0".into());
     }
     manifest.requirements = Some(json!({
-        "module": "challenge", "name": "Browser Challenge", "provides": manifest.capabilities,
+        "module": "challenge",
+        "name": "Browser Challenge",
+        "description": "Site-scoped browser proof-of-work and interactive challenges with clearance verification",
+        "provides": [
+            "challenge.check", "challenge.status", "challenge.vouch", "challenge.sites",
+            "challenge.site.set", "challenge.observe", "challenge.page", "challenge.verify",
+            "challenge.clearance"
+        ],
         "dependencies": [
             {"module": "challenge-agear", "required": false, "version": "^1.0.0",
-             "active_when_missing": true, "fallback_behavior": "configured_difficulty",
-             "capabilities_used": ["challenge.gear", "challenge.observe"]},
+             "active_when_missing": true, "fallback_behavior": "static_difficulty",
+             "capabilities_used": ["challenge.gear", "challenge.observe"],
+             "description": "Optional adaptive gear. When missing, difficulty is fixed from config.yml without visitor reputation exemption."},
             {"module": "redis", "required": false, "version": "^1.0.0",
-             "active_when_missing": true, "fallback_behavior": "local_state",
-             "capabilities_used": ["redis.get", "redis.compare-set", "redis.status"]},
+             "active_when_missing": true, "fallback_behavior": "in_memory_tokens",
+             "capabilities_used": ["redis.get", "redis.set", "redis.compare-set", "redis.status"],
+             "description": "Optional shared nonce/trust storage. If enabled, storage errors stop decisions; CAS prevents nonce replay and stale grants over newer risk."},
         ], "consumers": ["proxy"],
     }));
     module::run_with_args(manifest, args, |host| {
