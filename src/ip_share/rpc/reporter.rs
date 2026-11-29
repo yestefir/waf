@@ -46,7 +46,7 @@ struct State {
     ban_marks: Marks,
     #[serde(deserialize_with = "read_marks")]
     offender_marks: Marks,
-    #[serde(deserialize_with = "read_marks")]
+    #[serde(skip)]
     trust_marks: Marks,
 }
 
