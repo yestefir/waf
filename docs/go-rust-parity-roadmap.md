@@ -184,6 +184,7 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 - PostgreSQL connection ping ve migration hazırlığı Go setup’ı gibi bootstrap/listener öncesindeki SDK preflight’ında bekleniyor; başlangıç hataları Go plain error gibi `Unknown` dönüyor ve başarısız preflight writer task’ini kapatıyor.
 - PostgreSQL startup ping hatası artık generic “connection failed” yerine SQLx bağlantı/ping hata ayrıntısını taşıyor; status RPC’si Go gibi yalnızca bool readiness sonucu kullanıyor.
 - PostgreSQL request-counter flush retry’ları Go’daki gibi tek 10 saniyelik toplam deadline’ı paylaşıyor.
+- `postgres.rules.state` Go gibi yalnız `waf_rule_state` okuyor; modül RPC’si artık Rust rule-bank history hesabını gerektirmiyor.
 - gopkg.in/yaml.v3 boolean resolver yalnız true/True/TRUE ve false/False/FALSE değerlerini tanıyor; reputation ve ip-filter artık YAML 1.1 yes/no/on/off stringlerini bool olarak kabul etmiyor.
 - Proxy Start, Go gibi hazır olmayan dependency için modül kimlikli plain-error Unknown kodunu; module/proxy çakışmaları ve request-limits/rule inspection policy doğrulaması da Go startup error’ları gibi Unknown kodunu kullanıyor.
 - Modular proxy listener bind hataları gerçek hata ayrıntısıyla Start çağrısına dönüyor; yalnız başarıyla başladıktan sonraki Serve hataları Go gibi `Host.fail` çağırıyor.

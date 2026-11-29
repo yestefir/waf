@@ -35,6 +35,25 @@ type RuleRow = (
 );
 
 impl Database {
+    pub async fn module_rule_state(&self) -> Result<Option<RuleState>, sqlx::Error> {
+        let pool = self.migrated_pool()?;
+        let row = timeout(
+            TIMEOUT,
+            sqlx::query_as::<_, (String, i64, ::time::OffsetDateTime)>(
+                "SELECT digest, version, updated_at FROM waf_rule_state WHERE id",
+            )
+            .fetch_optional(pool),
+        )
+        .await
+        .map_err(|_| sqlx::Error::PoolTimedOut)??;
+        Ok(row.map(|(digest, version, updated_at)| RuleState {
+            digest,
+            version,
+            history_depth: 0,
+            updated_at,
+        }))
+    }
+
     pub async fn rule_state(&self) -> Result<Option<RuleState>, sqlx::Error> {
         let pool = self.migrated_pool()?;
         let row = timeout(

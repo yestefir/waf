@@ -742,7 +742,7 @@ async fn call(
             Ok(json!({}))
         }
         "postgres.rules.state" => {
-            let state = db.rule_state().await.map_err(internal)?;
+            let state = db.module_rule_state().await.map_err(internal)?;
             Ok(state.map_or(Value::Null, |state| json!({"Digest":state.digest,"Version":state.version,"UpdatedAt":state.updated_at})))
         }
         "postgres.rules.snapshots" => {
