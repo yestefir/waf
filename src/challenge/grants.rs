@@ -1,4 +1,4 @@
-use std::{cmp::max, collections::HashMap, net::IpAddr, sync::Mutex, time::Duration};
+use std::{cmp::max, collections::HashMap, sync::Mutex, time::Duration};
 
 use ring::digest::{SHA256, digest};
 use serde::{Deserialize, Serialize};
@@ -66,20 +66,20 @@ pub(super) struct Vouch {
 }
 
 #[derive(Default)]
-pub(super) struct Grants(Mutex<HashMap<IpAddr, Grant>>);
+pub(super) struct Grants(Mutex<HashMap<String, Grant>>);
 
 impl Grants {
     pub async fn active(
         &self,
         challenge: &Challenge,
-        ip: IpAddr,
+        raw_ip: &str,
         signal: &RiskSignal,
     ) -> Result<bool, Status> {
         if signal.banned {
             return Ok(false);
         }
         let grant = if let Some(store) = &challenge.redis {
-            if let Some(state) = read_shared_optional(challenge, ip).await? {
+            if let Some(state) = read_shared_optional(challenge, raw_ip).await? {
                 let now = OffsetDateTime::now_utc();
                 let risk_at = millis(state.risk_at);
                 return Ok(state.vouched
@@ -89,7 +89,7 @@ impl Grants {
                     && risk_at >= signal.risk_at);
             }
             let legacy = store
-                .get(&legacy_key(challenge, ip))
+                .get(&legacy_key(challenge, raw_ip))
                 .await
                 .map_err(|_| store_unavailable(challenge))?;
             let legacy = legacy
@@ -100,7 +100,11 @@ impl Grants {
             return Ok(legacy
                 .is_some_and(|grant| grant.expires > now_ms() && grant.issued > signal.risk_at));
         } else {
-            self.0.lock().expect("challenge grants").get(&ip).copied()
+            self.0
+                .lock()
+                .expect("challenge grants")
+                .get(raw_ip)
+                .copied()
         };
         let now = now_ms();
         Ok(grant.is_some_and(|grant| {
@@ -114,40 +118,43 @@ impl Grants {
         let invalid = || {
             Status::unknown("valid new_ip, optional old_ip and ttl_seconds (1..604800) required")
         };
-        let ip = request
+        let _new_ip = request
             .new_ip
-            .parse::<IpAddr>()
-            .map_err(|_| invalid())?
-            .to_canonical();
+            .parse::<std::net::IpAddr>()
+            .map_err(|_| invalid())?;
+        if !request.old_ip.is_empty() {
+            request
+                .old_ip
+                .parse::<std::net::IpAddr>()
+                .map_err(|_| invalid())?;
+        }
         let old = if request.old_ip.is_empty() {
             None
         } else {
-            Some(
-                request
-                    .old_ip
-                    .parse::<IpAddr>()
-                    .map_err(|_| invalid())?
-                    .to_canonical(),
-            )
+            Some(request.old_ip.as_str())
         };
         if !(1..=604800).contains(&request.ttl_seconds) {
             return Err(invalid());
         }
-        if old == Some(ip) {
+        if old == Some(request.new_ip.as_str()) {
             return Ok(false);
         }
         let now = now_ms();
         let cutoff = now - challenge.risky_ttl * 1_000;
         let mut new_risk_at = 0;
-        for address in old.into_iter().chain([ip]) {
+        for address in old.into_iter().chain([request.new_ip.as_str()]) {
+            let parsed = address
+                .parse::<std::net::IpAddr>()
+                .map_err(|_| invalid())?
+                .to_canonical();
             let risk = challenge
-                .risk(address, None)
+                .risk(parsed, address, None)
                 .await
                 .map_err(|_| unavailable())?;
             if risk.banned || risk.risk_at > cutoff {
                 return Ok(false);
             }
-            if address == ip {
+            if address == request.new_ip {
                 new_risk_at = risk.risk_at;
             }
         }
@@ -157,7 +164,7 @@ impl Grants {
             risk_at: new_risk_at,
         };
         if let Some(store) = &challenge.redis {
-            let key = trust_key(challenge, ip);
+            let key = trust_key(challenge, &request.new_ip);
             for _ in 0..16 {
                 let previous = store
                     .get(&key)
@@ -202,16 +209,19 @@ impl Grants {
             return Err(store_unavailable(challenge));
         }
         let mut grants = self.0.lock().expect("challenge grants");
-        if grants.len() >= 10_000 && !grants.contains_key(&ip) {
+        if grants.len() >= 10_000 && !grants.contains_key(&request.new_ip) {
             grants.retain(|_, current| current.expires > now);
             if grants.len() >= 10_000
-                && let Some(evicted) = grants.keys().next().copied()
+                && let Some(evicted) = grants.keys().next().cloned()
             {
                 grants.remove(&evicted);
             }
         }
-        if grants.get(&ip).is_none_or(|current| current.issued <= now) {
-            grants.insert(ip, grant);
+        if grants
+            .get(&request.new_ip)
+            .is_none_or(|current| current.issued <= now)
+        {
+            grants.insert(request.new_ip, grant);
         }
         Ok(true)
     }
@@ -219,13 +229,13 @@ impl Grants {
 
 pub(super) async fn grant_proof(
     challenge: &Challenge,
-    ip: IpAddr,
+    raw_ip: &str,
     token_time: i64,
     ttl_seconds: i64,
 ) -> Result<bool, ()> {
     let now = now_ms();
     if let Some(store) = &challenge.redis {
-        let key = trust_key(challenge, ip);
+        let key = trust_key(challenge, raw_ip);
         for _ in 0..16 {
             let previous = store.get(&key).await.map_err(|_| {
                 challenge.record_storage_error();
@@ -276,37 +286,37 @@ pub(super) async fn grant_proof(
     let local = challenge.local.lock().expect("challenge state");
     Ok(!local
         .risk
-        .get(&ip)
+        .get(raw_ip)
         .is_some_and(|risk_at| *risk_at > token_time))
 }
 
-fn trust_key(challenge: &Challenge, ip: IpAddr) -> String {
-    let hash = digest(&SHA256, ip.to_string().as_bytes());
+fn trust_key(challenge: &Challenge, raw_ip: &str) -> String {
+    let hash = digest(&SHA256, raw_ip.as_bytes());
     format!("{}:trust:{}", challenge.prefix, hex(hash.as_ref()))
 }
 
-fn legacy_key(challenge: &Challenge, ip: IpAddr) -> String {
-    format!("{}:vouch:{ip}", challenge.prefix)
+fn legacy_key(challenge: &Challenge, raw_ip: &str) -> String {
+    format!("{}:vouch:{raw_ip}", challenge.prefix)
 }
 
-pub(super) async fn shared_risk_at(challenge: &Challenge, ip: IpAddr) -> Result<i64, ()> {
+pub(super) async fn shared_risk_at(challenge: &Challenge, raw_ip: &str) -> Result<i64, ()> {
     if challenge.redis.is_none() {
         return Ok(0);
     }
-    let state = read_shared(challenge, ip).await.map_err(|_| ())?;
+    let state = read_shared(challenge, raw_ip).await.map_err(|_| ())?;
     Ok(millis(state.risk_at))
 }
 
 pub(super) async fn mark_shared_risk(
     challenge: &Challenge,
-    ip: IpAddr,
+    raw_ip: &str,
     now: i64,
     ttl: Duration,
 ) -> Result<(), ()> {
     let Some(store) = &challenge.redis else {
         return Ok(());
     };
-    let key = trust_key(challenge, ip);
+    let key = trust_key(challenge, raw_ip);
     for _ in 0..16 {
         let previous = store.get(&key).await.map_err(|_| ())?;
         let mut state = previous
@@ -344,21 +354,21 @@ pub(super) async fn mark_shared_risk(
     Err(())
 }
 
-async fn read_shared(challenge: &Challenge, ip: IpAddr) -> Result<TrustState, Status> {
-    Ok(read_shared_optional(challenge, ip)
+async fn read_shared(challenge: &Challenge, raw_ip: &str) -> Result<TrustState, Status> {
+    Ok(read_shared_optional(challenge, raw_ip)
         .await?
         .unwrap_or_else(TrustState::empty))
 }
 
 async fn read_shared_optional(
     challenge: &Challenge,
-    ip: IpAddr,
+    raw_ip: &str,
 ) -> Result<Option<TrustState>, Status> {
     let Some(store) = &challenge.redis else {
         return Ok(None);
     };
     store
-        .get(&trust_key(challenge, ip))
+        .get(&trust_key(challenge, raw_ip))
         .await
         .map_err(|_| store_unavailable(challenge))?
         .as_deref()

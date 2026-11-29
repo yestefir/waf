@@ -196,14 +196,14 @@ pub struct Challenge {
 struct Local {
     used: HashMap<[u8; 32], Instant>,
     expiry: BinaryHeap<Reverse<(Instant, [u8; 32])>>,
-    risk: HashMap<IpAddr, i64>,
-    risk_order: VecDeque<IpAddr>,
+    risk: HashMap<String, i64>,
+    risk_order: VecDeque<String>,
     revoked_before: i64,
 }
 
 impl Local {
-    fn record_risk(&mut self, ip: IpAddr, now: i64) {
-        if let Some(previous) = self.risk.get_mut(&ip) {
+    fn record_risk(&mut self, ip: &str, now: i64) {
+        if let Some(previous) = self.risk.get_mut(ip) {
             *previous = (*previous).max(now);
             return;
         }
@@ -213,8 +213,8 @@ impl Local {
         {
             self.revoked_before = self.revoked_before.max(risk);
         }
-        self.risk_order.push_back(ip);
-        self.risk.insert(ip, now);
+        self.risk_order.push_back(ip.to_owned());
+        self.risk.insert(ip.to_owned(), now);
     }
 }
 
@@ -223,6 +223,7 @@ pub struct Scope {
     origin: Option<(String, String)>,
     secure: bool,
     ip: IpAddr,
+    raw_ip: String,
 }
 
 pub(crate) struct Assessment {
@@ -247,7 +248,14 @@ impl RiskSignal {
 }
 
 impl Scope {
-    pub fn new(site: &str, scheme: &str, authority: &str, headers: &HeaderMap, ip: IpAddr) -> Self {
+    pub fn new(
+        site: &str,
+        scheme: &str,
+        authority: &str,
+        headers: &HeaderMap,
+        ip: IpAddr,
+        raw_ip: &str,
+    ) -> Self {
         let origin = Some((scheme.to_owned(), canonical_authority(authority, scheme)));
         let host = origin
             .as_ref()
@@ -268,6 +276,7 @@ impl Scope {
                 .get("x-forwarded-proto")
                 .is_some_and(|value| value.as_bytes() == b"https"),
             ip,
+            raw_ip: raw_ip.to_owned(),
         }
     }
 
@@ -743,11 +752,12 @@ impl Challenge {
         let now = now_ms();
         if matches!(kind, Observation::Blocked) {
             let ttl = self.risk_retention();
-            self.record_risk(ip, now);
+            let ip_key = ip.to_string();
+            self.record_risk(&ip_key, now);
             if let Some(store) = self.redis.clone()
                 && let Ok(permit) = self.pending_risk.clone().try_acquire_owned()
             {
-                let key = self.risk_key(ip);
+                let key = self.risk_key(&ip_key);
                 tokio::spawn(async move {
                     let _permit = permit;
                     let _ = share_risk(&store, &key, now, ttl).await;
@@ -909,7 +919,7 @@ impl Challenge {
         let token = self.sign(&format!(
             "challenge2|{}|{}|{}|{mode}|{target}|{}",
             now_ms(),
-            scope.ip,
+            scope.raw_ip,
             difficulty,
             scope.fingerprint
         ));
@@ -1183,7 +1193,7 @@ impl Challenge {
             return Err(forbidden("expired", "token expired"));
         }
         let assessment = self
-            .assess(scope.ip, database, decision)
+            .assess(scope.ip, &scope.raw_ip, database, decision)
             .await
             .map_err(|_| storage_error())?;
         if timestamp <= assessment.signal.cutoff() {
@@ -1196,14 +1206,14 @@ impl Challenge {
             return Err(forbidden("target", "challenge target mismatch"));
         }
         if proof.behavior.webdriver {
-            if self.mark_risk(scope.ip).await.is_err() {
+            if self.mark_risk(&scope.raw_ip).await.is_err() {
                 return Err(storage_error());
             }
             return Err(forbidden("automation", "automated browser detected"));
         }
         if mode == ProofMode::Interactive {
             if !proof.behavior.valid() {
-                if self.mark_risk(scope.ip).await.is_err() {
+                if self.mark_risk(&scope.raw_ip).await.is_err() {
                     return Err(storage_error());
                 }
                 return Err(forbidden("interaction", "interaction verification failed"));
@@ -1215,14 +1225,14 @@ impl Challenge {
             }
         }
         if !valid_pow(&proof.token, &proof.nonce, difficulty) {
-            if self.mark_risk(scope.ip).await.is_err() {
+            if self.mark_risk(&scope.raw_ip).await.is_err() {
                 return Err(storage_error());
             }
             return Err(forbidden("solution", "invalid solution"));
         }
         self.consume(&proof.token).await?;
         let risk = self
-            .risk(scope.ip, database)
+            .risk(scope.ip, &scope.raw_ip, database)
             .await
             .map_err(|_| storage_error())?;
         if timestamp <= risk.cutoff() {
@@ -1234,7 +1244,7 @@ impl Challenge {
         } else {
             self.trust_ttl.min(self.risky_ttl)
         };
-        if !grants::grant_proof(self, scope.ip, timestamp, trust_ttl)
+        if !grants::grant_proof(self, &scope.raw_ip, timestamp, trust_ttl)
             .await
             .map_err(|_| storage_error())?
         {
@@ -1250,7 +1260,7 @@ impl Challenge {
         let token = self.sign(&format!(
             "clearance2|{}|{issued}|{}|{}|{difficulty}|{}",
             issued / 1000 + ttl,
-            scope.ip,
+            scope.raw_ip,
             scope.fingerprint,
             mode.label()
         ));
@@ -1321,6 +1331,7 @@ impl Challenge {
     pub async fn assess(
         &self,
         ip: IpAddr,
+        raw_ip: &str,
         database: Option<&Database>,
         decision: &Decision,
     ) -> Result<Assessment, ()> {
@@ -1330,7 +1341,7 @@ impl Challenge {
                 None => risk::Level::Clean,
             }
         };
-        let (local, external) = tokio::join!(self.risk(ip, database), external);
+        let (local, external) = tokio::join!(self.risk(ip, raw_ip, database), external);
         let signal = local?;
         let level = if !self.risk_based {
             risk::Level::Clean
@@ -1360,7 +1371,12 @@ impl Challenge {
         })
     }
 
-    async fn risk(&self, ip: IpAddr, database: Option<&Database>) -> Result<RiskSignal, ()> {
+    async fn risk(
+        &self,
+        ip: IpAddr,
+        raw_ip: &str,
+        database: Option<&Database>,
+    ) -> Result<RiskSignal, ()> {
         let persistent = async {
             match database {
                 Some(db) => db.challenge_identity(ip).await.map_err(|_| ()),
@@ -1370,7 +1386,7 @@ impl Challenge {
         let backend = async {
             match &self.redis {
                 Some(store) => store
-                    .get(&self.risk_key(ip))
+                    .get(&self.risk_key(raw_ip))
                     .await
                     .map_err(|_| {
                         self.record_storage_error();
@@ -1384,7 +1400,7 @@ impl Challenge {
             }
         };
         let shared_trust = async {
-            grants::shared_risk_at(self, ip).await.map_err(|()| {
+            grants::shared_risk_at(self, raw_ip).await.map_err(|()| {
                 self.record_storage_error();
             })
         };
@@ -1392,7 +1408,7 @@ impl Challenge {
             tokio::try_join!(persistent, backend, shared_trust)?;
         let local = self.local.lock().expect("challenge state");
         let revoked_before = local.revoked_before;
-        let recent = local.risk.get(&ip).copied().unwrap_or_default();
+        let recent = local.risk.get(raw_ip).copied().unwrap_or_default();
         drop(local);
         let strike = self
             .adaptive
@@ -1408,27 +1424,30 @@ impl Challenge {
         })
     }
 
-    fn risk_key(&self, ip: IpAddr) -> String {
+    fn risk_key(&self, raw_ip: &str) -> String {
         format!(
             "{}:risk:{}",
             self.prefix,
-            hex(digest(&SHA256, ip.to_string().as_bytes()).as_ref())
+            hex(digest(&SHA256, raw_ip.as_bytes()).as_ref())
         )
     }
 
-    async fn mark_risk(&self, ip: IpAddr) -> Result<(), ()> {
+    async fn mark_risk(&self, raw_ip: &str) -> Result<(), ()> {
         let now = now_ms();
         let ttl = self.risk_retention();
-        self.record_risk(ip, now);
+        self.record_risk(raw_ip, now);
         if let Some(store) = &self.redis
-            && share_risk(store, &self.risk_key(ip), now, ttl)
+            && share_risk(store, &self.risk_key(raw_ip), now, ttl)
                 .await
                 .is_err()
         {
             self.record_storage_error();
             return Err(());
         }
-        if grants::mark_shared_risk(self, ip, now, ttl).await.is_err() {
+        if grants::mark_shared_risk(self, raw_ip, now, ttl)
+            .await
+            .is_err()
+        {
             self.record_storage_error();
             return Err(());
         }
@@ -1442,11 +1461,11 @@ impl Challenge {
         )
     }
 
-    fn record_risk(&self, ip: IpAddr, now: i64) {
+    fn record_risk(&self, raw_ip: &str, now: i64) {
         self.local
             .lock()
             .expect("challenge state")
-            .record_risk(ip, now);
+            .record_risk(raw_ip, now);
     }
 
     pub(crate) fn record_storage_error(&self) {
@@ -1604,12 +1623,12 @@ mod tests {
         let mut local = Local::default();
         let ip = |n| IpAddr::V4(Ipv4Addr::from(0xc000_0000 + n));
         for n in 0..MAX_LOCAL_RISK as u32 {
-            local.record_risk(ip(n), i64::from(n));
+            local.record_risk(&ip(n).to_string(), i64::from(n));
         }
-        local.record_risk(ip(0), 20_000);
-        local.record_risk(ip(MAX_LOCAL_RISK as u32), 20_001);
+        local.record_risk(&ip(0).to_string(), 20_000);
+        local.record_risk(&ip(MAX_LOCAL_RISK as u32).to_string(), 20_001);
         assert_eq!(local.risk.len(), MAX_LOCAL_RISK);
-        assert!(!local.risk.contains_key(&ip(0)));
+        assert!(!local.risk.contains_key(&ip(0).to_string()));
         assert_eq!(local.revoked_before, 20_000);
     }
 }

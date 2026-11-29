@@ -299,7 +299,7 @@ impl Service {
         &self,
         context: &CallContext,
         site: &str,
-        ip: IpAddr,
+        _ip: IpAddr,
         client_ip: &str,
         kind: &str,
     ) -> Result<(), Status> {
@@ -314,11 +314,11 @@ impl Service {
         };
         if matches!(observation, Observation::Blocked) {
             let now = now_ms();
-            self.challenge.record_risk(ip, now);
+            self.challenge.record_risk(client_ip, now);
             if let Some(store) = &self.challenge.redis {
                 if share_risk(
                     store,
-                    &self.challenge.risk_key(ip),
+                    &self.challenge.risk_key(client_ip),
                     now,
                     self.challenge.risk_retention(),
                 )
@@ -330,7 +330,7 @@ impl Service {
                 }
                 if super::grants::mark_shared_risk(
                     &self.challenge,
-                    ip,
+                    client_ip,
                     now,
                     self.challenge.risk_retention(),
                 )
@@ -607,7 +607,7 @@ impl Service {
         } else {
             "http"
         };
-        let scope = Scope::new(&input.site, scheme, &input.host, &headers, ip);
+        let scope = Scope::new(&input.site, scheme, &input.host, &headers, ip, &input.ip);
         let response = if verification {
             let mut request = Request::new(Body::from(input.body));
             *request.method_mut() = method;
@@ -640,7 +640,7 @@ impl Service {
         } else {
             let assessment = self
                 .challenge
-                .assess(ip, None, &decision)
+                .assess(ip, &input.ip, None, &decision)
                 .await
                 .map_err(|_| Status::unavailable("challenge state unavailable"))?;
             let cleared = self.challenge.can_pass(&scope, &headers, &assessment)
@@ -650,7 +650,7 @@ impl Service {
                     && assessment.level != super::risk::Level::Malicious
                     && self
                         .grants
-                        .active(&self.challenge, ip, &assessment.signal)
+                        .active(&self.challenge, &input.ip, &assessment.signal)
                         .await?);
             if operation == "challenge.clearance" || (gateway && cleared) {
                 return Ok(json!({"allowed": cleared}));

@@ -945,6 +945,7 @@ pub async fn handle(
                 authority,
                 request.headers(),
                 client_ip,
+                &client_ip.to_string(),
             );
             let database = state.events.database.as_deref();
             if is_verify {
@@ -988,7 +989,10 @@ pub async fn handle(
                 false
             };
             if decision.required && !crawler_exempt {
-                let Ok(assessment) = challenge.assess(client_ip, database, &decision).await else {
+                let Ok(assessment) = challenge
+                    .assess(client_ip, &client_ip.to_string(), database, &decision)
+                    .await
+                else {
                     return error(
                         StatusCode::SERVICE_UNAVAILABLE,
                         "challenge state unavailable",
