@@ -21,7 +21,10 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{self, IgnoredAny, MapAccess, Visitor},
+};
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::{net::TcpListener, sync::Mutex, task::JoinHandle};
@@ -68,6 +71,127 @@ struct HttpState {
     providers: Providers,
     host: module::Host,
     default_provider: String,
+}
+
+#[derive(Default)]
+struct AuthDecision {
+    allowed: bool,
+    status: i64,
+    principal: String,
+}
+
+impl<'de> Deserialize<'de> for AuthDecision {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct AuthDecisionVisitor;
+
+        impl<'de> Visitor<'de> for AuthDecisionVisitor {
+            type Value = AuthDecision;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("an authorization decision")
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(AuthDecision::default())
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut decision = AuthDecision::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    if module::go_json_field_eq(&key, "allowed") {
+                        let raw = map.next_value::<Box<serde_json::value::RawValue>>()?;
+                        if raw.get().trim() != "null" {
+                            decision.allowed =
+                                serde_json::from_str(raw.get()).map_err(de::Error::custom)?;
+                        }
+                    } else if module::go_json_field_eq(&key, "status") {
+                        let raw = map.next_value::<Box<serde_json::value::RawValue>>()?;
+                        if raw.get().trim() != "null" {
+                            decision.status =
+                                serde_json::from_str(raw.get()).map_err(de::Error::custom)?;
+                        }
+                    } else if module::go_json_field_eq(&key, "principal") {
+                        let raw = map.next_value::<Box<serde_json::value::RawValue>>()?;
+                        if raw.get().trim() != "null" {
+                            decision.principal =
+                                serde_json::from_str(raw.get()).map_err(de::Error::custom)?;
+                        }
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(decision)
+            }
+        }
+
+        deserializer.deserialize_any(AuthDecisionVisitor)
+    }
+}
+
+#[derive(Default)]
+struct ProviderResponse {
+    status: i64,
+    header: Option<BTreeMap<String, Option<Vec<String>>>>,
+    body: Vec<u8>,
+}
+
+impl<'de> Deserialize<'de> for ProviderResponse {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct ProviderResponseVisitor;
+
+        impl<'de> Visitor<'de> for ProviderResponseVisitor {
+            type Value = ProviderResponse;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a REST provider response")
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(ProviderResponse::default())
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut response = ProviderResponse::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    if module::go_json_field_eq(&key, "status") {
+                        let raw = map.next_value::<Box<serde_json::value::RawValue>>()?;
+                        if raw.get().trim() != "null" {
+                            response.status =
+                                serde_json::from_str(raw.get()).map_err(de::Error::custom)?;
+                        }
+                    } else if module::go_json_field_eq(&key, "header") {
+                        response.header = map.next_value()?;
+                    } else if module::go_json_field_eq(&key, "body") {
+                        let raw = map.next_value::<Box<serde_json::value::RawValue>>()?;
+                        response.body = if raw.get().trim() == "null" {
+                            Vec::new()
+                        } else {
+                            let encoded: String =
+                                serde_json::from_str(raw.get()).map_err(de::Error::custom)?;
+                            module::go_bytes::decode(&encoded).map_err(de::Error::custom)?
+                        };
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(response)
+            }
+        }
+
+        deserializer.deserialize_any(ProviderResponseVisitor)
+    }
 }
 
 async fn health() -> Json<Value> {
@@ -156,9 +280,9 @@ async fn dispatch(State(state): State<HttpState>, request: Request<Body>) -> Res
         .get("x-waf-token")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    let decision: Value = match state
+    let decision: AuthDecision = match state
         .auth
-        .call_with_context(
+        .call_with_context::<_, AuthDecision>(
             &context,
             "server-auth.authorize",
             json!({ "authorization": authorization, "legacy_token": legacy_token,
@@ -169,17 +293,17 @@ async fn dispatch(State(state): State<HttpState>, request: Request<Body>) -> Res
         Ok(decision) => decision,
         Err(_) => return api_error(StatusCode::SERVICE_UNAVAILABLE, "authorization unavailable"),
     };
-    if decision["allowed"] != true {
-        return match decision["status"].as_u64() {
-            Some(401) => api_error(StatusCode::UNAUTHORIZED, "Unauthorized"),
-            Some(403) => api_error(StatusCode::FORBIDDEN, "Forbidden"),
+    if !decision.allowed {
+        return match decision.status {
+            401 => api_error(StatusCode::UNAUTHORIZED, "Unauthorized"),
+            403 => api_error(StatusCode::FORBIDDEN, "Forbidden"),
             _ => api_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "invalid authorization response",
             ),
         };
     }
-    if decision["status"] != 200 || decision["principal"].as_str().is_none() {
+    if decision.status != 200 || decision.principal.is_empty() {
         return api_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "invalid authorization response",
@@ -213,7 +337,7 @@ async fn dispatch(State(state): State<HttpState>, request: Request<Body>) -> Res
         Some(client) => client,
         None => return api_error(StatusCode::SERVICE_UNAVAILABLE, "service unavailable"),
     };
-    let principal = decision["principal"].as_str().unwrap_or_default();
+    let principal = &decision.principal;
     let mut forwarded = serde_json::Map::new();
     for name in [header::CONTENT_TYPE, header::ACCEPT] {
         if let Some(value) = headers.get(&name).and_then(|v| v.to_str().ok()) {
@@ -229,39 +353,32 @@ async fn dispatch(State(state): State<HttpState>, request: Request<Body>) -> Res
     if !body.is_empty() {
         provider_request["body"] = json!(BASE64.encode(body.as_ref()));
     }
-    let result: Value = match client
-        .call_with_context(&context, "rest-api.handle", provider_request)
+    let result: ProviderResponse = match client
+        .call_with_context::<_, ProviderResponse>(&context, "rest-api.handle", provider_request)
         .await
     {
         Ok(result) => result,
         Err(_) => return api_error(StatusCode::SERVICE_UNAVAILABLE, "service unavailable"),
     };
-    let Some(status) = result["status"]
-        .as_u64()
-        .filter(|s| (200..=599).contains(s))
-    else {
+    if !(200..=599).contains(&result.status) || result.body.len() > MAX_BODY {
         return api_error(StatusCode::SERVICE_UNAVAILABLE, "service unavailable");
-    };
-    let bytes = match result.get("body") {
-        None | Some(Value::Null) => Vec::new(),
-        Some(Value::String(body)) => match BASE64.decode(body) {
-            Ok(bytes) if bytes.len() <= MAX_BODY => bytes,
-            _ => return api_error(StatusCode::SERVICE_UNAVAILABLE, "service unavailable"),
-        },
-        _ => return api_error(StatusCode::SERVICE_UNAVAILABLE, "service unavailable"),
-    };
+    }
     let mut response = Response::builder()
-        .status(StatusCode::from_u16(status as u16).unwrap())
+        .status(StatusCode::from_u16(result.status as u16).unwrap())
         .header(header::CACHE_CONTROL, "no-store");
     for name in [header::CONTENT_TYPE, header::RETRY_AFTER] {
-        if let Some(values) = result["header"][name.as_str()].as_array() {
-            for value in values.iter().filter_map(Value::as_str) {
+        if let Some(Some(values)) = result
+            .header
+            .as_ref()
+            .and_then(|headers| headers.get(name.as_str()))
+        {
+            for value in values {
                 response = response.header(&name, value);
             }
         }
     }
     response
-        .body(Body::from(bytes))
+        .body(Body::from(result.body))
         .unwrap_or_else(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error"))
 }
 

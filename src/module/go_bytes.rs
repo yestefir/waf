@@ -1,5 +1,13 @@
-use base64::{Engine, engine::general_purpose::STANDARD};
+use base64::{
+    Engine, alphabet,
+    engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, STANDARD},
+};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+const GO_BASE64: GeneralPurpose = GeneralPurpose::new(
+    &alphabet::STANDARD,
+    GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true),
+);
 
 pub fn serialize<S>(value: &[u8], serializer: S) -> Result<S::Ok, S::Error>
 where
@@ -13,7 +21,12 @@ where
     D: Deserializer<'de>,
 {
     Option::<String>::deserialize(deserializer)?
-        .map(|value| STANDARD.decode(value).map_err(serde::de::Error::custom))
+        .map(|value| decode(&value).map_err(serde::de::Error::custom))
         .transpose()
         .map(Option::unwrap_or_default)
+}
+
+pub fn decode(value: &str) -> Result<Vec<u8>, base64::DecodeError> {
+    let value = value.replace(['\r', '\n'], "");
+    GO_BASE64.decode(value)
 }

@@ -23,7 +23,7 @@ use tonic::{
     transport::{Channel, Endpoint},
 };
 
-fn go_json_field_eq(name: &str, field: &str) -> bool {
+pub fn go_json_field_eq(name: &str, field: &str) -> bool {
     name.chars().count() == field.len()
         && name.chars().zip(field.bytes()).all(|(name, field)| {
             let name = match name {
