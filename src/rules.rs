@@ -14,10 +14,10 @@ pub type Files = Vec<(PathBuf, Vec<u8>)>;
 
 pub fn go_regex_pattern(pattern: &str) -> String {
     let (pattern, invalid_capture_name) = normalize_go_capture_names(pattern);
+    let (pattern, invalid_inline_flags) = normalize_go_inline_flags(&pattern);
     let (pattern, invalid_repeat_size) = normalize_go_repeat_syntax(&pattern);
     let mut output = String::with_capacity(pattern.len());
-    let invalid_syntax =
-        invalid_capture_name || invalid_repeat_size || has_rust_only_inline_flags(&pattern);
+    let invalid_syntax = invalid_capture_name || invalid_inline_flags || invalid_repeat_size;
     let mut chars = pattern.chars().peekable();
     let mut in_class = false;
     let mut in_posix_class = false;
@@ -191,6 +191,131 @@ fn normalize_go_capture_names(pattern: &str) -> (String, bool) {
         index += 1;
     }
     (output, invalid_name)
+}
+
+fn normalize_go_inline_flags(pattern: &str) -> (String, bool) {
+    let chars = pattern.chars().collect::<Vec<_>>();
+    let mut output = String::with_capacity(pattern.len());
+    let mut index = 0;
+    let mut in_class = false;
+    let mut in_posix_class = false;
+    let mut previous_unescaped = None;
+    let mut invalid_flags = false;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch == '\\' {
+            output.push(ch);
+            if let Some(&next) = chars.get(index + 1) {
+                output.push(next);
+                index += 2;
+                if next == 'Q' {
+                    while index < chars.len() {
+                        if chars[index] == '\\' && chars.get(index + 1) == Some(&'E') {
+                            output.push('\\');
+                            output.push('E');
+                            index += 2;
+                            break;
+                        }
+                        output.push(chars[index]);
+                        index += 1;
+                    }
+                }
+            } else {
+                index += 1;
+            }
+            previous_unescaped = None;
+            continue;
+        }
+        if !in_class && ch == '(' && chars.get(index + 1) == Some(&'?') {
+            let mut cursor = index + 2;
+            let mut before_negation = String::new();
+            let mut after_negation = String::new();
+            let mut negated = false;
+            let mut valid = true;
+            while let Some(&flag) = chars.get(cursor) {
+                if flag == ':' || flag == ')' {
+                    break;
+                }
+                if flag == '-' {
+                    if negated {
+                        valid = false;
+                        break;
+                    }
+                    negated = true;
+                } else if matches!(flag, 'i' | 'm' | 's' | 'U' | 'u' | 'R' | 'x') {
+                    if matches!(flag, 'u' | 'R' | 'x') {
+                        invalid_flags = true;
+                    }
+                    if negated {
+                        after_negation.push(flag);
+                    } else {
+                        before_negation.push(flag);
+                    }
+                } else {
+                    valid = false;
+                    break;
+                }
+                cursor += 1;
+            }
+            if valid && chars.get(cursor).is_some_and(|&ch| ch == ':' || ch == ')') {
+                let delimiter = chars[cursor];
+                let has_rust_only_flag = before_negation
+                    .chars()
+                    .chain(after_negation.chars())
+                    .any(|flag| matches!(flag, 'u' | 'R' | 'x'));
+                if has_rust_only_flag {
+                    output.extend(chars[index..=cursor].iter());
+                } else {
+                    let mut enabled = String::new();
+                    let mut disabled = String::new();
+                    for flag in ['i', 'm', 's', 'U'] {
+                        let before = before_negation.contains(flag);
+                        let after = after_negation.contains(flag);
+                        if before && !after {
+                            enabled.push(flag);
+                        }
+                        if after {
+                            disabled.push(flag);
+                        }
+                    }
+                    if enabled.is_empty() && disabled.is_empty() {
+                        valid = false;
+                    }
+                    if valid {
+                        output.push_str("(?");
+                        output.push_str(&enabled);
+                        if !disabled.is_empty() {
+                            output.push('-');
+                            output.push_str(&disabled);
+                        }
+                        output.push(delimiter);
+                    } else {
+                        output.extend(chars[index..=cursor].iter());
+                    }
+                }
+                index = cursor + 1;
+                previous_unescaped = None;
+                continue;
+            }
+        }
+        if ch == '[' {
+            if in_class && chars.get(index + 1) == Some(&':') {
+                in_posix_class = true;
+            } else if !in_class {
+                in_class = true;
+            }
+        } else if ch == ']' {
+            if in_posix_class && previous_unescaped == Some(':') {
+                in_posix_class = false;
+            } else if in_class {
+                in_class = false;
+            }
+        }
+        output.push(ch);
+        previous_unescaped = Some(ch);
+        index += 1;
+    }
+    (output, invalid_flags)
 }
 
 fn normalize_go_repeat_syntax(pattern: &str) -> (String, bool) {
@@ -369,67 +494,6 @@ fn normalize_go_repeat_syntax(pattern: &str) -> (String, bool) {
         index += 1;
     }
     (output, invalid_repeat_size)
-}
-
-fn has_rust_only_inline_flags(pattern: &str) -> bool {
-    let chars = pattern.chars().collect::<Vec<_>>();
-    let mut index = 0;
-    let mut in_class = false;
-    let mut in_posix_class = false;
-    let mut previous_unescaped = None;
-    while index < chars.len() {
-        let ch = chars[index];
-        if ch == '\\' {
-            if chars.get(index + 1) == Some(&'Q') {
-                index += 2;
-                while index < chars.len() {
-                    if chars[index] == '\\' && chars.get(index + 1) == Some(&'E') {
-                        index += 2;
-                        break;
-                    }
-                    index += 1;
-                }
-                previous_unescaped = None;
-                continue;
-            }
-            index += 2;
-            previous_unescaped = None;
-            continue;
-        }
-        if !in_class && ch == '(' && chars.get(index + 1) == Some(&'?') {
-            let mut flag_index = index + 2;
-            let mut flags = String::new();
-            while let Some(&flag) = chars.get(flag_index) {
-                if flag == ':' || flag == ')' {
-                    if flags.chars().any(|flag| matches!(flag, 'u' | 'R' | 'x')) {
-                        return true;
-                    }
-                    break;
-                }
-                if !matches!(flag, 'i' | 'm' | 's' | 'U' | 'u' | 'R' | 'x' | '-') {
-                    break;
-                }
-                flags.push(flag);
-                flag_index += 1;
-            }
-        }
-        if ch == '[' {
-            if in_class && chars.get(index + 1) == Some(&':') {
-                in_posix_class = true;
-            } else if !in_class {
-                in_class = true;
-            }
-        } else if ch == ']' {
-            if in_posix_class && previous_unescaped == Some(':') {
-                in_posix_class = false;
-            } else if in_class {
-                in_class = false;
-            }
-        }
-        previous_unescaped = Some(ch);
-        index += 1;
-    }
-    false
 }
 
 fn go_repeat_bounds(chars: &[char], start: usize) -> Option<(usize, u64, Option<u64>)> {
