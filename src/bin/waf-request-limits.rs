@@ -97,7 +97,41 @@ struct Policy {
     #[serde(deserialize_with = "deserialize_go_sites")]
     sites: Option<BTreeMap<String, SiteLimits>>,
     #[serde(flatten, skip_serializing)]
-    unknown: BTreeMap<String, IgnoredAny>,
+    unknown: UnknownSettings,
+}
+
+#[derive(Default)]
+struct UnknownSettings(Vec<String>);
+
+impl<'de> Deserialize<'de> for UnknownSettings {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct UnknownSettingsVisitor;
+
+        impl<'de> Visitor<'de> for UnknownSettingsVisitor {
+            type Value = UnknownSettings;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("unknown request-limits settings")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<UnknownSettings, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut unknown = Vec::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    map.next_value::<IgnoredAny>()?;
+                    unknown.push(key);
+                }
+                Ok(UnknownSettings(unknown))
+            }
+        }
+
+        deserializer.deserialize_map(UnknownSettingsVisitor)
+    }
 }
 
 fn deserialize_go_sites<'de, D>(
@@ -110,7 +144,7 @@ where
         Option::<BTreeMap<String, Option<SiteLimits>>>::deserialize(deserializer)?.map(|sites| {
             sites
                 .into_iter()
-                .filter_map(|(name, limits)| limits.map(|limits| (name, limits)))
+                .map(|(name, limits)| (name, limits.unwrap_or_default()))
                 .collect()
         }),
     )
@@ -161,7 +195,7 @@ where
 
 impl Policy {
     fn validate(&mut self) -> Result<(), String> {
-        if let Some((key, _)) = self.unknown.first_key_value() {
+        if let Some(key) = self.unknown.0.first() {
             return Err(format!("unknown request-limits setting {key}"));
         }
         if self.max_url_bytes < 1 || !(1..=256 * 1024).contains(&self.max_header_bytes) {
