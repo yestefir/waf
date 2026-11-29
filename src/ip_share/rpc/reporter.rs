@@ -444,15 +444,14 @@ async fn trusted_visitors(
     let since = (now - time::Duration::days(7)).format(&Rfc3339)?;
     let mut before: Option<(OffsetDateTime, String)> = None;
     let mut trusted = Vec::new();
+    let mut scanned = 0;
     for _ in 0..100 {
         let page: Page = client.call_with_timeout("postgres.visitors.load-page", json!({
             "since": since, "before": before.as_ref().map(|(at, _)| at.format(&Rfc3339)).transpose()?,
             "before_ip": before.as_ref().map(|(_, ip)| ip), "limit": VISITOR_PAGE,
         }), RPC_TIMEOUT).await?;
         let rows = page.records.unwrap_or_default();
-        if rows.len() > VISITOR_PAGE {
-            return Err("IP share visitor page exceeds requested size".into());
-        }
+        scanned += rows.len();
         for row in &rows {
             if row.first.0.year() != 1
                 && now - row.first.0 >= policy.trust_min_age
@@ -466,12 +465,9 @@ async fn trusted_visitors(
         if rows.len() < VISITOR_PAGE {
             return Ok(trusted);
         }
-        let last = &rows[VISITOR_PAGE - 1];
+        let last = &rows[rows.len() - 1];
         let next = (last.last.0, last.ip.clone());
-        if last.ip.is_empty() || before.as_ref().is_some_and(|prev| next >= *prev) {
-            return Err("IP share visitor cursor did not advance".into());
-        }
         before = Some(next);
     }
-    Err("IP share visitor scan exceeded page limit".into())
+    Err(format!("ip-share: visitor scan truncated at {scanned} rows").into())
 }
