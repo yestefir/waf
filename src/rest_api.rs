@@ -314,12 +314,12 @@ async fn dispatch(State(state): State<HttpState>, request: Request<Body>) -> Res
     }
     let authorization = headers
         .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
+        .map(|value| go_lossy_utf8(value.as_bytes()))
+        .unwrap_or_default();
     let legacy_token = headers
         .get("x-waf-token")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
+        .map(|value| go_lossy_utf8(value.as_bytes()))
+        .unwrap_or_default();
     let decision: AuthDecision = match state
         .auth
         .call_with_context::<_, AuthDecision>(
