@@ -1,6 +1,5 @@
 use std::{
     borrow::Cow,
-    collections::HashSet,
     future::{Future, ready},
 };
 
@@ -420,73 +419,48 @@ fn part_headers(raw: &[u8]) -> Option<(String, Option<String>, bool)> {
     else {
         return None;
     };
-    let mut disposition = fields
+    let disposition = fields
         .iter()
-        .filter(|field| field.name.eq_ignore_ascii_case("content-disposition"));
-    let field = disposition.next()?;
-    if disposition.next().is_some() {
-        return None;
-    }
-    let raw = std::str::from_utf8(field.value).ok()?;
-    let metadata = format!("application/{raw}").parse::<mime::Mime>().ok()?;
-    if metadata.subtype().as_str() != "form-data" {
-        return None;
-    }
-    let mut parameters = HashSet::new();
-    if !metadata
-        .params()
-        .all(|(key, _)| parameters.insert(key.as_str()))
-    {
-        return None;
-    }
-    let name = metadata
-        .get_param("name")
-        .map_or("", |value| value.as_str())
-        .to_owned();
-    let filename = if let Some(value) = metadata.get_param("filename*") {
-        let mut parts = value.as_str().splitn(3, '\'');
-        let charset = parts.next()?.to_ascii_lowercase();
-        parts.next()?;
-        let decoded = percent_encoding::percent_decode_str(parts.next()?);
-        Some(match charset.as_str() {
-            "utf-8" | "us-ascii" => decoded.decode_utf8().ok()?.into_owned(),
-            "iso-8859-1" => decoded.map(char::from).collect(),
-            _ => return None,
-        })
-    } else {
-        metadata
-            .get_param("filename")
-            .map(|value| value.as_str().to_owned())
-    };
-    let mut transfers = fields
+        .find(|field| field.name.eq_ignore_ascii_case("content-disposition"))
+        .and_then(|field| std::str::from_utf8(field.value).ok())
+        .and_then(|raw| format!("application/{raw}").parse::<mime::Mime>().ok());
+    let name = disposition
+        .as_ref()
+        .filter(|metadata| metadata.subtype().as_str() == "form-data")
+        .and_then(|metadata| metadata.get_param("name"))
+        .map_or_else(String::new, |value| value.as_str().to_owned());
+    let filename = disposition
+        .as_ref()
+        .and_then(|metadata| metadata.get_param("filename*"))
+        .and_then(|value| decode_filename_star(value.as_str()))
+        .or_else(|| {
+            disposition
+                .as_ref()
+                .and_then(|metadata| metadata.get_param("filename"))
+                .map(|value| value.as_str().to_owned())
+        });
+    let transfer = fields
         .iter()
-        .filter(|field| field.name.eq_ignore_ascii_case("content-transfer-encoding"));
-    let transfer = transfers.next();
-    if transfers.next().is_some() {
-        return None;
-    }
-    let quoted = transfer.is_some_and(|field| {
-        field
-            .value
-            .trim_ascii()
-            .eq_ignore_ascii_case(b"quoted-printable")
-    });
-    if filename.is_none()
-        && !quoted
-        && transfer.is_some_and(|field| {
-            let value = field.value.trim_ascii();
-            !value.eq_ignore_ascii_case(b"7bit")
-                && !value.eq_ignore_ascii_case(b"8bit")
-                && !value.eq_ignore_ascii_case(b"binary")
-        })
-    {
-        return None;
-    }
+        .find(|field| field.name.eq_ignore_ascii_case("content-transfer-encoding"));
+    let quoted =
+        transfer.is_some_and(|field| field.value.eq_ignore_ascii_case(b"quoted-printable"));
     Some((
         name,
         filename.map(|filename| unquote_name(&filename).into_owned()),
         quoted,
     ))
+}
+
+fn decode_filename_star(value: &str) -> Option<String> {
+    let mut parts = value.splitn(3, '\'');
+    let charset = parts.next()?.to_ascii_lowercase();
+    parts.next()?;
+    let decoded = percent_encoding::percent_decode_str(parts.next()?);
+    match charset.as_str() {
+        "utf-8" | "us-ascii" => Some(decoded.decode_utf8().ok()?.into_owned()),
+        "iso-8859-1" => Some(decoded.map(char::from).collect()),
+        _ => None,
+    }
 }
 
 fn unquote_name(value: &str) -> Cow<'_, str> {

@@ -115,3 +115,4 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 - Response rule match, Go `withholdResponse` gibi yalnızca `error` alanlı 500 JSON üretir; Go’da bulunmayan ray alanı gövdeden kaldırıldı.
 - Proxy rule-engine body ve response inspection RPC kesintileri Go’daki `body protection unavailable` ve `response protection unavailable` 503 gövdelerini döndürüyor.
 - Go `protectBody` gibi, request body `Content-Type` önce parse ediliyor, non-identity encoding binary içeriklerde de 415 ile reddediliyor ve inspection/read body hata metinleri eşleniyor.
+- Multipart inspection, Go gibi ilk disposition/transfer-encoding başlığını kullanıyor; hatalı disposition’lı ve tanınmayan transfer-encoding’li part içeriğini reddetmeden tarıyor, yalnız `quoted-printable`’ı decode ediyor.
