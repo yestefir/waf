@@ -795,7 +795,7 @@ pub fn read_files(dir: &Path, optional: bool) -> io::Result<Files> {
         Err(err) => {
             return Err(io::Error::new(
                 err.kind(),
-                format!("rule directory {}: {err}", dir.display()),
+                format!("read rule directory {:?}: {err}", dir.display().to_string()),
             ));
         }
     };
@@ -815,10 +815,19 @@ pub fn read_files(dir: &Path, optional: bool) -> io::Result<Files> {
         }
     }
     paths.sort_unstable();
+    if paths.is_empty() && !optional {
+        return Err(io::Error::other(format!(
+            "rule directory {:?} contains no YAML files",
+            dir.display().to_string()
+        )));
+    }
     let mut files = Vec::new();
     for path in paths {
         let context = |err: io::Error| {
-            io::Error::new(err.kind(), format!("rule file {}: {err}", path.display()))
+            io::Error::new(
+                err.kind(),
+                format!("read rule file {:?}: {err}", path.display().to_string()),
+            )
         };
         let data = fs::read(&path).map_err(context)?;
         files.push((path, data));
@@ -1091,8 +1100,9 @@ impl RuleSet {
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         let mut disabled = HashSet::new();
         for (path, data) in files {
-            let doc: RuleFile =
-                serde_yaml::from_slice(data).map_err(|err| format!("{}: {err}", path.display()))?;
+            let doc: RuleFile = serde_yaml::from_slice(data).map_err(|err| {
+                format!("parse rule file {:?}: {err}", path.display().to_string())
+            })?;
             if doc.version != 1 {
                 return Err(format!(
                     "rule file {:?}: unsupported version {}",
@@ -1126,7 +1136,8 @@ impl RuleSet {
                 );
             }
             disabled.extend(doc.disable);
-            self.add_patterns(kind, doc.patterns, seen, &path.display().to_string())?;
+            let source = format!("rule file {:?}", path.display().to_string());
+            self.add_patterns(kind, doc.patterns, seen, &source)?;
         }
         if let Some(name) = disabled.iter().find(|name| !seen.contains(*name)) {
             return Err(

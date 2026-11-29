@@ -58,9 +58,6 @@ impl Snapshot {
         version: u64,
     ) -> Result<Self, RuleError> {
         let files = read_files(directory, false)?;
-        if files.is_empty() {
-            return Err(format!("no YAML rule files in {}", directory.display()).into());
-        }
         let mut rules = RuleSet::default();
         rules.extend(&files, &mut HashSet::new(), false)?;
         let categories = rules

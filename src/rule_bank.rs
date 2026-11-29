@@ -362,12 +362,6 @@ impl RuleSources {
         let mut dirs = BTreeMap::new();
         if let Some(dir) = core {
             let files = read_files(dir, false)?;
-            if files.is_empty() {
-                return Err(io::Error::other(format!(
-                    "rules_dir {}: no YAML rule files found",
-                    dir.display()
-                )));
-            }
             dirs.insert(dir.to_owned(), files);
         }
         for dir in overlays.values() {
