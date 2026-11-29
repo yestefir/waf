@@ -291,8 +291,12 @@ pub(super) async fn grant_proof(
 }
 
 fn trust_key(challenge: &Challenge, raw_ip: &str) -> String {
+    trust_key_prefix(&challenge.prefix, raw_ip)
+}
+
+fn trust_key_prefix(prefix: &str, raw_ip: &str) -> String {
     let hash = digest(&SHA256, raw_ip.as_bytes());
-    format!("{}:trust:{}", challenge.prefix, hex(hash.as_ref()))
+    format!("{prefix}:trust:{}", hex(hash.as_ref()))
 }
 
 fn legacy_key(challenge: &Challenge, raw_ip: &str) -> String {
@@ -316,7 +320,17 @@ pub(super) async fn mark_shared_risk(
     let Some(store) = &challenge.redis else {
         return Ok(());
     };
-    let key = trust_key(challenge, raw_ip);
+    mark_shared_risk_in(store, &challenge.prefix, raw_ip, now, ttl).await
+}
+
+pub(super) async fn mark_shared_risk_in(
+    store: &super::Storage,
+    prefix: &str,
+    raw_ip: &str,
+    now: i64,
+    ttl: Duration,
+) -> Result<(), ()> {
+    let key = trust_key_prefix(prefix, raw_ip);
     for _ in 0..16 {
         let previous = store.get(&key).await.map_err(|_| ())?;
         let mut state = previous
@@ -410,10 +424,10 @@ fn max_time(left: OffsetDateTime, right: OffsetDateTime) -> OffsetDateTime {
 }
 
 fn unavailable() -> Status {
-    Status::unavailable("challenge address grant unavailable")
+    Status::unknown("challenge address grant unavailable")
 }
 
 fn store_unavailable(challenge: &Challenge) -> Status {
     challenge.record_storage_error();
-    unavailable()
+    Status::unknown("shared challenge storage unavailable")
 }

@@ -757,10 +757,10 @@ impl Challenge {
             if let Some(store) = self.redis.clone()
                 && let Ok(permit) = self.pending_risk.clone().try_acquire_owned()
             {
-                let key = self.risk_key(&ip_key);
+                let prefix = self.prefix.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
-                    let _ = share_risk(&store, &key, now, ttl).await;
+                    let _ = grants::mark_shared_risk_in(&store, &prefix, &ip_key, now, ttl).await;
                 });
             }
         }
@@ -1436,14 +1436,6 @@ impl Challenge {
         let now = now_ms();
         let ttl = self.risk_retention();
         self.record_risk(raw_ip, now);
-        if let Some(store) = &self.redis
-            && share_risk(store, &self.risk_key(raw_ip), now, ttl)
-                .await
-                .is_err()
-        {
-            self.record_storage_error();
-            return Err(());
-        }
         if grants::mark_shared_risk(self, raw_ip, now, ttl)
             .await
             .is_err()
@@ -1495,27 +1487,6 @@ impl Challenge {
         use subtle::ConstantTimeEq;
         bool::from(expected.as_bytes().ct_eq(signature.as_bytes())).then_some(body)
     }
-}
-
-async fn share_risk(store: &Storage, key: &str, now: i64, ttl: Duration) -> Result<(), ()> {
-    let value = now.to_string();
-    for _ in 0..6 {
-        let previous = store.get(key).await.map_err(|_| ())?;
-        if previous
-            .as_ref()
-            .is_some_and(|previous| previous.parse::<i64>().is_ok_and(|time| time >= now))
-        {
-            return Ok(());
-        }
-        if store
-            .compare_and_swap(key, previous.as_deref(), &value, ttl)
-            .await
-            .map_err(|_| ())?
-        {
-            return Ok(());
-        }
-    }
-    Err(())
 }
 
 fn valid_pow(token: &str, nonce: &str, difficulty: u32) -> bool {

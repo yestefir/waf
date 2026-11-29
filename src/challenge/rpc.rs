@@ -25,8 +25,7 @@ use waf::module::{
 
 use super::grants::Grants;
 use super::{
-    Challenge, Config, Observation, Scope, Storage, VERIFY_PATH, hex, now_ms, share_risk,
-    valid_site_id,
+    Challenge, Config, Observation, Scope, Storage, VERIFY_PATH, hex, now_ms, valid_site_id,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -315,31 +314,17 @@ impl Service {
         if matches!(observation, Observation::Blocked) {
             let now = now_ms();
             self.challenge.record_risk(client_ip, now);
-            if let Some(store) = &self.challenge.redis {
-                if share_risk(
-                    store,
-                    &self.challenge.risk_key(client_ip),
-                    now,
-                    self.challenge.risk_retention(),
-                )
-                .await
-                .is_err()
-                {
-                    self.challenge.record_storage_error();
-                    return Err(Status::unavailable("challenge risk state unavailable"));
-                }
-                if super::grants::mark_shared_risk(
-                    &self.challenge,
-                    client_ip,
-                    now,
-                    self.challenge.risk_retention(),
-                )
-                .await
-                .is_err()
-                {
-                    self.challenge.record_storage_error();
-                    return Err(Status::unavailable("challenge trust state unavailable"));
-                }
+            if super::grants::mark_shared_risk(
+                &self.challenge,
+                client_ip,
+                now,
+                self.challenge.risk_retention(),
+            )
+            .await
+            .is_err()
+            {
+                self.challenge.record_storage_error();
+                return Err(Status::unknown("shared challenge storage unavailable"));
             }
         }
         if let Some(adaptive) = &self.challenge.adaptive {
@@ -522,10 +507,10 @@ impl Service {
         }
         if operation == "challenge.check"
             && let Some(redis) = &self.redis
-            && let Err(error) = check_redis_for(redis, context).await
+            && check_redis_for(redis, context).await.is_err()
         {
             self.challenge.record_storage_error();
-            return Err(error);
+            return Err(Status::unknown("shared challenge storage unavailable"));
         }
         let input = decode_raw::<Option<Call>>(
             raw.as_ref(),
@@ -642,7 +627,7 @@ impl Service {
                 .challenge
                 .assess(ip, &input.ip, None, &decision)
                 .await
-                .map_err(|_| Status::unavailable("challenge state unavailable"))?;
+                .map_err(|_| Status::unknown("shared challenge storage unavailable"))?;
             let cleared = self.challenge.can_pass(&scope, &headers, &assessment)
                 || (gateway && self.challenge.known(ip, &decision, None, &assessment).await)
                 || (operation != "challenge.page"
@@ -667,7 +652,7 @@ impl Service {
             .get("x-waf-challenge-failure")
             .is_some_and(|reason| reason.as_bytes().eq_ignore_ascii_case(b"storage"))
         {
-            return Err(Status::unavailable("shared challenge storage unavailable"));
+            return Err(Status::unknown("shared challenge storage unavailable"));
         }
         page_result(gateway, response).await
     }
