@@ -208,6 +208,7 @@ impl Lists {
         }
         let client = Client::builder()
             .timeout(timeout)
+            .pool_max_idle_per_host(4)
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
         cfg.push.validate()?;

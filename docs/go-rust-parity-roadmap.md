@@ -146,3 +146,4 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 - `ip-share` state ve service acknowledgement alanları case-insensitive, kaynak sıralı duplicate ve scalar/null çözümünü Go `encoding/json` gibi uyguluyor.
 - `ip-share` kalıcı pending batch’in `seq`/`entries` alanları Go gibi case-insensitive duplicate ve zero/null davranışıyla çözülüyor.
 - `ip-share` pending entry alanları Go `encoding/json` gibi case-insensitive, kaynak sıralı ve eksik/null zero-value davranışıyla çözülüyor; `ip`/`kind`/`weight` Go alan tipleriyle hizalı.
+- `ip-share` HTTP client idle connection pool’u Go `MaxIdleConnsPerHost = 4` ayarıyla hizalı.
