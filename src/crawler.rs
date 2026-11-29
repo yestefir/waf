@@ -16,7 +16,7 @@ use hickory_resolver::{
     },
 };
 use ipnet::IpNet;
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 use serde::Deserialize;
 use tokio::sync::watch;
 
@@ -125,7 +125,15 @@ where
     D: serde::Deserializer<'de>,
 {
     let pattern = Option::<String>::deserialize(deserializer)?.unwrap_or_default();
-    Regex::new(&pattern).map_err(serde::de::Error::custom)
+    compile_go_regex(&pattern).map_err(serde::de::Error::custom)
+}
+
+fn compile_go_regex(pattern: &str) -> Result<Regex, String> {
+    RegexBuilder::new(&crate::rules::go_regex_pattern(pattern))
+        .nest_limit(crate::rules::GO_REGEX_NEST_LIMIT)
+        .size_limit(crate::rules::GO_REGEX_SIZE_LIMIT)
+        .build()
+        .map_err(|error| crate::rules::go_regex_error(pattern, error))
 }
 
 pub struct Verifier {
@@ -485,7 +493,7 @@ pub fn scraper(ua: &str) -> Option<&str> {
 }
 
 fn regex_from_str<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Regex, D::Error> {
-    Regex::new(&String::deserialize(decoder)?).map_err(serde::de::Error::custom)
+    compile_go_regex(&String::deserialize(decoder)?).map_err(serde::de::Error::custom)
 }
 
 fn default_rules() -> Vec<Rule> {
@@ -502,7 +510,7 @@ fn default_rules() -> Vec<Rule> {
         ("Qwantify", r"(?i)qwantify", &[".qwant.com"]),
         ("YahooSlurp", r"(?i)slurp", &[".crawl.yahoo.net", ".search.msn.com"]),
     ].into_iter().map(|(name, ua, domains)| Rule {
-        name: name.into(), ua: Regex::new(ua).expect("valid crawler pattern"),
+        name: name.into(), ua: compile_go_regex(ua).expect("valid crawler pattern"),
         domains: domains.iter().map(|domain| (*domain).to_owned()).collect(),
     }).collect()
 }
