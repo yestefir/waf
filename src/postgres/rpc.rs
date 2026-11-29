@@ -1,4 +1,4 @@
-use std::{env, error::Error, ffi::OsString, sync::Arc, time::Duration};
+use std::{env, error::Error, ffi::OsString, future::Future, sync::Arc, time::Duration};
 
 use serde::{
     Deserialize, Deserializer, Serialize,
@@ -7,7 +7,7 @@ use serde::{
 use serde_json::{Value, json, value::RawValue};
 use tokio::sync::{Mutex, RwLock};
 use tonic::Status;
-use waf::module::{self, Hooks, Manifest};
+use waf::module::{self, CallContext, Hooks, Manifest};
 
 use super::Database;
 
@@ -386,16 +386,19 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
         let lifecycle = Arc::new(RwLock::new(false));
         let db = database.clone();
         let lifecycle_status = lifecycle.clone();
-        host.handle_raw("postgres.status", move |raw| {
+        host.handle_raw_with_context("postgres.status", move |context, raw| {
             let db = db.clone();
             let lifecycle = lifecycle_status.clone();
             async move {
-                let stopped = lifecycle.read().await;
-                if *stopped {
-                    return Err(Status::unavailable("PostgreSQL module stopped"));
-                }
-                decode_request(normalize_request(raw.as_ref())?)?;
-                Ok(json!({"ready":db.ping().await}))
+                with_call_context(context, async move {
+                    let stopped = lifecycle.read().await;
+                    if *stopped {
+                        return Err(Status::unavailable("PostgreSQL module stopped"));
+                    }
+                    decode_request(normalize_request(raw.as_ref())?)?;
+                    Ok(json!({"ready":db.ping().await}))
+                })
+                .await
             }
         })?;
         for op in [
@@ -428,17 +431,20 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
             let db = database.clone();
             let visitor_store = visitors.clone();
             let lifecycle = lifecycle.clone();
-            host.handle_raw(op, move |raw| {
+            host.handle_raw_with_context(op, move |context, raw| {
                 let db = db.clone();
                 let visitor_store = visitor_store.clone();
                 let lifecycle = lifecycle.clone();
                 let op = op.to_owned();
                 async move {
-                    let stopped = lifecycle.read().await;
-                    if *stopped {
-                        return Err(Status::unavailable("PostgreSQL module stopped"));
-                    }
-                    call(&db, &visitor_store, &op, raw).await
+                    with_call_context(context, async move {
+                        let stopped = lifecycle.read().await;
+                        if *stopped {
+                            return Err(Status::unavailable("PostgreSQL module stopped"));
+                        }
+                        call(&db, &visitor_store, &op, raw).await
+                    })
+                    .await
                 }
             })?;
         }
@@ -473,6 +479,37 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
         })
     })
     .await
+}
+
+async fn with_call_context<T>(
+    context: CallContext,
+    work: impl Future<Output = Result<T, Status>>,
+) -> Result<T, Status> {
+    let cancelled = || {
+        if context
+            .deadline()
+            .is_some_and(|deadline| deadline <= std::time::Instant::now())
+        {
+            Status::deadline_exceeded("context deadline exceeded")
+        } else {
+            Status::cancelled("context canceled")
+        }
+    };
+    if let Some(deadline) = context.deadline() {
+        tokio::select! {
+            biased;
+            () = context.cancelled() => Err(cancelled()),
+            result = tokio::time::timeout(deadline.saturating_duration_since(std::time::Instant::now()), work) => {
+                result.unwrap_or_else(|_| Err(Status::deadline_exceeded("context deadline exceeded")))
+            }
+        }
+    } else {
+        tokio::select! {
+            biased;
+            () = context.cancelled() => Err(cancelled()),
+            result = work => result,
+        }
+    }
 }
 
 async fn call(
