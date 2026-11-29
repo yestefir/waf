@@ -154,4 +154,5 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 - REST API Stop hook’u deadlinesız caller cancellation’ını Go gibi `Canceled`, deadline’ı `DeadlineExceeded` döndürüyor.
 - PostgreSQL migration lock’u Go gibi dedicated connection üzerinde tüm migration run boyunca tutuluyor; çakışmada 250 ms polling ile 60 saniye bekliyor. Build’de bulunmayan kayıtlı Go migration’ları migration sırasında Go gibi uyarıyla bildiriliyor.
 - PostgreSQL migration drift, ledger tablo adı, lock bekleme ve toplam timeout ayarları Rust config’i ile eski `database.*` config/environment dönüşümüne taşınıyor; varsayılanlar Go ile eşleşiyor.
-- PostgreSQL RPC’lerinde `hours`/`limit` varsayılanı ve global sınır doğrulaması Go’daki gibi her handler’dan önce uygulanıyor.
+- PostgreSQL RPC `decode_request` kontrolü tüm endpointlerden, `postgres.status` dahil, önce çalışıyor; `hours`/`limit` varsayılanı ve global sınırları Go ile eşleşiyor.
+- Reputation modülünün admin ban ekleme/silme peer çağrıları eski Go admin’in varsayılan 5 saniye backend timeout’uyla hizalandı; proxy skor timeout’u değişmedi.

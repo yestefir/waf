@@ -550,16 +550,7 @@ async fn call(
                 .find(|(name, _)| name.eq_ignore_ascii_case("event"))
         })
         .map(|(_, event)| event.clone());
-    let mut input = decode_request(value)?;
-    if input.limit == 0 {
-        input.limit = 100;
-    }
-    if input.hours == 0 {
-        input.hours = 24;
-    }
-    if !(1..=1000).contains(&input.limit) || !(1..=8760).contains(&input.hours) {
-        return Err(Status::unknown("query bounds invalid"));
-    }
+    let input = decode_request(value)?;
     if op == "postgres.events.add"
         && event
             .as_ref()
