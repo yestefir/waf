@@ -14,6 +14,7 @@ pub type Files = Vec<(PathBuf, Vec<u8>)>;
 
 pub fn go_regex_pattern(pattern: &str) -> String {
     let mut output = String::with_capacity(pattern.len());
+    let invalid_repeat_size = has_go_repeat_overflow(pattern);
     let mut chars = pattern.chars().peekable();
     let mut in_class = false;
     let mut in_posix_class = false;
@@ -103,7 +104,101 @@ pub fn go_regex_pattern(pattern: &str) -> String {
         output.push(ch);
         previous_unescaped = Some(ch);
     }
+    if invalid_repeat_size {
+        output.push_str("\\");
+    }
     output
+}
+
+fn has_go_repeat_overflow(pattern: &str) -> bool {
+    let chars = pattern.chars().collect::<Vec<_>>();
+    let mut index = 0;
+    let mut in_class = false;
+    let mut in_posix_class = false;
+    let mut previous_unescaped = None;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch == '\\' {
+            if chars.get(index + 1) == Some(&'Q') {
+                index += 2;
+                while index < chars.len() {
+                    if chars[index] == '\\' && chars.get(index + 1) == Some(&'E') {
+                        index += 2;
+                        break;
+                    }
+                    index += 1;
+                }
+                previous_unescaped = None;
+                continue;
+            }
+            index += 2;
+            previous_unescaped = None;
+            continue;
+        }
+        if !in_class && ch == '{' {
+            if let Some((end, min, max)) = go_repeat_bounds(&chars, index) {
+                if min > 1000 || max.is_some_and(|value| value > 1000) {
+                    return true;
+                }
+                index = end;
+                previous_unescaped = None;
+                continue;
+            }
+        }
+        if ch == '[' {
+            if in_class && chars.get(index + 1) == Some(&':') {
+                in_posix_class = true;
+            } else if !in_class {
+                in_class = true;
+            }
+        } else if ch == ']' {
+            if in_posix_class && previous_unescaped == Some(':') {
+                in_posix_class = false;
+            } else if in_class {
+                in_class = false;
+            }
+        }
+        previous_unescaped = Some(ch);
+        index += 1;
+    }
+    false
+}
+
+fn go_repeat_bounds(chars: &[char], start: usize) -> Option<(usize, i64, Option<i64>)> {
+    let mut index = start + 1;
+    let min_start = index;
+    while chars.get(index).is_some_and(char::is_ascii_digit) {
+        index += 1;
+    }
+    let min = chars[min_start..index]
+        .iter()
+        .collect::<String>()
+        .parse::<i64>()
+        .ok()?;
+    let max = if chars.get(index) == Some(&',') {
+        index += 1;
+        let max_start = index;
+        while chars.get(index).is_some_and(char::is_ascii_digit) {
+            index += 1;
+        }
+        if index == max_start {
+            None
+        } else {
+            Some(
+                chars[max_start..index]
+                    .iter()
+                    .collect::<String>()
+                    .parse::<i64>()
+                    .ok()?,
+            )
+        }
+    } else {
+        Some(min)
+    };
+    if chars.get(index) != Some(&'}') {
+        return None;
+    }
+    Some((index + 1, min, max))
 }
 
 pub fn read_files(dir: &Path, optional: bool) -> io::Result<Files> {
