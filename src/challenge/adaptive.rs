@@ -623,6 +623,7 @@ impl Monitor {
             self.last_high = now;
             if self.gear == 0 {
                 self.attack_start = 0;
+                self.reason.clear();
             }
         }
     }
