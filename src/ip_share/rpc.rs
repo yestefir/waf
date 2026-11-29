@@ -85,20 +85,22 @@ struct Policy {
 impl Settings {
     fn configure(&self) -> Result<(Option<Arc<Lists>>, Option<Policy>), Box<dyn Error>> {
         if std::env::var("WAF_SERVICE_API_KEY")
-                .ok()
-                .is_none_or(|key| key.trim().is_empty())
+            .ok()
+            .is_none_or(|key| key.trim().is_empty())
         {
             return Ok((None, None));
         }
         let (_, timeout) = duration(&self.timeout, 1)?;
         let (_, pull) = duration(&self.pull_interval, 1)?;
-        let lists = Lists::open(&Config {
-            mode: self.mode,
-            api_url: self.api_url.clone(),
-            timeout_seconds: timeout.as_secs().div_ceil(1) + u64::from(timeout.subsec_nanos() != 0),
-            pull_interval_seconds: pull.as_secs() + u64::from(pull.subsec_nanos() != 0),
-            ..Config::default()
-        })?;
+        let lists = Lists::open_with_timing(
+            &Config {
+                mode: self.mode,
+                api_url: self.api_url.clone(),
+                ..Config::default()
+            },
+            timeout,
+            pull,
+        )?;
         if !self.push_enabled {
             return Ok((lists, None));
         }

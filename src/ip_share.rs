@@ -96,6 +96,18 @@ struct Page {
 
 impl Lists {
     pub fn open(cfg: &Config) -> Result<Option<Arc<Self>>, Box<dyn std::error::Error>> {
+        Self::open_with_timing(
+            cfg,
+            Duration::from_secs(cfg.timeout_seconds),
+            Duration::from_secs(cfg.pull_interval_seconds),
+        )
+    }
+
+    pub(super) fn open_with_timing(
+        cfg: &Config,
+        timeout: Duration,
+        pull_interval: Duration,
+    ) -> Result<Option<Arc<Self>>, Box<dyn std::error::Error>> {
         if cfg.mode == ShareMode::Off {
             if cfg.push.enabled {
                 return Err("ip_share.push.enabled requires monitor or block mode".into());
@@ -127,11 +139,13 @@ impl Lists {
         }
         let mut key = HeaderValue::from_str(raw_key).map_err(|_| "invalid WAF_SERVICE_API_KEY")?;
         key.set_sensitive(true);
-        if !(1..=60).contains(&cfg.timeout_seconds) || cfg.pull_interval_seconds == 0 {
+        if !(Duration::from_secs(1)..=Duration::from_secs(60)).contains(&timeout)
+            || pull_interval < Duration::from_secs(1)
+        {
             return Err("invalid ip_share timing".into());
         }
         let client = Client::builder()
-            .timeout(Duration::from_secs(cfg.timeout_seconds))
+            .timeout(timeout)
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
         cfg.push.validate()?;
@@ -140,7 +154,7 @@ impl Lists {
             client,
             base,
             key,
-            interval: Duration::from_secs(cfg.pull_interval_seconds),
+            interval: pull_interval,
             attackers: ArcSwap::default(),
             trusted: ArcSwap::default(),
             matched: AtomicU64::new(0),
