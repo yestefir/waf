@@ -14,7 +14,7 @@ use std::{
 
 use axum::{
     Json, Router,
-    body::Body,
+    body::{Body, HttpBody},
     extract::State,
     http::{Request, StatusCode, header},
     middleware::{self, Next},
@@ -208,6 +208,20 @@ async fn response_policy(request: Request<Body>, next: Next) -> Response {
         "no-store".parse().expect("valid cache header"),
     );
     if head_request {
+        let status = response.status();
+        if status != StatusCode::NO_CONTENT
+            && status != StatusCode::NOT_MODIFIED
+            && !response.headers().contains_key(header::CONTENT_LENGTH)
+            && let Some(length) = response
+                .body()
+                .size_hint()
+                .exact()
+                .filter(|length| *length > 0)
+        {
+            response
+                .headers_mut()
+                .insert(header::CONTENT_LENGTH, length.into());
+        }
         *response.body_mut() = Body::empty();
     }
     response
