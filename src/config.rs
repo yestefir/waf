@@ -480,10 +480,11 @@ impl Config {
         {
             return Err("invalid reputation policy or missing postgres.url".into());
         }
-        if self.postgres.retention_days <= 0 || self.postgres.purge_interval_minutes == 0 {
-            return Err(
-                "postgres retention_days and purge_interval_minutes must be positive".into(),
-            );
+        if self.postgres.retention_days <= 0 {
+            self.postgres.retention_days = 90;
+        }
+        if self.postgres.purge_interval_minutes <= 0 {
+            self.postgres.purge_interval_minutes = 60;
         }
         if !valid_migration_table(&self.postgres.migrations_table) {
             return Err(format!(
