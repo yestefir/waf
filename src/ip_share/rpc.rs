@@ -84,8 +84,7 @@ struct Policy {
 
 impl Settings {
     fn configure(&self) -> Result<(Option<Arc<Lists>>, Option<Policy>), Box<dyn Error>> {
-        if self.mode == ShareMode::Off
-            || std::env::var("WAF_SERVICE_API_KEY")
+        if std::env::var("WAF_SERVICE_API_KEY")
                 .ok()
                 .is_none_or(|key| key.trim().is_empty())
         {
