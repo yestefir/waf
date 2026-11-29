@@ -20,7 +20,7 @@ pub fn go_regex_pattern(pattern: &str) -> String {
     let (pattern, invalid_inline_flags) = normalize_go_inline_flags(&pattern);
     let (pattern, invalid_repeat_size) = normalize_go_repeat_syntax(&pattern);
     let mut output = String::with_capacity(pattern.len());
-    let invalid_syntax = invalid_capture_name
+    let mut invalid_syntax = invalid_capture_name
         || invalid_inline_flags
         || invalid_repeat_size
         || has_invalid_go_unicode_properties(&pattern);
@@ -58,6 +58,11 @@ pub fn go_regex_pattern(pattern: &str) -> String {
                 previous_unescaped = None;
                 continue;
             }
+            if matches!(next, '<' | '>') {
+                output.push_str(if next == '<' { r"\x{3C}" } else { r"\x{3E}" });
+                previous_unescaped = None;
+                continue;
+            }
             if !in_class {
                 let replacement = match next {
                     'b' => Some(r"(?-u:\b)"),
@@ -83,7 +88,6 @@ pub fn go_regex_pattern(pattern: &str) -> String {
                     'D' => Some("[^0-9]"),
                     's' => Some(r"\x09-\x0D "),
                     'S' => Some(r"[^\x09-\x0D ]"),
-                    'b' => Some(r"\x08"),
                     _ => None,
                 };
                 if let Some(replacement) = replacement {
@@ -91,6 +95,9 @@ pub fn go_regex_pattern(pattern: &str) -> String {
                     previous_unescaped = None;
                     continue;
                 }
+            }
+            if in_class && next == 'b' {
+                invalid_syntax = true;
             }
             output.push('\\');
             output.push(next);
