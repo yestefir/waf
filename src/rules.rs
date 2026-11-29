@@ -331,6 +331,7 @@ pub struct Rule {
     pub severity: String,
     regex: Regex,
     targets: Vec<Target>,
+    targets_present: bool,
     min_status: u16,
     description: Option<String>,
 }
@@ -356,6 +357,9 @@ pub struct RuleSet {
     requests: Vec<Rule>,
     responses: Vec<Rule>,
     user_agents: Vec<Rule>,
+    request_patterns_present: bool,
+    response_patterns_present: bool,
+    user_agent_patterns_present: bool,
 }
 
 impl RuleSet {
@@ -430,11 +434,6 @@ impl RuleSet {
         seen: &mut HashSet<String>,
         source: &str,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let target = match kind {
-            Kind::Request => &mut self.requests,
-            Kind::Response => &mut self.responses,
-            Kind::UserAgents => &mut self.user_agents,
-        };
         for (index, pattern) in patterns.into_iter().enumerate() {
             let error = |message: String| format!("{source} pattern {index}: {message}");
             if pattern.name.trim().is_empty() {
@@ -469,6 +468,7 @@ impl RuleSet {
             if pattern.min_status != 0 && !(100..=599).contains(&pattern.min_status) {
                 return Err(error("min_status must be an HTTP status code".into()).into());
             }
+            let targets_present = pattern.targets.is_some();
             let targets = pattern
                 .targets
                 .unwrap_or_default()
@@ -481,21 +481,42 @@ impl RuleSet {
             if !seen.insert(pattern.name.clone()) {
                 return Err(error(format!("duplicate rule name {:?}", pattern.name)).into());
             }
-            target.push(Rule {
+            let rule = Rule {
                 name: pattern.name,
                 category: pattern.category,
                 severity,
                 regex,
                 targets,
+                targets_present,
                 min_status: pattern.min_status as u16,
                 description: pattern.description,
-            });
+            };
+            match kind {
+                Kind::Request => {
+                    self.request_patterns_present = true;
+                    self.requests.push(rule);
+                }
+                Kind::Response => {
+                    self.response_patterns_present = true;
+                    self.responses.push(rule);
+                }
+                Kind::UserAgents => {
+                    self.user_agent_patterns_present = true;
+                    self.user_agents.push(rule);
+                }
+            }
         }
         Ok(())
     }
 
     pub fn from_patterns(patterns: RulePatterns) -> Result<Self, Box<dyn Error + Send + Sync>> {
+        let requests_present = patterns.requests.is_some();
+        let responses_present = patterns.responses.is_some();
+        let user_agents_present = patterns.user_agents.is_some();
         let mut set = Self::default();
+        set.request_patterns_present = requests_present;
+        set.response_patterns_present = responses_present;
+        set.user_agent_patterns_present = user_agents_present;
         let mut seen = HashSet::new();
         for (kind, entries) in [
             (Kind::Request, patterns.requests),
@@ -514,30 +535,34 @@ impl RuleSet {
 
     pub fn patterns(&self) -> RulePatterns {
         let patterns = |rules: &[Rule]| {
-            Some(
-                rules
-                    .iter()
-                    .map(|rule| Pattern {
-                        name: rule.name.clone(),
-                        category: rule.category.clone(),
-                        pattern: rule.regex.as_str().into(),
-                        targets: Some(
-                            rule.targets
-                                .iter()
-                                .map(|target| target.as_str().to_owned())
-                                .collect(),
-                        ),
-                        severity: Some(rule.severity.clone()),
-                        description: Some(rule.description.clone().unwrap_or_default()),
-                        min_status: i64::from(rule.min_status),
-                    })
-                    .collect(),
-            )
+            rules
+                .iter()
+                .map(|rule| Pattern {
+                    name: rule.name.clone(),
+                    category: rule.category.clone(),
+                    pattern: rule.regex.as_str().into(),
+                    targets: rule.targets_present.then(|| {
+                        rule.targets
+                            .iter()
+                            .map(|target| target.as_str().to_owned())
+                            .collect()
+                    }),
+                    severity: Some(rule.severity.clone()),
+                    description: Some(rule.description.clone().unwrap_or_default()),
+                    min_status: i64::from(rule.min_status),
+                })
+                .collect::<Vec<_>>()
         };
         RulePatterns {
-            requests: patterns(&self.requests),
-            responses: patterns(&self.responses),
-            user_agents: patterns(&self.user_agents),
+            requests: self
+                .request_patterns_present
+                .then(|| patterns(&self.requests)),
+            responses: self
+                .response_patterns_present
+                .then(|| patterns(&self.responses)),
+            user_agents: self
+                .user_agent_patterns_present
+                .then(|| patterns(&self.user_agents)),
         }
     }
 
