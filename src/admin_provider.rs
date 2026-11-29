@@ -613,7 +613,7 @@ async fn dispatch(
             let Ok(ip) = raw_ip.trim().parse::<std::net::IpAddr>() else {
                 return make_response(400, json!({"error":"geçerli bir IP adresi gerekli"}));
             };
-            let ip = canonical_ip(ip);
+            let ip = ip.to_string();
             let hours = match input.get("hours") {
                 None => 0,
                 Some(v) => match v.as_i64() {
@@ -662,7 +662,7 @@ async fn dispatch(
             let Ok(ip) = raw_ip.trim().parse::<std::net::IpAddr>() else {
                 return make_response(400, json!({"error":"ip gerekli"}));
             };
-            let ip = canonical_ip(ip);
+            let ip = ip.to_string();
             if client
                 .call_with_context_timeout::<_, Value>(
                     &context,
