@@ -543,6 +543,9 @@ impl Service {
                 .as_deref()
                 .and_then(|uri| uri.parse().ok())
                 .ok_or_else(|| Status::unknown("invalid challenge URI"))?;
+            if input.method.as_deref().unwrap_or_default().is_empty() {
+                return Err(Status::unknown("method required"));
+            }
             let method = input
                 .method
                 .as_deref()
