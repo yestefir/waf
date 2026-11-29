@@ -115,12 +115,7 @@ impl PgConnectOptions {
                 "service" | "servicefile" => {}
 
                 "options" => {
-                    if let Some(options) = options.options.as_mut() {
-                        options.push(' ');
-                        options.push_str(&value);
-                    } else {
-                        options.options = Some(value.to_string());
-                    }
+                    options.options = Some(value.into_owned());
                 }
 
                 k if k.starts_with("options[") => {
