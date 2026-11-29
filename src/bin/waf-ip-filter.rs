@@ -6,7 +6,7 @@ use serde::{Deserialize, Deserializer, Serialize, de::Visitor};
 use serde_json::{json, value::RawValue};
 use tonic::Status;
 use waf::{
-    client_ip::deserialize_networks,
+    client_ip::parse_networks,
     module::{self, CallContext, Hooks, Manifest, Request},
     rules::{GO_REGEX_NEST_LIMIT, GO_REGEX_SIZE_LIMIT, go_regex_error, go_regex_pattern},
 };
@@ -14,10 +14,8 @@ use waf::{
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Config {
-    #[serde(deserialize_with = "deserialize_networks")]
-    allow: Vec<IpNet>,
-    #[serde(deserialize_with = "deserialize_networks")]
-    block: Vec<IpNet>,
+    allow: Vec<String>,
+    block: Vec<String>,
     blocked_user_agents: Option<Vec<String>>,
     #[serde(deserialize_with = "deserialize_go_bool")]
     block_empty_user_agent: bool,
@@ -104,6 +102,10 @@ struct Filter {
 
 impl Filter {
     fn new(config: Config) -> Result<Self, String> {
+        let allow =
+            parse_networks(&config.allow).map_err(|error| format!("ip_filter.allow: {error}"))?;
+        let block =
+            parse_networks(&config.block).map_err(|error| format!("ip_filter.block: {error}"))?;
         let blocked_user_agents = config
             .blocked_user_agents
             .unwrap_or_default()
@@ -124,8 +126,8 @@ impl Filter {
             })
             .collect::<Result<_, _>>()?;
         Ok(Self {
-            allow: NetworkIndex::new(config.allow),
-            block: NetworkIndex::new(config.block),
+            allow: NetworkIndex::new(allow),
+            block: NetworkIndex::new(block),
             blocked_user_agents,
             block_empty_user_agent: config.block_empty_user_agent,
         })

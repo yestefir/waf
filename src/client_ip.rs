@@ -150,21 +150,26 @@ fn mapped_v4(address: u32) -> u128 {
 pub fn deserialize_networks<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Vec<IpNet>, D::Error> {
-    Option::<Vec<String>>::deserialize(deserializer)?
-        .unwrap_or_default()
-        .into_iter()
+    let values = Option::<Vec<String>>::deserialize(deserializer)?.unwrap_or_default();
+    parse_networks(&values).map_err(de::Error::custom)
+}
+
+pub fn parse_networks(values: &[String]) -> Result<Vec<IpNet>, String> {
+    values
+        .iter()
         .map(|value| {
             let network = if let Ok(network) = value.parse::<IpNet>() {
                 network
             } else {
-                match value.parse::<IpAddr>().map_err(|_| {
-                    de::Error::custom(format!("invalid IP address or CIDR {value:?}"))
-                })? {
-                    IpAddr::V4(address) => IpNet::from(IpAddr::V4(address)),
-                    IpAddr::V6(address) if address.to_ipv4_mapped().is_some() => {
-                        IpNet::V6(ipnet::Ipv6Net::new(address, 32).map_err(de::Error::custom)?)
+                match value.parse::<IpAddr>() {
+                    Ok(IpAddr::V4(address)) => IpNet::from(IpAddr::V4(address)),
+                    Ok(IpAddr::V6(address)) if address.to_ipv4_mapped().is_some() => IpNet::V6(
+                        ipnet::Ipv6Net::new(address, 32).map_err(|error| error.to_string())?,
+                    ),
+                    Ok(IpAddr::V6(address)) => IpNet::from(IpAddr::V6(address)),
+                    Err(_) => {
+                        return Err(format!("invalid CIDR address: {value}"));
                     }
-                    IpAddr::V6(address) => IpNet::from(IpAddr::V6(address)),
                 }
             };
             if let IpNet::V6(v6) = network
@@ -173,7 +178,7 @@ pub fn deserialize_networks<'de, D: Deserializer<'de>>(
             {
                 return ipnet::Ipv4Net::new(ip, v6.prefix_len() - 96)
                     .map(IpNet::V4)
-                    .map_err(de::Error::custom);
+                    .map_err(|error| error.to_string());
             }
             Ok(network)
         })
