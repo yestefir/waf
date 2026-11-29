@@ -453,9 +453,9 @@ impl Database {
 
     pub async fn is_banned(&self, ip: &str) -> Result<bool, sqlx::Error> {
         let pool = self.migrated_pool()?;
-        time::timeout(QUERY_TIMEOUT, sqlx::query_scalar(
+        sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM waf_ip_bans WHERE ip = $1 AND (expires_at IS NULL OR expires_at > now()))"
-        ).bind(ip).fetch_one(pool)).await.map_err(|_| sqlx::Error::PoolTimedOut)?
+        ).bind(ip).fetch_one(pool).await
     }
 
     pub async fn add_ban(
