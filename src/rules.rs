@@ -228,11 +228,25 @@ fn normalize_go_repeat_syntax(pattern: &str) -> (String, bool) {
             previous_unescaped = None;
             continue;
         }
+        let starts_posix_class = in_class
+            && ch == '['
+            && chars.get(index + 1) == Some(&':')
+            && chars
+                .get(index + 2..)
+                .is_some_and(|remaining| remaining.windows(2).any(|pair| pair == [':', ']']));
+        if in_class && ch == '[' && !starts_posix_class {
+            output.push_str(r"\x{5B}");
+            class_last_simple = true;
+            class_first = false;
+            index += 1;
+            previous_unescaped = None;
+            continue;
+        }
         let opens_class = ch == '[' && !in_class;
         let closes_posix_class = ch == ']' && in_posix_class && previous_unescaped == Some(':');
         let closes_class = ch == ']' && in_class && !in_posix_class && !class_first;
         if ch == '[' {
-            if in_class && chars.get(index + 1) == Some(&':') {
+            if starts_posix_class {
                 in_posix_class = true;
             } else if !in_class {
                 in_class = true;
