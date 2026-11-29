@@ -23,7 +23,7 @@ struct Config {
 
 struct Resolve {
     remote_addr: String,
-    header: Option<BTreeMap<String, Option<Vec<String>>>>,
+    header: Option<BTreeMap<String, Option<Vec<Option<String>>>>>,
 }
 
 impl<'de> Deserialize<'de> for Resolve {
@@ -71,7 +71,7 @@ impl<'de> Deserialize<'de> for Resolve {
                             request.header = None;
                         } else {
                             let fields = serde_json::from_str::<
-                                BTreeMap<String, Option<Vec<String>>>,
+                                BTreeMap<String, Option<Vec<Option<String>>>>,
                             >(raw.get())
                             .map_err(serde::de::Error::custom)?;
                             request
@@ -153,12 +153,12 @@ fn resolve(resolver: &Resolver, value: Box<RawValue>) -> Result<Resolved, Status
         .get("X-Forwarded-For")
         .and_then(Option::as_ref)
         .and_then(|values| values.first())
-        .map(String::as_str);
+        .and_then(Option::as_deref);
     let cloudflare = header
         .get("Cf-Connecting-Ip")
         .and_then(Option::as_ref)
         .and_then(|values| values.first())
-        .map(String::as_str);
+        .and_then(Option::as_deref);
     if forwarded.is_some_and(|value| {
         value.len() > 16384 || value.bytes().filter(|byte| *byte == b',').count() >= 64
     }) || cloudflare.is_some_and(|value| value.len() > 128)
