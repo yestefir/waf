@@ -134,12 +134,10 @@ impl Maintenance {
         let redis = if config.redis_url.is_empty() {
             None
         } else {
-            let mut url =
-                url::Url::parse(&config.redis_url).map_err(|_| "invalid maintenance.redis_url")?;
+            let mut url = parse_redis_url(&config.redis_url)?;
             let tcp = matches!(url.scheme(), "redis" | "rediss");
             let unix = url.scheme() == "unix";
             if !(tcp || unix)
-                || tcp && url.host().is_none()
                 || unix && url.path().is_empty()
                 || config.state_key.is_empty()
                 || config.version_key.is_empty()
@@ -195,6 +193,20 @@ impl Maintenance {
             let db = option("db")
                 .filter(|value| !value.is_empty())
                 .map(str::to_owned);
+            if tcp {
+                let path = percent_encoding::percent_decode_str(url.path()).decode_utf8_lossy();
+                let path_parts = path
+                    .split('/')
+                    .filter(|part| !part.is_empty())
+                    .collect::<Vec<_>>();
+                if path_parts.len() > 1
+                    || path_parts
+                        .first()
+                        .is_some_and(|value| value.parse::<i64>().is_err())
+                {
+                    return Err("invalid maintenance Redis database path".into());
+                }
+            }
             let protocol = option("protocol")
                 .and_then(|value| value.parse::<i64>().ok())
                 .filter(|protocol| *protocol >= 2)
@@ -423,6 +435,26 @@ end
 redis.call('MSET', KEYS[1], ARGV[1], KEYS[2], ARGV[2])
 return 1
 ";
+
+fn parse_redis_url(value: &str) -> Result<url::Url, Box<dyn std::error::Error>> {
+    let url = url::Url::parse(value);
+    if let Ok(url) = url {
+        return Ok(url);
+    }
+    let Some((scheme, remainder)) = value.split_once("://") else {
+        return Err("invalid maintenance.redis_url".into());
+    };
+    if !matches!(scheme, "redis" | "rediss")
+        || remainder
+            .split(['/', '?', '#'])
+            .next()
+            .is_some_and(|authority| !authority.is_empty())
+    {
+        return Err("invalid maintenance.redis_url".into());
+    }
+    url::Url::parse(&format!("{scheme}://localhost{remainder}"))
+        .map_err(|_| "invalid maintenance.redis_url".into())
+}
 
 fn validate_redis_query(query: &[(String, String)]) -> Result<(), Box<dyn std::error::Error>> {
     const INTEGER_OPTIONS: &[&str] = &[
