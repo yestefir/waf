@@ -362,7 +362,7 @@ pub(crate) async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<
                         return service.dispatch(method, Value::Null);
                     }
                     let value = serde_json::from_str::<Value>(raw.get())
-                        .map_err(|_| Status::invalid_argument("invalid module payload"))?;
+                        .map_err(|error| Status::unknown(error.to_string()))?;
                     service.dispatch(method, value)
                 }
             })?;

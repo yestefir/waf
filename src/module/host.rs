@@ -102,7 +102,7 @@ impl HostBuilder {
                 let handler = handler.clone();
                 Box::pin(async move {
                     let value = serde_json::from_str::<Value>(raw.get())
-                        .map_err(|_| Status::invalid_argument("invalid module payload"))?;
+                        .map_err(|error| Status::unknown(error.to_string()))?;
                     encode(handler(value).await?)
                 })
             }),
@@ -138,7 +138,7 @@ impl HostBuilder {
                 let handler = handler.clone();
                 Box::pin(async move {
                     let value = serde_json::from_str::<Value>(raw.get())
-                        .map_err(|_| Status::invalid_argument("invalid module payload"))?;
+                        .map_err(|error| Status::unknown(error.to_string()))?;
                     encode(handler(context, value).await?)
                 })
             }),

@@ -169,3 +169,4 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 - SDK Stop hook panic’leri Go `call` recover sınırındaki gibi `Internal: module handler failed` mesajını kullanıyor.
 - SDK `runtime.configure`, `Configuration` değerini ara JSON map’ine dönüştürmeden çözümlüyor; yinelenen/case-insensitive `peers` alanları Go gibi kaynak sırasıyla birleştiriliyor.
 - Core `CreateConfig`, Go `modruntime.CreateConfig` gibi şablonda yalnızca bir YAML belgesini kabul ediyor, mevcut hedef türünden bağımsız `false` döndürüyor ve dosyayı doğrudan exclusive-create ile yazıyor; eksik/boş şablon hataları dosya yolunu içeriyor.
+- SDK `handle`/`handle_with_context` ve `challenge-agear` JSON handler decode hataları, Go handler’larının plain error dönüşü gibi `Unknown` gRPC koduyla dönüyor.
