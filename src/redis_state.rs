@@ -43,6 +43,7 @@ pub enum Error {
     Invalid(&'static str),
     Busy,
     Timeout,
+    Closed,
     Redis(redis::RedisError),
 }
 
@@ -52,6 +53,7 @@ impl fmt::Display for Error {
             Self::Invalid(message) => f.write_str(message),
             Self::Busy => f.write_str("redis: connection pool timeout"),
             Self::Timeout => f.write_str("Redis state operation timed out"),
+            Self::Closed => f.write_str("redis: client is closed"),
             Self::Redis(err) => match (err.code(), err.detail()) {
                 (Some(code), Some(detail)) => write!(f, "{code} {detail}"),
                 (Some(code), None) => f.write_str(code),
@@ -93,6 +95,7 @@ struct State {
     max_retries: usize,
     min_retry_delay: Duration,
     max_retry_delay: Duration,
+    closed: AtomicBool,
     increment: Script,
     compare_set: Script,
     rate_limit: Script,
@@ -359,6 +362,7 @@ impl Store {
                 max_retries,
                 min_retry_delay,
                 max_retry_delay,
+                closed: AtomicBool::new(false),
                 increment: Script::new(INCREMENT),
                 compare_set: Script::new(COMPARE_SET),
                 rate_limit: Script::new(include_str!("rate_limit.lua")),
@@ -369,6 +373,22 @@ impl Store {
     pub async fn ping(&self) -> Result<(), Error> {
         let _: () = self.query(&redis::cmd("PING")).await?;
         Ok(())
+    }
+
+    pub fn close(&self) {
+        if self.state.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        for slot in self.state.connections.iter() {
+            let mut connection = slot
+                .connection
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *connection = None;
+            slot.connected.store(false, Ordering::Relaxed);
+            *slot.expires_at.lock().expect("Redis slot expiration") = None;
+        }
+        self.state.available.notify_waiters();
     }
 
     pub async fn get(&self, key: &str) -> Result<Option<String>, Error> {
@@ -555,6 +575,9 @@ impl Store {
         let pool_deadline =
             (tokio::time::Instant::now() + self.state.pool_timeout).min(operation_deadline);
         loop {
+            if self.state.closed.load(Ordering::Acquire) {
+                return Err(Error::Closed);
+            }
             let notified = self.state.available.notified();
             let mut order = (0..self.state.connections.len()).collect::<Vec<_>>();
             order.sort_by(|left, right| {
@@ -862,7 +885,7 @@ fn redis_error_should_retry(error: &Error) -> bool {
     match error {
         Error::Busy => true,
         Error::Redis(error) => redis_command_should_retry(error),
-        Error::Invalid(_) | Error::Timeout => false,
+        Error::Invalid(_) | Error::Timeout | Error::Closed => false,
     }
 }
 

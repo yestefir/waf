@@ -230,10 +230,19 @@ async fn main() -> std::process::ExitCode {
                 dispatch(store.clone(), method, input, context)
             })?;
         }
+        let preflight_store = store.clone();
+        let stop_store = store.clone();
         Ok(Hooks {
             preflight: Some(std::sync::Arc::new(move |_| {
-                let store = store.clone();
+                let store = preflight_store.clone();
                 Box::pin(async move { store.ping().await.map_err(status) })
+            })),
+            stop: Some(std::sync::Arc::new(move |_| {
+                let store = stop_store.clone();
+                Box::pin(async move {
+                    store.close();
+                    Ok(())
+                })
             })),
             ..Hooks::default()
         })
