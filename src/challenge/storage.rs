@@ -54,6 +54,17 @@ impl Storage {
         }
     }
 
+    pub async fn get_for(
+        &self,
+        context: Option<&CallContext>,
+        key: &str,
+    ) -> Result<Option<String>, StorageError> {
+        match context {
+            Some(context) => self.get_with_context(context, key).await,
+            None => self.get(key).await,
+        }
+    }
+
     pub async fn compare_and_swap(
         &self,
         key: &str,
@@ -105,6 +116,23 @@ impl Storage {
                     .await?;
                 Ok(reply.updated)
             }
+        }
+    }
+
+    pub async fn compare_and_swap_for(
+        &self,
+        context: Option<&CallContext>,
+        key: &str,
+        expected: Option<&str>,
+        value: &str,
+        ttl: Duration,
+    ) -> Result<bool, StorageError> {
+        match context {
+            Some(context) => {
+                self.compare_and_swap_with_context(context, key, expected, value, ttl)
+                    .await
+            }
+            None => self.compare_and_swap(key, expected, value, ttl).await,
         }
     }
 }

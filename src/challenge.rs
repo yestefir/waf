@@ -1073,8 +1073,22 @@ impl Challenge {
         database: Option<&Database>,
         decision: &Decision,
     ) -> Response<Body> {
+        self.verify_with_context(scope, request, database, decision, None)
+            .await
+    }
+
+    pub async fn verify_with_context(
+        &self,
+        scope: &Scope,
+        request: http::Request<Body>,
+        database: Option<&Database>,
+        decision: &Decision,
+        context: Option<&CallContext>,
+    ) -> Response<Body> {
         self.attempts.fetch_add(1, Relaxed);
-        let response = self.handle_proof(scope, request, database, decision).await;
+        let response = self
+            .handle_proof(scope, request, database, decision, context)
+            .await;
         if let Some(reason) = response
             .headers()
             .get("x-waf-challenge-failure")
@@ -1091,6 +1105,7 @@ impl Challenge {
         request: http::Request<Body>,
         database: Option<&Database>,
         decision: &Decision,
+        context: Option<&CallContext>,
     ) -> Response<Body> {
         if request.method() != Method::POST {
             let mut response = reject(
@@ -1168,7 +1183,10 @@ impl Challenge {
         let Ok(proof) = serde_json::from_slice::<Submission>(&body) else {
             return reject(StatusCode::BAD_REQUEST, "body", "bad request");
         };
-        match self.verify_proof(scope, proof, database, decision).await {
+        match self
+            .verify_proof(scope, proof, database, decision, context)
+            .await
+        {
             Ok(cookie) => {
                 self.verified.fetch_add(1, Relaxed);
                 let mut response = json_response(StatusCode::OK, serde_json::json!({"ok":true}));
@@ -1195,6 +1213,7 @@ impl Challenge {
         proof: Submission,
         database: Option<&Database>,
         decision: &Decision,
+        context: Option<&CallContext>,
     ) -> Result<String, Rejection> {
         let forbidden = |reason, message| rejection(StatusCode::FORBIDDEN, reason, message);
         let payload = self
@@ -1235,7 +1254,7 @@ impl Challenge {
             return Err(forbidden("expired", "token expired"));
         }
         let assessment = self
-            .assess(scope.ip, &scope.raw_ip, database, decision)
+            .assess_with_context(scope.ip, &scope.raw_ip, database, decision, context)
             .await
             .map_err(|_| storage_error())?;
         if timestamp <= assessment.signal.cutoff() {
@@ -1248,14 +1267,14 @@ impl Challenge {
             return Err(forbidden("target", "challenge target mismatch"));
         }
         if proof.behavior.webdriver {
-            if self.mark_risk(&scope.raw_ip).await.is_err() {
+            if self.mark_risk(&scope.raw_ip, context).await.is_err() {
                 return Err(storage_error());
             }
             return Err(forbidden("automation", "automated browser detected"));
         }
         if mode == ProofMode::Interactive {
             if !proof.behavior.valid() {
-                if self.mark_risk(&scope.raw_ip).await.is_err() {
+                if self.mark_risk(&scope.raw_ip, context).await.is_err() {
                     return Err(storage_error());
                 }
                 return Err(forbidden("interaction", "interaction verification failed"));
@@ -1267,14 +1286,14 @@ impl Challenge {
             }
         }
         if !valid_pow(&proof.token, &proof.nonce, difficulty) {
-            if self.mark_risk(&scope.raw_ip).await.is_err() {
+            if self.mark_risk(&scope.raw_ip, context).await.is_err() {
                 return Err(storage_error());
             }
             return Err(forbidden("solution", "invalid solution"));
         }
-        self.consume(&proof.token).await?;
+        self.consume(&proof.token, context).await?;
         let risk = self
-            .risk(scope.ip, &scope.raw_ip, database)
+            .risk_with_context(scope.ip, &scope.raw_ip, database, context)
             .await
             .map_err(|_| storage_error())?;
         if timestamp <= risk.cutoff() {
@@ -1286,7 +1305,7 @@ impl Challenge {
         } else {
             self.trust_ttl.min(self.risky_ttl)
         };
-        if !grants::grant_proof(self, &scope.raw_ip, timestamp, trust_ttl)
+        if !grants::grant_proof_with_context(self, &scope.raw_ip, timestamp, trust_ttl, context)
             .await
             .map_err(|_| storage_error())?
         {
@@ -1319,7 +1338,7 @@ impl Challenge {
         ))
     }
 
-    async fn consume(&self, token: &str) -> Result<(), Rejection> {
+    async fn consume(&self, token: &str, context: Option<&CallContext>) -> Result<(), Rejection> {
         let digest = digest(&SHA256, token.as_bytes());
         let mut hash = [0; 32];
         hash.copy_from_slice(digest.as_ref());
@@ -1354,7 +1373,8 @@ impl Challenge {
         }
         if let Some(redis) = &self.redis {
             let consumed = redis
-                .compare_and_swap(
+                .compare_and_swap_for(
+                    context,
                     &format!("{}:nonce:{}", self.prefix, hex(&hash)),
                     None,
                     "used",
@@ -1377,13 +1397,28 @@ impl Challenge {
         database: Option<&Database>,
         decision: &Decision,
     ) -> Result<Assessment, ()> {
+        self.assess_with_context(ip, raw_ip, database, decision, None)
+            .await
+    }
+
+    pub async fn assess_with_context(
+        &self,
+        ip: IpAddr,
+        raw_ip: &str,
+        database: Option<&Database>,
+        decision: &Decision,
+        context: Option<&CallContext>,
+    ) -> Result<Assessment, ()> {
         let external = async {
             match &self.reputation {
                 Some(provider) => provider.lookup(ip).await,
                 None => risk::Level::Clean,
             }
         };
-        let (local, external) = tokio::join!(self.risk(ip, raw_ip, database), external);
+        let (local, external) = tokio::join!(
+            self.risk_with_context(ip, raw_ip, database, context),
+            external
+        );
         let signal = local?;
         let level = if !self.risk_based {
             risk::Level::Clean
@@ -1413,11 +1448,12 @@ impl Challenge {
         })
     }
 
-    async fn risk(
+    async fn risk_with_context(
         &self,
         ip: IpAddr,
         raw_ip: &str,
         database: Option<&Database>,
+        context: Option<&CallContext>,
     ) -> Result<RiskSignal, ()> {
         let persistent = async {
             match database {
@@ -1428,7 +1464,7 @@ impl Challenge {
         let backend = async {
             match &self.redis {
                 Some(store) => store
-                    .get(&self.risk_key(raw_ip))
+                    .get_for(context, &self.risk_key(raw_ip))
                     .await
                     .map_err(|_| {
                         self.record_storage_error();
@@ -1442,9 +1478,11 @@ impl Challenge {
             }
         };
         let shared_trust = async {
-            grants::shared_risk_at(self, raw_ip).await.map_err(|()| {
-                self.record_storage_error();
-            })
+            grants::shared_risk_at_with_context(self, raw_ip, context)
+                .await
+                .map_err(|()| {
+                    self.record_storage_error();
+                })
         };
         let ((observed, vouched, banned), shared, trust) =
             tokio::try_join!(persistent, backend, shared_trust)?;
@@ -1474,11 +1512,11 @@ impl Challenge {
         )
     }
 
-    async fn mark_risk(&self, raw_ip: &str) -> Result<(), ()> {
+    async fn mark_risk(&self, raw_ip: &str, context: Option<&CallContext>) -> Result<(), ()> {
         let now = now_ms();
         let ttl = self.risk_retention();
         self.record_risk(raw_ip, now);
-        if grants::mark_shared_risk(self, raw_ip, now, ttl)
+        if grants::mark_shared_risk_with_context(self, raw_ip, now, ttl, context)
             .await
             .is_err()
         {

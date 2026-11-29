@@ -408,11 +408,12 @@ impl Service {
         if matches!(observation, Observation::Blocked) {
             let now = now_ms();
             self.challenge.record_risk(client_ip, now);
-            if super::grants::mark_shared_risk(
+            if super::grants::mark_shared_risk_with_context(
                 &self.challenge,
                 client_ip,
                 now,
                 self.challenge.risk_retention(),
+                Some(context),
             )
             .await
             .is_err()
@@ -574,7 +575,10 @@ impl Service {
                     &["old_ip", "new_ip", "ttl_seconds"],
                 )?
                 .unwrap_or_default();
-                let vouched = self.grants.issue(&self.challenge, request).await?;
+                let vouched = self
+                    .grants
+                    .issue_with_context(&self.challenge, request, Some(context))
+                    .await?;
                 return Ok(json!({"vouched": vouched}));
             }
             _ => {}
@@ -693,7 +697,7 @@ impl Service {
             *request.headers_mut() = headers;
             let response = self
                 .challenge
-                .verify(&scope, request, None, &decision)
+                .verify_with_context(&scope, request, None, &decision, Some(context))
                 .await;
             if gateway {
                 let blocked = response
@@ -718,7 +722,7 @@ impl Service {
         } else {
             let assessment = self
                 .challenge
-                .assess(ip, &input.ip, None, &decision)
+                .assess_with_context(ip, &input.ip, None, &decision, Some(context))
                 .await
                 .map_err(|_| Status::unknown("shared challenge storage unavailable"))?;
             let cleared = self.challenge.can_pass(&scope, &headers, &assessment)
@@ -728,7 +732,12 @@ impl Service {
                     && assessment.level != super::risk::Level::Malicious
                     && self
                         .grants
-                        .active(&self.challenge, &input.ip, &assessment.signal)
+                        .active_with_context(
+                            &self.challenge,
+                            &input.ip,
+                            &assessment.signal,
+                            Some(context),
+                        )
                         .await?);
             if operation == "challenge.clearance" || (gateway && cleared) {
                 return Ok(json!({"allowed": cleared}));

@@ -4,6 +4,7 @@ use ring::digest::{SHA256, digest};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use tonic::Status;
+use waf::module::CallContext;
 
 use super::{Challenge, RiskSignal, hex, now_ms};
 
@@ -69,17 +70,18 @@ pub(super) struct Vouch {
 pub(super) struct Grants(Mutex<HashMap<String, Grant>>);
 
 impl Grants {
-    pub async fn active(
+    pub async fn active_with_context(
         &self,
         challenge: &Challenge,
         raw_ip: &str,
         signal: &RiskSignal,
+        context: Option<&CallContext>,
     ) -> Result<bool, Status> {
         if signal.banned {
             return Ok(false);
         }
         let grant = if let Some(store) = &challenge.redis {
-            if let Some(state) = read_shared_optional(challenge, raw_ip).await? {
+            if let Some(state) = read_shared_optional(challenge, raw_ip, context).await? {
                 let now = OffsetDateTime::now_utc();
                 let risk_at = millis(state.risk_at);
                 return Ok(state.vouched
@@ -89,7 +91,7 @@ impl Grants {
                     && risk_at >= signal.risk_at);
             }
             let legacy = store
-                .get(&legacy_key(challenge, raw_ip))
+                .get_for(context, &legacy_key(challenge, raw_ip))
                 .await
                 .map_err(|_| store_unavailable(challenge))?;
             let legacy = legacy
@@ -114,7 +116,12 @@ impl Grants {
         }))
     }
 
-    pub async fn issue(&self, challenge: &Challenge, request: Vouch) -> Result<bool, Status> {
+    pub async fn issue_with_context(
+        &self,
+        challenge: &Challenge,
+        request: Vouch,
+        context: Option<&CallContext>,
+    ) -> Result<bool, Status> {
         let invalid = || {
             Status::unknown("valid new_ip, optional old_ip and ttl_seconds (1..604800) required")
         };
@@ -148,7 +155,7 @@ impl Grants {
                 .map_err(|_| invalid())?
                 .to_canonical();
             let risk = challenge
-                .risk(parsed, address, None)
+                .risk_with_context(parsed, address, None, context)
                 .await
                 .map_err(|_| unavailable())?;
             if risk.banned || risk.risk_at > cutoff {
@@ -167,7 +174,7 @@ impl Grants {
             let key = trust_key(challenge, &request.new_ip);
             for _ in 0..16 {
                 let previous = store
-                    .get(&key)
+                    .get_for(context, &key)
                     .await
                     .map_err(|_| store_unavailable(challenge))?;
                 let mut state = previous
@@ -194,7 +201,8 @@ impl Grants {
                     return Err(unavailable());
                 }
                 if store
-                    .compare_and_swap(
+                    .compare_and_swap_for(
+                        context,
                         &key,
                         previous.as_deref(),
                         &value,
@@ -227,17 +235,18 @@ impl Grants {
     }
 }
 
-pub(super) async fn grant_proof(
+pub(super) async fn grant_proof_with_context(
     challenge: &Challenge,
     raw_ip: &str,
     token_time: i64,
     ttl_seconds: i64,
+    context: Option<&CallContext>,
 ) -> Result<bool, ()> {
     let now = now_ms();
     if let Some(store) = &challenge.redis {
         let key = trust_key(challenge, raw_ip);
         for _ in 0..16 {
-            let previous = store.get(&key).await.map_err(|_| {
+            let previous = store.get_for(context, &key).await.map_err(|_| {
                 challenge.record_storage_error();
             })?;
             let mut state = previous
@@ -266,7 +275,8 @@ pub(super) async fn grant_proof(
                 return Err(());
             }
             if store
-                .compare_and_swap(
+                .compare_and_swap_for(
+                    context,
                     &key,
                     previous.as_deref(),
                     &value,
@@ -303,24 +313,31 @@ fn legacy_key(challenge: &Challenge, raw_ip: &str) -> String {
     format!("{}:vouch:{raw_ip}", challenge.prefix)
 }
 
-pub(super) async fn shared_risk_at(challenge: &Challenge, raw_ip: &str) -> Result<i64, ()> {
+pub(super) async fn shared_risk_at_with_context(
+    challenge: &Challenge,
+    raw_ip: &str,
+    context: Option<&CallContext>,
+) -> Result<i64, ()> {
     if challenge.redis.is_none() {
         return Ok(0);
     }
-    let state = read_shared(challenge, raw_ip).await.map_err(|_| ())?;
+    let state = read_shared(challenge, raw_ip, context)
+        .await
+        .map_err(|_| ())?;
     Ok(millis(state.risk_at))
 }
 
-pub(super) async fn mark_shared_risk(
+pub(super) async fn mark_shared_risk_with_context(
     challenge: &Challenge,
     raw_ip: &str,
     now: i64,
     ttl: Duration,
+    context: Option<&CallContext>,
 ) -> Result<(), ()> {
     let Some(store) = &challenge.redis else {
         return Ok(());
     };
-    mark_shared_risk_in(store, &challenge.prefix, raw_ip, now, ttl).await
+    mark_shared_risk_in_with_context(store, &challenge.prefix, raw_ip, now, ttl, context).await
 }
 
 pub(super) async fn mark_shared_risk_in(
@@ -330,9 +347,20 @@ pub(super) async fn mark_shared_risk_in(
     now: i64,
     ttl: Duration,
 ) -> Result<(), ()> {
+    mark_shared_risk_in_with_context(store, prefix, raw_ip, now, ttl, None).await
+}
+
+pub(super) async fn mark_shared_risk_in_with_context(
+    store: &super::Storage,
+    prefix: &str,
+    raw_ip: &str,
+    now: i64,
+    ttl: Duration,
+    context: Option<&CallContext>,
+) -> Result<(), ()> {
     let key = trust_key_prefix(prefix, raw_ip);
     for _ in 0..16 {
-        let previous = store.get(&key).await.map_err(|_| ())?;
+        let previous = store.get_for(context, &key).await.map_err(|_| ())?;
         let mut state = previous
             .as_deref()
             .map(decode_state)
@@ -353,7 +381,8 @@ pub(super) async fn mark_shared_risk_in(
             return Err(());
         }
         if store
-            .compare_and_swap(
+            .compare_and_swap_for(
+                context,
                 &key,
                 previous.as_deref(),
                 &value,
@@ -368,8 +397,12 @@ pub(super) async fn mark_shared_risk_in(
     Err(())
 }
 
-async fn read_shared(challenge: &Challenge, raw_ip: &str) -> Result<TrustState, Status> {
-    Ok(read_shared_optional(challenge, raw_ip)
+async fn read_shared(
+    challenge: &Challenge,
+    raw_ip: &str,
+    context: Option<&CallContext>,
+) -> Result<TrustState, Status> {
+    Ok(read_shared_optional(challenge, raw_ip, context)
         .await?
         .unwrap_or_else(TrustState::empty))
 }
@@ -377,12 +410,13 @@ async fn read_shared(challenge: &Challenge, raw_ip: &str) -> Result<TrustState, 
 async fn read_shared_optional(
     challenge: &Challenge,
     raw_ip: &str,
+    context: Option<&CallContext>,
 ) -> Result<Option<TrustState>, Status> {
     let Some(store) = &challenge.redis else {
         return Ok(None);
     };
     store
-        .get(&trust_key(challenge, raw_ip))
+        .get_for(context, &trust_key(challenge, raw_ip))
         .await
         .map_err(|_| store_unavailable(challenge))?
         .as_deref()
