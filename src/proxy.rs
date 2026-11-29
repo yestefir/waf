@@ -1695,21 +1695,41 @@ fn request_inspectable(media: &str) -> bool {
 }
 
 fn response_inspectable(headers: &HeaderMap) -> bool {
-    if headers.contains_key(header::CONTENT_ENCODING) {
+    if headers
+        .get(header::CONTENT_ENCODING)
+        .is_some_and(|value| !value.as_bytes().is_empty())
+    {
         return false;
     }
     let media = media_type(headers);
-    !matches!(
+    if matches!(
         media.as_str(),
-        "text/event-stream"
-            | "text/x-component"
-            | "text/css"
-            | "multipart/x-mixed-replace"
-            | "application/x-ndjson"
-            | "application/ndjson"
-            | "application/json-seq"
-    ) && !media.contains("javascript")
-        && request_inspectable(&media)
+        "application/x-ndjson" | "application/ndjson" | "application/json-seq"
+    ) {
+        return false;
+    }
+    if [
+        "text/event-stream",
+        "x-mixed-replace",
+        "text/x-component",
+        "javascript",
+        "text/css",
+    ]
+    .into_iter()
+    .any(|needle| header_contains_ascii(headers, &header::CONTENT_TYPE, needle))
+    {
+        return false;
+    }
+    request_inspectable(&media)
+}
+
+fn header_contains_ascii(headers: &HeaderMap, name: &HeaderName, needle: &str) -> bool {
+    headers.get(name).is_some_and(|value| {
+        value
+            .as_bytes()
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
+    })
 }
 
 fn strip_hop_headers(headers: &mut HeaderMap) {

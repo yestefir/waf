@@ -110,3 +110,4 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 - Proxy `max_buffered_body_bytes`, Go gibi signed integer olarak parse edilip `1..16777216` aralığında aynı doğrulama hatasıyla reddediliyor; sıfır varsayılanı koruyor.
 - Proxy modülünün read-header, idle, response-header ve upload timeout’ları Go `time.Duration` hassasiyetiyle runtime’a taşınıyor; response-header/upload sıfır değerleri Go varsayılanlarına dönüyor.
 - Ingress `read_header_timeout`, header okumasıyla sınırlı; `idle_timeout` aktif isteğin header deadline’ını kısaltmıyor ve response body tamamlandıktan sonra keep-alive bağlantısını kapatıyor.
+- Response inspection, boş `Content-Encoding` değerini Go `Header.Get` gibi yok sayıyor; stream, CSS ve mixed-replace yanıtlarını Go’nun tam başlıkta yaptığı case-insensitive alt dize kontrolleriyle bypass ediyor.
