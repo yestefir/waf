@@ -61,6 +61,7 @@ struct InitialLoad {
 }
 
 enum Refresh {
+    InitialComplete,
     Complete,
     MoreInitial,
     MoreChanges,
@@ -91,24 +92,40 @@ impl History {
         let mut flush = interval(Duration::from_secs(30), false);
         let mut purge = interval(Duration::from_secs(3600), false);
         let mut strike_at = None;
+        let mut startup_ready = false;
         loop {
             tokio::select! {
                 biased;
-                () = cancel.cancelled() => break,
-                () = wait_strike(strike_at) => {
+                () = cancel.cancelled(), if startup_ready => break,
+                () = wait_strike(strike_at), if startup_ready => {
                     strike_at = None;
                     self.flush(&controller, Some(&cancel)).await;
                 }
-                _ = flush.tick() => self.flush(&controller, Some(&cancel)).await,
+                _ = flush.tick(), if startup_ready => self.flush(&controller, Some(&cancel)).await,
                 _ = sync.tick() => {
+                    let was_initial = cursor.is_none();
                     let result = self.refresh(&controller, &mut cursor, &mut continuation, &mut initial).await;
                     match result {
+                        Ok(Refresh::InitialComplete) => {
+                            startup_ready = true;
+                            sync.reset();
+                            flush.reset();
+                            purge.reset();
+                        }
                         Ok(Refresh::MoreInitial) => sync.reset_after(Duration::ZERO),
                         Ok(Refresh::Complete | Refresh::MoreChanges) => sync.reset(),
-                        Err(error) => self.failed("refresh", error),
+                        Err(error) => {
+                            if was_initial {
+                                startup_ready = true;
+                                sync.reset();
+                                flush.reset();
+                                purge.reset();
+                            }
+                            self.failed("refresh", error);
+                        }
                     }
                 }
-                _ = purge.tick() => {
+                _ = purge.tick(), if startup_ready => {
                     let cutoff = stamp(now_ms() - (controller.config.known_active_seconds + 86_400) * 1000);
                     if let Err(error) = self.client.call_with_timeout::<_, u64>(
                         "postgres.visitors.purge", json!({"since": format(cutoff)}), RPC_TIMEOUT,
@@ -116,7 +133,7 @@ impl History {
                         self.failed("purge", error);
                     }
                 }
-                () = self.strikes.notified(), if strike_at.is_none() => {
+                () = self.strikes.notified(), if startup_ready && strike_at.is_none() => {
                     strike_at = Some(tokio::time::Instant::now() + Duration::from_secs(2));
                 }
             }
@@ -170,7 +187,7 @@ impl History {
                 let load = initial.take().expect("visitor load state");
                 controller.merge_records(load.records);
                 *cursor = Some(load.cursor);
-                return Ok(Refresh::Complete);
+                return Ok(Refresh::InitialComplete);
             }
             return Ok(Refresh::MoreInitial);
         };
