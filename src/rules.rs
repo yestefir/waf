@@ -170,7 +170,6 @@ impl<'a> Scope<'a> {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RuleFile {
     version: u32,
     kind: Kind,
@@ -181,7 +180,7 @@ struct RuleFile {
 }
 
 #[derive(Deserialize, Serialize)]
-#[serde(rename_all = "PascalCase", deny_unknown_fields)]
+#[serde(rename_all = "PascalCase")]
 pub struct Pattern {
     #[serde(alias = "name")]
     name: String,
