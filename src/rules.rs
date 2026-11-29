@@ -50,12 +50,6 @@ pub fn go_regex_pattern(pattern: &str) -> String {
                             chars.next();
                             break;
                         }
-                        Some('\\') => {
-                            quoted.push('\\');
-                            if let Some(ch) = chars.next() {
-                                quoted.push(ch);
-                            }
-                        }
                         Some(ch) => quoted.push(ch),
                         None => break,
                     }
