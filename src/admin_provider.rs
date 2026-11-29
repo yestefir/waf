@@ -1106,7 +1106,16 @@ async fn dispatch(
             };
             let vouched = result["vouched"].as_bool().unwrap_or(false);
             if let Some(db) = services.postgres.as_ref() {
-                let _=db.call_with_timeout::<_,Value>("postgres.identity.link",json!({"account_ref":account,"old_ip":old_ip,"new_ip":new_ip,"vouched":vouched}),Duration::from_secs(2)).await;
+                if let Err(error) = db
+                    .call_with_timeout::<_, Value>(
+                        "postgres.identity.link",
+                        json!({"account_ref":account,"old_ip":old_ip,"new_ip":new_ip,"vouched":vouched}),
+                        Duration::from_secs(2),
+                    )
+                    .await
+                {
+                    tracing::warn!(%error, "admin: identity link kaydedilemedi");
+                }
             }
             (200, json!({"vouched":vouched}))
         }
