@@ -1,8 +1,11 @@
-use std::{collections::BTreeSet, env, error::Error, ffi::OsString, sync::Arc};
+use std::{collections::BTreeSet, env, error::Error, ffi::OsString, fmt, sync::Arc};
 
 use ring::digest::{SHA256, digest};
-use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
-use serde_json::json;
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{DeserializeOwned, Error as DeError, IgnoredAny, MapAccess, Visitor},
+};
+use serde_json::{json, value::RawValue};
 use subtle::ConstantTimeEq;
 use tonic::Status;
 use waf::module::{self, Hooks, Manifest};
@@ -10,17 +13,20 @@ use waf::module::{self, Hooks, Manifest};
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
+    #[serde(default, deserialize_with = "null_default")]
     principals: Vec<Principal>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Principal {
+    #[serde(default, deserialize_with = "null_default")]
     id: String,
+    #[serde(default, deserialize_with = "null_default")]
     token_env: String,
     #[serde(default, deserialize_with = "null_default")]
     scopes: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     legacy_header: bool,
 }
 
@@ -31,15 +37,66 @@ struct Identity {
     legacy: bool,
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default)]
+#[derive(Default)]
 struct AuthRequest {
-    #[serde(deserialize_with = "null_default")]
     authorization: String,
-    #[serde(deserialize_with = "null_default")]
     legacy_token: String,
-    #[serde(deserialize_with = "null_default")]
     scope: String,
+}
+
+impl<'de> Deserialize<'de> for AuthRequest {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct AuthRequestVisitor;
+
+        impl<'de> Visitor<'de> for AuthRequestVisitor {
+            type Value = AuthRequest;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an authorization request object")
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E>
+            where
+                E: DeError,
+            {
+                Ok(AuthRequest::default())
+            }
+
+            fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+            where
+                M: MapAccess<'de>,
+            {
+                let mut request = AuthRequest::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    let value = map.next_value::<Box<RawValue>>()?;
+                    if value.get() == "null" {
+                        continue;
+                    }
+                    let field = if module::go_json_field_eq(&key, "authorization") {
+                        Some(&mut request.authorization)
+                    } else if module::go_json_field_eq(&key, "legacy_token") {
+                        Some(&mut request.legacy_token)
+                    } else if module::go_json_field_eq(&key, "scope") {
+                        Some(&mut request.scope)
+                    } else {
+                        None
+                    };
+                    if let Some(field) = field {
+                        *field = serde_json::from_str(value.get()).map_err(DeError::custom)?;
+                    } else {
+                        let _: IgnoredAny =
+                            serde_json::from_str(value.get()).map_err(DeError::custom)?;
+                    }
+                }
+                Ok(request)
+            }
+        }
+
+        deserializer.deserialize_any(AuthRequestVisitor)
+    }
 }
 
 fn null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
@@ -70,15 +127,24 @@ fn load(config: Config) -> Result<Vec<Identity>, Box<dyn Error>> {
         let hash: [u8; 32] = digest(&SHA256, token.as_bytes()).as_ref().try_into()?;
         let scopes: BTreeSet<_> = principal.scopes.into_iter().collect();
         if principal.id.is_empty()
-            || !ids.insert(principal.id.clone())
+            || ids.contains(&principal.id)
             || principal.token_env.is_empty()
             || token.len() < 32
             || token.trim() != token
-            || !hashes.insert(hash)
-            || scopes.contains("")
         {
-            return Err(format!("invalid principal or missing secret: {}", principal.id).into());
+            return Err(format!(
+                "invalid principal or missing secret (minimum 32 bytes): {}",
+                principal.id
+            )
+            .into());
         }
+        if !hashes.insert(hash) {
+            return Err("server principals must use distinct secrets".into());
+        }
+        if scopes.contains("") {
+            return Err("empty permission scope".into());
+        }
+        ids.insert(principal.id.clone());
         identities.push(Identity {
             id: principal.id,
             hash,
@@ -148,10 +214,10 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
     module::run_with_args(manifest, args, |host| {
         let config: Config = module::load_config(host.directory())?;
         let identities = Arc::new(load(config)?);
-        host.handle("server-auth.authorize", move |value| {
+        host.handle_raw("server-auth.authorize", move |raw| {
             let identities = identities.clone();
             async move {
-                let request = serde_json::from_value::<Option<AuthRequest>>(value)
+                let request = serde_json::from_str::<Option<AuthRequest>>(raw.get())
                     .map_err(|_| Status::invalid_argument("invalid authorization request"))?
                     .unwrap_or_default();
                 Ok(authorize(&identities, request))
