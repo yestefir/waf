@@ -13,7 +13,10 @@ use http::{HeaderMap, HeaderName, HeaderValue, Method, Uri, header};
 use percent_encoding::percent_decode_str;
 use regex::{Regex, RegexBuilder};
 use ring::digest::{Context, SHA256};
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize, Serialize,
+    de::{IgnoredAny, MapAccess, Visitor},
+};
 use serde_json::json;
 use time::{OffsetDateTime, serde::rfc3339};
 use tonic::Status;
@@ -174,8 +177,8 @@ impl RuleEngine {
         }
     }
 
-    async fn inspect(&self, phase: Phase, input: serde_json::Value) -> Result<Decision, Status> {
-        let request: Inspection = serde_json::from_value(normalize_inspection_keys(input))
+    async fn inspect(&self, phase: Phase, input: &str) -> Result<Decision, Status> {
+        let request: Inspection = serde_json::from_str(input)
             .map_err(|_| Status::unknown("invalid rule inspection request"))?;
         let body = request.body.as_deref().unwrap_or_default();
         if body.len() > self.max_inspect_bytes.div_ceil(3) * 4 {
@@ -187,29 +190,25 @@ impl RuleEngine {
         if body.len() > self.max_inspect_bytes {
             return Err(Status::unknown("inspection sample exceeds limit"));
         }
-        if request
-            .client_ip
-            .as_deref()
-            .and_then(|address| address.parse::<IpAddr>().ok())
-            .is_none()
-        {
+        if request.client_ip.parse::<IpAddr>().is_err() {
             return Err(Status::unknown("valid client_ip required"));
         }
         let current = self.snapshot.load_full();
         if matches!(phase, Phase::Response) {
             let scope = Scope::decoded(&current.categories, &self.exclusions, "", &request.uri);
-            let status = request.status.unwrap_or_default();
+            let status = request.status;
             return Ok(Decision::from_rule(
                 current.rules.response_body(status, &body, &scope),
             ));
         }
         let request_method = if matches!(phase, Phase::Request) {
+            let method = if request.method.is_empty() {
+                "GET"
+            } else {
+                request.method.as_str()
+            };
             Some(
-                request
-                    .method
-                    .as_deref()
-                    .filter(|method| !method.is_empty())
-                    .unwrap_or("GET")
+                method
                     .parse::<Method>()
                     .map_err(|_| Status::unknown("invalid request method"))?,
             )
@@ -222,7 +221,7 @@ impl RuleEngine {
             .map_err(|_| Status::unknown("invalid request URI"))?;
         let path = percent_decode_str(uri.path()).decode_utf8_lossy();
         if matches!(phase, Phase::Body) {
-            let method = request.method.as_deref().unwrap_or("");
+            let method = request.method.as_str();
             let scope = Scope::decoded(&current.categories, &self.exclusions, method, &path);
             return Ok(Decision::from_rule(
                 (!body.is_empty() && !self.skip_paths.iter().any(|regex| regex.is_match(&path)))
@@ -331,36 +330,88 @@ impl RuleEngine {
     }
 }
 
-fn normalize_inspection_keys(input: serde_json::Value) -> serde_json::Value {
-    let serde_json::Value::Object(fields) = input else {
-        return input;
-    };
-    let mut normalized = serde_json::Map::new();
-    for (key, value) in fields {
-        let key = match key.to_ascii_lowercase().as_str() {
-            "client_ip" => "client_ip",
-            "method" => "method",
-            "uri" => "uri",
-            "header" => "header",
-            "body" => "body",
-            "status" => "status",
-            _ => key.as_str(),
-        };
-        normalized.insert(key.to_owned(), value);
-    }
-    serde_json::Value::Object(normalized)
-}
-
-#[derive(Deserialize)]
+#[derive(Default)]
 struct Inspection {
-    #[serde(rename = "client_ip")]
-    client_ip: Option<String>,
-    method: Option<String>,
-    #[serde(default)]
+    client_ip: String,
+    method: String,
     uri: String,
     header: Option<HashMap<String, Option<Vec<Option<String>>>>>,
     body: Option<String>,
-    status: Option<i64>,
+    status: i64,
+}
+
+impl<'de> Deserialize<'de> for Inspection {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct InspectionVisitor;
+
+        impl<'de> Visitor<'de> for InspectionVisitor {
+            type Value = Inspection;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("an inspection request object or null")
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(Inspection::default())
+            }
+
+            fn visit_map<M>(self, mut fields: M) -> Result<Self::Value, M::Error>
+            where
+                M: MapAccess<'de>,
+            {
+                let mut request = Inspection::default();
+                while let Some(key) = fields.next_key::<String>()? {
+                    match key.to_ascii_lowercase().as_str() {
+                        "client_ip" => {
+                            if let Some(value) = fields.next_value::<Option<String>>()? {
+                                request.client_ip = value;
+                            }
+                        }
+                        "method" => {
+                            if let Some(value) = fields.next_value::<Option<String>>()? {
+                                request.method = value;
+                            }
+                        }
+                        "uri" => {
+                            if let Some(value) = fields.next_value::<Option<String>>()? {
+                                request.uri = value;
+                            }
+                        }
+                        "header" => {
+                            let value = fields
+                                .next_value::<Option<HashMap<String, Option<Vec<Option<String>>>>>>(
+                                )?;
+                            if let Some(value) = value {
+                                request
+                                    .header
+                                    .get_or_insert_with(HashMap::new)
+                                    .extend(value);
+                            } else {
+                                request.header = None;
+                            }
+                        }
+                        "body" => {
+                            request.body = fields.next_value::<Option<String>>()?;
+                        }
+                        "status" => {
+                            if let Some(value) = fields.next_value::<Option<i64>>()? {
+                                request.status = value;
+                            }
+                        }
+                        _ => {
+                            let _: IgnoredAny = fields.next_value()?;
+                        }
+                    }
+                }
+                Ok(request)
+            }
+        }
+
+        deserializer.deserialize_any(InspectionVisitor)
+    }
 }
 
 impl Inspection {
@@ -375,7 +426,7 @@ impl Inspection {
             }
             let name = HeaderName::from_bytes(name.as_bytes())
                 .map_err(|_| Status::unknown("invalid header name"))?;
-            for value in values.iter().flatten() {
+            for value in values.iter().flat_map(|values| values.iter()) {
                 let value = value.as_deref().unwrap_or_default();
                 result.append(
                     name.clone(),
@@ -503,9 +554,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
         );
         for (method, phase) in INSPECTIONS {
             let engine = engine.clone();
-            host.handle(method, move |input| {
+            host.handle_raw(method, move |input| {
                 let engine = engine.clone();
-                async move { engine.inspect(phase, input).await }
+                let input = input.get().to_owned();
+                async move { engine.inspect(phase, &input).await }
             })?;
         }
         let limit = engine.max_inspect_bytes;
