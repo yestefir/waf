@@ -371,7 +371,7 @@ impl Service {
         Ok(records.unwrap_or_default())
     }
 
-    async fn score(&self, context: &CallContext, ip: IpAddr) -> Result<Score, Status> {
+    async fn score(&self, context: &CallContext, ip: &str) -> Result<Score, Status> {
         self.call_for_request(context, "postgres.bans.check", json!({"ip": ip}))
             .await
     }
@@ -564,28 +564,17 @@ impl Service {
             return Ok(json!(self.list_for(context).await?));
         }
         let request = decode_request(&input)?;
-        let ip = request
-            .ip
-            .parse::<IpAddr>()
-            .map_err(|_| Status::unknown("invalid IP"))?
-            .to_canonical();
+        let ip = parse_go_ip(&request.ip).map_err(|_| Status::unknown("invalid IP"))?;
         match method {
-            "reputation.score" => return Ok(json!(self.score(context, ip).await?)),
+            "reputation.score" => return Ok(json!(self.score(context, &ip).await?)),
             "reputation.bans.add" => {
                 if !(0..=8760).contains(&request.hours) {
                     return Err(Status::unknown("invalid ban duration"));
                 }
                 let expiry = self
-                    .ban(
-                        Some(context),
-                        &ip.to_string(),
-                        &request.reason,
-                        "manual",
-                        request.hours,
-                    )
+                    .ban(Some(context), &ip, &request.reason, "manual", request.hours)
                     .await?;
                 let mut bans = self.bans.lock().await;
-                let ip = ip.to_string();
                 bans.bans.insert(ip.clone(), expiry);
                 bans.validated_at.remove(&ip);
             }
@@ -597,7 +586,6 @@ impl Service {
                 )
                 .await?;
                 let mut bans = self.bans.lock().await;
-                let ip = ip.to_string();
                 bans.bans.remove(&ip);
                 bans.validated_at.remove(&ip);
             }
@@ -619,6 +607,23 @@ impl Service {
 fn timestamp(time: OffsetDateTime) -> Result<String, Status> {
     time.format(&time::format_description::well_known::Rfc3339)
         .map_err(|_| Status::internal("invalid reputation timestamp"))
+}
+
+fn parse_go_ip(value: &str) -> Result<String, ()> {
+    if let Some((address, zone)) = value.split_once('%') {
+        if zone.is_empty() {
+            return Err(());
+        }
+        let address = address.parse::<std::net::Ipv6Addr>().map_err(|_| ())?;
+        if let Some(address) = address.to_ipv4_mapped() {
+            return Ok(address.to_string());
+        }
+        return Ok(format!("{address}%{zone}"));
+    }
+    value
+        .parse::<IpAddr>()
+        .map(|address| address.to_canonical().to_string())
+        .map_err(|_| ())
 }
 
 pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
