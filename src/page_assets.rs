@@ -31,8 +31,12 @@ pub fn assemble(dir: &Path, scripts: &[&str]) -> io::Result<String> {
             .map(|file| read(dir, file))
             .collect::<Result<Vec<_>, _>>()?;
         if marker == "/* __INJECT_STYLE__ */" {
-            match read(dir, "theme.css") {
-                Ok(theme) => parts.push(theme),
+            match File::open(dir.join("theme.css")) {
+                Ok(mut file) => {
+                    let mut theme = String::new();
+                    file.read_to_string(&mut theme)?;
+                    parts.push(theme.replace("\r\n", "\n"));
+                }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
             }
