@@ -274,7 +274,7 @@ impl Decision {
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> std::process::ExitCode {
     let mut manifest = Manifest::new("rate-limit", "1.2.0");
     manifest.description =
         "Per-site/IP token-bucket rate limiter with optional counters shared through Redis".into();
@@ -293,7 +293,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "subscribes": ["request.blocked"],
         "consumers": ["proxy"],
     }));
-    module::run(manifest, |host| {
+    module::run_and_exit(module::run(manifest, |host| {
         let config: Config = module::load_config(host.directory())?;
         config.validate()?;
         let limiter = Arc::new(Limiter::new(config));
@@ -335,7 +335,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             })),
             ..Hooks::default()
         })
-    })
+    }))
     .await
 }
 

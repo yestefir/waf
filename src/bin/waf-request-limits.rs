@@ -194,7 +194,7 @@ struct Decision {
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> std::process::ExitCode {
     let mut manifest = Manifest::new("request-limits", "1.0.0");
     manifest.description = "URL, header, declared body size and concurrency policy".into();
     manifest.capabilities = vec![
@@ -209,7 +209,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "dependencies": [],
         "consumers": ["proxy"],
     }));
-    module::run(manifest, |host| {
+    module::run_and_exit(module::run(manifest, |host| {
         let mut policy: Policy = module::load_config(host.directory())?;
         policy.validate()?;
         let policy = Arc::new(policy);
@@ -230,7 +230,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         })?;
         Ok(Hooks::default())
-    })
+    }))
     .await
 }
 

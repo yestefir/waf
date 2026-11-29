@@ -33,7 +33,7 @@ struct Resolved {
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> std::process::ExitCode {
     let mut manifest = Manifest::new("client-ip", "1.0.0");
     manifest.description = "Trusted forwarding-chain and client IP resolution".into();
     manifest.capabilities.push("client-ip.resolve".into());
@@ -41,7 +41,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "module": "client-ip", "name": "Client IP Resolution", "provides": ["client-ip.resolve"],
         "dependencies": [], "consumers": ["proxy", "rule-engine", "ip-filter", "rate-limit"],
     }));
-    module::run(manifest, |host| {
+    module::run_and_exit(module::run(manifest, |host| {
         let config: Config = module::load_config(host.directory())?;
         let resolver = Arc::new(Resolver::new(
             &config.trusted_proxies,
@@ -52,7 +52,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             async move { resolve(&resolver, value) }
         })?;
         Ok(Hooks::default())
-    })
+    }))
     .await
 }
 

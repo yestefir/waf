@@ -100,7 +100,7 @@ async fn dispatch(store: Store, method: &str, input: Value) -> Result<Value, Sta
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> std::process::ExitCode {
     let mut manifest = Manifest::new("redis", "1.0.0");
     manifest.capabilities = vec!["storage.redis".into()];
     manifest.requirements = Some(json!({
@@ -111,7 +111,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "dependencies": [],
         "consumers": ["rate-limit", "challenge", "maintenance", "reputation", "rest-api"],
     }));
-    module::run(manifest, |host| {
+    module::run_and_exit(module::run(manifest, |host| {
         let config: Config = module::load_config(host.directory())?;
         let url = std::env::var(&config.url_env)
             .ok()
@@ -129,6 +129,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             })),
             ..Hooks::default()
         })
-    })
+    }))
     .await
 }

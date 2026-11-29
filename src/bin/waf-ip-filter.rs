@@ -143,7 +143,7 @@ struct Decision {
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> std::process::ExitCode {
     let mut manifest = Manifest::new("ip-filter", "1.0.0");
     manifest.capabilities = vec!["ipfilter.inspect".into()];
     manifest.requirements = Some(json!({
@@ -155,14 +155,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "emits": ["request.blocked"],
         "consumers": ["proxy", "rule-engine"],
     }));
-    module::run(manifest, |host| {
+    module::run_and_exit(module::run(manifest, |host| {
         let filter = Arc::new(Filter::new(module::load_config(host.directory())?)?);
         host.handle("ipfilter.inspect", move |input| {
             let filter = filter.clone();
             async move { filter.inspect(input) }
         })?;
         Ok(Hooks::default())
-    })
+    }))
     .await
 }
 

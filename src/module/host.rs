@@ -5,6 +5,7 @@ use std::{
     io::{self, Write},
     panic::AssertUnwindSafe,
     path::{Path, PathBuf},
+    process::ExitCode,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -661,8 +662,7 @@ impl Runtime for Host {
 }
 
 fn encode(value: impl Serialize) -> Result<Value, Status> {
-    serde_json::to_value(value)
-        .map_err(|_| Status::internal("response serialization failed"))
+    serde_json::to_value(value).map_err(|_| Status::internal("response serialization failed"))
 }
 
 fn grpc_deadline(request: &Request<Vec<u8>>) -> Option<Instant> {
@@ -687,32 +687,47 @@ fn grpc_deadline(request: &Request<Vec<u8>>) -> Option<Instant> {
 pub async fn run(
     manifest: Manifest,
     setup: impl FnOnce(&mut HostBuilder) -> Result<Hooks, Box<dyn std::error::Error>>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    run_with_args(manifest, std::env::args_os().skip(1), setup).await
+) -> Result<(), RunError> {
+    run_with_args_classified(manifest, std::env::args_os().skip(1), setup).await
 }
 
 pub async fn run_with_args(
     manifest: Manifest,
-    mut args: impl Iterator<Item = std::ffi::OsString>,
+    args: impl Iterator<Item = std::ffi::OsString>,
     setup: impl FnOnce(&mut HostBuilder) -> Result<Hooks, Box<dyn std::error::Error>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    manifest.validate()?;
+    run_with_args_classified(manifest, args, setup)
+        .await
+        .map_err(|error| Box::new(error) as Box<dyn std::error::Error>)
+}
+
+async fn run_with_args_classified(
+    manifest: Manifest,
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+    setup: impl FnOnce(&mut HostBuilder) -> Result<Hooks, Box<dyn std::error::Error>>,
+) -> Result<(), RunError> {
+    manifest
+        .validate()
+        .map_err(|error| RunError::new(1, error))?;
     if let Some(arg) = args.next() {
         if arg != "--waf-describe" || args.next().is_some() {
-            return Err("modules are started by waf-core; use --waf-describe for metadata".into());
+            return Err(RunError::new(
+                2,
+                "modules are started by waf-core; use --waf-describe for metadata",
+            ));
         }
-        return write_line(&manifest);
+        return write_line(&manifest).map_err(|error| RunError::new(1, error));
     }
-    let token =
-        std::env::var("WAF_MODULE_TOKEN").map_err(|_| "module must be launched by the core")?;
+    let token = std::env::var("WAF_MODULE_TOKEN")
+        .map_err(|_| RunError::new(2, "module must be launched by the core"))?;
     let directory = std::env::var_os("WAF_MODULE_DIR")
         .map(PathBuf::from)
         .filter(|dir| dir.is_absolute())
-        .ok_or("module must be launched by the core")?;
+        .ok_or_else(|| RunError::new(2, "module must be launched by the core"))?;
     if token.len() < 32 {
-        return Err("module must be launched by the core".into());
+        return Err(RunError::new(2, "module must be launched by the core"));
     }
-    bearer(&token)?;
+    bearer(&token).map_err(|error| RunError::new(1, error))?;
     let shutdown = CancellationToken::new();
     let signal = shutdown.clone();
     let watcher = tokio::spawn(async move {
@@ -734,7 +749,44 @@ pub async fn run_with_args(
     }
     .await;
     watcher.abort();
-    result
+    result.map_err(|error| RunError::new(1, error))
+}
+
+#[derive(Debug)]
+pub struct RunError {
+    exit_code: u8,
+    message: String,
+}
+
+impl RunError {
+    fn new(exit_code: u8, message: impl Display) -> Self {
+        Self {
+            exit_code,
+            message: message.to_string(),
+        }
+    }
+
+    pub fn exit_code(&self) -> ExitCode {
+        ExitCode::from(self.exit_code)
+    }
+}
+
+impl Display for RunError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for RunError {}
+
+pub async fn run_and_exit(run: impl Future<Output = Result<(), RunError>>) -> ExitCode {
+    match run.await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Error: {error}");
+            error.exit_code()
+        }
+    }
 }
 
 fn write_line(value: &impl Serialize) -> Result<(), Box<dyn std::error::Error>> {

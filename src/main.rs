@@ -26,7 +26,7 @@ mod upstream;
 mod visitors;
 mod websocket;
 
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{net::SocketAddr, process::ExitCode, sync::Arc, time::Duration};
 
 use axum::{
     Router,
@@ -45,7 +45,20 @@ use tracing::{info, warn};
 use waf::{body_inspect, client_ip, nextjs, rules};
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> ExitCode {
+    match run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            let code = error
+                .downcast_ref::<waf::module::RunError>()
+                .map_or(ExitCode::FAILURE, waf::module::RunError::exit_code);
+            eprintln!("Error: {error}");
+            code
+        }
+    }
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

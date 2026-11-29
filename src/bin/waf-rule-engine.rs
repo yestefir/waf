@@ -761,7 +761,7 @@ const INSPECTIONS: [(&str, Phase); 3] = [
 ];
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn Error>> {
+async fn main() -> std::process::ExitCode {
     let mut manifest = Manifest::new("rule-engine", "1.1.0");
     manifest.capabilities = INSPECTIONS
         .iter()
@@ -784,7 +784,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         "emits": ["request.blocked", "security.event"],
         "consumers": ["proxy"],
     }));
-    module::run(manifest, |host| {
+    module::run_and_exit(module::run(manifest, |host| {
         let config = module::load_config(host.directory())?;
         let engine = Arc::new(
             RuleEngine::new(config, host.directory())
@@ -822,7 +822,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             blocking(move || engine.reload())
         })?;
         Ok(Hooks::default())
-    })
+    }))
     .await
 }
 
