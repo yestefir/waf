@@ -18,6 +18,8 @@ mod persistence;
 pub(crate) mod rpc;
 
 const BUCKET_NS: i64 = 5_000_000_000;
+const NS_PER_SECOND: i64 = 1_000_000_000;
+const NS_PER_MILLISECOND: i64 = 1_000_000;
 const MAX_OFFENDERS: usize = 1_024;
 const DIRTY_DELTA: u32 = 64;
 const WARMUP: u64 = 12;
@@ -141,13 +143,13 @@ impl Default for Config {
 impl Config {
     pub(super) fn normalize(&mut self) {
         let defaults = Self::default();
-        if self.window_seconds <= 0 {
+        if self.window_seconds <= 0 || self.window_ns() <= 0 {
             self.window_seconds = defaults.window_seconds;
         }
-        if self.cooldown_seconds <= 0 {
+        if self.cooldown_seconds <= 0 || self.cooldown_ns() <= 0 {
             self.cooldown_seconds = defaults.cooldown_seconds;
         }
-        if self.eval_interval_ms <= 0 {
+        if self.eval_interval_ms <= 0 || self.eval_interval_ns() <= 0 {
             self.eval_interval_ms = defaults.eval_interval_ms;
         }
         if self.min_baseline_rps <= 0.0 || !self.min_baseline_rps.is_finite() {
@@ -162,6 +164,9 @@ impl Config {
         if self.window_seconds <= 0
             || self.cooldown_seconds <= 0
             || self.eval_interval_ms <= 0
+            || self.window_ns() <= 0
+            || self.cooldown_ns() <= 0
+            || self.eval_interval_ns() <= 0
             || self.blocked_thresholds.contains(&0)
             || self.offender_thresholds.contains(&0)
             || self
@@ -188,6 +193,18 @@ impl Config {
             return Err("invalid adaptive challenge settings");
         }
         Ok(())
+    }
+
+    fn window_ns(&self) -> i64 {
+        self.window_seconds.wrapping_mul(NS_PER_SECOND)
+    }
+
+    fn cooldown_ns(&self) -> i64 {
+        self.cooldown_seconds.wrapping_mul(NS_PER_SECOND)
+    }
+
+    fn eval_interval_ns(&self) -> i64 {
+        self.eval_interval_ms.wrapping_mul(NS_PER_MILLISECOND)
     }
 }
 
@@ -498,7 +515,7 @@ struct MonitorState {
 
 impl Monitor {
     fn new(now: i64, config: &Config) -> Self {
-        let bucket_count = usize::try_from(config.window_seconds / 5 + 1).unwrap_or(1);
+        let bucket_count = usize::try_from(config.window_ns() / BUCKET_NS + 1).unwrap_or(1);
         let started = Instant::now();
         Self {
             buckets: (0..bucket_count)
@@ -576,8 +593,10 @@ impl Monitor {
         if now < self.next_eval.load(Ordering::SeqCst) {
             return;
         }
-        self.next_eval
-            .store(now + config.eval_interval_ms * 1_000_000, Ordering::SeqCst);
+        self.next_eval.store(
+            now.wrapping_add(config.eval_interval_ns()),
+            Ordering::SeqCst,
+        );
         state.evaluate(now, monotonic, self.started, &self.buckets, config);
     }
 }
@@ -594,7 +613,7 @@ impl MonitorState {
         let mut window = Window::default();
         let mut offenders = HashSet::new();
         let current_epoch = now.div_euclid(BUCKET_NS);
-        let oldest = current_epoch - config.window_seconds / 5 + 1;
+        let oldest = current_epoch - config.window_ns() / BUCKET_NS + 1;
         for (index, bucket) in buckets.iter().enumerate() {
             let epoch = bucket.epoch.load(Ordering::SeqCst);
             if epoch < oldest || epoch > current_epoch {
@@ -607,7 +626,7 @@ impl MonitorState {
         window.offenders = offenders.len();
         let elapsed = monotonic
             .saturating_duration_since(started)
-            .min(Duration::from_secs(config.window_seconds as u64))
+            .min(Duration::from_nanos(config.window_ns() as u64))
             .as_secs_f64()
             .max(1.0);
         window.rps = window.total as f64 / elapsed;
@@ -622,7 +641,7 @@ impl MonitorState {
                     "{} blocked requests from {} IPs in {}",
                     window.blocked,
                     window.offenders,
-                    duration_label(config.window_seconds)
+                    duration_label(config.window_ns())
                 ))
             } else if window.blocked >= config.blocked_thresholds[i]
                 && ratio >= config.blocked_ratio[i]
@@ -657,7 +676,7 @@ impl MonitorState {
         if raw == 0
             && self.gear == 0
             && monotonic.saturating_duration_since(started)
-                >= Duration::from_secs(config.window_seconds as u64)
+                >= Duration::from_nanos(config.window_ns() as u64)
         {
             self.baseline = if self.evals == 0 {
                 window.rps
@@ -679,7 +698,7 @@ impl MonitorState {
             self.last_high = monotonic;
         } else if raw < self.gear
             && monotonic.saturating_duration_since(self.last_high)
-                >= Duration::from_secs(config.cooldown_seconds as u64)
+                >= Duration::from_nanos(config.cooldown_ns() as u64)
         {
             self.gear -= 1;
             self.last_high = monotonic;
@@ -691,17 +710,53 @@ impl MonitorState {
     }
 }
 
-fn duration_label(seconds: i64) -> String {
-    let hours = seconds / 3_600;
-    let minutes = seconds % 3_600 / 60;
-    let seconds = seconds % 60;
-    if hours > 0 {
-        format!("{hours}h{minutes}m{seconds}s")
-    } else if minutes > 0 {
-        format!("{minutes}m{seconds}s")
+fn duration_label(nanoseconds: i64) -> String {
+    let nanoseconds = nanoseconds as u64;
+    let seconds = nanoseconds / NS_PER_SECOND as u64;
+    let remainder = nanoseconds % NS_PER_SECOND as u64;
+    if seconds >= 3_600 {
+        let hours = seconds / 3_600;
+        let minutes = seconds % 3_600 / 60;
+        let seconds = seconds % 60;
+        format!("{hours}h{minutes}m{}", seconds_label(seconds, remainder))
+    } else if seconds >= 60 {
+        let minutes = seconds / 60;
+        let seconds = seconds % 60;
+        format!("{minutes}m{}", seconds_label(seconds, remainder))
+    } else if seconds > 0 {
+        seconds_label(seconds, remainder)
+    } else if nanoseconds >= NS_PER_MILLISECOND as u64 {
+        fractional_label(
+            nanoseconds / NS_PER_MILLISECOND as u64,
+            nanoseconds % NS_PER_MILLISECOND as u64,
+            6,
+            "ms",
+        )
+    } else if nanoseconds >= 1_000 {
+        fractional_label(nanoseconds / 1_000, nanoseconds % 1_000, 3, "µs")
     } else {
-        format!("{seconds}s")
+        format!("{nanoseconds}ns")
     }
+}
+
+fn seconds_label(seconds: u64, nanoseconds: u64) -> String {
+    if nanoseconds == 0 {
+        format!("{seconds}s")
+    } else {
+        fractional_label(seconds, nanoseconds, 9, "s")
+    }
+}
+
+fn fractional_label(value: u64, fraction: u64, width: usize, unit: &str) -> String {
+    if fraction == 0 {
+        return format!("{value}{unit}");
+    }
+    let mut result = format!("{value}.{fraction:0width$}");
+    while result.ends_with('0') {
+        result.pop();
+    }
+    result.push_str(unit);
+    result
 }
 
 #[derive(Serialize)]
