@@ -286,7 +286,7 @@ impl Controller {
         } else {
             visitor.clean = visitor.clean.saturating_add(1).min(1 << 31);
             if self.persistence {
-                visitor.delta = visitor.delta.saturating_add(1);
+                visitor.delta = visitor.delta.wrapping_add(1);
             }
             let slot = now / SLOT_MS;
             if slot != visitor.last_slot || visitor.slots == 0 {
