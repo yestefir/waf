@@ -2392,7 +2392,9 @@ impl RuleSet {
                 .as_deref()
                 .unwrap_or("")
                 .trim()
-                .to_ascii_lowercase();
+                .chars()
+                .map(|character| character.to_lowercase().next().unwrap_or(character))
+                .collect::<String>();
             let severity = if severity.is_empty() {
                 "medium".into()
             } else {

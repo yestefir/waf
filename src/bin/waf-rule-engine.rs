@@ -234,8 +234,10 @@ fn go_uri_projection(raw_path: &str, query: Option<&str>) -> Result<Uri, Status>
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
-    rules_dir: PathBuf,
-    max_inspect_bytes: usize,
+    #[serde(default)]
+    rules_dir: Option<PathBuf>,
+    #[serde(default)]
+    max_inspect_bytes: Option<i64>,
     #[serde(default)]
     categories: Option<HashMap<String, bool>>,
     #[serde(default)]
@@ -305,10 +307,11 @@ struct RuleEngine {
 
 impl RuleEngine {
     fn new(config: Config, module_dir: &Path) -> Result<Self, RuleError> {
-        if !(1..=256 * 1024).contains(&config.max_inspect_bytes) {
+        let max_inspect_bytes = config.max_inspect_bytes.unwrap_or_default();
+        if !(1..=256 * 1024).contains(&max_inspect_bytes) {
             return Err("max_inspect_bytes must be 1..262144".into());
         }
-        let directory = module_dir.join(config.rules_dir);
+        let directory = module_dir.join(config.rules_dir.unwrap_or_default());
         let snapshot = Snapshot::load(&directory, &config.categories.unwrap_or_default(), 1)?;
         let skip_paths = config
             .skip_paths
@@ -330,7 +333,7 @@ impl RuleEngine {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
             directory,
-            max_inspect_bytes: config.max_inspect_bytes,
+            max_inspect_bytes: max_inspect_bytes as usize,
             exclusions: config.exclusions.unwrap_or_default(),
             skip_paths,
             snapshot: ArcSwap::from_pointee(snapshot),
