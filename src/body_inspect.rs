@@ -455,10 +455,31 @@ fn decode_filename_star(value: &str) -> Option<String> {
     let mut parts = value.splitn(3, '\'');
     let charset = parts.next()?.to_ascii_lowercase();
     parts.next()?;
-    let decoded = percent_encoding::percent_decode_str(parts.next()?);
-    match charset.as_str() {
-        "utf-8" | "us-ascii" => Some(decoded.decode_utf8().ok()?.into_owned()),
-        "iso-8859-1" => Some(decoded.map(char::from).collect()),
+    if !matches!(charset.as_str(), "utf-8" | "us-ascii") {
+        return None;
+    }
+    let encoded = parts.next()?.as_bytes();
+    let mut decoded = Vec::with_capacity(encoded.len());
+    let mut index = 0;
+    while index < encoded.len() {
+        if encoded[index] == b'%' {
+            let high = *encoded.get(index + 1)?;
+            let low = *encoded.get(index + 2)?;
+            decoded.push((hex_digit(high)? << 4) | hex_digit(low)?);
+            index += 3;
+        } else {
+            decoded.push(encoded[index]);
+            index += 1;
+        }
+    }
+    Some(String::from_utf8_lossy(&decoded).into_owned())
+}
+
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
         _ => None,
     }
 }
