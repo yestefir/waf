@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::env::var;
+use std::env::{self, var};
 use std::fmt::{self, Display, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -84,6 +84,31 @@ pub(crate) struct SslOptions {
     pub(crate) cached_connector: Arc<OnceLock<TlsConnector>>,
 }
 
+fn env_nonempty(name: &str) -> Option<String> {
+    var(name).ok().filter(|value| !value.is_empty())
+}
+
+fn default_ssl_certificates() -> (Option<PathBuf>, Option<PathBuf>, Option<PathBuf>) {
+    #[cfg(windows)]
+    let directory = env::var_os("APPDATA").map(|path| PathBuf::from(path).join("postgresql"));
+    #[cfg(not(windows))]
+    let directory = env::var_os("HOME").map(|path| PathBuf::from(path).join(".postgresql"));
+
+    let Some(directory) = directory else {
+        return (None, None, None);
+    };
+    let certificate = directory.join("postgresql.crt");
+    let key = directory.join("postgresql.key");
+    let (certificate, key) = if certificate.exists() && key.exists() {
+        (Some(certificate), Some(key))
+    } else {
+        (None, None)
+    };
+    let root = directory.join("root.crt");
+    let root = root.exists().then_some(root);
+    (certificate, key, root)
+}
+
 impl PgConnectOptions {
     /// Create a default set of connection options populated from the current environment.
     ///
@@ -100,14 +125,16 @@ impl PgConnectOptions {
     ///
     /// See the type-level documentation for details.
     pub fn new_without_pgpass() -> Self {
+        let (default_ssl_client_cert, default_ssl_client_key, default_ssl_root_cert) =
+            default_ssl_certificates();
         let port = var("PGPORT")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(5432);
 
-        let host = var("PGHOST").ok().unwrap_or_else(|| default_host(port));
+        let host = env_nonempty("PGHOST").unwrap_or_else(|| default_host(port));
 
-        let username = if let Ok(username) = var("PGUSER") {
+        let username = if let Some(username) = env_nonempty("PGUSER") {
             username
         } else if let Ok(username) = whoami::username() {
             username
@@ -116,7 +143,7 @@ impl PgConnectOptions {
             "unknown".to_string()
         };
 
-        let database = var("PGDATABASE").ok();
+        let database = env_nonempty("PGDATABASE");
 
         PgConnectOptions {
             port,
@@ -126,30 +153,38 @@ impl PgConnectOptions {
                 .and_then(|hostaddr| hostaddr.parse().ok()),
             socket: None,
             username,
-            password: var("PGPASSWORD").ok(),
+            password: env_nonempty("PGPASSWORD"),
             database,
             ssl_options: SslOptions {
-                ssl_root_cert: var("PGSSLROOTCERT").ok().map(CertificateInput::from),
-                ssl_client_cert: var("PGSSLCERT").ok().map(CertificateInput::from),
+                ssl_root_cert: env_nonempty("PGSSLROOTCERT")
+                    .map(CertificateInput::from)
+                    .or_else(|| default_ssl_root_cert.map(CertificateInput::File)),
+                ssl_client_cert: env_nonempty("PGSSLCERT")
+                    .map(CertificateInput::from)
+                    .or_else(|| default_ssl_client_cert.map(CertificateInput::File)),
                 // As of writing, the implementation of `From<String>` only looks for
                 // `-----BEGIN CERTIFICATE-----` and so will not attempt to parse
                 // a PEM-encoded private key.
-                ssl_client_key: var("PGSSLKEY").ok().map(CertificateInput::from),
-                ssl_mode: var("PGSSLMODE")
-                    .ok()
+                ssl_client_key: env_nonempty("PGSSLKEY")
+                    .map(CertificateInput::from)
+                    .or_else(|| default_ssl_client_key.map(CertificateInput::File)),
+                ssl_mode: env_nonempty("PGSSLMODE")
                     .and_then(|v| v.parse().ok())
                     .unwrap_or_default(),
                 cached_connector: Arc::new(OnceLock::new()),
             },
             statement_cache_capacity: 100,
-            application_name: var("PGAPPNAME").ok(),
+            application_name: env_nonempty("PGAPPNAME"),
             extra_float_digits: Some("2".into()),
             log_settings: Default::default(),
-            options: var("PGOPTIONS").ok(),
+            options: env_nonempty("PGOPTIONS"),
             host_candidates: Vec::new(),
-            target_session_attrs: var("PGTARGETSESSIONATTRS").unwrap_or_else(|_| "any".into()),
+            target_session_attrs: env_nonempty("PGTARGETSESSIONATTRS")
+                .unwrap_or_else(|| "any".into()),
             passfile: None,
-            runtime_params: Vec::new(),
+            runtime_params: env_nonempty("PGTZ")
+                .map(|timezone| vec![("timezone".into(), timezone)])
+                .unwrap_or_default(),
         }
     }
 

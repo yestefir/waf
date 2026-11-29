@@ -85,4 +85,5 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 - PostgreSQL, Go ile ortak advisory lock altında mevcut migration drift'ini kendi şema adımlarından önce denetliyor.
 - PostgreSQL event ve IP-saat aggregate backfill'i Go gibi ilgili advisory lock'ları, `waf_events` paylaşım kilidi ve boş tablo kontrolüyle çalıştırıyor; mevcut Rust kurulumlarına yeni migration ile uygulanıyor.
 - PostgreSQL servis dosyası varsayılanı pgx v5.11 gibi Windows'ta `%USERPROFILE%\\.pg_service.conf` yolunu kullanıyor; APPDATA yalnız passfile ve TLS dosyası varsayılanları için kullanılıyor.
+- PostgreSQL pgx gibi boş bağlantı env değerlerini yok sayıyor, PGTZ'yi `timezone` startup parametresine taşıyor ve mevcut platform varsayılan SSL root/certificate/key dosyalarını yüklüyor; client certificate ile key yalnız ikisi de mevcutsa seçiliyor.
 - Derleme ve Clippy yerel statik kanıt sağlar; davranış eşitliği için yeterli değildir.

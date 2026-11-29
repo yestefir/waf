@@ -340,7 +340,11 @@ pub fn options(cfg: &config::Postgres) -> Result<Option<ConnectionOptions>, &'st
         .filter(|(key, _)| key == "connect_timeout")
         .map(|(_, value)| value.into_owned())
         .last()
-        .or_else(|| std::env::var("PGCONNECT_TIMEOUT").ok())
+        .or_else(|| {
+            std::env::var("PGCONNECT_TIMEOUT")
+                .ok()
+                .filter(|value| !value.is_empty())
+        })
         .map(|value| {
             let seconds = value.parse::<i64>().map_err(|_| invalid)?;
             if seconds < 0 {
