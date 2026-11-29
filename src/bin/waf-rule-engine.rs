@@ -9,7 +9,7 @@ use std::{
 use arc_swap::ArcSwap;
 use axum::body::Body;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use http::{HeaderMap, HeaderName, HeaderValue, Method, Uri, header};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, Uri, header, uri::Authority};
 use percent_encoding::percent_decode_str;
 use regex::{Regex, RegexBuilder};
 use ring::digest::{Context, SHA256};
@@ -79,11 +79,27 @@ fn go_uri_scheme_end(uri: &str) -> Option<usize> {
     Some(colon)
 }
 
-fn go_uri_has_authority(uri: &str, phase: Phase) -> bool {
-    if let Some(scheme_end) = go_uri_scheme_end(uri) {
-        return uri[scheme_end + 1..].starts_with("//");
+fn go_uri_authority(uri: &str, phase: Phase) -> Option<&str> {
+    let uri = if matches!(phase, Phase::Request) {
+        uri.split_once('#')
+            .map_or(uri, |(before_fragment, _)| before_fragment)
+    } else {
+        uri
+    };
+    let before_query = uri
+        .split_once('?')
+        .map_or(uri, |(before_query, _)| before_query);
+    if let Some(scheme_end) = go_uri_scheme_end(before_query) {
+        let authority_and_path = before_query[scheme_end + 1..].strip_prefix("//")?;
+        return Some(authority_and_path.split('/').next().unwrap_or_default());
     }
-    matches!(phase, Phase::Request) && uri.starts_with("//") && !uri.starts_with("///")
+    if matches!(phase, Phase::Request)
+        && before_query.starts_with("//")
+        && !before_query.starts_with("///")
+    {
+        return Some(before_query[2..].split('/').next().unwrap_or_default());
+    }
+    None
 }
 
 fn go_uri_is_valid_without_authority(uri: &str, phase: Phase) -> bool {
@@ -406,10 +422,14 @@ impl RuleEngine {
             return Err(Status::unknown("invalid request URI"));
         }
         let uri_is_invalid = request.uri.parse::<Uri>().is_err();
+        let authority = go_uri_authority(&request.uri, phase);
+        let authority_is_invalid =
+            authority.is_some_and(|value| !value.is_empty() && value.parse::<Authority>().is_err());
         if !go_request_uri_has_valid_escapes(&request.uri, phase)
+            || authority_is_invalid
             || uri_is_invalid
-                && (go_uri_has_authority(&request.uri, phase)
-                    || !go_uri_is_valid_without_authority(&request.uri, phase))
+                && authority.is_none()
+                && !go_uri_is_valid_without_authority(&request.uri, phase)
         {
             return Err(Status::unknown("invalid request URI"));
         }
