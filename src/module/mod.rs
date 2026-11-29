@@ -1,4 +1,5 @@
 mod config;
+pub mod go_bytes;
 mod host;
 pub mod http_wire;
 pub mod resources;

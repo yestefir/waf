@@ -34,7 +34,7 @@ struct Registration {
 struct Request {
     method: String,
     uri: String,
-    #[serde(default)]
+    #[serde(default, with = "module::go_bytes")]
     body: Vec<u8>,
 }
 
@@ -42,6 +42,7 @@ struct Request {
 struct Response {
     status: u16,
     header: BTreeMap<String, Vec<String>>,
+    #[serde(with = "module::go_bytes", skip_serializing_if = "Vec::is_empty")]
     body: Vec<u8>,
 }
 

@@ -14,8 +14,10 @@ use axum::{
     body::Body,
     extract::State,
     http::{Request, StatusCode, header},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
 };
+use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{net::TcpListener, sync::Mutex, task::JoinHandle};
@@ -67,6 +69,19 @@ async fn health() -> Json<Value> {
     Json(json!({"status": "ok"}))
 }
 
+async fn response_policy(request: Request<Body>, next: Next) -> Response {
+    let head_request = request.method() == axum::http::Method::HEAD;
+    let mut response = next.run(request).await;
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        "no-store".parse().expect("valid cache header"),
+    );
+    if head_request {
+        *response.body_mut() = Body::empty();
+    }
+    response
+}
+
 async fn dispatch(State(state): State<HttpState>, request: Request<Body>) -> Response {
     use axum::body::to_bytes;
     let headers = request.headers().clone();
@@ -82,7 +97,6 @@ async fn dispatch(State(state): State<HttpState>, request: Request<Body>) -> Res
     }
     let uri = request.uri().clone();
     let mut method = request.method().as_str().to_owned();
-    let head_request = method == "HEAD";
     if method == "HEAD" {
         method = "GET".into();
     }
@@ -120,12 +134,9 @@ async fn dispatch(State(state): State<HttpState>, request: Request<Body>) -> Res
             .filter(|route| route.path == uri.path())
             .map(|route| route.method.as_str())
             .collect();
-        if uri.path() == "/__waf/modules" {
-            methods.push("GET");
-        }
         methods.sort_unstable();
         methods.dedup();
-        if !methods.is_empty() || uri.path() == "/__waf/modules" {
+        if !methods.is_empty() {
             let mut response = api_error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
             if let Ok(value) = methods.join(", ").parse() {
                 response.headers_mut().insert(header::ALLOW, value);
@@ -204,15 +215,17 @@ async fn dispatch(State(state): State<HttpState>, request: Request<Body>) -> Res
             forwarded.insert(name.as_str().into(), json!([value]));
         }
     }
+    let mut provider_request = json!({
+        "method": method,
+        "uri": uri.to_string(),
+        "header": forwarded,
+        "principal": principal
+    });
+    if !body.is_empty() {
+        provider_request["body"] = json!(BASE64.encode(body.as_ref()));
+    }
     let result: Value = match client
-        .call_with_timeout(
-            "rest-api.handle",
-            json!({
-                "method": method, "uri": uri.to_string(), "header": forwarded,
-                "body": body.as_ref(), "principal": principal
-            }),
-            state.timeout,
-        )
+        .call_with_timeout("rest-api.handle", provider_request, state.timeout)
         .await
     {
         Ok(result) => result,
@@ -224,16 +237,13 @@ async fn dispatch(State(state): State<HttpState>, request: Request<Body>) -> Res
     else {
         return api_error(StatusCode::SERVICE_UNAVAILABLE, "service unavailable");
     };
-    let Some(bytes) = result["body"]
-        .as_array()
-        .filter(|b| b.len() <= MAX_BODY)
-        .and_then(|b| {
-            b.iter()
-                .map(|v| v.as_u64().and_then(|n| u8::try_from(n).ok()))
-                .collect::<Option<Vec<_>>>()
-        })
-    else {
-        return api_error(StatusCode::SERVICE_UNAVAILABLE, "service unavailable");
+    let bytes = match result.get("body") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::String(body)) => match BASE64.decode(body) {
+            Ok(bytes) if bytes.len() <= MAX_BODY => bytes,
+            _ => return api_error(StatusCode::SERVICE_UNAVAILABLE, "service unavailable"),
+        },
+        _ => return api_error(StatusCode::SERVICE_UNAVAILABLE, "service unavailable"),
     };
     let mut response = Response::builder()
         .status(StatusCode::from_u16(status as u16).unwrap())
@@ -246,7 +256,7 @@ async fn dispatch(State(state): State<HttpState>, request: Request<Body>) -> Res
         }
     }
     response
-        .body(Body::from(if head_request { Vec::new() } else { bytes }))
+        .body(Body::from(bytes))
         .unwrap_or_else(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error"))
 }
 
@@ -430,7 +440,7 @@ struct BackendRequest {
     target: String,
     method: String,
     path: String,
-    #[serde(default)]
+    #[serde(default, with = "module::go_bytes")]
     body: Vec<u8>,
 }
 
@@ -480,29 +490,74 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
         if config.tls_cert.as_os_str().is_empty() != config.tls_key.as_os_str().is_empty() {
             return Err("TLS certificate and key must be configured together".into());
         }
-        if !address.ip().is_loopback() && config.tls_cert.as_os_str().is_empty() && !config.allow_plaintext_network {
-            return Err("non-loopback REST listeners require TLS or allow_plaintext_network".into());
+        if !address.ip().is_loopback()
+            && config.tls_cert.as_os_str().is_empty()
+            && !config.allow_plaintext_network
+        {
+            return Err(
+                "non-loopback REST listeners require TLS or allow_plaintext_network".into(),
+            );
         }
-        if !module::valid_id(&config.provider) { return Err("invalid provider id".into()); }
-        let configured_routes = config.routes.clone().unwrap_or_else(|| default_routes(&config.provider));
+        if !module::valid_id(&config.provider) {
+            return Err("invalid provider id".into());
+        }
+        let configured_routes = config
+            .routes
+            .clone()
+            .unwrap_or_else(|| default_routes(&config.provider));
         let mut backend_map = BTreeMap::new();
         for (name, backend) in &config.backends {
-            if !module::valid_id(name) { return Err("invalid backend id".into()); }
-            let base = url::Url::parse(&backend.url)?;
-            if base.host_str().is_none() || !base.username().is_empty() || base.password().is_some() || base.query().is_some() || base.fragment().is_some()
-                || !(base.scheme() == "https" || (base.scheme() == "http" && base.host_str().and_then(|h| h.parse::<std::net::IpAddr>().ok()).is_some_and(|ip| ip.is_loopback()))) {
-                return Err(format!("backend {name} requires HTTPS or numeric loopback HTTP").into());
+            if !module::valid_id(name) {
+                return Err("invalid backend id".into());
             }
-            let token = if backend.token_env.is_empty() { String::new() } else { env::var(&backend.token_env).unwrap_or_default() };
-            if !backend.token_env.is_empty() && (token.len() < 32 || token.contains(['\r','\n'])) { return Err(format!("backend {name} token is missing or invalid").into()); }
-            let client = reqwest::Client::builder().timeout(timeout).redirect(reqwest::redirect::Policy::none()).no_proxy().build()?;
-            backend_map.insert(name.clone(), Backend { base, token, client });
+            let base = url::Url::parse(&backend.url)?;
+            if base.host_str().is_none()
+                || !base.username().is_empty()
+                || base.password().is_some()
+                || base.query().is_some()
+                || base.fragment().is_some()
+                || !(base.scheme() == "https"
+                    || (base.scheme() == "http"
+                        && base
+                            .host_str()
+                            .and_then(|h| h.parse::<std::net::IpAddr>().ok())
+                            .is_some_and(|ip| ip.is_loopback())))
+            {
+                return Err(
+                    format!("backend {name} requires HTTPS or numeric loopback HTTP").into(),
+                );
+            }
+            let token = if backend.token_env.is_empty() {
+                String::new()
+            } else {
+                env::var(&backend.token_env).unwrap_or_default()
+            };
+            if !backend.token_env.is_empty() && (token.len() < 32 || token.contains(['\r', '\n'])) {
+                return Err(format!("backend {name} token is missing or invalid").into());
+            }
+            let client = reqwest::Client::builder()
+                .timeout(timeout)
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .build()?;
+            backend_map.insert(
+                name.clone(),
+                Backend {
+                    base,
+                    token,
+                    client,
+                },
+            );
         }
         let mut routes = BTreeMap::new();
         for route in configured_routes {
-            if !valid_route(&route) { return Err(format!("invalid route {} {}", route.method, route.path).into()); }
+            if !valid_route(&route) {
+                return Err(format!("invalid route {} {}", route.method, route.path).into());
+            }
             let key = format!("{} {}", route.method, route.path);
-            if routes.insert(key.clone(), route).is_some() { return Err(format!("duplicate route {key}").into()); }
+            if routes.insert(key.clone(), route).is_some() {
+                return Err(format!("duplicate route {key}").into());
+            }
         }
         let http_task: Arc<Mutex<Option<JoinHandle<()>>>> = Arc::default();
         let providers: Providers = Arc::default();
@@ -521,25 +576,49 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                     || registration.peer.token.len() < 32
                     || registration.endpoints.is_empty()
                     || registration.endpoints.len() > 128
-                    || registration.endpoints.iter().any(|endpoint| !valid_endpoint(endpoint))
+                    || registration
+                        .endpoints
+                        .iter()
+                        .any(|endpoint| !valid_endpoint(endpoint))
                 {
                     return Err(Status::invalid_argument("invalid provider registration"));
                 }
                 let id = registration.peer.manifest.id.clone();
-                let endpoints: BTreeSet<_> = registration.endpoints.into_iter().filter_map(|endpoint| {
-                    let key = format!("{} {}", endpoint.method, endpoint.path);
-                    if (endpoint.method == "GET" && endpoint.path == "/readyz" && id == default_provider)
-                        || route_config.get(&key).is_some_and(|route| route.provider == id) { Some(key) } else { None }
-                }).collect();
-                if endpoints.is_empty() { return Err(Status::invalid_argument("provider owns no configured endpoints")); }
-                let client = Client::dial(&registration.peer)?;
-                let status: waf::module::ModuleStatus = client.call_with_timeout(
-                    "runtime.status", (), timeout
-                ).await?;
-                if !status.ready || status.manifest.id != id {
-                    return Err(Status::failed_precondition("provider identity probe failed"));
+                let endpoints: BTreeSet<_> = registration
+                    .endpoints
+                    .into_iter()
+                    .filter_map(|endpoint| {
+                        let key = format!("{} {}", endpoint.method, endpoint.path);
+                        if (endpoint.method == "GET"
+                            && endpoint.path == "/readyz"
+                            && id == default_provider)
+                            || route_config
+                                .get(&key)
+                                .is_some_and(|route| route.provider == id)
+                        {
+                            Some(key)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                if endpoints.is_empty() {
+                    return Err(Status::invalid_argument(
+                        "provider owns no configured endpoints",
+                    ));
                 }
-                registrations.write().map_err(|_| Status::internal("provider registry unavailable"))?
+                let client = Client::dial(&registration.peer)?;
+                let status: waf::module::ModuleStatus = client
+                    .call_with_timeout("runtime.status", (), timeout)
+                    .await?;
+                if !status.ready || status.manifest.id != id {
+                    return Err(Status::failed_precondition(
+                        "provider identity probe failed",
+                    ));
+                }
+                registrations
+                    .write()
+                    .map_err(|_| Status::internal("provider registry unavailable"))?
                     .insert(id, Provider { client, endpoints });
                 Ok(json!({}))
             }
@@ -550,22 +629,65 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
             async move {
                 let request: BackendRequest = serde_json::from_value(value)
                     .map_err(|_| Status::invalid_argument("invalid provider request"))?;
-                if request.body.len() > 64 * 1024 || !valid_backend_path(&request.path) || !matches!(request.method.as_str(), "GET" | "POST" | "PUT" | "PATCH" | "DELETE") {
+                if request.body.len() > 64 * 1024
+                    || !valid_backend_path(&request.path)
+                    || !matches!(
+                        request.method.as_str(),
+                        "GET" | "POST" | "PUT" | "PATCH" | "DELETE"
+                    )
+                {
                     return Err(Status::invalid_argument("invalid provider request"));
                 }
-                let backend = backend_map.get(&request.target).ok_or_else(|| Status::not_found("unknown backend target"))?;
-                let suffix = url::Url::parse(&format!("http://local{}", request.path)).map_err(|_| Status::invalid_argument("invalid backend path"))?;
+                let backend = backend_map
+                    .get(&request.target)
+                    .ok_or_else(|| Status::not_found("unknown backend target"))?;
+                let suffix = url::Url::parse(&format!("http://local{}", request.path))
+                    .map_err(|_| Status::invalid_argument("invalid backend path"))?;
                 let mut target = backend.base.clone();
-                target.set_path(&format!("{}{}", backend.base.path().trim_end_matches('/'), suffix.path()));
+                target.set_path(&format!(
+                    "{}{}",
+                    backend.base.path().trim_end_matches('/'),
+                    suffix.path()
+                ));
                 target.set_query(suffix.query());
-                let mut outbound = backend.client.request(request.method.parse().map_err(|_| Status::invalid_argument("invalid backend method"))?, target).header(header::CONTENT_TYPE, "application/json");
-                if !backend.token.is_empty() { outbound = outbound.bearer_auth(&backend.token); }
-                let response = outbound.body(request.body).send().await.map_err(|_| Status::unavailable("backend unavailable"))?;
+                let mut outbound = backend
+                    .client
+                    .request(
+                        request
+                            .method
+                            .parse()
+                            .map_err(|_| Status::invalid_argument("invalid backend method"))?,
+                        target,
+                    )
+                    .header(header::CONTENT_TYPE, "application/json");
+                if !backend.token.is_empty() {
+                    outbound = outbound.bearer_auth(&backend.token);
+                }
+                let response = outbound
+                    .body(request.body)
+                    .send()
+                    .await
+                    .map_err(|_| Status::unavailable("backend unavailable"))?;
                 let status = response.status();
-                let content_type = response.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("application/octet-stream").to_owned();
-                let body = response.bytes().await.map_err(|_| Status::unavailable("backend unavailable"))?;
-                if body.len() > MAX_BODY { return Err(Status::resource_exhausted("backend response too large")); }
-                Ok(json!({"status":status.as_u16(),"header":{"Content-Type":[content_type]},"body":body.to_vec()}))
+                let content_type = response
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("application/octet-stream")
+                    .to_owned();
+                let body = response
+                    .bytes()
+                    .await
+                    .map_err(|_| Status::unavailable("backend unavailable"))?;
+                if body.len() > MAX_BODY {
+                    return Err(Status::resource_exhausted("backend response too large"));
+                }
+                let mut response =
+                    json!({"status":status.as_u16(),"header":{"Content-Type":[content_type]}});
+                if !body.is_empty() {
+                    response["body"] = json!(BASE64.encode(&body));
+                }
+                Ok(response)
             }
         })?;
         let starting = http_task.clone();
@@ -582,15 +704,30 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                 let default_provider = default_provider.clone();
                 Box::pin(async move {
                     let auth = host.service("server-auth")?;
-                    let http_state = HttpState { auth, timeout, routes, providers, host: host.clone(), default_provider };
-                    let listener = TcpListener::bind(address).await
+                    let http_state = HttpState {
+                        auth,
+                        timeout,
+                        routes,
+                        providers,
+                        host: host.clone(),
+                        default_provider,
+                    };
+                    let listener = TcpListener::bind(address)
+                        .await
                         .map_err(|_| Status::internal("REST API listen failed"))?;
-                    let tls = if config_tls_cert.as_os_str().is_empty() { None } else {
-                        crate::ingress::load_tls(&crate::config::Tls { enabled: true, cert_file: config_tls_cert, key_file: config_tls_key })
-                            .map_err(|_| Status::internal("REST API TLS configuration failed"))?
+                    let tls = if config_tls_cert.as_os_str().is_empty() {
+                        None
+                    } else {
+                        crate::ingress::load_tls(&crate::config::Tls {
+                            enabled: true,
+                            cert_file: config_tls_cert,
+                            key_file: config_tls_key,
+                        })
+                        .map_err(|_| Status::internal("REST API TLS configuration failed"))?
                     };
                     let app = Router::new()
                         .fallback(dispatch)
+                        .layer(middleware::from_fn(response_policy))
                         .with_state(http_state);
                     let stop = host.context();
                     *task.lock().await = Some(tokio::spawn(async move {
@@ -614,7 +751,8 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
             })),
             ..Hooks::default()
         })
-    }).await
+    })
+    .await
 }
 
 fn valid_backend_path(path: &str) -> bool {
