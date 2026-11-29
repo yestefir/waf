@@ -230,3 +230,4 @@
 - Shielded yollarda Origin ve Referer ayrı ayrı doğrulanıyor; yinelenen/geçersiz başlıklar reddediliyor. Modüler proxy block/monitor modunu rate-limit, IP-filter ve rule-engine kararlarına uyguluyor; koruma RPC kesintileri her iki modda da kapalı kalıyor.
 - Data API tokenları en az 32 bayt ve farklı olmalı; loopback dışındaki yönetim dinleyicisi yapılandırılmış TLS olmadan başlatılmıyor.
 - WebSocket handshake ve tünel kotası denetleniyor; uygulama frame'leri şu an opak aktarılıyor ve HTTP body kurallarına tabi değil.
+- REST `/readyz` sonucu bir saniyelik cache ile modül RPC yükünü azaltıyor; eşzamanlı kontrol isteği bekletilmeden 503 alıyor ve her HTTP dinleyicisi 2.048 bağlantıyla sınırlandırılıyor.

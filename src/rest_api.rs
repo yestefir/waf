@@ -9,14 +9,14 @@ use std::{
     pin::Pin,
     sync::{Arc, RwLock},
     task::{Context, Poll},
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use axum::{
     Router,
-    body::{Body, HttpBody},
+    body::{Body, Bytes, HttpBody, to_bytes},
     extract::State,
-    http::{HeaderValue, Request, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Request, StatusCode, header},
     middleware::{self, Next},
     response::Response,
 };
@@ -35,6 +35,8 @@ use waf::module::{self, CallContext, Client, Hooks, Manifest, Peer};
 
 const MAX_BODY: usize = 256 * 1024;
 const MAX_HEADER_BYTES: usize = 16 * 1024;
+const MAX_HTTP_CONNECTIONS: usize = 2_048;
+const READINESS_CACHE_TTL: Duration = Duration::from_secs(1);
 
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -110,6 +112,24 @@ struct HttpState {
     providers: Providers,
     host: module::Host,
     default_provider: String,
+    readiness: Arc<Mutex<Option<CachedReadiness>>>,
+}
+
+#[derive(Clone)]
+struct CachedReadiness {
+    checked_at: Instant,
+    status: StatusCode,
+    headers: HeaderMap,
+    body: Bytes,
+}
+
+impl CachedReadiness {
+    fn response(&self) -> Response {
+        let mut response = Response::new(Body::from(self.body.clone()));
+        *response.status_mut() = self.status;
+        *response.headers_mut() = self.headers.clone();
+        response
+    }
 }
 
 #[derive(Default)]
@@ -497,6 +517,37 @@ async fn dispatch(State(state): State<HttpState>, request: Request<Body>) -> Res
 }
 
 async fn ready(state: &HttpState, context: &CallContext) -> Response {
+    let Ok(mut readiness) = state.readiness.try_lock() else {
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "readiness check in progress",
+        );
+    };
+    if let Some(cached) = readiness
+        .as_ref()
+        .filter(|cached| cached.checked_at.elapsed() < READINESS_CACHE_TTL)
+    {
+        return cached.response();
+    }
+    let response = ready_uncached(state, context).await;
+    let (parts, body) = response.into_parts();
+    let Ok(body) = to_bytes(body, MAX_BODY).await else {
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "readiness response unavailable",
+        );
+    };
+    let cached = CachedReadiness {
+        checked_at: Instant::now(),
+        status: parts.status,
+        headers: parts.headers,
+        body,
+    };
+    *readiness = Some(cached.clone());
+    cached.response()
+}
+
+async fn ready_uncached(state: &HttpState, context: &CallContext) -> Response {
     let statuses = match state.host.statuses_with_context(context).await {
         Ok(s) => s,
         Err(_) => return api_error(StatusCode::SERVICE_UNAVAILABLE, "modules unavailable"),
@@ -1268,6 +1319,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                         providers,
                         host: host.clone(),
                         default_provider,
+                        readiness: Arc::new(Mutex::default()),
                     };
                     let listener = TcpListener::bind(config_listen.as_str())
                         .await
@@ -1435,6 +1487,10 @@ async fn serve_http(
             () = shutdown.cancelled() => break,
             accepted = listener.accept() => {
                 let (stream, _) = accepted?;
+                if connections.len() >= MAX_HTTP_CONNECTIONS {
+                    drop(stream);
+                    continue;
+                }
                 let app = app.clone();
                 let tls = tls.clone();
                 let connection_shutdown = shutdown.clone();
