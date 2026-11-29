@@ -1094,6 +1094,36 @@ impl Database {
         .map_err(|_| sqlx::Error::PoolTimedOut)?
     }
 
+    async fn rust_migration_counts(&self) -> Result<(usize, usize), sqlx::Error> {
+        let exists: bool =
+            sqlx::query_scalar("SELECT to_regclass('waf_rust_migrations') IS NOT NULL")
+                .fetch_one(&self.pool)
+                .await?;
+        if !exists {
+            return Ok((MIGRATIONS.len(), 0));
+        }
+        let applied = sqlx::query_as::<_, (i64, Vec<u8>)>(
+            "SELECT version, checksum FROM waf_rust_migrations",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let pending = MIGRATIONS
+            .iter()
+            .filter(|(version, _, _)| !applied.iter().any(|entry| entry.0 == *version))
+            .count();
+        let drifted = MIGRATIONS
+            .iter()
+            .filter(|(version, _, migration)| {
+                let checksum = migration_checksum(migration);
+                applied
+                    .iter()
+                    .find(|entry| entry.0 == *version)
+                    .is_some_and(|entry| entry.1 != checksum.as_ref())
+            })
+            .count();
+        Ok((pending, drifted))
+    }
+
     async fn migrate(&self) -> Result<(), sqlx::Error> {
         let pooled = self.pool.acquire().await?;
         let mut connection = pooled.detach();
@@ -1243,10 +1273,13 @@ impl Database {
         let summary = self
             .migration_summary_with_timeout(self.migrations.timeout)
             .await?;
-        if !summary.clean {
+        let (rust_pending, rust_drifted) = self.rust_migration_counts().await?;
+        let pending = summary.pending.len() + rust_pending;
+        let drifted = summary.drifted.len() + rust_drifted;
+        if pending > 0 || drifted > 0 {
             tracing::warn!(
-                pending = summary.pending.len(),
-                drifted = summary.drifted.len(),
+                pending,
+                drifted,
                 "PostgreSQL migrations_run kapalı; şema güncel olmayabilir"
             );
         }
