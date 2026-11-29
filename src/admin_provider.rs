@@ -830,12 +830,12 @@ async fn dispatch(
                     for bucket in buckets {
                         body.push_str(&format!(
                             "waf_challenge_solve_duration_seconds_bucket{{le=\"{}\"}} {}\n",
-                            bucket["le"].as_f64().unwrap_or(0.0),
+                            go_g(bucket["le"].as_f64().unwrap_or(0.0)),
                             bucket["count"].as_u64().unwrap_or(0)
                         ));
                     }
                 }
-                body.push_str(&format!("waf_challenge_solve_duration_seconds_bucket{{le=\"+Inf\"}} {}\nwaf_challenge_solve_duration_seconds_sum {}\nwaf_challenge_solve_duration_seconds_count {}\n",challenge["solve_duration_count"].as_u64().unwrap_or(0),challenge["solve_duration_sum_seconds"].as_f64().unwrap_or(0.0),challenge["solve_duration_count"].as_u64().unwrap_or(0)));
+                body.push_str(&format!("waf_challenge_solve_duration_seconds_bucket{{le=\"+Inf\"}} {}\nwaf_challenge_solve_duration_seconds_sum {}\nwaf_challenge_solve_duration_seconds_count {}\n",challenge["solve_duration_count"].as_u64().unwrap_or(0),go_g(challenge["solve_duration_sum_seconds"].as_f64().unwrap_or(0.0)),challenge["solve_duration_count"].as_u64().unwrap_or(0)));
             }
             body.push_str(&format!(
                 "# TYPE waf_rule_reload_attempts_total counter\nwaf_rule_reload_attempts_total {}\n# TYPE waf_rule_reload_successes_total counter\nwaf_rule_reload_successes_total {}\n# TYPE waf_rule_reload_failures_total counter\nwaf_rule_reload_failures_total {}\n# TYPE waf_rule_snapshot_version gauge\nwaf_rule_snapshot_version {}\n# TYPE waf_rule_persistent_version gauge\nwaf_rule_persistent_version {}\n# TYPE waf_rule_request_count gauge\nwaf_rule_request_count {}\n# TYPE waf_rule_response_count gauge\nwaf_rule_response_count {}\n# TYPE waf_runtime_applied_version gauge\nwaf_runtime_applied_version {}\n# TYPE waf_rate_limit_enabled gauge\nwaf_rate_limit_enabled {}\n# TYPE waf_rate_limit_configurable gauge\nwaf_rate_limit_configurable {}\n# TYPE waf_rate_limit_fallback gauge\nwaf_rate_limit_fallback {}\n# TYPE waf_rate_limit_redis_errors counter\nwaf_rate_limit_redis_errors {}\n",
@@ -1091,6 +1091,37 @@ fn make_response(status: u16, body: Value) -> Result<Response, Status> {
 
 fn counter_value(value: &Value) -> u64 {
     value.as_i64().unwrap_or(0).max(0) as u64
+}
+
+fn go_g(value: f64) -> String {
+    if value == 0.0 {
+        return if value.is_sign_negative() { "-0" } else { "0" }.into();
+    }
+    if !value.is_finite() {
+        if value.is_nan() {
+            return "NaN".into();
+        }
+        return match value.partial_cmp(&0.0) {
+            Some(std::cmp::Ordering::Less) => "-Inf".into(),
+            _ => "+Inf".into(),
+        };
+    }
+    let scientific = format!("{value:.5e}");
+    let (mantissa, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
+    let exponent = exponent.parse::<i32>().unwrap_or(0);
+    if exponent < -4 || exponent >= 6 {
+        let mantissa = mantissa.trim_end_matches('0').trim_end_matches('.');
+        let sign = if exponent < 0 { '-' } else { '+' };
+        format!("{mantissa}e{sign}{:02}", exponent.unsigned_abs())
+    } else {
+        let precision = (5 - exponent).max(0) as usize;
+        let fixed = format!("{value:.precision$}");
+        if fixed.contains('.') {
+            fixed.trim_end_matches('0').trim_end_matches('.').to_owned()
+        } else {
+            fixed
+        }
+    }
 }
 
 fn category_totals(value: &Value) -> BTreeMap<String, u64> {

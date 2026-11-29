@@ -135,3 +135,4 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 - Admin `PUT /internal/maintenance` başarılı yanıtı Go gibi backend cevabı yerine gönderilen `{enabled, version}` durumunu döndürüyor.
 - Admin `GET /api/rate-limit` backend JSON’unu Go gibi raw passthrough iletiyor; hata/eksik modül fallback’i korunuyor.
 - Admin `GET /api/migrations` backend JSON’unu Go gibi `status` alanında raw olarak koruyor.
+- Admin challenge `/metrics` float değerleri Go `fmt %g` varsayılan altı anlamlı basamak biçimini kullanıyor.
