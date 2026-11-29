@@ -405,6 +405,7 @@ impl Service {
             "challenged" => Observation::Challenged,
             _ => return Err(Status::unknown("invalid challenge observation")),
         };
+        let mut storage_failed = false;
         if matches!(observation, Observation::Blocked) {
             let now = now_ms();
             self.challenge.record_risk(client_ip, now);
@@ -419,14 +420,15 @@ impl Service {
             .is_err()
             {
                 self.challenge.record_storage_error();
-                return Err(Status::unknown("shared challenge storage unavailable"));
+                storage_failed = true;
             }
         }
         if let Some(adaptive) = &self.challenge.adaptive {
             adaptive.observe_raw(site, client_ip, observation);
         }
+        let mut gear_error = None;
         if let Some(gear) = &self.gear {
-            peer_call::<_, Value>(
+            if let Err(error) = peer_call::<_, Value>(
                 gear,
                 context,
                 "challenge.observe",
@@ -434,8 +436,15 @@ impl Service {
                     "site": site, "client_ip": client_ip, "type": kind,
                 }),
             )
-            .await?;
+            .await
+            {
+                gear_error = Some(error);
+            }
         }
+        if storage_failed {
+            return Err(Status::unknown("shared challenge storage unavailable"));
+        }
+        gear_error.map_or(Ok(()), Err)?;
         Ok(())
     }
 
