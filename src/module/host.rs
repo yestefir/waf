@@ -574,6 +574,9 @@ impl Host {
             let event = serde_json::from_str::<Option<Event>>(message.payload.get())
                 .map_err(|_| Status::invalid_argument("invalid event"))?;
             let event = event.unwrap_or_default();
+            if self.0.hooks.event_with_context.is_none() && self.0.hooks.event.is_none() {
+                return Err(Status::unimplemented("no event handler"));
+            }
             if !self.manifest().subscriptions.contains(&event.name) {
                 return Err(Status::invalid_argument("event not subscribed"));
             }
@@ -581,8 +584,6 @@ impl Host {
                 callback(event, call_context).await?;
             } else if let Some(callback) = &self.0.hooks.event {
                 callback(event).await?;
-            } else {
-                return Err(Status::unimplemented("no event handler"));
             }
             return Ok(json!({}));
         }
