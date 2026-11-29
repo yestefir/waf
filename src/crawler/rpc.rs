@@ -24,16 +24,33 @@ use super::{
 };
 
 #[derive(Deserialize)]
+#[serde(default)]
 #[serde(deny_unknown_fields)]
 struct Settings {
+    #[serde(deserialize_with = "super::null_default")]
     cache_ttl: String,
+    #[serde(deserialize_with = "super::null_default")]
     dns_timeout: String,
+    #[serde(deserialize_with = "super::null_default")]
     refresh_interval: String,
-    #[serde(default)]
+    #[serde(deserialize_with = "super::null_default")]
     refresh_ranges: bool,
     crawlers: Option<Vec<Option<CrawlerSpec>>>,
     #[serde(default)]
     verified_ranges: Option<Vec<String>>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            cache_ttl: String::new(),
+            dns_timeout: String::new(),
+            refresh_interval: String::new(),
+            refresh_ranges: false,
+            crawlers: None,
+            verified_ranges: None,
+        }
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -50,13 +67,18 @@ struct CrawlerSpec {
 impl Settings {
     fn config(self) -> Result<Config, Box<dyn Error>> {
         let duration = |value: &str| {
-            parse_duration(value)
-                .filter(|duration| !duration.is_zero())
-                .ok_or("invalid crawler duration")
+            if value.is_empty() {
+                Ok(std::time::Duration::ZERO)
+            } else {
+                parse_duration(value).ok_or("invalid crawler duration")
+            }
         };
         let cache_ttl = duration(&self.cache_ttl)?;
         let dns_timeout = duration(&self.dns_timeout)?;
         let refresh_interval = duration(&self.refresh_interval)?;
+        if cache_ttl.is_zero() || dns_timeout.is_zero() || refresh_interval.is_zero() {
+            return Err("positive TTL, DNS timeout and refresh interval required".into());
+        }
         let crawlers = self
             .crawlers
             .unwrap_or_default()
@@ -268,7 +290,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                     return Err(Status::unknown("unexpected end of JSON input"));
                 }
                 let request = serde_json::from_str::<Option<Request>>(input.get())
-                    .map_err(|_| Status::unknown("invalid crawler verification request"))?
+                    .map_err(|error| Status::unknown(error.to_string()))?
                     .unwrap_or_default();
                 serde_json::to_value(verify(&verifier, &request).await?)
                     .map_err(|_| Status::internal("invalid crawler result"))

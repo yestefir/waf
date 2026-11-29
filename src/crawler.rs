@@ -441,7 +441,6 @@ impl Verifier {
 #[cfg(unix)]
 async fn system_reverse_lookup(ip: IpAddr) -> Result<Vec<String>, Outcome> {
     tokio::task::spawn_blocking(move || {
-        use std::mem::size_of;
         use std::ptr;
 
         let mut host = [0 as libc::c_char; 1025];
@@ -509,13 +508,12 @@ async fn system_reverse_lookup(ip: IpAddr) -> Result<Vec<String>, Outcome> {
 #[cfg(windows)]
 async fn system_reverse_lookup(ip: IpAddr) -> Result<Vec<String>, Outcome> {
     tokio::task::spawn_blocking(move || {
-        use std::mem::size_of;
         use std::ptr;
-        use windows_sys::Win32::Networking::WinSock::{
-            AF_INET, AF_INET6, GetNameInfoW, IN_ADDR, IN_ADDR_0, IN6_ADDR, IN6_ADDR_0, NI_NAMEREQD,
-            SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_IN6_0, WSADATA, WSAHOST_NOT_FOUND, WSANO_DATA,
-            WSAStartup, WSATRY_AGAIN,
+        use windows_sys::Win32::NetworkManagement::Dns::{
+            DNS_QUERY_STANDARD, DNS_RECORDA, DNS_RECORDW, DNS_TYPE_PTR, DnsFree, DnsFreeRecordList,
+            DnsQuery_W,
         };
+        use windows_sys::Win32::Networking::WinSock::{WSADATA, WSAStartup};
 
         static WSA_INITIALIZED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let initialized = *WSA_INITIALIZED.get_or_init(|| {
@@ -526,70 +524,68 @@ async fn system_reverse_lookup(ip: IpAddr) -> Result<Vec<String>, Outcome> {
             return Err(Outcome::Unavailable);
         }
 
-        let mut host = [0u16; 1025];
-        let result = match ip {
-            IpAddr::V4(address) => {
-                let socket = SOCKADDR_IN {
-                    sin_family: AF_INET,
-                    sin_port: 0,
-                    sin_addr: IN_ADDR {
-                        S_un: IN_ADDR_0 {
-                            S_addr: u32::from_ne_bytes(address.octets()),
-                        },
-                    },
-                    sin_zero: [0; 8],
-                };
-                unsafe {
-                    GetNameInfoW(
-                        (&socket as *const SOCKADDR_IN).cast(),
-                        size_of::<SOCKADDR_IN>() as i32,
-                        host.as_mut_ptr(),
-                        host.len() as u32,
-                        ptr::null_mut(),
-                        0,
-                        NI_NAMEREQD as i32,
-                    )
-                }
-            }
+        let query = match ip {
+            IpAddr::V4(address) => format!(
+                "{}.in-addr.arpa.",
+                address
+                    .octets()
+                    .iter()
+                    .rev()
+                    .map(u8::to_string)
+                    .collect::<Vec<_>>()
+                    .join(".")
+            ),
             IpAddr::V6(address) => {
-                let socket = SOCKADDR_IN6 {
-                    sin6_family: AF_INET6,
-                    sin6_port: 0,
-                    sin6_flowinfo: 0,
-                    sin6_addr: IN6_ADDR {
-                        u: IN6_ADDR_0 {
-                            Byte: address.octets(),
-                        },
-                    },
-                    Anonymous: SOCKADDR_IN6_0 { sin6_scope_id: 0 },
-                };
-                unsafe {
-                    GetNameInfoW(
-                        (&socket as *const SOCKADDR_IN6).cast(),
-                        size_of::<SOCKADDR_IN6>() as i32,
-                        host.as_mut_ptr(),
-                        host.len() as u32,
-                        ptr::null_mut(),
-                        0,
-                        NI_NAMEREQD as i32,
-                    )
+                let mut nibbles = Vec::with_capacity(63);
+                for byte in address.octets().iter().rev() {
+                    nibbles.push(format!("{:x}", byte & 0x0f));
+                    nibbles.push(format!("{:x}", byte >> 4));
                 }
+                format!("{}.ip6.arpa.", nibbles.join("."))
             }
         };
-        if result != 0 {
-            return Err(if result == WSATRY_AGAIN {
-                Outcome::Unavailable
-            } else if result == WSAHOST_NOT_FOUND || result == WSANO_DATA {
+        let query: Vec<u16> = query.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut records: *mut DNS_RECORDA = ptr::null_mut();
+        let status = unsafe {
+            DnsQuery_W(
+                query.as_ptr(),
+                DNS_TYPE_PTR,
+                DNS_QUERY_STANDARD,
+                ptr::null_mut(),
+                &mut records,
+                ptr::null_mut(),
+            )
+        };
+        if status != 0 {
+            return Err(if status == 9003 || status == 9501 {
                 Outcome::Mismatch
             } else {
                 Outcome::Unavailable
             });
         }
-        let length = host
-            .iter()
-            .position(|unit| *unit == 0)
-            .unwrap_or(host.len());
-        Ok(vec![String::from_utf16_lossy(&host[..length])])
+        let mut hosts = Vec::new();
+        let mut record = records.cast::<DNS_RECORDW>();
+        while !record.is_null() {
+            let current = unsafe { &*record };
+            if current.wType == DNS_TYPE_PTR {
+                let name = unsafe { current.Data.PTR.pNameHost };
+                if !name.is_null() {
+                    let mut length = 0;
+                    while unsafe { *name.add(length) } != 0 {
+                        length += 1;
+                    }
+                    let name = unsafe { std::slice::from_raw_parts(name, length) };
+                    hosts.push(String::from_utf16_lossy(name));
+                }
+            }
+            record = current.pNext;
+        }
+        unsafe { DnsFree(records.cast(), DnsFreeRecordList) };
+        if hosts.is_empty() {
+            Err(Outcome::Mismatch)
+        } else {
+            Ok(hosts)
+        }
     })
     .await
     .unwrap_or(Err(Outcome::Unavailable))
