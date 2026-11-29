@@ -164,7 +164,12 @@ async fn serve(
     for site in cfg.sites.iter().cloned() {
         groups.entry(site.listen.clone()).or_default().push(site);
     }
-    let upstreams = Arc::new(upstream::Upstreams::new(&cfg)?);
+    let proxy_timeouts = modular.as_ref().map(|runtime| runtime.timeouts);
+    let upstreams = Arc::new(upstream::Upstreams::new_with_timeouts(
+        &cfg,
+        proxy_timeouts.and_then(|timeouts| timeouts.response_header),
+        proxy_timeouts.and_then(|timeouts| timeouts.upload),
+    )?);
     let tunnels = TaskTracker::new();
     let mut listeners = Vec::new();
 
@@ -251,7 +256,11 @@ async fn serve(
     ));
     let mut servers = JoinSet::new();
     let handshake_timeout = Duration::from_secs(cfg.timeouts.tls_handshake_seconds);
-    let connection_policy = ConnectionPolicy::new(&cfg);
+    let connection_policy = ConnectionPolicy::new(
+        &cfg,
+        proxy_timeouts.and_then(|timeouts| timeouts.read_header),
+        proxy_timeouts.and_then(|timeouts| timeouts.idle),
+    );
     for (listener, app, tls) in listeners {
         let addr = listener.local_addr()?;
         let stop = shutdown.subscribe();

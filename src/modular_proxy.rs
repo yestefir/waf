@@ -58,6 +58,14 @@ struct ModuleConfig {
     config: Config,
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct ProxyTimeoutOverrides {
+    pub read_header: Option<Duration>,
+    pub idle: Option<Duration>,
+    pub response_header: Option<Duration>,
+    pub upload: Option<Duration>,
+}
+
 #[derive(Clone, Copy, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct BotPolicy {
@@ -125,25 +133,46 @@ impl BotPolicy {
 }
 
 impl ModuleConfig {
-    fn normalize(&mut self, directory: &Path) -> Result<Duration, Box<dyn Error>> {
-        for (input, seconds) in [
+    fn normalize(
+        &mut self,
+        directory: &Path,
+    ) -> Result<(Duration, ProxyTimeoutOverrides), Box<dyn Error>> {
+        let mut timeouts = ProxyTimeoutOverrides::default();
+        for (input, seconds, exact, zero_default) in [
             (
                 &self.read_header_timeout,
                 &mut self.config.timeouts.read_header_seconds,
+                &mut timeouts.read_header,
+                None,
             ),
-            (&self.idle_timeout, &mut self.config.timeouts.idle_seconds),
+            (
+                &self.idle_timeout,
+                &mut self.config.timeouts.idle_seconds,
+                &mut timeouts.idle,
+                None,
+            ),
             (
                 &self.response_header_timeout,
                 &mut self.config.timeouts.upstream_seconds,
+                &mut timeouts.response_header,
+                Some(30),
             ),
             (
                 &self.upload_timeout,
                 &mut self.config.timeouts.upload_seconds,
+                &mut timeouts.upload,
+                Some(15 * 60),
             ),
         ] {
             if let Some(input) = input {
-                let duration = parse_duration(input).ok_or("invalid proxy timeout")?;
+                let mut duration = parse_duration(input).ok_or("invalid proxy timeout")?;
+                if duration.is_zero()
+                    && let Some(seconds) = zero_default
+                {
+                    duration = Duration::from_secs(seconds);
+                }
                 *seconds = duration.as_secs() + u64::from(duration.subsec_nanos() != 0);
+                *exact = Some(duration);
             }
         }
         if let Some(bytes) = self.max_buffered_body_bytes.filter(|bytes| *bytes != 0) {
@@ -161,11 +190,13 @@ impl ModuleConfig {
             }
         }
         self.config.validate(&directory.join("config.yml"))?;
-        self.inspect_timeout
+        let timeout = self
+            .inspect_timeout
             .as_deref()
             .map_or(Ok(Duration::from_secs(1)), |input| {
                 parse_duration(input).ok_or_else(|| "invalid inspect_timeout".into())
-            })
+            })?;
+        Ok((timeout, timeouts))
     }
 }
 
@@ -175,6 +206,7 @@ pub struct Serving {
     pub ready: oneshot::Sender<()>,
     pub host: Host,
     pub admin_token: Option<String>,
+    pub timeouts: ProxyTimeoutOverrides,
 }
 
 pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
@@ -261,7 +293,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
     }));
     module::run_with_args(manifest, args, |builder| {
         let mut config: ModuleConfig = module::load_config(builder.directory())?;
-        let timeout = config.normalize(builder.directory())?;
+        let (timeout, timeouts) = config.normalize(builder.directory())?;
         let crawler_timeout = config
             .crawler_timeout
             .as_deref()
@@ -326,6 +358,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                         ready,
                         host: host.clone(),
                         admin_token,
+                        timeouts,
                     };
                     *task.lock().await = Some(tokio::spawn(async move {
                         if let Err(error) = crate::serve(config, None, Some(serving)).await {

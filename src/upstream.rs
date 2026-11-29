@@ -23,6 +23,14 @@ pub struct Upstreams {
 
 impl Upstreams {
     pub fn new(cfg: &Config) -> Result<Self, reqwest::Error> {
+        Self::new_with_timeouts(cfg, None, None)
+    }
+
+    pub fn new_with_timeouts(
+        cfg: &Config,
+        response_header_timeout: Option<Duration>,
+        upload_timeout: Option<Duration>,
+    ) -> Result<Self, reqwest::Error> {
         let pool = &cfg.upstream_pool;
         let origins = cfg
             .sites
@@ -60,11 +68,13 @@ impl Upstreams {
         Ok(Self {
             client,
             limits,
-            standard: duration(
-                pool.response_header_seconds
-                    .unwrap_or(cfg.timeouts.upstream_seconds),
-            ),
-            upload: duration(cfg.timeouts.upload_seconds),
+            standard: response_header_timeout.or_else(|| {
+                duration(
+                    pool.response_header_seconds
+                        .unwrap_or(cfg.timeouts.upstream_seconds),
+                )
+            }),
+            upload: upload_timeout.or_else(|| duration(cfg.timeouts.upload_seconds)),
         })
     }
 

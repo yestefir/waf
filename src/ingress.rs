@@ -43,9 +43,14 @@ pub struct ConnectionPolicy {
 }
 
 impl ConnectionPolicy {
-    pub fn new(cfg: &Config) -> Self {
-        let header_timeout = duration(cfg.timeouts.read_header_seconds);
-        let idle_timeout = duration(cfg.timeouts.idle_seconds);
+    pub fn new(
+        cfg: &Config,
+        read_header_timeout: Option<Duration>,
+        idle_timeout: Option<Duration>,
+    ) -> Self {
+        let header_timeout =
+            read_header_timeout.or_else(|| duration(cfg.timeouts.read_header_seconds));
+        let idle_timeout = idle_timeout.or_else(|| duration(cfg.timeouts.idle_seconds));
         Self {
             header_timeout: header_timeout.into_iter().chain(idle_timeout).min(),
             write_timeout: duration(cfg.timeouts.write_seconds),

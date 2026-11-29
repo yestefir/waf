@@ -108,3 +108,4 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 - Dönüştürülmüş regex derlemesi hata verdiğinde Go parser hata sınıfı/konumu eşlemesi artık özgün pattern üzerinde de çalışıyor; parserın kabul ettiği desenlerde backend hata metni fallback’i korunuyor.
 - Tek başına kalan `\\p`/`\\P` kaçışı Go gibi `invalid character class range` hatası ve özgün escape ifadesini üretiyor.
 - Proxy `max_buffered_body_bytes`, Go gibi signed integer olarak parse edilip `1..16777216` aralığında aynı doğrulama hatasıyla reddediliyor; sıfır varsayılanı koruyor.
+- Proxy modülünün read-header, idle, response-header ve upload timeout’ları Go `time.Duration` hassasiyetiyle runtime’a taşınıyor; response-header/upload sıfır değerleri Go varsayılanlarına dönüyor.
