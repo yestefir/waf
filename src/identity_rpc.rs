@@ -16,6 +16,7 @@ use tonic::Status;
 use waf::{
     geoip::Network,
     identity::{Claims, Signer},
+    modruntime::parse_duration,
     module::{self, CallContext, Client, Hooks, Manifest},
 };
 
@@ -296,46 +297,4 @@ fn dependency_failure(service: &Service, dependency: &str, error: Status) -> Res
         tracing::warn!(dependency, %error, "identity dependency unavailable; signing without it");
     }
     Ok(())
-}
-
-fn parse_duration(value: &str) -> Option<Duration> {
-    let mut chars = value.trim().chars().peekable();
-    let mut total_nanos = 0.0;
-    while chars.peek().is_some() {
-        let mut number = String::new();
-        while chars
-            .peek()
-            .is_some_and(|character| character.is_ascii_digit() || *character == '.')
-        {
-            number.push(chars.next()?);
-        }
-        if number.is_empty() {
-            return None;
-        }
-        let amount = number.parse::<f64>().ok()?;
-        let mut unit = String::new();
-        while chars
-            .peek()
-            .is_some_and(|character| character.is_ascii_alphabetic() || *character == 'µ')
-        {
-            unit.push(chars.next()?);
-        }
-        let multiplier = match unit.as_str() {
-            "ns" => 1.0,
-            "us" | "µs" => 1_000.0,
-            "ms" => 1_000_000.0,
-            "s" => 1_000_000_000.0,
-            "m" => 60_000_000_000.0,
-            "h" => 3_600_000_000_000.0,
-            _ => return None,
-        };
-        if !amount.is_finite() || amount < 0.0 {
-            return None;
-        }
-        total_nanos += amount * multiplier;
-        if !total_nanos.is_finite() || total_nanos > u64::MAX as f64 {
-            return None;
-        }
-    }
-    Some(Duration::from_nanos(total_nanos as u64))
 }
