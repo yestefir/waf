@@ -89,9 +89,7 @@ impl<'de> Deserialize<'de> for Event {
                         "rule" => set_string(&mut event.rule, map.next_value()?),
                         "severity" => set_string(&mut event.severity, map.next_value()?),
                         "action" => set_string(&mut event.action, map.next_value()?),
-                        "user_agent" | "useragent" => {
-                            set_string(&mut event.user_agent, map.next_value()?)
-                        }
+                        "user_agent" => set_string(&mut event.user_agent, map.next_value()?),
                         "detail" => set_string(&mut event.detail, map.next_value()?),
                         _ => {
                             map.next_value::<IgnoredAny>()?;
