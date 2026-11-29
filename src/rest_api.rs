@@ -3,7 +3,6 @@ use std::{
     env,
     error::Error,
     ffi::OsString,
-    net::SocketAddr,
     path::PathBuf,
     sync::{Arc, RwLock},
     time::Duration,
@@ -491,11 +490,14 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
         let timeout = waf::modruntime::parse_duration(&config.timeout)
             .filter(|duration| !duration.is_zero() && *duration <= Duration::from_secs(60))
             .ok_or("invalid REST API timeout")?;
-        let address: SocketAddr = config.listen.parse()?;
+        let address_host = listen_host(&config.listen).ok_or("invalid listen address")?;
         if config.tls_cert.as_os_str().is_empty() != config.tls_key.as_os_str().is_empty() {
             return Err("TLS certificate and key must be configured together".into());
         }
-        if !address.ip().is_loopback()
+        let loopback = address_host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+        if !loopback
             && config.tls_cert.as_os_str().is_empty()
             && !config.allow_plaintext_network
         {
@@ -713,6 +715,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
         let stop_shutdown = http_shutdown.clone();
         let config_tls_cert = config.tls_cert.clone();
         let config_tls_key = config.tls_key.clone();
+        let config_listen = config.listen.clone();
         let default_provider = config.provider.clone();
         Ok(Hooks {
             start: Some(Arc::new(move |host| {
@@ -721,6 +724,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                 let providers = providers.clone();
                 let config_tls_cert = config_tls_cert.clone();
                 let config_tls_key = config_tls_key.clone();
+                let config_listen = config_listen.clone();
                 let default_provider = default_provider.clone();
                 let shutdown = start_shutdown.clone();
                 Box::pin(async move {
@@ -733,7 +737,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                         host: host.clone(),
                         default_provider,
                     };
-                    let listener = TcpListener::bind(address)
+                    let listener = TcpListener::bind(config_listen.as_str())
                         .await
                         .map_err(|_| Status::internal("REST API listen failed"))?;
                     let tls = if config_tls_cert.as_os_str().is_empty() {
@@ -792,6 +796,17 @@ fn valid_backend_path(path: &str) -> bool {
         && !path.contains('%')
         && !path.contains("//")
         && !path.split('/').any(|part| part == "..")
+}
+
+fn listen_host(address: &str) -> Option<&str> {
+    if let Some(rest) = address.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let host = &rest[..end];
+        let suffix = &rest[end + 1..];
+        return (suffix.starts_with(':') && !suffix[1..].contains(':')).then_some(host);
+    }
+    let (host, port) = address.rsplit_once(':')?;
+    (!host.contains(':') && !port.contains(':')).then_some(host)
 }
 
 async fn serve_http(
