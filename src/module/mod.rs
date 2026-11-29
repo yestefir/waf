@@ -471,23 +471,34 @@ pub struct ModuleStatus {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Request {
+    #[serde(deserialize_with = "null_string")]
     pub site: String,
+    #[serde(deserialize_with = "null_string")]
     pub client_ip: String,
+    #[serde(deserialize_with = "null_string")]
     pub method: String,
+    #[serde(deserialize_with = "null_string")]
     pub uri: String,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub header: BTreeMap<String, Vec<String>>,
+    #[serde(
+        deserialize_with = "nullable_map",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub header: BTreeMap<String, Option<Vec<String>>>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Decision {
+    #[serde(deserialize_with = "null_bool")]
     pub allowed: bool,
-    #[serde(skip_serializing_if = "is_zero_i64")]
+    #[serde(deserialize_with = "null_i64", skip_serializing_if = "is_zero_i64")]
     pub status: i64,
-    #[serde(skip_serializing_if = "String::is_empty")]
+    #[serde(
+        deserialize_with = "null_string",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub reason: String,
-    #[serde(skip_serializing_if = "is_zero_i64")]
+    #[serde(deserialize_with = "null_i64", skip_serializing_if = "is_zero_i64")]
     pub retry_after: i64,
 }
 
