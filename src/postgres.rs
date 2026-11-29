@@ -1096,14 +1096,21 @@ impl Database {
         .fetch_all(&mut *tx)
         .await?;
         for (id, applied_name, applied_checksum) in applied_go {
-            if let Some((_, expected_name, expected_checksum)) =
-                GO_MIGRATIONS.iter().find(|migration| migration.0 == id)
-                && (!applied_name.eq_ignore_ascii_case(expected_name)
-                    || applied_checksum != *expected_checksum)
-            {
-                return Err(sqlx::Error::Protocol(format!(
-                    "Go migration {id} {expected_name} differs from the applied migration"
-                )));
+            match GO_MIGRATIONS.iter().find(|migration| migration.0 == id) {
+                Some((_, expected_name, expected_checksum))
+                    if !applied_name.eq_ignore_ascii_case(expected_name)
+                        || applied_checksum != *expected_checksum =>
+                {
+                    return Err(sqlx::Error::Protocol(format!(
+                        "Go migration {id} {expected_name} differs from the applied migration"
+                    )));
+                }
+                None => tracing::warn!(
+                    id,
+                    name = %applied_name,
+                    "PostgreSQL migration is recorded but unknown to this build; ignoring"
+                ),
+                _ => {}
             }
         }
         tx.commit().await?;
