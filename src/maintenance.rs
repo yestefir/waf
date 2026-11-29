@@ -606,7 +606,7 @@ impl Maintenance {
                 .set_exponent_base(2.0)
                 .set_response_timeout(response_timeout)
                 .set_connection_timeout(connection_timeout)
-                .set_number_of_retries(5);
+                .set_number_of_retries(4);
             let client = redis::Client::open(url).map_err(|_| "invalid maintenance.redis_url")?;
             let now = Instant::now();
             let connections = (0..connection_count)
