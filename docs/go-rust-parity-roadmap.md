@@ -140,3 +140,4 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 - Admin identity link audit yazım hatası Go gibi uyarı olarak loglanıyor ve yanıtı değiştirmiyor.
 - `server-auth.authorize` içindeki payload alan/type decode hataları Go handler hataları gibi `Unknown` gRPC koduyla dönüyor.
 - `ip-share` state ve service acknowledgement alanları case-insensitive, kaynak sıralı duplicate ve scalar/null çözümünü Go `encoding/json` gibi uyguluyor.
+- `ip-share` kalıcı pending batch’in `seq`/`entries` alanları Go gibi case-insensitive duplicate ve zero/null davranışıyla çözülüyor.

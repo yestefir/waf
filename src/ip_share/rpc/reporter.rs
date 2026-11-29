@@ -11,7 +11,7 @@ use std::{
 use reqwest::{Method, StatusCode};
 use ring::rand;
 use serde::{Deserialize, Deserializer, Serialize, de::MapAccess, de::Visitor as DeVisitor};
-use serde_json::json;
+use serde_json::{json, value::RawValue};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio_util::sync::CancellationToken;
 use waf::module::Client;
@@ -32,10 +32,59 @@ const GO_ZERO_TIME_UNIX_NANOS: i128 = -62_135_596_800_000_000_000;
 #[derive(Clone, Copy, Deserialize, Serialize)]
 struct Stamp(#[serde(with = "time::serde::rfc3339")] OffsetDateTime);
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Default, Serialize)]
 struct Batch {
     seq: i64,
     entries: Vec<Entry>,
+}
+
+impl<'de> Deserialize<'de> for Batch {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct BatchVisitor;
+
+        impl<'de> DeVisitor<'de> for BatchVisitor {
+            type Value = Batch;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("an IP report batch")
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(Batch::default())
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut batch = Batch::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    let raw = map.next_value::<Box<RawValue>>()?;
+                    if key.eq_ignore_ascii_case("seq") {
+                        if raw.get().trim() != "null" {
+                            batch.seq = serde_json::from_str(raw.get())
+                                .map_err(serde::de::Error::custom)?;
+                        }
+                    } else if key.eq_ignore_ascii_case("entries") {
+                        batch.entries = if raw.get().trim() == "null" {
+                            Vec::new()
+                        } else {
+                            serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)?
+                        };
+                    }
+                }
+                Ok(batch)
+            }
+        }
+
+        deserializer.deserialize_any(BatchVisitor)
+    }
 }
 
 #[derive(Clone, Default, Serialize)]
