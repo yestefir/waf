@@ -163,12 +163,11 @@ impl HostBuilder {
     }
 
     fn register(&mut self, method: &str, service: Service) -> Result<(), String> {
-        if method.is_empty()
-            || method.starts_with("runtime.")
-            || method == "event.deliver"
-            || self.services.contains_key(method)
-        {
-            return Err("invalid or duplicate module method".into());
+        if method.is_empty() || method.starts_with("runtime.") || method == "event.deliver" {
+            return Err(format!("invalid service method {method:?}"));
+        }
+        if self.services.contains_key(method) {
+            return Err(format!("duplicate service method {method:?}"));
         }
         self.services.insert(method.into(), service);
         Ok(())
