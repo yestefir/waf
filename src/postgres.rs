@@ -1272,18 +1272,12 @@ impl Database {
             let _ = startup.send(Err(error));
             return;
         }
-        let startup_result = tokio::select! {
-            biased;
-            () = stop.cancelled() => {
-                let _ = startup.send(Err("PostgreSQL startup cancelled".to_owned()));
-                return;
-            }
-            result = time::timeout(migrations.timeout, self.prepare_schema(migrations_run)) => match result {
+        let startup_result =
+            match time::timeout(migrations.timeout, self.prepare_schema(migrations_run)).await {
                 Ok(Ok(())) => Ok(()),
                 Ok(Err(error)) => Err(error.to_string()),
                 Err(_) => Err("PostgreSQL migration timed out".to_owned()),
-            }
-        };
+            };
         if let Err(error) = startup_result {
             let _ = startup.send(Err(error));
             return;
