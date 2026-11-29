@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use tokio::{sync::watch, time::timeout};
 use waf::modruntime::parse_duration;
 
-use crate::path_policy::{AllowedPaths, canonical_path};
+use crate::path_policy::AllowedPaths;
 
 mod auth;
 mod page;
@@ -384,10 +384,12 @@ impl Maintenance {
     }
 
     pub fn exempt(&self, method: &str, path: &str) -> bool {
-        canonical_path(path).is_some()
-            && ((method == "GET" && self.login_pages.matches_decoded(path.trim_end_matches('/')))
-                || (matches!(method, "GET" | "HEAD") && self.static_paths.matches_decoded(path))
-                || (matches!(method, "POST" | "PUT") && self.auth_paths.matches_decoded(path)))
+        (method == "GET"
+            && self
+                .login_pages
+                .matches_decoded(path.strip_suffix('/').unwrap_or(path)))
+            || (matches!(method, "GET" | "HEAD") && self.static_paths.matches_decoded(path))
+            || (matches!(method, "POST" | "PUT") && self.auth_paths.matches_decoded(path))
     }
 
     pub async fn gate(
