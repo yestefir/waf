@@ -25,6 +25,8 @@ use waf::modruntime::parse_duration;
 
 use crate::path_policy::AllowedPaths;
 
+const STATE_CACHE_TTL: Duration = Duration::from_secs(1);
+
 mod auth;
 mod page;
 pub mod rpc;
@@ -82,6 +84,8 @@ pub struct State {
 struct Cached {
     state: Option<State>,
     stale: bool,
+    loaded_at: Option<Instant>,
+    retry_at: Option<Instant>,
 }
 
 pub enum SetError {
@@ -643,6 +647,8 @@ impl Maintenance {
             cached: RwLock::new(Cached {
                 state,
                 stale: false,
+                loaded_at: None,
+                retry_at: None,
             }),
             login_pages: config.login_pages.clone(),
             auth_paths: config.auth_paths.clone(),
@@ -666,9 +672,7 @@ impl Maintenance {
     }
 
     pub async fn current_state(&self) -> Option<State> {
-        if self.state().is_none() {
-            self.refresh().await;
-        }
+        self.refresh().await;
         self.state()
     }
 
@@ -687,6 +691,16 @@ impl Maintenance {
         let Some(redis) = &self.redis else {
             return;
         };
+        let now = Instant::now();
+        {
+            let cached = self.cached.read().expect("maintenance state");
+            if let Some(loaded_at) = cached.loaded_at
+                && (now.duration_since(loaded_at) < STATE_CACHE_TTL
+                    || cached.retry_at.is_some_and(|retry_at| now < retry_at))
+            {
+                return;
+            }
+        }
         let next = timeout(Duration::from_millis(300), redis.load_state())
             .await
             .ok()
@@ -695,8 +709,10 @@ impl Maintenance {
         if let Some(state) = next {
             cached.state = Some(state);
             cached.stale = false;
-        } else {
+            cached.loaded_at = Some(now);
+        } else if cached.loaded_at.is_some() {
             cached.stale = true;
+            cached.retry_at = Some(now + STATE_CACHE_TTL);
         }
     }
 
@@ -779,10 +795,12 @@ impl Maintenance {
             };
             return Ok(());
         }
-        *self.cached.write().expect("maintenance state") = Cached {
-            state: Some(next),
-            stale: false,
-        };
+        let mut cached = self.cached.write().expect("maintenance state");
+        cached.state = Some(next);
+        cached.stale = false;
+        if self.redis.is_some() {
+            cached.loaded_at = Some(Instant::now());
+        }
         Ok(())
     }
 
