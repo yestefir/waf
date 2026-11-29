@@ -80,6 +80,29 @@ fn go_decode_uri_path(path: &str) -> String {
     decoded
 }
 
+fn go_body_uri_path(raw_uri: &str, uri: &Uri) -> String {
+    if raw_uri == "*" {
+        return "*".to_owned();
+    }
+    let path_and_authority = raw_uri
+        .split_once('?')
+        .map_or(raw_uri, |(before_query, _)| before_query);
+    if uri.scheme().is_some()
+        && let Some(scheme_end) = path_and_authority.find(':')
+    {
+        let rest = &path_and_authority[scheme_end + 1..];
+        if let Some(authority_and_path) = rest.strip_prefix("//") {
+            return go_decode_uri_path(
+                authority_and_path
+                    .find('/')
+                    .map_or("", |slash| &authority_and_path[slash..]),
+            );
+        }
+        return go_decode_uri_path(if rest.starts_with('/') { rest } else { "" });
+    }
+    go_decode_uri_path(path_and_authority)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
@@ -281,7 +304,11 @@ impl RuleEngine {
         {
             return Err(Status::unknown("invalid request URI"));
         }
-        let path = go_decode_uri_path(uri.path());
+        let path = if matches!(phase, Phase::Body) {
+            go_body_uri_path(&request.uri, &uri)
+        } else {
+            go_decode_uri_path(uri.path())
+        };
         if matches!(phase, Phase::Body) {
             let method = request.method.as_str();
             let scope = Scope::decoded(&current.categories, &self.exclusions, method, &path);

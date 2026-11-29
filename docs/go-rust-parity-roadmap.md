@@ -62,5 +62,6 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 - Rust `http::Uri` Go `ParseRequestURI` gibi yüzde kaçışlarını doğrulamadığından request/body inspection URI'sinde authority ve path için Go uyumlu `%HH` kontrolü eklendi; query raw kalıyor ve Go'nun query decode etmemesi korunuyor.
 - Request/body inspection path’leri percent decode edilirken geçersiz UTF-8 artık Go `url.URL.Path`/regex davranışı gibi her bozuk byte için bir replacement rune üretiyor.
 - `rules.inspect-body`, Go `url.ParseRequestURI` gibi boş olmayan origin-form (`/…`), `*` veya scheme içeren URI ister; Rust’ın kabul ettiği scheme’siz relative path’ler reddedilir.
+- Body inspection path’i Go `ParseRequestURI` gibi ham path bölümünden çıkarır; ham `#` karakteri path’te kalır, `?` sonrası query olarak ayrılır.
 - `postgres.rules.state`, `postgres.rules.snapshots` ve `postgres.rules.activate` RPC biçimleri Go ve Rust'ta eşleşiyor; boş snapshot yanıtı `null`, snapshot sırası ve Go'nun büyük harfli JSON alanları korunuyor. Go WAF'ın rule dosyası belgesi DB snapshot'larının okunup yazılmadığını söylüyor; Rust monolith'in `rule_bank` senkronu ek davranış olarak ayrıca izlenecek. Rust'a özgü `waf_rust_rule_sites` tablosu da Go paritesi dışında.
 - Derleme ve Clippy yerel statik kanıt sağlar; davranış eşitliği için yeterli değildir.
