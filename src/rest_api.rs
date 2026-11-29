@@ -515,8 +515,8 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
             if base.host_str().is_none()
                 || !base.username().is_empty()
                 || base.password().is_some()
-                || base.query().is_some()
-                || base.fragment().is_some()
+                || base.query().is_some_and(|query| !query.is_empty())
+                || base.fragment().is_some_and(|fragment| !fragment.is_empty())
                 || !(base.scheme() == "https"
                     || (base.scheme() == "http"
                         && base
@@ -645,11 +645,17 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                     .ok_or_else(|| Status::not_found("unknown backend target"))?;
                 let suffix = url::Url::parse(&format!("http://local{}", request.path))
                     .map_err(|_| Status::invalid_argument("invalid backend path"))?;
+                let base_path = percent_encoding::percent_decode_str(backend.base.path())
+                    .decode_utf8()
+                    .map_err(|_| Status::invalid_argument("invalid backend path"))?;
+                let suffix_path = percent_encoding::percent_decode_str(suffix.path())
+                    .decode_utf8()
+                    .map_err(|_| Status::invalid_argument("invalid backend path"))?;
                 let mut target = backend.base.clone();
                 target.set_path(&format!(
                     "{}{}",
-                    backend.base.path().trim_end_matches('/'),
-                    suffix.path()
+                    base_path.trim_end_matches('/'),
+                    suffix_path
                 ));
                 target.set_query(suffix.query());
                 let mut outbound = backend
@@ -798,16 +804,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
 
 fn go_request_path(raw: &str) -> Option<String> {
     let decoded = percent_encoding::percent_decode_str(raw).collect::<Vec<_>>();
-    let mut escaped = String::with_capacity(raw.len());
-    for byte in &decoded {
-        if byte.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@/[]".contains(byte) {
-            escaped.push(*byte as char);
-        } else {
-            use std::fmt::Write;
-            write!(escaped, "%{byte:02X}").ok()?;
-        }
-    }
-    if escaped != raw {
+    if go_escape_path(&decoded) != raw {
         return None;
     }
     let path = String::from_utf8(decoded).unwrap_or_else(|_| "\0invalid-utf8".into());
@@ -815,6 +812,19 @@ fn go_request_path(raw: &str) -> Option<String> {
         return None;
     }
     Some(path)
+}
+
+fn go_escape_path(decoded: &[u8]) -> String {
+    let mut escaped = String::with_capacity(decoded.len());
+    for byte in decoded {
+        if byte.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@/[]".contains(byte) {
+            escaped.push(*byte as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(escaped, "%{byte:02X}");
+        }
+    }
+    escaped
 }
 
 fn go_clean_path(path: &str) -> String {
@@ -847,12 +857,21 @@ fn go_clean_path(path: &str) -> String {
 }
 
 fn valid_backend_path(path: &str) -> bool {
-    path.starts_with('/')
-        && !path.starts_with("//")
-        && !path.contains(['\\', '\r', '\n', '#'])
-        && !path.contains('%')
-        && !path.contains("//")
-        && !path.split('/').any(|part| part == "..")
+    if !path.starts_with('/') || path.starts_with("//") || path.contains(['\\', '\r', '\n']) {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(&format!("http://local{path}")) else {
+        return false;
+    };
+    if parsed
+        .fragment()
+        .is_some_and(|fragment| !fragment.is_empty())
+    {
+        return false;
+    }
+    let raw_path = path.split(['?', '#']).next().unwrap_or_default();
+    let decoded_path = percent_encoding::percent_decode_str(raw_path).collect::<Vec<_>>();
+    go_escape_path(&decoded_path) == raw_path && !decoded_path.windows(2).any(|pair| pair == b"..")
 }
 
 fn listen_host(address: &str) -> Option<&str> {
