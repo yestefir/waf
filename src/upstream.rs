@@ -106,6 +106,11 @@ pub enum SendError {
     Upstream(reqwest::Error),
 }
 
+pub struct SentResponse {
+    pub response: Response,
+    pub body_complete: bool,
+}
+
 pub fn request_body(
     body: Body,
     length: Option<u64>,
@@ -134,7 +139,29 @@ pub fn request_body(
         });
         return (reqwest::Body::wrap_stream(stream), Some(complete));
     }
-    (reqwest::Body::wrap_stream(body.into_data_stream()), None)
+    let (done, complete) = oneshot::channel();
+    let stream = stream::unfold(
+        (body.into_data_stream(), Some(done)),
+        |(mut input, mut done)| async move {
+            match input.next().await {
+                Some(item) => {
+                    if item.is_err()
+                        && let Some(done) = done.take()
+                    {
+                        let _ = done.send(Err(()));
+                    }
+                    Some((item, (input, done)))
+                }
+                None => {
+                    if let Some(done) = done.take() {
+                        let _ = done.send(Ok(()));
+                    }
+                    None
+                }
+            }
+        },
+    );
+    (reqwest::Body::wrap_stream(stream), Some(complete))
 }
 
 pub fn limit_request_body(body: Body, limit: u64) -> (Body, Arc<AtomicBool>) {
@@ -205,9 +232,10 @@ pub async fn send(
     complete: Option<oneshot::Receiver<Result<(), ()>>>,
     read_deadline: Option<Instant>,
     header_timeout: Option<Duration>,
-) -> Result<Response, SendError> {
+) -> Result<SentResponse, SendError> {
     let sending = request.send();
     tokio::pin!(sending);
+    let mut body_complete = complete.is_none();
     if let Some(mut complete) = complete {
         let deadline = async {
             match read_deadline {
@@ -218,11 +246,17 @@ pub async fn send(
         tokio::select! {
             biased;
             result = &mut complete => {
-                if matches!(result, Ok(Err(()))) {
-                    return Err(SendError::Body);
+                match result {
+                    Ok(Ok(())) => body_complete = true,
+                    Ok(Err(())) => return Err(SendError::Body),
+                    Err(_) => {}
                 }
             }
-            result = &mut sending => return result.map_err(SendError::Upstream),
+            result = &mut sending => {
+                return result
+                    .map(|response| SentResponse { response, body_complete })
+                    .map_err(SendError::Upstream);
+            }
             () = deadline => return Err(SendError::ClientTimeout),
         }
     }
@@ -232,5 +266,10 @@ pub async fn send(
             .map_err(|_| SendError::HeaderTimeout)?,
         None => sending.await,
     };
-    result.map_err(SendError::Upstream)
+    result
+        .map(|response| SentResponse {
+            response,
+            body_complete,
+        })
+        .map_err(SendError::Upstream)
 }

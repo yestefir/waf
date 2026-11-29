@@ -1419,13 +1419,18 @@ pub async fn handle(
                 sending.await
             }
             result = &mut sending => {
-                if !matches!(&result, Err(SendError::Upstream(err)) if err.is_connect()) {
-                    skip.cancel();
-                    if let Err(response) = scanning.await {
-                        return response;
+                match result {
+                    Ok(sent) if sent.body_complete => {
+                        if let Err(response) = scanning.await {
+                            return response;
+                        }
+                        Ok(sent)
+                    }
+                    result => {
+                        skip.cancel();
+                        result
                     }
                 }
-                result
             }
         }
     } else {
@@ -1433,7 +1438,7 @@ pub async fn handle(
         upstream::send(request, complete, read_deadline, header_timeout).await
     };
     let response = match result {
-        Ok(response) => response,
+        Ok(response) => response.response,
         Err(SendError::Upstream(_))
             if body_limit_exceeded.load(std::sync::atomic::Ordering::Acquire) =>
         {
