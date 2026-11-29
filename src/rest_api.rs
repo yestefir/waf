@@ -101,43 +101,35 @@ async fn dispatch(State(state): State<HttpState>, request: Request<Body>) -> Res
         );
     }
     let uri = request.uri().clone();
+    let path = match go_request_path(uri.path()) {
+        Some(path) => path,
+        None => return api_error(StatusCode::BAD_REQUEST, "invalid path"),
+    };
     let mut method = request.method().as_str().to_owned();
     if method == "HEAD" {
         method = "GET".into();
     }
     let context = CallContext::with_timeout(state.timeout);
-    if uri.path().contains('%')
-        || uri.path().contains("//")
-        || uri
-            .path()
-            .split('/')
-            .any(|part| part == "." || part == "..")
-    {
-        return api_error(StatusCode::BAD_REQUEST, "invalid path");
-    }
-    if uri.path() == "/healthz" {
+    if path == "/healthz" {
         return if method == "GET" {
             health().await.into_response()
         } else {
             api_error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")
         };
     }
-    if uri.path() == "/readyz" {
+    if path == "/readyz" {
         if method != "GET" {
             return api_error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
         }
         return ready(&state, &context).await;
     }
-    let module_status = uri.path() == "/__waf/modules" && method == "GET";
-    let route = state
-        .routes
-        .get(&format!("{} {}", method, uri.path()))
-        .cloned();
+    let module_status = path == "/__waf/modules" && method == "GET";
+    let route = state.routes.get(&format!("{} {path}", method)).cloned();
     if route.is_none() && !module_status {
         let mut methods: Vec<_> = state
             .routes
             .values()
-            .filter(|route| route.path == uri.path())
+            .filter(|route| route.path == path)
             .map(|route| route.method.as_str())
             .collect();
         methods.sort_unstable();
@@ -211,7 +203,7 @@ async fn dispatch(State(state): State<HttpState>, request: Request<Body>) -> Res
             return api_error(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
         }
     };
-    let key = format!("{} {}", method, uri.path());
+    let key = format!("{} {path}", method);
     let client = match state.providers.read().ok().and_then(|registry| {
         registry
             .get(&route.provider)
@@ -802,6 +794,56 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
         })
     })
     .await
+}
+
+fn go_request_path(raw: &str) -> Option<String> {
+    let decoded = percent_encoding::percent_decode_str(raw).collect::<Vec<_>>();
+    let mut escaped = String::with_capacity(raw.len());
+    for byte in &decoded {
+        if byte.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@/[]".contains(byte) {
+            escaped.push(*byte as char);
+        } else {
+            use std::fmt::Write;
+            write!(escaped, "%{byte:02X}").ok()?;
+        }
+    }
+    if escaped != raw {
+        return None;
+    }
+    let path = String::from_utf8(decoded).unwrap_or_else(|_| "\0invalid-utf8".into());
+    if go_clean_path(&path) != path {
+        return None;
+    }
+    Some(path)
+}
+
+fn go_clean_path(path: &str) -> String {
+    if path.is_empty() {
+        return ".".into();
+    }
+    let rooted = path.starts_with('/');
+    let mut parts = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if parts.last().is_some_and(|last| *last != "..") {
+                    parts.pop();
+                } else if !rooted {
+                    parts.push("..");
+                }
+            }
+            part => parts.push(part),
+        }
+    }
+    let joined = parts.join("/");
+    if rooted {
+        format!("/{joined}")
+    } else if joined.is_empty() {
+        ".".into()
+    } else {
+        joined
+    }
 }
 
 fn valid_backend_path(path: &str) -> bool {
