@@ -12,6 +12,8 @@ use tokio::sync::Semaphore;
 
 use super::Config;
 
+const MAX_CACHE_ENTRIES: u64 = 4096;
+
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct User {
@@ -117,7 +119,7 @@ impl Authorizer {
                 .transpose()?,
             cookie: config.access_cookie.clone(),
             cache: Cache::builder()
-                .max_capacity(4096)
+                .max_capacity(MAX_CACHE_ENTRIES)
                 .expire_after(Expiration)
                 .build(),
             permits: Semaphore::new(64),
@@ -158,6 +160,16 @@ impl Authorizer {
             .as_ref()
             .try_into()
             .expect("SHA256 size");
+        if let Some(access) = self.cache.get(&key).await {
+            return access;
+        }
+        self.cache.run_pending_tasks().await;
+        if self.cache.entry_count() >= MAX_CACHE_ENTRIES {
+            let Ok(_permit) = self.permits.try_acquire() else {
+                return Arc::default();
+            };
+            return Arc::new(self.fetch(token).await.unwrap_or_default());
+        }
         self.cache
             .try_get_with(key, async {
                 let _permit = self.permits.try_acquire().map_err(|_| ())?;
