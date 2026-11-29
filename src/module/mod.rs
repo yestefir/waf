@@ -67,86 +67,171 @@ mod wire {
 pub const PROTOCOL_VERSION: i64 = 1;
 pub const MAX_MESSAGE: usize = 1 << 20;
 
-#[derive(Default, Deserialize, Serialize)]
-struct ModuleRequirement {
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct ModuleRequirement {
     #[serde(default, deserialize_with = "null_string")]
-    module: String,
+    pub module: String,
     #[serde(
         default,
         deserialize_with = "null_string",
         skip_serializing_if = "String::is_empty"
     )]
-    name: String,
+    pub name: String,
     #[serde(
         default,
         deserialize_with = "null_string",
         skip_serializing_if = "String::is_empty"
     )]
-    description: String,
+    pub description: String,
     #[serde(
         default,
         deserialize_with = "nullable_strings",
         skip_serializing_if = "Vec::is_empty"
     )]
-    provides: Vec<String>,
+    pub provides: Vec<String>,
     #[serde(
         default,
         deserialize_with = "nullable_dependencies",
         skip_serializing_if = "Vec::is_empty"
     )]
-    dependencies: Vec<DependencyRequirement>,
+    pub dependencies: Vec<DependencyRequirement>,
     #[serde(
         default,
         deserialize_with = "nullable_strings",
         skip_serializing_if = "Vec::is_empty"
     )]
-    subscribes: Vec<String>,
+    pub subscribes: Vec<String>,
     #[serde(
         default,
         deserialize_with = "nullable_strings",
         skip_serializing_if = "Vec::is_empty"
     )]
-    emits: Vec<String>,
+    pub emits: Vec<String>,
     #[serde(
         default,
         deserialize_with = "nullable_strings",
         skip_serializing_if = "Vec::is_empty"
     )]
-    consumers: Vec<String>,
+    pub consumers: Vec<String>,
 }
 
-#[derive(Default, Deserialize, Serialize)]
-struct DependencyRequirement {
+impl ModuleRequirement {
+    pub fn convert_to_manifest_requires(&self) -> BTreeMap<String, String> {
+        self.dependencies
+            .iter()
+            .filter(|dependency| dependency.required)
+            .map(|dependency| {
+                (
+                    dependency.module.clone(),
+                    if dependency.version.is_empty() {
+                        "^1.0.0".into()
+                    } else {
+                        dependency.version.clone()
+                    },
+                )
+            })
+            .collect()
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct DependencyRequirement {
     #[serde(default, deserialize_with = "null_string")]
-    module: String,
+    pub module: String,
     #[serde(default, deserialize_with = "null_bool")]
-    required: bool,
+    pub required: bool,
     #[serde(
         default,
         deserialize_with = "null_string",
         skip_serializing_if = "String::is_empty"
     )]
-    version: String,
+    pub version: String,
     #[serde(default, deserialize_with = "null_bool")]
-    active_when_missing: bool,
+    pub active_when_missing: bool,
     #[serde(
         default,
         deserialize_with = "null_string",
         skip_serializing_if = "String::is_empty"
     )]
-    fallback_behavior: String,
+    pub fallback_behavior: String,
     #[serde(
         default,
         deserialize_with = "nullable_strings",
         skip_serializing_if = "Vec::is_empty"
     )]
-    capabilities_used: Vec<String>,
+    pub capabilities_used: Vec<String>,
     #[serde(
         default,
         deserialize_with = "null_string",
         skip_serializing_if = "String::is_empty"
     )]
-    description: String,
+    pub description: String,
+}
+
+pub fn parse_requirement(data: &str) -> Result<ModuleRequirement, String> {
+    let value = serde_json::from_str::<Value>(data)
+        .map_err(|error| format!("invalid embedded module requirement: {error}"))?;
+    let object = value
+        .as_object()
+        .ok_or("embedded module requirement must be an object")?;
+    reject_unknown_fields(
+        object,
+        &[
+            "module",
+            "name",
+            "description",
+            "provides",
+            "dependencies",
+            "subscribes",
+            "emits",
+            "consumers",
+        ],
+    )?;
+    if let Some(dependencies) = object.get("dependencies").and_then(Value::as_array) {
+        for dependency in dependencies
+            .iter()
+            .filter(|dependency| !dependency.is_null())
+        {
+            let fields = dependency
+                .as_object()
+                .ok_or("embedded module dependency must be an object")?;
+            reject_unknown_fields(
+                fields,
+                &[
+                    "module",
+                    "required",
+                    "version",
+                    "active_when_missing",
+                    "fallback_behavior",
+                    "capabilities_used",
+                    "description",
+                ],
+            )?;
+        }
+    }
+    let requirement = serde_json::from_value::<ModuleRequirement>(value)
+        .map_err(|error| format!("invalid embedded module requirement: {error}"))?;
+    if !valid_id(&requirement.module) {
+        return Err("embedded module requirement has invalid module id".into());
+    }
+    Ok(requirement)
+}
+
+pub fn must_parse_requirement(data: &str) -> ModuleRequirement {
+    parse_requirement(data).unwrap_or_else(|error| panic!("embedded module requirement: {error}"))
+}
+
+fn reject_unknown_fields(
+    fields: &serde_json::Map<String, Value>,
+    allowed: &[&str],
+) -> Result<(), String> {
+    if let Some(field) = fields
+        .keys()
+        .find(|field| !allowed.contains(&field.as_str()))
+    {
+        return Err(format!("unknown requirement field {field}"));
+    }
+    Ok(())
 }
 
 fn requirements_value<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
