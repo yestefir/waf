@@ -479,9 +479,9 @@ pub(crate) fn ray_id() -> String {
 }
 
 fn redacted_path(uri: &Uri) -> String {
-    let path = uri.path();
+    let path = escape_path_bytes(uri.path());
     let Some(query) = uri.query().filter(|query| !query.is_empty()) else {
-        return truncate(path);
+        return truncate(&path);
     };
     if query.contains(';')
         || query.bytes().filter(|byte| *byte == b'&').count() + 1 > MAX_QUERY_PARAMS
@@ -512,6 +512,19 @@ fn redacted_path(uri: &Uri) -> String {
         }
     }
     truncate(&format!("{path}?{redacted}"))
+}
+
+fn escape_path_bytes(path: &str) -> String {
+    let mut escaped = String::with_capacity(path.len());
+    for byte in path.bytes() {
+        if byte.is_ascii() {
+            escaped.push(byte as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(escaped, "%{byte:02X}");
+        }
+    }
+    escaped
 }
 
 fn decode_query_component(component: &str) -> Option<Vec<u8>> {

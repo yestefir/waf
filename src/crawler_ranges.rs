@@ -249,6 +249,7 @@ fn parse_source(data: &[u8], format: Format) -> Result<Vec<IpNet>, &'static str>
     #[derive(Default)]
     struct RipeData {
         prefixes: Option<Vec<RipePrefix>>,
+        prefixes_seen: bool,
     }
     #[derive(Default)]
     struct RipePrefix {
@@ -291,8 +292,11 @@ fn parse_source(data: &[u8], format: Format) -> Result<Vec<IpNet>, &'static str>
                         {
                             let mut value = <$type>::default();
                             while let Some(key) = map.next_key::<String>()? {
-                                match key.to_ascii_lowercase().as_str() {
-                                    $($json_name => {
+                                let field = [$($json_name),+]
+                                    .into_iter()
+                                    .find(|field| waf::module::go_json_field_eq(&key, field));
+                                match field {
+                                    $(Some($json_name) => {
                                         if let Some(field) = map.next_value::<Option<$value>>()? {
                                             value.$field = Some(field);
                                         } else {
@@ -317,12 +321,97 @@ fn parse_source(data: &[u8], format: Format) -> Result<Vec<IpNet>, &'static str>
         ipv4_prefix: String => "ipv4prefix" => keep,
         ipv6_prefix: String => "ipv6prefix" => keep
     });
-    go_json_fields!(Ripe {
-        status: String => "status" => keep,
-        data: RipeData => "data" => keep
-    });
-    go_json_fields!(RipeData { prefixes: Vec<RipePrefix> => "prefixes" => clear });
     go_json_fields!(RipePrefix { prefix: String => "prefix" => keep });
+
+    impl<'de> Deserialize<'de> for RipeData {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            struct RipeDataVisitor;
+
+            impl<'de> Visitor<'de> for RipeDataVisitor {
+                type Value = RipeData;
+
+                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    formatter.write_str("a RIPE data object")
+                }
+
+                fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                    Ok(RipeData::default())
+                }
+
+                fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+                where
+                    A: MapAccess<'de>,
+                {
+                    let mut value = RipeData::default();
+                    while let Some(key) = map.next_key::<String>()? {
+                        if waf::module::go_json_field_eq(&key, "prefixes") {
+                            value.prefixes = map.next_value()?;
+                            value.prefixes_seen = true;
+                        } else {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                    Ok(value)
+                }
+            }
+
+            deserializer.deserialize_any(RipeDataVisitor)
+        }
+    }
+
+    impl<'de> Deserialize<'de> for Ripe {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            struct RipeVisitor;
+
+            impl<'de> Visitor<'de> for RipeVisitor {
+                type Value = Ripe;
+
+                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    formatter.write_str("a RIPE response object")
+                }
+
+                fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                    Ok(Ripe::default())
+                }
+
+                fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+                where
+                    A: MapAccess<'de>,
+                {
+                    let mut value = Ripe::default();
+                    while let Some(key) = map.next_key::<String>()? {
+                        if waf::module::go_json_field_eq(&key, "status") {
+                            if let Some(status) = map.next_value::<Option<String>>()? {
+                                value.status = Some(status);
+                            }
+                        } else if waf::module::go_json_field_eq(&key, "data") {
+                            if let Some(incoming) = map.next_value::<Option<RipeData>>()? {
+                                if let Some(existing) = &mut value.data {
+                                    if incoming.prefixes_seen {
+                                        existing.prefixes = incoming.prefixes;
+                                        existing.prefixes_seen = true;
+                                    }
+                                } else {
+                                    value.data = Some(incoming);
+                                }
+                            }
+                        } else {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                    Ok(value)
+                }
+            }
+
+            deserializer.deserialize_any(RipeVisitor)
+        }
+    }
 
     let invalid = "invalid crawler range document";
     let cidrs: Vec<String> = match format {

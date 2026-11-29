@@ -165,42 +165,57 @@ impl<'de> Deserialize<'de> for Claims {
             {
                 let mut claims = Claims::default();
                 while let Some(key) = map.next_key::<String>()? {
-                    match key.to_ascii_lowercase().as_str() {
-                        "ip" => assign_string(&mut claims.ip, map.next_value()?),
-                        "cc" => {
+                    let field = [
+                        "ip",
+                        "cc",
+                        "city",
+                        "lat",
+                        "lon",
+                        "loc",
+                        "asn",
+                        "net",
+                        "first_seen",
+                        "seen_days",
+                        "ts",
+                    ]
+                    .into_iter()
+                    .find(|field| crate::module::go_json_field_eq(&key, field));
+                    match field {
+                        Some("ip") => assign_string(&mut claims.ip, map.next_value()?),
+                        Some("cc") => {
                             if let Some(value) = map.next_value::<Option<String>>()? {
                                 claims.country = Some(value);
                             }
                         }
-                        "city" => {
+                        Some("city") => {
                             if let Some(value) = map.next_value::<Option<String>>()? {
                                 claims.city = Some(value);
                             }
                         }
-                        "lat" => assign_float(&mut claims.lat, map.next_value()?),
-                        "lon" => assign_float(&mut claims.lon, map.next_value()?),
-                        "loc" => assign_bool(&mut claims.has_location, map.next_value()?),
-                        "asn" => {
+                        Some("lat") => assign_float(&mut claims.lat, map.next_value()?),
+                        Some("lon") => assign_float(&mut claims.lon, map.next_value()?),
+                        Some("loc") => assign_bool(&mut claims.has_location, map.next_value()?),
+                        Some("asn") => {
                             if let Some(value) = map.next_value::<Option<u64>>()? {
                                 claims.asn = Some(value);
                             }
                         }
-                        "net" => {
+                        Some("net") => {
                             if let Some(value) = map.next_value::<Option<String>>()? {
                                 claims.network = Some(value);
                             }
                         }
-                        "first_seen" => {
+                        Some("first_seen") => {
                             if let Some(value) = map.next_value::<Option<i64>>()? {
                                 claims.first_seen = Some(value);
                             }
                         }
-                        "seen_days" => {
+                        Some("seen_days") => {
                             if let Some(value) = map.next_value::<Option<i64>>()? {
                                 claims.seen_days = Some(value);
                             }
                         }
-                        "ts" => assign_int(&mut claims.ts, map.next_value()?),
+                        Some("ts") => assign_int(&mut claims.ts, map.next_value()?),
                         _ => {
                             map.next_value::<IgnoredAny>()?;
                         }

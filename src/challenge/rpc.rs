@@ -8,7 +8,7 @@ use std::{
 
 use axum::{
     body::Body,
-    http::{Method, Request, Uri},
+    http::{HeaderMap, HeaderName, Method, Request, Uri},
     response::Response,
 };
 use percent_encoding::percent_decode_str;
@@ -275,34 +275,110 @@ fn decode_raw<T: DeserializeOwned>(
     for (key, raw_value) in raw_fields.0 {
         let matched = fields
             .iter()
-            .find(|(field, _)| key.eq_ignore_ascii_case(field))
+            .find(|(field, _)| module::go_json_field_eq(&key, field))
             .copied();
         let canonical = matched.map_or(key.as_str(), |(field, _)| field);
         if null_preserves.contains(&canonical) && raw_value.get().trim() == "null" {
             continue;
         }
-        if raw_value.get().trim() != "null"
-            && let Some((_, field_type)) = matched
-        {
-            let valid = match field_type {
-                JsonFieldType::String => serde_json::from_str::<String>(raw_value.get()).is_ok(),
-                JsonFieldType::Boolean => serde_json::from_str::<bool>(raw_value.get()).is_ok(),
-                JsonFieldType::Integer => serde_json::from_str::<i64>(raw_value.get()).is_ok(),
-                JsonFieldType::Strings => {
-                    serde_json::from_str::<Vec<String>>(raw_value.get()).is_ok()
+        let value = if raw_value.get().trim() != "null" {
+            match matched.map(|(_, field_type)| field_type) {
+                Some(JsonFieldType::Strings) => {
+                    let strings = serde_json::from_str::<Vec<Option<String>>>(raw_value.get())
+                        .map_err(|_| Status::unknown("invalid challenge request"))?;
+                    Value::Array(
+                        strings
+                            .into_iter()
+                            .map(|value| Value::String(value.unwrap_or_default()))
+                            .collect(),
+                    )
                 }
-                JsonFieldType::Headers => serde_json::from_str::<Headers>(raw_value.get()).is_ok(),
-            };
-            if !valid {
-                return Err(Status::unknown("invalid challenge request"));
+                Some(JsonFieldType::Headers) => {
+                    let headers = serde_json::from_str::<
+                        std::collections::BTreeMap<String, Option<Vec<Option<String>>>>,
+                    >(raw_value.get())
+                    .map_err(|_| Status::unknown("invalid challenge request"))?;
+                    let headers: Headers = headers
+                        .into_iter()
+                        .map(|(name, values)| {
+                            (
+                                name,
+                                values
+                                    .unwrap_or_default()
+                                    .into_iter()
+                                    .map(Option::unwrap_or_default)
+                                    .collect(),
+                            )
+                        })
+                        .collect();
+                    serde_json::to_value(headers)
+                        .map_err(|_| Status::unknown("invalid challenge request"))?
+                }
+                Some(JsonFieldType::String) => {
+                    serde_json::from_str::<String>(raw_value.get())
+                        .map_err(|_| Status::unknown("invalid challenge request"))?;
+                    serde_json::from_str(raw_value.get())
+                        .map_err(|_| Status::unknown("invalid challenge request"))?
+                }
+                Some(JsonFieldType::Boolean) => {
+                    serde_json::from_str::<bool>(raw_value.get())
+                        .map_err(|_| Status::unknown("invalid challenge request"))?;
+                    serde_json::from_str(raw_value.get())
+                        .map_err(|_| Status::unknown("invalid challenge request"))?
+                }
+                Some(JsonFieldType::Integer) => {
+                    serde_json::from_str::<i64>(raw_value.get())
+                        .map_err(|_| Status::unknown("invalid challenge request"))?;
+                    serde_json::from_str(raw_value.get())
+                        .map_err(|_| Status::unknown("invalid challenge request"))?
+                }
+                None => serde_json::from_str(raw_value.get())
+                    .map_err(|_| Status::unknown("invalid challenge request"))?,
             }
+        } else {
+            Value::Null
+        };
+        if canonical == "header" && value.is_object() {
+            if let Some(Value::Object(existing)) = normalized.get_mut(canonical) {
+                let incoming = value.as_object().expect("header value is an object");
+                existing.extend(incoming.clone());
+            } else {
+                normalized.insert(canonical.to_owned(), value);
+            }
+        } else {
+            normalized.insert(canonical.to_owned(), value);
         }
-        let value = serde_json::from_str(raw_value.get())
-            .map_err(|_| Status::unknown("invalid challenge request"))?;
-        normalized.insert(canonical.to_owned(), value);
     }
     serde_json::from_value(Value::Object(normalized))
         .map_err(|_| Status::unknown("invalid challenge request"))
+}
+
+fn decode_go_headers(input: Headers) -> Result<HeaderMap, Status> {
+    let headers = input
+        .into_iter()
+        .filter(|(name, _)| is_go_canonical_header_name(name))
+        .collect();
+    decode_headers(headers)
+}
+
+fn is_go_canonical_header_name(name: &str) -> bool {
+    let Ok(parsed) = HeaderName::from_bytes(name.as_bytes()) else {
+        return false;
+    };
+    let mut canonical = Vec::with_capacity(name.len());
+    let mut uppercase = true;
+    for byte in parsed.as_str().bytes() {
+        if byte == b'-' {
+            canonical.push(byte);
+            uppercase = true;
+        } else if uppercase {
+            canonical.push(byte.to_ascii_uppercase());
+            uppercase = false;
+        } else {
+            canonical.push(byte);
+        }
+    }
+    name.as_bytes() == canonical
 }
 
 async fn peer_call<T: Serialize, R: DeserializeOwned>(
@@ -809,7 +885,7 @@ impl Service {
         if gateway && verification && input.body.len() > 4096 {
             return Err(Status::unknown("verification body exceeds 4096 bytes"));
         }
-        let headers = decode_headers(input.header.unwrap_or_default())?;
+        let headers = decode_go_headers(input.header.unwrap_or_default())?;
         let scheme = if headers
             .get("x-forwarded-proto")
             .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"https"))

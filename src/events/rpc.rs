@@ -9,25 +9,9 @@ use waf::module::{self, Event as ModuleEvent, Hooks, Manifest};
 use super::{Event, LogWriter, Store};
 
 #[derive(Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 struct Config {
-    #[serde(deserialize_with = "deserialize_null_string")]
-    log_file: String,
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            log_file: "data/events.jsonl".into(),
-        }
-    }
-}
-
-fn deserialize_null_string<'de, D>(deserializer: D) -> Result<String, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+    log_file: Option<String>,
 }
 
 #[derive(Default)]
@@ -100,10 +84,11 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
     }));
     module::run_with_args(manifest, args, |host| {
         let config: Config = module::load_config(host.directory())?;
-        let log_path = if config.log_file.is_empty() {
+        let log_file = config.log_file.as_deref().unwrap_or_default();
+        let log_path = if log_file.is_empty() {
             None
         } else {
-            let path = PathBuf::from(&config.log_file);
+            let path = PathBuf::from(log_file);
             let path = if path.is_absolute() {
                 path
             } else {

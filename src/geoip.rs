@@ -6,7 +6,10 @@ use std::{
 };
 
 use reqwest::{Client, StatusCode, Url, header::HeaderValue};
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{self, DeserializeSeed, IgnoredAny, MapAccess, Visitor},
+};
 use tokio::sync::watch;
 
 const MAX_BODY: usize = 65_536;
@@ -69,26 +72,198 @@ impl Default for Info {
     }
 }
 
-#[derive(Deserialize)]
 struct WireInfo {
     ip: String,
-    country: Option<Country>,
+    country: Country,
     city: Option<String>,
-    location: Option<Location>,
+    location: Location,
     asn: Option<u32>,
     organization: Option<String>,
-    net: Network,
+    net: String,
 }
 
-#[derive(Deserialize)]
+impl Default for WireInfo {
+    fn default() -> Self {
+        Self {
+            ip: String::new(),
+            country: Country::default(),
+            city: None,
+            location: Location::default(),
+            asn: None,
+            organization: None,
+            net: String::new(),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for WireInfo {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct WireInfoVisitor;
+
+        impl<'de> Visitor<'de> for WireInfoVisitor {
+            type Value = WireInfo;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a GeoIP service response object")
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(WireInfo::default())
+            }
+
+            fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+            where
+                M: MapAccess<'de>,
+            {
+                let mut response = WireInfo::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    if crate::module::go_json_field_eq(&key, "ip") {
+                        set_value_string(map.next_value()?, &mut response.ip)?;
+                    } else if crate::module::go_json_field_eq(&key, "country") {
+                        let raw = map.next_value::<Box<serde_json::value::RawValue>>()?;
+                        update_nested(raw.get(), CountrySeed(&mut response.country))?;
+                    } else if crate::module::go_json_field_eq(&key, "city") {
+                        response.city = decode_raw(map.next_value()?)?;
+                    } else if crate::module::go_json_field_eq(&key, "location") {
+                        let raw = map.next_value::<Box<serde_json::value::RawValue>>()?;
+                        update_nested(raw.get(), LocationSeed(&mut response.location))?;
+                    } else if crate::module::go_json_field_eq(&key, "asn") {
+                        response.asn = decode_raw(map.next_value()?)?;
+                    } else if crate::module::go_json_field_eq(&key, "organization") {
+                        response.organization = decode_raw(map.next_value()?)?;
+                    } else if crate::module::go_json_field_eq(&key, "net") {
+                        set_value_string(map.next_value()?, &mut response.net)?;
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(response)
+            }
+        }
+
+        deserializer.deserialize_any(WireInfoVisitor)
+    }
+}
+
+#[derive(Default)]
 struct Country {
     code: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default)]
 struct Location {
     latitude: Option<f64>,
     longitude: Option<f64>,
+}
+
+struct CountrySeed<'a>(&'a mut Country);
+
+impl<'de> DeserializeSeed<'de> for CountrySeed<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_map(CountryVisitor(self.0))
+    }
+}
+
+struct CountryVisitor<'a>(&'a mut Country);
+
+impl<'de> Visitor<'de> for CountryVisitor<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a GeoIP country object")
+    }
+
+    fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+    where
+        M: MapAccess<'de>,
+    {
+        while let Some(key) = map.next_key::<String>()? {
+            if crate::module::go_json_field_eq(&key, "code") {
+                self.0.code = decode_raw(map.next_value()?)?;
+            } else {
+                map.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+struct LocationSeed<'a>(&'a mut Location);
+
+impl<'de> DeserializeSeed<'de> for LocationSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_map(LocationVisitor(self.0))
+    }
+}
+
+struct LocationVisitor<'a>(&'a mut Location);
+
+impl<'de> Visitor<'de> for LocationVisitor<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a GeoIP location object")
+    }
+
+    fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+    where
+        M: MapAccess<'de>,
+    {
+        while let Some(key) = map.next_key::<String>()? {
+            if crate::module::go_json_field_eq(&key, "latitude") {
+                self.0.latitude = decode_raw(map.next_value()?)?;
+            } else if crate::module::go_json_field_eq(&key, "longitude") {
+                self.0.longitude = decode_raw(map.next_value()?)?;
+            } else {
+                map.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn decode_raw<T, E>(raw: Box<serde_json::value::RawValue>) -> Result<T, E>
+where
+    T: for<'de> Deserialize<'de>,
+    E: de::Error,
+{
+    serde_json::from_str(raw.get()).map_err(E::custom)
+}
+
+fn set_value_string<E>(raw: Box<serde_json::value::RawValue>, target: &mut String) -> Result<(), E>
+where
+    E: de::Error,
+{
+    if raw.get().trim() != "null" {
+        *target = serde_json::from_str(raw.get()).map_err(E::custom)?;
+    }
+    Ok(())
+}
+
+fn update_nested<S, E>(raw: &str, seed: S) -> Result<(), E>
+where
+    S: for<'de> DeserializeSeed<'de, Value = ()>,
+    E: de::Error,
+{
+    if raw.trim() == "null" {
+        return Ok(());
+    }
+    let mut deserializer = serde_json::Deserializer::from_str(raw);
+    seed.deserialize(&mut deserializer).map_err(E::custom)?;
+    deserializer.end().map_err(E::custom)
 }
 
 pub struct Resolver {
@@ -352,19 +527,21 @@ fn parse(ip: IpAddr, data: &[u8]) -> Result<Info, &'static str> {
     if wire.ip != ip.to_string() {
         return Err("GeoIP response address mismatch");
     }
-    let country = wire.country.and_then(|country| country.code);
+    let network = match wire.net.as_str() {
+        "unknown" => Network::Unknown,
+        "hosting" => Network::Hosting,
+        _ => return Err("invalid GeoIP response"),
+    };
+    let country = wire.country.code;
     if country
         .as_ref()
         .is_some_and(|code| code.len() != 2 || !code.bytes().all(|byte| byte.is_ascii_uppercase()))
     {
         return Err("invalid GeoIP country code");
     }
-    let location = match wire
-        .location
-        .map(|location| (location.latitude, location.longitude))
-    {
-        None | Some((None, None)) => None,
-        Some((Some(lat), Some(lon)))
+    let location = match (wire.location.latitude, wire.location.longitude) {
+        (None, None) => None,
+        (Some(lat), Some(lon))
             if (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon) =>
         {
             Some((lat, lon))
@@ -377,6 +554,6 @@ fn parse(ip: IpAddr, data: &[u8]) -> Result<Info, &'static str> {
         location,
         asn: wire.asn,
         organization: wire.organization,
-        network: wire.net,
+        network,
     })
 }

@@ -171,6 +171,17 @@ where
         fn visit_unit<E>(self) -> Result<bool, E> {
             Ok(false)
         }
+
+        fn visit_str<E>(self, value: &str) -> Result<bool, E>
+        where
+            E: serde::de::Error,
+        {
+            match value {
+                "y" | "Y" | "yes" | "Yes" | "YES" | "on" | "On" | "ON" => Ok(true),
+                "n" | "N" | "no" | "No" | "NO" | "off" | "Off" | "OFF" => Ok(false),
+                _ => Err(E::custom("invalid Go YAML boolean value")),
+            }
+        }
     }
 
     deserializer.deserialize_any(GoBoolVisitor)
@@ -303,17 +314,17 @@ fn decode_request(raw: &RawValue) -> Result<Request, Status> {
         .map_err(|_| Status::unknown("invalid reputation request"))?;
     let mut request = Request::default();
     for (key, value) in fields.0 {
-        if key.eq_ignore_ascii_case("ip") {
+        if waf::module::go_json_field_eq(&key, "ip") {
             set_request_field(&value, &mut request.ip)?;
-        } else if key.eq_ignore_ascii_case("reason") {
+        } else if waf::module::go_json_field_eq(&key, "reason") {
             set_request_field(&value, &mut request.reason)?;
-        } else if key.eq_ignore_ascii_case("hours") {
+        } else if waf::module::go_json_field_eq(&key, "hours") {
             set_request_field(&value, &mut request.hours)?;
-        } else if key.eq_ignore_ascii_case("site") {
+        } else if waf::module::go_json_field_eq(&key, "site") {
             set_request_field(&value, &mut request.site)?;
-        } else if key.eq_ignore_ascii_case("rule") {
+        } else if waf::module::go_json_field_eq(&key, "rule") {
             set_request_field(&value, &mut request.rule)?;
-        } else if key.eq_ignore_ascii_case("category") {
+        } else if waf::module::go_json_field_eq(&key, "category") {
             set_request_field(&value, &mut request.category)?;
         }
     }

@@ -44,6 +44,17 @@ where
         fn visit_unit<E>(self) -> Result<bool, E> {
             Ok(false)
         }
+
+        fn visit_str<E>(self, value: &str) -> Result<bool, E>
+        where
+            E: serde::de::Error,
+        {
+            match value {
+                "y" | "Y" | "yes" | "Yes" | "YES" | "on" | "On" | "ON" => Ok(true),
+                "n" | "N" | "no" | "No" | "NO" | "off" | "Off" | "OFF" => Ok(false),
+                _ => Err(E::custom("invalid Go YAML boolean value")),
+            }
+        }
     }
 
     deserializer.deserialize_any(GoBoolVisitor)

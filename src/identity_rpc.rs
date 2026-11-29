@@ -15,16 +15,20 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tonic::Status;
 use waf::{
     identity::{Claims, Signer},
-    modruntime::parse_duration,
+    modruntime::parse_duration_allow_zero,
     module::{self, CallContext, Client, Hooks, Manifest},
 };
 
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Config {
+    #[serde(deserialize_with = "deserialize_null_string")]
     secret_env: String,
+    #[serde(deserialize_with = "deserialize_null_string")]
     callback_env: String,
+    #[serde(deserialize_with = "deserialize_null_duration")]
     max_skew: String,
+    #[serde(deserialize_with = "deserialize_null_string")]
     dependency_errors: String,
 }
 
@@ -37,6 +41,20 @@ impl Default for Config {
             dependency_errors: "fail".into(),
         }
     }
+}
+
+fn deserialize_null_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn deserialize_null_duration<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_else(|| "0".into()))
 }
 
 #[derive(Default)]
@@ -68,7 +86,7 @@ impl<'de> Deserialize<'de> for AssertionRequest {
             {
                 let mut request = AssertionRequest::default();
                 while let Some(key) = map.next_key::<String>()? {
-                    if key.eq_ignore_ascii_case("ip") {
+                    if waf::module::go_json_field_eq(&key, "ip") {
                         if let Some(value) = map.next_value::<Option<String>>()? {
                             request.ip = value;
                         }
@@ -113,7 +131,7 @@ impl<'de> Deserialize<'de> for VerifyRequest {
             {
                 let mut request = VerifyRequest::default();
                 while let Some(key) = map.next_key::<String>()? {
-                    if key.eq_ignore_ascii_case("token") {
+                    if waf::module::go_json_field_eq(&key, "token") {
                         if let Some(value) = map.next_value::<Option<String>>()? {
                             request.token = value;
                         }
@@ -183,7 +201,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
     }));
     module::run_with_args(manifest, args, |host| {
         let config: Config = module::load_config(host.directory())?;
-        let max_skew = parse_duration(&config.max_skew).ok_or("invalid max_skew")?;
+        let max_skew = parse_duration_allow_zero(&config.max_skew).ok_or("invalid max_skew")?;
         if max_skew.is_zero() || max_skew > Duration::from_secs(300) {
             return Err("max_skew must be within 0..5m".into());
         }

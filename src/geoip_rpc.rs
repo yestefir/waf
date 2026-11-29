@@ -9,7 +9,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use serde::{Deserialize, Deserializer, Serialize, de::IgnoredAny};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{IgnoredAny, Visitor},
+};
 use serde_json::{json, value::RawValue};
 use tonic::Status;
 use waf::{
@@ -23,8 +26,11 @@ const API_URL: &str = "https://api.yestefir.com/v1/geoip";
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Config {
+    #[serde(deserialize_with = "deserialize_zero_duration")]
     timeout: String,
+    #[serde(deserialize_with = "deserialize_zero_duration")]
     cache_ttl: String,
+    #[serde(deserialize_with = "deserialize_go_int")]
     cache_entries: i64,
 }
 
@@ -261,6 +267,56 @@ fn context_error(context: &CallContext) -> Option<Status> {
     } else {
         None
     }
+}
+
+fn deserialize_zero_duration<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_else(|| "0s".into()))
+}
+
+fn deserialize_go_int<'de, D>(deserializer: D) -> Result<i64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct GoIntVisitor;
+
+    impl Visitor<'_> for GoIntVisitor {
+        type Value = i64;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an integer-compatible Go YAML value")
+        }
+
+        fn visit_i64<E>(self, value: i64) -> Result<i64, E> {
+            Ok(value)
+        }
+
+        fn visit_u64<E>(self, value: u64) -> Result<i64, E>
+        where
+            E: serde::de::Error,
+        {
+            i64::try_from(value).map_err(E::custom)
+        }
+
+        fn visit_f64<E>(self, value: f64) -> Result<i64, E>
+        where
+            E: serde::de::Error,
+        {
+            if !value.is_finite() || value < i64::MIN as f64 || value >= 9_223_372_036_854_775_808.0
+            {
+                return Err(E::custom("value out of range for int64"));
+            }
+            Ok(value as i64)
+        }
+
+        fn visit_unit<E>(self) -> Result<i64, E> {
+            Ok(0)
+        }
+    }
+
+    deserializer.deserialize_any(GoIntVisitor)
 }
 
 fn warn_rate_limited(service: &Service, error: &str) {
