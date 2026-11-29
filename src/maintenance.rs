@@ -97,6 +97,8 @@ struct RedisState {
     idle_timeout: Option<Duration>,
     max_lifetime: Option<Duration>,
     max_idle_conns: Option<usize>,
+    min_idle_conns: usize,
+    warming: AtomicBool,
     client: redis::Client,
     connection_options: ConnectionManagerConfig,
     script: redis::Script,
@@ -178,6 +180,14 @@ impl RedisPoolLease {
 
 impl RedisState {
     async fn acquire(&self) -> Option<RedisPoolLease> {
+        self.acquire_slot(false).await
+    }
+
+    async fn acquire_cold(&self) -> Option<RedisPoolLease> {
+        self.acquire_slot(true).await
+    }
+
+    async fn acquire_slot(&self, cold_only: bool) -> Option<RedisPoolLease> {
         let deadline = tokio::time::Instant::now() + self.pool_timeout;
         let permits = self.permits.clone();
         let pool_permit = if let Ok(permit) = permits.clone().try_acquire_owned() {
@@ -208,6 +218,9 @@ impl RedisState {
             });
             for index in order {
                 let slot = self.connections[index].clone();
+                if cold_only && slot.connected.load(Ordering::Relaxed) {
+                    continue;
+                }
                 let Ok(slot_permit) = slot.permit.clone().try_acquire_owned() else {
                     continue;
                 };
@@ -248,10 +261,44 @@ impl RedisState {
             }
         }
     }
+
+    async fn warm_min_idle(self: Arc<Self>) {
+        let target = self
+            .max_idle_conns
+            .filter(|limit| *limit > 0)
+            .map_or(self.min_idle_conns, |limit| limit.min(self.min_idle_conns));
+        if target == 0 || self.warming.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let connected = self
+            .connections
+            .iter()
+            .filter(|slot| slot.connected.load(Ordering::Relaxed))
+            .count();
+        let mut pending = tokio::task::JoinSet::new();
+        for _ in connected..target {
+            let pool = self.clone();
+            pending.spawn(async move {
+                let Some(lease) = pool.acquire_cold().await else {
+                    return;
+                };
+                let mut connection = lease.connection.clone();
+                if redis::cmd("PING")
+                    .query_async::<String>(&mut connection)
+                    .await
+                    .is_ok()
+                {
+                    lease.mark_connected();
+                }
+            });
+        }
+        while pending.join_next().await.is_some() {}
+        self.warming.store(false, Ordering::Release);
+    }
 }
 
 pub struct Maintenance {
-    redis: Option<RedisState>,
+    redis: Option<Arc<RedisState>>,
     cached: RwLock<Cached>,
     login_pages: AllowedPaths,
     auth_paths: AllowedPaths,
@@ -416,6 +463,10 @@ impl Maintenance {
                 .and_then(|value| value.parse::<i32>().ok())
                 .filter(|value| *value > 0)
                 .map(|value| value as usize);
+            let min_idle_conns = option("min_idle_conns")
+                .and_then(|value| value.parse::<i32>().ok())
+                .filter(|value| *value > 0)
+                .map_or(0, |value| (value as usize).min(connection_count));
             let retries = match option("max_retries") {
                 None | Some("") | Some("0") => 3,
                 Some("-1") => 0,
@@ -460,7 +511,7 @@ impl Maintenance {
                     }))
                 })
                 .collect::<Result<Vec<_>, redis::RedisError>>()?;
-            Some(RedisState {
+            Some(Arc::new(RedisState {
                 connections: Arc::new(connections),
                 permits: Arc::new(Semaphore::new(connection_count)),
                 available: Arc::new(Notify::new()),
@@ -469,12 +520,14 @@ impl Maintenance {
                 idle_timeout,
                 max_lifetime,
                 max_idle_conns,
+                min_idle_conns,
+                warming: AtomicBool::new(false),
                 client,
                 connection_options: options,
                 script: redis::Script::new(SET_STATE),
                 state_key: config.state_key.clone(),
                 version_key: config.version_key.clone(),
-            })
+            }))
         };
         let state = redis.is_none().then(State::default);
         let page = config
@@ -482,7 +535,7 @@ impl Maintenance {
             .as_ref()
             .map(|dir| page::Page::load(dir, &config.logout_path, site_key))
             .transpose()?;
-        Ok(Arc::new(Self {
+        let store = Arc::new(Self {
             redis,
             cached: RwLock::new(Cached {
                 state,
@@ -493,7 +546,16 @@ impl Maintenance {
             static_paths: config.static_paths.clone(),
             authorizer,
             page,
-        }))
+        });
+        if let Some(redis) = store
+            .redis
+            .as_ref()
+            .filter(|redis| redis.min_idle_conns > 0)
+            .cloned()
+        {
+            tokio::spawn(redis.warm_min_idle());
+        }
+        Ok(store)
     }
 
     pub fn state(&self) -> Option<State> {
