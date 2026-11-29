@@ -462,10 +462,10 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
             })?;
         }
         let writer = Arc::new(Mutex::new(Some(writer)));
-        let startup_writer = writer.clone();
+        let preflight_writer = writer.clone();
         Ok(Hooks {
-            start: Some(Arc::new(move |host| {
-                let writer = startup_writer.clone();
+            preflight: Some(Arc::new(move |host| {
+                let writer = preflight_writer.clone();
                 Box::pin(async move {
                     let context = host.context();
                     let startup = {
@@ -473,17 +473,23 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                         writer
                             .as_mut()
                             .and_then(|writer| writer.startup.take())
-                            .ok_or_else(|| Status::unavailable("PostgreSQL startup unavailable"))?
+                            .ok_or_else(|| Status::unknown("PostgreSQL startup unavailable"))?
                     };
-                    tokio::select! {
+                    let result = tokio::select! {
                         biased;
                         () = context.cancelled() => Err(Status::cancelled("context canceled")),
                         result = startup => match result {
                             Ok(Ok(())) => Ok(()),
-                            Ok(Err(error)) => Err(Status::unavailable(error)),
-                            Err(_) => Err(Status::unavailable("PostgreSQL startup worker stopped")),
+                            Ok(Err(error)) => Err(Status::unknown(error)),
+                            Err(_) => Err(Status::unknown("PostgreSQL startup worker stopped")),
                         }
+                    };
+                    if result.is_err()
+                        && let Some(writer) = writer.lock().await.take()
+                    {
+                        writer.close().await;
                     }
+                    result
                 })
             })),
             stop: Some(Arc::new(move |_| {

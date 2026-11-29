@@ -171,3 +171,4 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 - Core `CreateConfig`, Go `modruntime.CreateConfig` gibi şablonda yalnızca bir YAML belgesini kabul ediyor, mevcut hedef türünden bağımsız `false` döndürüyor ve dosyayı doğrudan exclusive-create ile yazıyor; eksik/boş şablon hataları dosya yolunu içeriyor.
 - SDK `handle`/`handle_with_context` ve `challenge-agear` JSON handler decode hataları, Go handler’larının plain error dönüşü gibi `Unknown` gRPC koduyla dönüyor.
 - `maintenance` RPC’lerinde istek/URI decode, state unavailable ve stale-version hataları Go plain handler error sözleşmesi gibi `Unknown` koduna hizalandı.
+- PostgreSQL connection ping ve migration hazırlığı Go setup’ı gibi bootstrap/listener öncesindeki SDK preflight’ında bekleniyor; başlangıç hataları Go plain error gibi `Unknown` dönüyor ve başarısız preflight writer task’ini kapatıyor.
