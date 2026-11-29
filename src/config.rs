@@ -3,7 +3,7 @@ use serde::Deserialize;
 use std::{
     collections::HashMap,
     env, fs,
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
     path::{Path, PathBuf},
 };
 use waf::client_ip::deserialize_networks;
@@ -536,24 +536,18 @@ impl Config {
                 hosts.push("");
             } else {
                 for host in &site.hosts {
-                    let valid_host = host
-                        .parse::<IpAddr>()
-                        .is_ok_and(|address| address.is_ipv6())
-                        || host
-                            .parse::<http::uri::Authority>()
-                            .is_ok_and(|authority| authority.host() == host);
-                    if host.is_empty() || !valid_host {
-                        return Err(format!("site {}: invalid host {host:?}", site.name).into());
+                    if host.is_empty() {
+                        return Err(format!("duplicate or empty host {host:?}").into());
                     }
                     hosts.push(host);
                 }
             }
         }
-        for (listen, hosts) in listens {
+        for hosts in listens.values() {
             let mut seen = std::collections::HashSet::new();
             for host in hosts {
                 if !seen.insert(host) {
-                    return Err(format!("duplicate host {host} on listener {listen}").into());
+                    return Err(format!("duplicate or empty host {host:?}").into());
                 }
             }
         }
