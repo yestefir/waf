@@ -12,8 +12,11 @@ use axum::{
     response::Response,
 };
 use ring::hkdf;
-use serde::{Deserialize, de::DeserializeOwned};
-use serde_json::{Value, json};
+use serde::{
+    Deserialize, Deserializer,
+    de::{DeserializeOwned, MapAccess, Visitor},
+};
+use serde_json::{Value, json, value::RawValue};
 use tonic::Status;
 use waf::module::{
     self, Client, Hooks, Manifest, ModuleStatus,
@@ -163,8 +166,91 @@ struct Change {
     enabled: Option<bool>,
 }
 
-fn decode<T: DeserializeOwned>(value: Value) -> Result<T, Status> {
-    serde_json::from_value(value).map_err(|_| Status::unknown("invalid challenge request"))
+#[derive(Default)]
+struct RawFields(Vec<(String, Box<RawValue>)>);
+
+#[derive(Clone, Copy)]
+enum JsonFieldType {
+    String,
+    Boolean,
+    Integer,
+    Strings,
+    Headers,
+}
+
+impl<'de> Deserialize<'de> for RawFields {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct FieldsVisitor;
+
+        impl<'de> Visitor<'de> for FieldsVisitor {
+            type Value = RawFields;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut fields = Vec::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    fields.push((key, map.next_value()?));
+                }
+                Ok(RawFields(fields))
+            }
+        }
+
+        deserializer.deserialize_map(FieldsVisitor)
+    }
+}
+
+fn decode_raw<T: DeserializeOwned>(
+    raw: &RawValue,
+    fields: &[(&str, JsonFieldType)],
+    null_preserves: &[&str],
+) -> Result<T, Status> {
+    if raw.get().trim() == "null" {
+        return serde_json::from_str(raw.get())
+            .map_err(|_| Status::unknown("invalid challenge request"));
+    }
+    let raw_fields: RawFields = serde_json::from_str(raw.get())
+        .map_err(|_| Status::unknown("invalid challenge request"))?;
+    let mut normalized = serde_json::Map::new();
+    for (key, raw_value) in raw_fields.0 {
+        let matched = fields
+            .iter()
+            .find(|(field, _)| key.eq_ignore_ascii_case(field))
+            .copied();
+        let canonical = matched.map_or(key.as_str(), |(field, _)| field);
+        if null_preserves.contains(&canonical) && raw_value.get().trim() == "null" {
+            continue;
+        }
+        if raw_value.get().trim() != "null"
+            && let Some((_, field_type)) = matched
+        {
+            let valid = match field_type {
+                JsonFieldType::String => serde_json::from_str::<String>(raw_value.get()).is_ok(),
+                JsonFieldType::Boolean => serde_json::from_str::<bool>(raw_value.get()).is_ok(),
+                JsonFieldType::Integer => serde_json::from_str::<i64>(raw_value.get()).is_ok(),
+                JsonFieldType::Strings => {
+                    serde_json::from_str::<Vec<String>>(raw_value.get()).is_ok()
+                }
+                JsonFieldType::Headers => serde_json::from_str::<Headers>(raw_value.get()).is_ok(),
+            };
+            if !valid {
+                return Err(Status::unknown("invalid challenge request"));
+            }
+        }
+        let value = serde_json::from_str(raw_value.get())
+            .map_err(|_| Status::unknown("invalid challenge request"))?;
+        normalized.insert(canonical.to_owned(), value);
+    }
+    serde_json::from_value(Value::Object(normalized))
+        .map_err(|_| Status::unknown("invalid challenge request"))
 }
 
 async fn check_redis(redis: &Client) -> Result<(), Status> {
@@ -298,13 +384,17 @@ impl Service {
         Ok(decision)
     }
 
-    async fn dispatch(&self, operation: &str, value: Value) -> Result<Value, Status> {
+    async fn dispatch(&self, operation: &str, raw: Box<RawValue>) -> Result<Value, Status> {
         match operation {
             "challenge.status" => return Ok(self.challenge.stats()),
             "challenge.sites" => {
-                let mut requested = decode::<Option<Sites>>(value)?
-                    .and_then(|requested| requested.sites)
-                    .unwrap_or_default();
+                let mut requested = decode_raw::<Option<Sites>>(
+                    raw.as_ref(),
+                    &[("sites", JsonFieldType::Strings)],
+                    &[],
+                )?
+                .and_then(|requested| requested.sites)
+                .unwrap_or_default();
                 if requested.len() > 256 {
                     return Err(Status::unknown("too many sites requested"));
                 }
@@ -316,7 +406,15 @@ impl Service {
                 return Ok(json!({"sites": sites}));
             }
             "challenge.site.set" => {
-                let change = decode::<Option<Change>>(value)?.unwrap_or_default();
+                let change = decode_raw::<Option<Change>>(
+                    raw.as_ref(),
+                    &[
+                        ("site", JsonFieldType::String),
+                        ("enabled", JsonFieldType::Boolean),
+                    ],
+                    &["site"],
+                )?
+                .unwrap_or_default();
                 if !valid_site_id(&change.site) {
                     return Err(Status::unknown("invalid site id"));
                 }
@@ -332,7 +430,16 @@ impl Service {
                 return Ok(json!({"sites": {(change.site): state}}));
             }
             "challenge.observe" => {
-                let event = decode::<Option<Event>>(value)?.unwrap_or_default();
+                let event = decode_raw::<Option<Event>>(
+                    raw.as_ref(),
+                    &[
+                        ("site", JsonFieldType::String),
+                        ("client_ip", JsonFieldType::String),
+                        ("type", JsonFieldType::String),
+                    ],
+                    &["site", "client_ip", "type"],
+                )?
+                .unwrap_or_default();
                 let ip = event
                     .client_ip
                     .parse::<IpAddr>()
@@ -345,7 +452,16 @@ impl Service {
                 return Ok(json!({}));
             }
             "challenge.vouch" => {
-                let request = decode::<Option<super::grants::Vouch>>(value)?.unwrap_or_default();
+                let request = decode_raw::<Option<super::grants::Vouch>>(
+                    raw.as_ref(),
+                    &[
+                        ("old_ip", JsonFieldType::String),
+                        ("new_ip", JsonFieldType::String),
+                        ("ttl_seconds", JsonFieldType::Integer),
+                    ],
+                    &["old_ip", "new_ip", "ttl_seconds"],
+                )?
+                .unwrap_or_default();
                 let vouched = self.grants.issue(&self.challenge, request).await?;
                 return Ok(json!({"vouched": vouched}));
             }
@@ -358,7 +474,21 @@ impl Service {
             self.challenge.record_storage_error();
             return Err(error);
         }
-        let input = decode::<Option<Call>>(value)?.unwrap_or_default();
+        let input = decode_raw::<Option<Call>>(
+            raw.as_ref(),
+            &[
+                ("site", JsonFieldType::String),
+                ("method", JsonFieldType::String),
+                ("uri", JsonFieldType::String),
+                ("ip", JsonFieldType::String),
+                ("host", JsonFieldType::String),
+                ("header", JsonFieldType::Headers),
+                ("body", JsonFieldType::String),
+                ("verified", JsonFieldType::Boolean),
+            ],
+            &["site", "method", "uri", "ip", "host", "body", "verified"],
+        )?
+        .unwrap_or_default();
         let gateway = operation == "challenge.check";
         let ip = input.ip.parse::<IpAddr>().map_err(|_| {
             Status::unknown(if gateway {
@@ -535,13 +665,13 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
         let service = Arc::new(OnceLock::<Service>::new());
         for method in OPERATIONS {
             let service = service.clone();
-            host.handle(method, move |value| {
+            host.handle_raw(method, move |raw| {
                 let service = service.clone();
                 async move {
                     service
                         .get()
                         .ok_or_else(|| Status::unavailable("challenge unavailable"))?
-                        .dispatch(method, value)
+                        .dispatch(method, raw)
                         .await
                 }
             })?;
