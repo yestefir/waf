@@ -8,11 +8,11 @@ use std::{
 
 use hickory_resolver::{
     TokioResolver,
-    config::{NameServerConfig, ResolverConfig},
+    config::{LookupIpStrategy, NameServerConfig, ResolverConfig},
     net::{DnsError, NetError, runtime::TokioRuntimeProvider},
     proto::{
         op::ResponseCode,
-        rr::{Name, RData, RecordType},
+        rr::{Name, RData},
     },
 };
 use ipnet::IpNet;
@@ -238,6 +238,7 @@ impl Verifier {
             let options = builder.options_mut();
             options.timeout = timeout;
             options.cache_size = 0;
+            options.ip_strategy = LookupIpStrategy::Ipv4AndIpv6;
             Some(builder.build()?)
         } else {
             None
@@ -393,11 +394,6 @@ impl Verifier {
             Err(error) => return dns_failure(&error),
         };
         let mut outcome = Outcome::Mismatch;
-        let address_type = if ip.is_ipv4() {
-            RecordType::A
-        } else {
-            RecordType::AAAA
-        };
         for record in records.answers() {
             let RData::PTR(ptr) = &record.data else {
                 continue;
@@ -406,14 +402,10 @@ impl Verifier {
             if !domain_matches(&name.to_utf8(), &rule.domains) {
                 continue;
             }
-            name.set_fqdn(true);
-            match dns.lookup(name, address_type).await {
+            name.set_fqdn(false);
+            match dns.lookup_ip(name).await {
                 Ok(confirmed) => {
-                    if confirmed.answers().iter().any(|answer| match &answer.data {
-                        RData::A(addr) => ip == IpAddr::V4(addr.0),
-                        RData::AAAA(addr) => ip == IpAddr::V6(addr.0).to_canonical(),
-                        _ => false,
-                    }) {
+                    if confirmed.iter().any(|address| ip == address.to_canonical()) {
                         return Outcome::Verified;
                     }
                 }
