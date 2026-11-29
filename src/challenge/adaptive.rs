@@ -1,7 +1,10 @@
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet},
     net::IpAddr,
-    sync::{Arc, Mutex, RwLock},
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicI64, AtomicU64, Ordering},
+    },
 };
 
 use serde::{Deserialize, Serialize};
@@ -191,7 +194,7 @@ pub(crate) enum Observation {
 
 pub(super) struct Controller {
     config: Config,
-    monitors: RwLock<BTreeMap<String, Arc<Mutex<Monitor>>>>,
+    monitors: RwLock<BTreeMap<String, Arc<Monitor>>>,
     visitors: [Mutex<HashMap<String, Visitor>>; 64],
     persistence: bool,
 }
@@ -228,11 +231,11 @@ impl Controller {
         }
     }
 
-    fn monitor(&self, site: &str) -> Arc<Mutex<Monitor>> {
+    fn monitor(&self, site: &str) -> Arc<Monitor> {
         let mut monitors = self.monitors.write().expect("adaptive sites");
         monitors
             .entry(site.to_owned())
-            .or_insert_with(|| Arc::new(Mutex::new(Monitor::new(now_ms()))))
+            .or_insert_with(|| Arc::new(Monitor::new(now_ms(), &self.config)))
             .clone()
     }
 
@@ -256,12 +259,10 @@ impl Controller {
         self.observe_on(&monitor, (!ip.is_empty()).then(|| ip.to_owned()), kind);
     }
 
-    fn observe_on(&self, monitor: &Mutex<Monitor>, ip: Option<String>, kind: Observation) {
+    fn observe_on(&self, monitor: &Monitor, ip: Option<String>, kind: Observation) {
         let monitor_now = now_ms();
         let blocked = matches!(kind, Observation::Blocked);
-        let mut monitor = monitor.lock().expect("adaptive site");
         monitor.record(monitor_now, blocked, ip.as_deref(), &self.config);
-        drop(monitor);
         if matches!(kind, Observation::Challenged) {
             return;
         }
@@ -339,12 +340,11 @@ impl Controller {
     pub fn decide(&self, site: &str, always: bool, base: u32) -> Decision {
         let now = now_ms();
         let monitor = self.monitor(site);
-        let mut monitor = monitor.lock().expect("adaptive site");
         monitor.evaluate(now, &self.config);
-        self.decision_for(&monitor, always, base)
+        self.decision_for(&monitor.state.lock().expect("adaptive site"), always, base)
     }
 
-    fn decision_for(&self, monitor: &Monitor, always: bool, base: u32) -> Decision {
+    fn decision_for(&self, monitor: &MonitorState, always: bool, base: u32) -> Decision {
         let gear = monitor.gear;
         let floor = self.config.difficulties[gear.saturating_sub(1)];
         Decision {
@@ -407,8 +407,8 @@ impl Controller {
         let sites: Vec<_> = monitors
             .iter()
             .map(|(site, monitor)| {
-                let mut monitor = monitor.lock().expect("adaptive site");
                 monitor.evaluate(now, &self.config);
+                let monitor = monitor.state.lock().expect("adaptive site");
                 let gear = monitor.gear;
                 let baseline = if monitor.evals < WARMUP {
                     self.config.min_baseline_rps.max(monitor.window.rps)
@@ -458,10 +458,9 @@ struct Visitor {
 
 #[derive(Default)]
 struct Bucket {
-    epoch: i64,
-    total: u64,
-    blocked: u64,
-    offenders: HashSet<String>,
+    epoch: AtomicI64,
+    total: AtomicU64,
+    blocked: AtomicU64,
 }
 
 #[derive(Default)]
@@ -473,9 +472,14 @@ struct Window {
 }
 
 struct Monitor {
-    buckets: VecDeque<Bucket>,
+    buckets: Vec<Bucket>,
+    state: Mutex<MonitorState>,
+    next_eval: AtomicI64,
+}
+
+struct MonitorState {
+    offenders: Vec<HashSet<String>>,
     started: i64,
-    next_eval: i64,
     last_high: i64,
     attack_start: i64,
     gear: usize,
@@ -487,71 +491,89 @@ struct Monitor {
 }
 
 impl Monitor {
-    fn new(now: i64) -> Self {
+    fn new(now: i64, config: &Config) -> Self {
+        let bucket_count = usize::try_from(config.window_seconds / 5 + 1).unwrap_or(1);
         Self {
-            buckets: VecDeque::new(),
-            started: now,
-            next_eval: now,
-            last_high: now,
-            attack_start: 0,
-            gear: 0,
-            baseline: 0.0,
-            evals: 0,
-            escalations: 0,
-            reason: String::new(),
-            window: Window::default(),
+            buckets: (0..bucket_count)
+                .map(|_| Bucket {
+                    epoch: AtomicI64::new(i64::MIN),
+                    total: AtomicU64::new(0),
+                    blocked: AtomicU64::new(0),
+                })
+                .collect(),
+            state: Mutex::new(MonitorState {
+                offenders: (0..bucket_count).map(|_| HashSet::new()).collect(),
+                started: now,
+                last_high: now,
+                attack_start: 0,
+                gear: 0,
+                baseline: 0.0,
+                evals: 0,
+                escalations: 0,
+                reason: String::new(),
+                window: Window::default(),
+            }),
+            next_eval: AtomicI64::new(now),
         }
     }
 
-    fn record(&mut self, now: i64, blocked: bool, offender: Option<&str>, config: &Config) {
-        let epoch = now / BUCKET_MS;
-        self.trim(epoch, config);
-        if self
-            .buckets
-            .back()
-            .is_none_or(|bucket| bucket.epoch < epoch)
-        {
-            self.buckets.push_back(Bucket {
-                epoch,
-                ..Bucket::default()
-            });
+    fn record(&self, now: i64, blocked: bool, offender: Option<&str>, config: &Config) {
+        let epoch = now.div_euclid(BUCKET_MS);
+        let index = epoch.rem_euclid(self.buckets.len() as i64) as usize;
+        let bucket = &self.buckets[index];
+        if bucket.epoch.load(Ordering::Relaxed) != epoch {
+            let mut state = self.state.lock().expect("adaptive site");
+            if bucket.epoch.load(Ordering::Relaxed) != epoch {
+                bucket.total.store(0, Ordering::Relaxed);
+                bucket.blocked.store(0, Ordering::Relaxed);
+                state.offenders[index].clear();
+                bucket.epoch.store(epoch, Ordering::Relaxed);
+            }
         }
-        let bucket = self.buckets.back_mut().expect("adaptive window bucket");
-        bucket.total += 1;
+        bucket.total.fetch_add(1, Ordering::Relaxed);
         if blocked {
-            bucket.blocked += 1;
-            if let Some(ip) = offender
-                && bucket.offenders.len() < MAX_OFFENDERS
-            {
-                bucket.offenders.insert(ip.to_owned());
+            bucket.blocked.fetch_add(1, Ordering::Relaxed);
+            if let Some(ip) = offender {
+                let mut state = self.state.lock().expect("adaptive site");
+                let offenders = &mut state.offenders[index];
+                if bucket.epoch.load(Ordering::Relaxed) == epoch
+                    && (offenders.contains(ip) || offenders.len() < MAX_OFFENDERS)
+                {
+                    offenders.insert(ip.to_owned());
+                }
             }
         }
         self.evaluate(now, config);
     }
 
-    fn trim(&mut self, epoch: i64, config: &Config) {
-        let oldest = epoch - config.window_seconds / 5 + 1;
-        while self
-            .buckets
-            .front()
-            .is_some_and(|bucket| bucket.epoch < oldest)
-        {
-            self.buckets.pop_front();
-        }
-    }
-
-    fn evaluate(&mut self, now: i64, config: &Config) {
-        if now < self.next_eval {
+    fn evaluate(&self, now: i64, config: &Config) {
+        if now < self.next_eval.load(Ordering::Relaxed) {
             return;
         }
-        self.next_eval = now + config.eval_interval_ms;
-        self.trim(now / BUCKET_MS, config);
+        let mut state = self.state.lock().expect("adaptive site");
+        if now < self.next_eval.load(Ordering::Relaxed) {
+            return;
+        }
+        self.next_eval
+            .store(now + config.eval_interval_ms, Ordering::Relaxed);
+        state.evaluate(now, &self.buckets, config);
+    }
+}
+
+impl MonitorState {
+    fn evaluate(&mut self, now: i64, buckets: &[Bucket], config: &Config) {
         let mut window = Window::default();
         let mut offenders = HashSet::new();
-        for bucket in &self.buckets {
-            window.total += bucket.total;
-            window.blocked += bucket.blocked;
-            offenders.extend(bucket.offenders.iter().cloned());
+        let current_epoch = now.div_euclid(BUCKET_MS);
+        let oldest = current_epoch - config.window_seconds / 5 + 1;
+        for (index, bucket) in buckets.iter().enumerate() {
+            let epoch = bucket.epoch.load(Ordering::Relaxed);
+            if epoch < oldest || epoch > current_epoch {
+                continue;
+            }
+            window.total += bucket.total.load(Ordering::Relaxed);
+            window.blocked += bucket.blocked.load(Ordering::Relaxed);
+            offenders.extend(self.offenders[index].iter().cloned());
         }
         window.offenders = offenders.len();
         let elapsed = (now - self.started).clamp(1_000, config.window_seconds * 1_000);
@@ -675,17 +697,18 @@ mod tests {
             min_baseline_rps: 2.0,
             ..Config::default()
         };
-        let mut monitor = Monitor::new(0);
+        let monitor = Monitor::new(0, &config);
         for now in (0..7_000).step_by(config.eval_interval_ms as usize) {
             monitor.evaluate(now, &config);
         }
-        assert!(monitor.evals >= WARMUP);
+        assert!(monitor.state.lock().expect("adaptive site").evals >= WARMUP);
         for _ in 0..120 {
             monitor.record(7_000, false, None, &config);
         }
         monitor.evaluate(7_100, &config);
-        assert_eq!(monitor.gear, 3);
-        assert_eq!(monitor.window.blocked, 0);
-        assert_eq!(monitor.reason, "traffic_above_baseline");
+        let state = monitor.state.lock().expect("adaptive site");
+        assert_eq!(state.gear, 3);
+        assert_eq!(state.window.blocked, 0);
+        assert_eq!(state.reason, "traffic_above_baseline");
     }
 }

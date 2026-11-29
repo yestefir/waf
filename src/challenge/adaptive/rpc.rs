@@ -207,7 +207,7 @@ struct Gear {
 }
 
 impl Service {
-    fn monitor(&self, site: &str) -> Result<Arc<std::sync::Mutex<super::Monitor>>, Status> {
+    fn monitor(&self, site: &str) -> Result<Arc<super::Monitor>, Status> {
         if site.is_empty() {
             return Err(Status::unknown("site is required"));
         }
@@ -221,8 +221,8 @@ impl Service {
         let ip = request.ip()?;
         let monitor = self.monitor(&request.site)?;
         let (gear, decision) = {
-            let mut monitor = monitor.lock().expect("adaptive site");
             monitor.evaluate(now_ms(), &self.controller.config);
+            let monitor = monitor.state.lock().expect("adaptive site");
             let decision = self
                 .controller
                 .decision_for(&monitor, request.always_challenge, 0);
