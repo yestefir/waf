@@ -6,6 +6,7 @@ use sqlx_core::percent_encoding::{percent_decode_str, utf8_percent_encode, NON_A
 use sqlx_core::Url;
 use std::net::IpAddr;
 use std::str::FromStr;
+use std::time::Duration;
 
 impl PgConnectOptions {
     pub(crate) fn parse_from_url(url: &Url) -> Result<Self, Error> {
@@ -111,6 +112,18 @@ impl PgConnectOptions {
                 "application_name" => options = options.application_name(&value),
 
                 "target_session_attrs" => options.target_session_attrs = value.into_owned(),
+
+                "connect_timeout" => {
+                    let seconds = value.parse::<i64>().map_err(Error::config)?;
+                    if seconds < 0 {
+                        return Err(Error::config(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "negative connect_timeout",
+                        )));
+                    }
+                    options.connect_timeout = Some(Duration::from_secs(seconds as u64));
+                    options.connect_timeout_error = None;
+                }
 
                 "service" | "servicefile" => {}
 
@@ -253,6 +266,12 @@ impl PgConnectOptions {
                 format!("invalid sslmode: {value}"),
             )));
         }
+        if let Some(value) = options.connect_timeout_error.take() {
+            return Err(Error::config(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("invalid connect_timeout: {value}"),
+            )));
+        }
 
         let options = options.apply_pgpass();
 
@@ -288,6 +307,10 @@ impl PgConnectOptions {
 
         if let Some(hostaddr) = self.hostaddr {
             url_query.append_pair("hostaddr", &hostaddr.to_string());
+        }
+
+        if let Some(connect_timeout) = self.connect_timeout {
+            url_query.append_pair("connect_timeout", &connect_timeout.as_secs().to_string());
         }
 
         let ssl_mode = match self.ssl_options.ssl_mode {

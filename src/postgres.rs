@@ -132,7 +132,6 @@ fn go_migration_timestamp(value: ::time::OffsetDateTime) -> String {
 
 pub struct Database {
     pool: PgPool,
-    connect_timeout: Duration,
     max_connections: u32,
     min_idle_connections: u32,
     health_check_period: Duration,
@@ -202,7 +201,6 @@ pub struct Writer {
 
 pub struct ConnectionOptions {
     options: PgConnectOptions,
-    connect_timeout: Option<Duration>,
     max_connections: u32,
     min_connections: u32,
     min_idle_connections: u32,
@@ -335,24 +333,6 @@ pub fn options(cfg: &config::Postgres) -> Result<Option<ConnectionOptions>, &'st
     }
     apply_service_file(&mut url, invalid)?;
     let parsed = PgConnectOptions::from_url(&url).map_err(|_| invalid)?;
-    let connect_timeout = url
-        .query_pairs()
-        .filter(|(key, _)| key == "connect_timeout")
-        .map(|(_, value)| value.into_owned())
-        .last()
-        .or_else(|| {
-            std::env::var("PGCONNECT_TIMEOUT")
-                .ok()
-                .filter(|value| !value.is_empty())
-        })
-        .map(|value| {
-            let seconds = value.parse::<i64>().map_err(|_| invalid)?;
-            if seconds < 0 {
-                return Err(invalid);
-            }
-            Ok(Duration::from_secs(seconds as u64))
-        })
-        .transpose()?;
     let pool_option = |name: &str| {
         url.query_pairs()
             .filter(|(key, _)| key == name)
@@ -403,7 +383,6 @@ pub fn options(cfg: &config::Postgres) -> Result<Option<ConnectionOptions>, &'st
         .transpose()?;
     Ok(Some(ConnectionOptions {
         options: parsed,
-        connect_timeout,
         max_connections,
         min_connections: min_connections.min(max_connections),
         min_idle_connections: min_idle_connections.min(max_connections),
@@ -542,10 +521,6 @@ fn default_service_file() -> Option<PathBuf> {
 
 impl Database {
     pub fn start(options: ConnectionOptions, cfg: &config::Postgres) -> (Arc<Self>, Writer) {
-        let connect_timeout = options
-            .connect_timeout
-            .filter(|timeout| !timeout.is_zero())
-            .unwrap_or(Duration::from_secs(10));
         let ping_timeout = options.ping_timeout;
         let max_lifetime_negative = options.max_lifetime_negative;
         let max_lifetime_jitter = options.max_lifetime_jitter;
@@ -584,7 +559,6 @@ impl Database {
         let (startup_tx, startup_rx) = oneshot::channel();
         let db = Arc::new(Self {
             pool,
-            connect_timeout,
             max_connections,
             min_idle_connections,
             health_check_period,
@@ -1204,7 +1178,7 @@ impl Database {
                 let _ = startup.send(Err("PostgreSQL startup cancelled".to_owned()));
                 return;
             }
-            result = time::timeout(self.connect_timeout.min(Duration::from_secs(10)), self.ping()) => match result {
+            result = time::timeout(Duration::from_secs(10), self.ping()) => match result {
                 Ok(true) => Ok(()),
                 Ok(false) => Err("PostgreSQL connection failed".to_owned()),
                 Err(_) => Err("PostgreSQL connection timed out".to_owned()),
@@ -1292,14 +1266,10 @@ impl Database {
         let to_create = target.min(capacity);
         let mut opened = Vec::with_capacity(to_create);
         for _ in 0..to_create {
-            match time::timeout(self.connect_timeout, self.pool.acquire()).await {
-                Ok(Ok(connection)) => opened.push(connection),
-                Ok(Err(error)) => {
+            match self.pool.acquire().await {
+                Ok(connection) => opened.push(connection),
+                Err(error) => {
                     tracing::warn!(%error, "PostgreSQL minimum idle connections refill failed");
-                    break;
-                }
-                Err(_) => {
-                    tracing::warn!("PostgreSQL minimum idle connections refill timed out");
                     break;
                 }
             }

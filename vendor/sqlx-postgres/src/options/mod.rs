@@ -36,6 +36,8 @@ pub struct PgConnectOptions {
     pub(crate) host_candidates: Vec<PgHostCandidate>,
     pub(crate) target_session_attrs: String,
     pub(crate) passfile: Option<PathBuf>,
+    pub(crate) connect_timeout: Option<std::time::Duration>,
+    pub(crate) connect_timeout_error: Option<String>,
     pub(crate) runtime_params: Vec<(String, String)>,
 }
 
@@ -150,6 +152,14 @@ impl PgConnectOptions {
             .as_deref()
             .and_then(|value| value.parse().ok());
         let ssl_mode_error = ssl_mode_setting.filter(|_| ssl_mode.is_none());
+        let connect_timeout_setting = env_nonempty("PGCONNECT_TIMEOUT");
+        let connect_timeout = connect_timeout_setting
+            .as_deref()
+            .and_then(|value| value.parse::<i64>().ok())
+            .filter(|seconds| *seconds >= 0)
+            .map(|seconds| std::time::Duration::from_secs(seconds as u64));
+        let connect_timeout_error = connect_timeout_setting
+            .filter(|_| connect_timeout.is_none());
 
         PgConnectOptions {
             port,
@@ -187,6 +197,8 @@ impl PgConnectOptions {
             target_session_attrs: env_nonempty("PGTARGETSESSIONATTRS")
                 .unwrap_or_else(|| "any".into()),
             passfile: None,
+            connect_timeout,
+            connect_timeout_error,
             runtime_params: env_nonempty("PGTZ")
                 .map(|timezone| vec![("timezone".into(), timezone)])
                 .unwrap_or_default(),
@@ -687,6 +699,11 @@ impl PgConnectOptions {
     /// ```
     pub fn get_ssl_mode(&self) -> PgSslMode {
         self.ssl_options.ssl_mode
+    }
+
+    /// Get the connection establishment timeout, if configured.
+    pub fn get_connect_timeout(&self) -> Option<std::time::Duration> {
+        self.connect_timeout
     }
 
     /// Get the application name.

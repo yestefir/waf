@@ -21,6 +21,12 @@ use super::PgConnectionInner;
 
 impl PgConnection {
     pub(crate) async fn establish(options: &PgConnectOptions) -> Result<Self, Error> {
+        if let Some(value) = &options.connect_timeout_error {
+            return Err(Error::config(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("invalid connect_timeout: {value}"),
+            )));
+        }
         let target = TargetSessionAttrs::parse(&options.target_session_attrs).ok_or_else(|| {
             Error::config(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -55,17 +61,32 @@ impl PgConnection {
         let mut last_error = None;
         let mut not_preferred = None;
         for candidate in candidates {
-            match Self::establish_single_with_ssl_fallback(&candidate).await {
-                Ok(mut connection) => match validate_target_session_attrs(&mut connection, target).await {
-                    Ok(true) => return Ok(connection),
-                    Ok(false) => not_preferred = Some(candidate),
-                    Err(error) => last_error = Some(error),
+            let attempt = async {
+                let mut connection = Self::establish_single_with_ssl_fallback(&candidate).await?;
+                let preferred = validate_target_session_attrs(&mut connection, target).await?;
+                Ok::<_, Error>((connection, preferred))
+            };
+            let result = match options.connect_timeout.filter(|timeout| !timeout.is_zero()) {
+                Some(timeout) => match crate::rt::timeout(timeout, attempt).await {
+                    Ok(result) => result,
+                    Err(_) => Err(connect_timeout_error()),
                 },
+                None => attempt.await,
+            };
+            match result {
+                Ok((connection, true)) => return Ok(connection),
+                Ok((_, false)) => not_preferred = Some(candidate),
                 Err(error) => last_error = Some(error),
             }
         }
         if let Some(candidate) = not_preferred {
-            return Self::establish_single_with_ssl_fallback(&candidate).await;
+            let attempt = Self::establish_single_with_ssl_fallback(&candidate);
+            return match options.connect_timeout.filter(|timeout| !timeout.is_zero()) {
+                Some(timeout) => crate::rt::timeout(timeout, attempt)
+                    .await
+                    .unwrap_or_else(|_| Err(connect_timeout_error())),
+                None => attempt.await,
+            };
         }
         Err(last_error.expect("host candidate list is non-empty"))
     }
@@ -245,6 +266,13 @@ impl PgConnection {
             }),
         })
     }
+}
+
+fn connect_timeout_error() -> Error {
+    Error::Io(std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        "connection timed out",
+    ))
 }
 
 async fn validate_target_session_attrs(
