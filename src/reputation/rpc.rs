@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 use tonic::Status;
 use waf::{
     modruntime::parse_duration,
-    module::{self, Client, Hooks, Manifest, ModuleStatus},
+    module::{self, CallContext, Client, Hooks, Manifest, ModuleStatus},
 };
 
 use super::{Ban, automatic_reason};
@@ -249,14 +249,22 @@ impl Service {
     async fn list(&self) -> Result<Vec<Ban>, Status> {
         let records: Option<Vec<Ban>> = self
             .postgres
-            .call_with_timeout("postgres.bans.list", (), TIMEOUT)
+            .call_with_timeout("postgres.bans.list", (), Duration::from_secs(5))
             .await?;
         Ok(records.unwrap_or_default())
     }
 
-    async fn score(&self, ip: IpAddr) -> Result<Score, Status> {
+    async fn list_for(&self, context: &CallContext) -> Result<Vec<Ban>, Status> {
+        let records: Option<Vec<Ban>> = self
+            .postgres
+            .call_with_caller_context(context, "postgres.bans.list", ())
+            .await?;
+        Ok(records.unwrap_or_default())
+    }
+
+    async fn score(&self, context: &CallContext, ip: IpAddr) -> Result<Score, Status> {
         self.postgres
-            .call_with_timeout("postgres.bans.check", json!({"ip": ip}), TIMEOUT)
+            .call_with_caller_context(context, "postgres.bans.check", json!({"ip": ip}))
             .await
     }
 
@@ -308,6 +316,7 @@ impl Service {
 
     async fn ban(
         &self,
+        context: Option<&CallContext>,
         ip: IpAddr,
         reason: &str,
         source: &str,
@@ -315,9 +324,18 @@ impl Service {
     ) -> Result<Option<OffsetDateTime>, Status> {
         let expiry = (hours != 0)
             .then(|| OffsetDateTime::now_utc() + time::Duration::hours(i64::from(hours)));
-        self.postgres.call_with_timeout::<_, Value>("postgres.bans.add", json!({
+        let request = json!({
             "ip": ip, "reason": reason, "source": source, "expires_at": expiry.map(timestamp).transpose()?,
-        }), TIMEOUT).await?;
+        });
+        if let Some(context) = context {
+            self.postgres
+                .call_with_caller_context::<_, Value>(context, "postgres.bans.add", request)
+                .await?;
+        } else {
+            self.postgres
+                .call_with_timeout::<_, Value>("postgres.bans.add", request, Duration::from_secs(5))
+                .await?;
+        }
         Ok(expiry)
     }
 
@@ -345,14 +363,15 @@ impl Service {
     }
 
     async fn scan(&self, cancel: &CancellationToken) -> Result<(), Status> {
-        let candidates: Option<Vec<Candidate>> = self
-            .postgres
-            .call_with_timeout(
+        let candidates: Option<Vec<Candidate>> = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Ok(()),
+            result = self.postgres.call_with_timeout(
                 "postgres.bans.candidates",
                 json!({"hours": self.policy.window_hours, "threshold": self.policy.threshold}),
-                TIMEOUT,
-            )
-            .await?;
+                Duration::from_secs(10),
+            ) => result?,
+        };
         for candidate in candidates.into_iter().flatten().take(500) {
             if cancel.is_cancelled() {
                 break;
@@ -381,7 +400,11 @@ impl Service {
                     candidate.unique_rules,
                     &candidate.categories,
                 );
-                let expiry = self.ban(ip, &reason, "auto", self.policy.ban_hours).await?;
+                let expiry = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return Ok(()),
+                    result = self.ban(None, ip, &reason, "auto", self.policy.ban_hours) => result?,
+                };
                 let mut bans = self.bans.lock().await;
                 bans.bans.insert(ip, expiry);
                 bans.validated_at.remove(&ip);
@@ -409,9 +432,14 @@ impl Service {
         }
     }
 
-    async fn dispatch(&self, method: &str, input: Box<RawValue>) -> Result<Value, Status> {
+    async fn dispatch(
+        &self,
+        context: &CallContext,
+        method: &str,
+        input: Box<RawValue>,
+    ) -> Result<Value, Status> {
         if method == "reputation.bans.list" {
-            return Ok(json!(self.list().await?));
+            return Ok(json!(self.list_for(context).await?));
         }
         let request = decode_request(&input)?;
         let ip = request
@@ -420,14 +448,14 @@ impl Service {
             .map_err(|_| Status::unknown("invalid IP"))?
             .to_canonical();
         match method {
-            "reputation.score" => return Ok(json!(self.score(ip).await?)),
+            "reputation.score" => return Ok(json!(self.score(context, ip).await?)),
             "reputation.bans.add" => {
                 if !(0..=8760).contains(&request.hours) {
                     return Err(Status::unknown("invalid ban duration"));
                 }
                 let mut bans = self.bans.lock().await;
                 let expiry = self
-                    .ban(ip, &request.reason, "manual", request.hours)
+                    .ban(Some(context), ip, &request.reason, "manual", request.hours)
                     .await?;
                 bans.bans.insert(ip, expiry);
                 bans.validated_at.remove(&ip);
@@ -435,10 +463,10 @@ impl Service {
             "reputation.bans.remove" => {
                 let mut bans = self.bans.lock().await;
                 self.postgres
-                    .call_with_timeout::<_, Value>(
+                    .call_with_caller_context::<_, Value>(
+                        context,
                         "postgres.bans.remove",
                         json!({"ip": ip}),
-                        TIMEOUT,
                     )
                     .await?;
                 bans.bans.remove(&ip);
@@ -448,10 +476,10 @@ impl Service {
                 if request.rule.is_empty() || request.category.is_empty() {
                     return Err(Status::unknown("rule and category required"));
                 }
-                self.postgres.call_with_timeout::<_, Value>("postgres.events.add", json!({"event": {
+                self.postgres.call_with_caller_context::<_, Value>(context, "postgres.events.add", json!({"event": {
                     "ip": ip, "site": request.site, "category": request.category, "rule": request.rule,
                     "action": "blocked", "time": timestamp(OffsetDateTime::now_utc())?,
-                }}), TIMEOUT).await?;
+                }})).await?;
             }
             _ => return Err(Status::unimplemented("unknown reputation operation")),
         }
@@ -483,13 +511,13 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
         let service = Arc::new(OnceLock::<Arc<Service>>::new());
         for method in METHODS {
             let service = service.clone();
-            host.handle_raw(method, move |value| {
+            host.handle_raw_with_context(method, move |context, value| {
                 let service = service.clone();
                 async move {
                     service
                         .get()
                         .ok_or_else(|| Status::unavailable("reputation unavailable"))?
-                        .dispatch(method, value)
+                        .dispatch(&context, method, value)
                         .await
                 }
             })?;
