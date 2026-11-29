@@ -8,7 +8,7 @@ use std::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering::Relaxed},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use axum::{
@@ -176,8 +176,8 @@ pub struct Challenge {
 
 #[derive(Default)]
 struct Local {
-    used: HashMap<[u8; 32], i64>,
-    expiry: BinaryHeap<Reverse<(i64, [u8; 32])>>,
+    used: HashMap<[u8; 32], Instant>,
+    expiry: BinaryHeap<Reverse<(Instant, [u8; 32])>>,
     risk: HashMap<IpAddr, i64>,
     risk_order: VecDeque<IpAddr>,
     revoked_before: i64,
@@ -1247,7 +1247,7 @@ impl Challenge {
         let mut hash = [0; 32];
         hash.copy_from_slice(digest.as_ref());
         let replay = || rejection(StatusCode::FORBIDDEN, "replay", "token replay detected");
-        let now = now_ms();
+        let now = Instant::now();
         {
             let mut local = self.local.lock().expect("challenge state");
             while local
@@ -1271,7 +1271,7 @@ impl Challenge {
                     "verification capacity exhausted",
                 ));
             }
-            let expiry = now + FRESH_MS + SKEW_MS;
+            let expiry = now + Duration::from_millis((FRESH_MS + SKEW_MS) as u64);
             local.used.insert(hash, expiry);
             local.expiry.push(Reverse((expiry, hash)));
         }
