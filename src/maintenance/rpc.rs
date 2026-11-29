@@ -1,7 +1,10 @@
 use std::{error::Error, ffi::OsString, future::Future, sync::Arc};
 
 use axum::http::{HeaderMap, Uri};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{DeserializeOwned, IgnoredAny, MapAccess, Visitor},
+};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 use tonic::Status;
@@ -118,10 +121,110 @@ struct Check {
     header: Option<Headers>,
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default)]
+#[derive(Default)]
 struct PageRequest {
     user: Option<auth::User>,
+}
+
+#[derive(Default)]
+struct UserPatch {
+    username: Option<String>,
+    avatar_url: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for UserPatch {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct UserPatchVisitor;
+
+        impl<'de> Visitor<'de> for UserPatchVisitor {
+            type Value = UserPatch;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a maintenance user object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<UserPatch, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut patch = UserPatch::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.to_ascii_lowercase().as_str() {
+                        "username" => {
+                            if let Some(value) = map.next_value::<Option<String>>()? {
+                                patch.username = Some(value);
+                            }
+                        }
+                        "avatarurl" => {
+                            if let Some(value) = map.next_value::<Option<String>>()? {
+                                patch.avatar_url = Some(value);
+                            }
+                        }
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(patch)
+            }
+        }
+
+        deserializer.deserialize_map(UserPatchVisitor)
+    }
+}
+
+impl<'de> Deserialize<'de> for PageRequest {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct PageRequestVisitor;
+
+        impl<'de> Visitor<'de> for PageRequestVisitor {
+            type Value = PageRequest;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a maintenance page request")
+            }
+
+            fn visit_unit<E>(self) -> Result<PageRequest, E> {
+                Ok(PageRequest::default())
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<PageRequest, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut request = PageRequest::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    if key.eq_ignore_ascii_case("user") {
+                        if let Some(patch) = map.next_value::<Option<UserPatch>>()? {
+                            let user = request.user.get_or_insert_with(|| auth::User {
+                                username: String::new(),
+                                avatar_url: String::new(),
+                            });
+                            if let Some(username) = patch.username {
+                                user.username = username;
+                            }
+                            if let Some(avatar_url) = patch.avatar_url {
+                                user.avatar_url = avatar_url;
+                            }
+                        } else {
+                            request.user = None;
+                        }
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(request)
+            }
+        }
+
+        deserializer.deserialize_any(PageRequestVisitor)
+    }
 }
 
 #[derive(Deserialize)]
@@ -253,10 +356,12 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
             }
         })?;
         let service = store.clone();
-        host.handle("maintenance.page", move |value| {
+        host.handle_raw("maintenance.page", move |raw| {
             let store = service.clone();
             async move {
-                let request = input::<Option<PageRequest>>(value)?.unwrap_or_default();
+                let request = serde_json::from_str::<Option<PageRequest>>(raw.get())
+                    .map_err(|_| Status::invalid_argument("invalid maintenance request"))?
+                    .unwrap_or_default();
                 Page::capture(store.render(request.user.as_ref())).await
             }
         })?;
