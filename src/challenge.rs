@@ -887,8 +887,14 @@ impl Challenge {
             .filter_map(|value| value.to_str().ok())
             .flat_map(|header| header.split(';'))
             .filter_map(|pair| pair.trim().split_once('='))
-            .filter(|(key, value)| *key == COOKIE && value.len() <= 2048)
-            .any(|(_, token)| {
+            .filter_map(|(key, value)| {
+                let value = value
+                    .strip_prefix('"')
+                    .and_then(|value| value.strip_suffix('"'))
+                    .unwrap_or(value);
+                (key.trim() == COOKIE && value.len() <= 2048).then_some(value)
+            })
+            .any(|token| {
                 let Some(payload) = self.decode(token) else {
                     return false;
                 };
