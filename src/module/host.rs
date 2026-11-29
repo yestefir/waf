@@ -345,15 +345,15 @@ impl Host {
         if name.is_empty() {
             return Err(Status::unknown("event name is empty"));
         }
-        if self.0.context.is_cancelled() {
-            return Err(Status::cancelled("context canceled"));
-        }
         let event = Event {
             name: name.into(),
             source: self.manifest().id.clone(),
             data: go_json_to_raw_value(&data)
                 .map_err(|error| Status::unknown(error.to_string()))?,
         };
+        if self.0.context.is_cancelled() {
+            return Err(Status::cancelled("context canceled"));
+        }
         self.0.events.try_send(event).map_err(|error| match error {
             mpsc::error::TrySendError::Full(_) => Status::unknown("event notification queue full"),
             mpsc::error::TrySendError::Closed(_) => Status::cancelled("context canceled"),
