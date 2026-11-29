@@ -334,10 +334,8 @@ impl Maintenance {
 
 const SET_STATE: &str = "
 local current = redis.call('GET', KEYS[2])
-if current then
-  if not string.match(current, '^%d+$') then return redis.error_reply('invalid maintenance version') end
-  current = string.gsub(current, '^0+', '')
-  if #current > #ARGV[2] or (#current == #ARGV[2] and current > ARGV[2]) then return 0 end
+if current ~= false and tonumber(current) > tonumber(ARGV[2]) then
+  return 0
 end
 redis.call('MSET', KEYS[1], ARGV[1], KEYS[2], ARGV[2])
 return 1
