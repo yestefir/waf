@@ -7,7 +7,8 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 const STEP: usize = 32 * 1024;
-const HEADER_LIMIT: usize = 32 * 1024;
+const HEADER_LIMIT: usize = 10 * 1024 * 1024;
+const MAX_PART_HEADERS: usize = 10_000;
 const WINDOW: usize = 256 * 1024;
 const OVERLAP: usize = 4096;
 
@@ -411,15 +412,24 @@ fn suffix(bytes: &[u8], eof: bool) -> Boundary {
 }
 
 fn part_headers(raw: &[u8]) -> Option<(String, Option<String>, bool)> {
-    let mut fields = [httparse::EMPTY_HEADER; 64];
-    let httparse::Status::Complete((_, fields)) = httparse::parse_headers(raw, &mut fields).ok()?
+    let unfolded = unfold_mime_headers(raw)?;
+    let header_count = unfolded
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty() && *line != b"\r")
+        .count();
+    if header_count > MAX_PART_HEADERS {
+        return None;
+    }
+    let mut fields = vec![httparse::EMPTY_HEADER; header_count];
+    let httparse::Status::Complete((_, fields)) =
+        httparse::parse_headers(&unfolded, &mut fields).ok()?
     else {
         return None;
     };
     let disposition = fields
         .iter()
         .find(|field| field.name.eq_ignore_ascii_case("content-disposition"))
-        .and_then(|field| std::str::from_utf8(field.value).ok())
+        .and_then(|field| std::str::from_utf8(trim_mime_space(field.value)).ok())
         .and_then(parse_disposition);
     let name = disposition
         .as_ref()
@@ -432,9 +442,58 @@ fn part_headers(raw: &[u8]) -> Option<(String, Option<String>, bool)> {
     let transfer = fields
         .iter()
         .find(|field| field.name.eq_ignore_ascii_case("content-transfer-encoding"));
-    let quoted =
-        transfer.is_some_and(|field| field.value.eq_ignore_ascii_case(b"quoted-printable"));
+    let quoted = transfer.is_some_and(|field| {
+        trim_mime_space(field.value).eq_ignore_ascii_case(b"quoted-printable")
+    });
     Some((name, filename, quoted))
+}
+
+fn unfold_mime_headers(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut unfolded = Vec::with_capacity(raw.len());
+    let mut saw_header = false;
+    let content = raw
+        .strip_suffix(b"\r\n\r\n")
+        .or_else(|| raw.strip_suffix(b"\r\n"))?;
+    if content.is_empty() {
+        return Some(b"\r\n".to_vec());
+    }
+    for line in content.split(|byte| *byte == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() {
+            return None;
+        }
+        if matches!(line.first(), Some(b' ' | b'\t')) {
+            if !saw_header || !unfolded.ends_with(b"\r\n") {
+                return None;
+            }
+            unfolded.truncate(unfolded.len() - 2);
+            unfolded.push(b' ');
+            unfolded.extend_from_slice(trim_mime_space(line));
+            unfolded.extend_from_slice(b"\r\n");
+        } else {
+            saw_header = true;
+            unfolded.extend_from_slice(line);
+            unfolded.extend_from_slice(b"\r\n");
+        }
+    }
+    unfolded.extend_from_slice(b"\r\n");
+    Some(unfolded)
+}
+
+fn trim_mime_space(mut value: &[u8]) -> &[u8] {
+    while value
+        .first()
+        .is_some_and(|byte| matches!(byte, b' ' | b'\t'))
+    {
+        value = &value[1..];
+    }
+    while value
+        .last()
+        .is_some_and(|byte| matches!(byte, b' ' | b'\t'))
+    {
+        value = &value[..value.len() - 1];
+    }
+    value
 }
 
 fn parse_disposition(raw: &str) -> Option<(String, std::collections::HashMap<String, String>)> {

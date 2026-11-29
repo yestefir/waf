@@ -117,5 +117,7 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 - Go `protectBody` gibi, request body `Content-Type` önce parse ediliyor, non-identity encoding binary içeriklerde de 415 ile reddediliyor ve inspection/read body hata metinleri eşleniyor.
 - Multipart inspection, Go gibi ilk disposition/transfer-encoding başlığını kullanıyor; hatalı disposition’lı ve tanınmayan transfer-encoding’li part içeriğini reddetmeden tarıyor, yalnız `quoted-printable`’ı decode ediyor.
 - Multipart disposition parametreleri Go MIME parser’ı gibi escaped quoted değerleri ve eşit/çakışan duplicate alanları çözüyor; `filename*` ve RFC 2231 devam parçaları charset, segment sırası ve hatalı percent escape fallback’ini izliyor.
+- Multipart part header’ları Go `textproto` gibi katlanmış satırları tek boşlukla birleştiriyor.
+- Multipart part header byte ve field sınırları Go `mime/multipart` varsayılan 10 MiB / 10.000 değerleriyle eşitlendi.
 - JSON body inspection, Go `json.Decoder.Token` gibi ardışık root JSON değerlerini de tarıyor; parse hatasında ham gövde fallback’i korunuyor.
 - Next.js image target denetimi Go `url.Parse` hatasında alarm üretmiyor; scheme ve hostname sonundaki tek nokta Go ile aynı karşılaştırılıyor.
