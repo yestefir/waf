@@ -19,11 +19,9 @@ use super::{Config, Lists, ShareMode, push};
 #[serde(default, deny_unknown_fields)]
 struct Settings {
     mode: ShareMode,
-    api_url: String,
     timeout: String,
     pull_interval: String,
     push_interval: String,
-    push_enabled: bool,
     batch_size: usize,
     ban_weight: i32,
     trust_weight: i32,
@@ -43,11 +41,9 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             mode: ShareMode::Monitor,
-            api_url: Config::default().api_url,
             timeout: "5s".into(),
             pull_interval: "30s".into(),
             push_interval: "30s".into(),
-            push_enabled: true,
             batch_size: 500,
             ban_weight: 40,
             trust_weight: 60,
@@ -95,15 +91,11 @@ impl Settings {
         let lists = Lists::open_with_timing(
             &Config {
                 mode: self.mode,
-                api_url: self.api_url.clone(),
                 ..Config::default()
             },
             timeout,
             pull,
         )?;
-        if !self.push_enabled {
-            return Ok((lists, None));
-        }
         if !(1..=1000).contains(&self.batch_size)
             || !(1..=100).contains(&self.ban_weight)
             || !(1..=100).contains(&self.trust_weight)
