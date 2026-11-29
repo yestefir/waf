@@ -1,6 +1,10 @@
 use std::{fmt::Write, net::IpAddr, time::Duration};
 
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use base64::{
+    Engine,
+    alphabet::Alphabet,
+    engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig},
+};
 use ring::{hkdf, hmac};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -8,6 +12,17 @@ use time::OffsetDateTime;
 use crate::geoip;
 
 pub const HEADER: &str = "x-waf-client";
+const URL_SAFE_ALPHABET: Alphabet =
+    match Alphabet::new("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_") {
+        Ok(alphabet) => alphabet,
+        Err(_) => panic!("invalid base64 alphabet"),
+    };
+const GO_RAW_URL: GeneralPurpose = GeneralPurpose::new(
+    &URL_SAFE_ALPHABET,
+    GeneralPurposeConfig::new()
+        .with_encode_padding(false)
+        .with_decode_allow_trailing_bits(true),
+);
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -235,9 +250,9 @@ impl Signer {
             return Err("invalid identity coordinates");
         }
         let json = serde_json::to_vec(claims).map_err(|_| "invalid identity claims")?;
-        let prefix = format!("v1.{}", URL_SAFE_NO_PAD.encode(json));
+        let prefix = format!("v1.{}", GO_RAW_URL.encode(json));
         let mac = hmac::sign(&self.0, prefix.as_bytes());
-        Ok(format!("{prefix}.{}", URL_SAFE_NO_PAD.encode(mac.as_ref())))
+        Ok(format!("{prefix}.{}", GO_RAW_URL.encode(mac.as_ref())))
     }
 
     pub fn verify(&self, token: &str, now: i64, skew: Duration) -> Result<Claims, &'static str> {
@@ -255,9 +270,9 @@ impl Signer {
         let invalid = "identity: malformed assertion";
         let (prefix, mac) = token.rsplit_once('.').ok_or(invalid)?;
         let payload = prefix.strip_prefix("v1.").ok_or(invalid)?;
-        let mac = URL_SAFE_NO_PAD.decode(mac).map_err(|_| invalid)?;
+        let mac = decode_raw_url(mac).map_err(|_| invalid)?;
         hmac::verify(&self.0, prefix.as_bytes(), &mac).map_err(|_| "identity: bad signature")?;
-        let payload = URL_SAFE_NO_PAD.decode(payload).map_err(|_| invalid)?;
+        let payload = decode_raw_url(payload).map_err(|_| invalid)?;
         let claims: Claims = serde_json::from_slice(&payload).map_err(|_| invalid)?;
         if claims.ip.is_empty() {
             return Err(invalid);
@@ -271,6 +286,11 @@ impl Signer {
         }
         Ok(claims)
     }
+}
+
+fn decode_raw_url(value: &str) -> Result<Vec<u8>, base64::DecodeError> {
+    let value = value.replace(['\r', '\n'], "");
+    GO_RAW_URL.decode(value)
 }
 
 #[cfg(test)]
