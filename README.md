@@ -66,7 +66,8 @@ devam eder. Bir istek ve yanıtı aynı kural sürümüyle değerlendirilir.
 - İncelenen multipart gövdeleri upstream’e iletilmeden önce tamamen
   tamponlanır; alan adları, dosya adları ve metin alanları bu gövde sınırı
   içinde taranır. Bütçeyi aşan multipart gövdeleri 413 alır. Dosya baytları
-  upstream’e değişmeden aktarılır. Büyük düz metin
+  taranır ve upstream’e değişmeden aktarılır. Quoted-printable içerik çözülerek
+  taranır; yinelenen veya desteklenmeyen parça kodlamaları reddedilir. Büyük düz metin
   gövdeleri de pencerelerle taranır. Upstream erken yanıt verirse WAF, denetim
   bitene kadar yanıtı istemciye iletmez. Büyük bir yükleme sonradan reddedilirse
   upstream yüklemenin bir kısmını almış olabilir. Uzun veya sınırsız eşleşme

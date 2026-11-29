@@ -459,6 +459,12 @@ impl Multipart {
                     if let Some(filename) = filename {
                         let text = format!("{name}= filename={filename}");
                         inspect(text.as_bytes()).map_err(Failure::Blocked)?;
+                        self.text = Some(TextPart {
+                            window: self
+                                .full_window_limit
+                                .map_or_else(Window::default, Window::complete),
+                            quoted: quoted.then(BytesMut::new),
+                        });
                     } else {
                         let mut window = self
                             .full_window_limit
@@ -631,12 +637,26 @@ fn part_headers(raw: &[u8], newline: &[u8]) -> Option<(String, Option<String>, b
     let filename = disposition
         .as_ref()
         .and_then(|(_, parameters)| disposition_parameter(parameters, "filename"));
-    let transfer = fields
+    let mut transfers = fields
         .iter()
-        .find(|field| field.name.eq_ignore_ascii_case("content-transfer-encoding"));
-    let quoted = transfer.is_some_and(|field| {
-        trim_mime_space(field.value).eq_ignore_ascii_case(b"quoted-printable")
-    });
+        .filter(|field| field.name.eq_ignore_ascii_case("content-transfer-encoding"));
+    let transfer = transfers.next().map(|field| trim_mime_space(field.value));
+    if transfers.next().is_some() {
+        return None;
+    }
+    let quoted = match transfer {
+        None => false,
+        Some(value)
+            if [b"".as_slice(), b"7bit", b"8bit", b"binary"]
+                .iter()
+                .any(|encoding| value.eq_ignore_ascii_case(encoding)) =>
+        {
+            false
+        }
+        Some(value) if value.eq_ignore_ascii_case(b"quoted-printable") => true,
+        Some(value) if value.eq_ignore_ascii_case(b"base64") => return None,
+        _ => return None,
+    };
     Some((name, filename, quoted))
 }
 
@@ -921,11 +941,12 @@ mod tests {
                     .unwrap();
             }
         }
-        for [filename, field] in seen.as_chunks::<2>().0 {
+        for [filename, file, field] in seen.as_chunks::<3>().0 {
             assert_eq!(filename, "image= filename=cover page.jpg");
+            assert_eq!(file, "ignored-binary");
             assert_eq!(field, "description=helloworld");
         }
-        assert_eq!(seen.len(), 40);
+        assert_eq!(seen.len(), 60);
     }
 
     #[test]
