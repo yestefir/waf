@@ -142,7 +142,7 @@ struct GeoInfo {
     city: Option<String>,
     lat: f64,
     lon: f64,
-    asn: Option<u32>,
+    asn: Option<u64>,
     net: Option<String>,
 }
 
@@ -188,7 +188,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
             return Err("max_skew must be within 0..5m".into());
         }
         let omit = match config.dependency_errors.as_str() {
-            "fail" => false,
+            "" | "fail" => false,
             "omit" => true,
             _ => return Err("dependency_errors must be fail or omit".into()),
         };
@@ -289,7 +289,7 @@ async fn assertion(
             Ok(result) => {
                 claims.country = result.info.cc.filter(|value| !value.is_empty());
                 claims.city = result.info.city.filter(|value| !value.is_empty());
-                claims.asn = result.info.asn.filter(|value| *value != 0).map(u64::from);
+                claims.asn = result.info.asn.filter(|value| *value != 0);
                 claims.network = result.info.net.filter(|value| !value.is_empty());
                 claims.lat = result.info.lat;
                 claims.lon = result.info.lon;
