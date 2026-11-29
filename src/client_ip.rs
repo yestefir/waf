@@ -153,10 +153,19 @@ pub fn deserialize_networks<'de, D: Deserializer<'de>>(
     Vec::<String>::deserialize(deserializer)?
         .into_iter()
         .map(|value| {
-            let network = value
-                .parse::<IpNet>()
-                .or_else(|_| value.parse::<IpAddr>().map(IpNet::from))
-                .map_err(|_| de::Error::custom(format!("invalid IP address or CIDR {value:?}")))?;
+            let network = if let Ok(network) = value.parse::<IpNet>() {
+                network
+            } else {
+                match value.parse::<IpAddr>().map_err(|_| {
+                    de::Error::custom(format!("invalid IP address or CIDR {value:?}"))
+                })? {
+                    IpAddr::V4(address) => IpNet::from(IpAddr::V4(address)),
+                    IpAddr::V6(address) if address.to_ipv4_mapped().is_some() => {
+                        IpNet::V6(ipnet::Ipv6Net::new(address, 32).map_err(de::Error::custom)?)
+                    }
+                    IpAddr::V6(address) => IpNet::from(IpAddr::V6(address)),
+                }
+            };
             if let IpNet::V6(v6) = network
                 && v6.prefix_len() >= 96
                 && let Some(ip) = v6.addr().to_ipv4_mapped()
