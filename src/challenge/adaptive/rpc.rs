@@ -387,7 +387,7 @@ pub(crate) async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<
         let service = Arc::new(OnceLock::<Service>::new());
         for method in METHODS {
             let service = service.clone();
-            host.handle_raw_with_context(method, move |context, raw| {
+            host.handle_raw_with_context_presence(method, move |context, raw, payload_present| {
                 let service = service.clone();
                 async move {
                     if context
@@ -404,6 +404,9 @@ pub(crate) async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<
                         .ok_or_else(|| Status::unknown("challenge-agear is not started"))?;
                     if method == "challenge.status" {
                         return service.dispatch(method, Value::Null);
+                    }
+                    if !payload_present {
+                        return Err(Status::unknown("unexpected end of JSON input"));
                     }
                     let value = serde_json::from_str::<Value>(raw.get())
                         .map_err(|error| Status::unknown(error.to_string()))?;

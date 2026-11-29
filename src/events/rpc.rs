@@ -120,7 +120,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
             "events.recent",
         ] {
             let runtime = runtime.clone();
-            host.handle_raw(method, move |input: Box<RawValue>| {
+            host.handle_raw_with_presence(method, move |input: Box<RawValue>, payload_present| {
                 let runtime = runtime.clone();
                 let method = method.to_owned();
                 async move {
@@ -136,6 +136,9 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                         .ok_or_else(|| Status::unavailable("event store is starting"))?;
                     match method.as_str() {
                         "events.add" => {
+                            if !payload_present {
+                                return Err(Status::unknown("unexpected end of JSON input"));
+                            }
                             let event: Event = serde_json::from_str(input.get())
                                 .map_err(|error| Status::unknown(error.to_string()))?;
                             store.add_module_event(event).map_err(Status::unknown)?;
@@ -148,6 +151,9 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                         "events.stats" => serde_json::to_value(store.stats())
                             .map_err(|_| Status::internal("event statistics unavailable")),
                         "events.recent" => {
+                            if !payload_present {
+                                return Err(Status::unknown("unexpected end of JSON input"));
+                            }
                             let request: RecentRequest = serde_json::from_str(input.get())
                                 .map_err(|error| Status::unknown(error.to_string()))?;
                             if !(1..=1000).contains(&request.limit) {

@@ -205,6 +205,7 @@ impl Limiter {
         &self,
         input: Box<RawValue>,
         context: CallContext,
+        payload_present: bool,
     ) -> Result<Decision, Status> {
         if context.is_cancelled() {
             return Err(
@@ -217,6 +218,9 @@ impl Limiter {
                     Status::cancelled("context canceled")
                 },
             );
+        }
+        if !payload_present {
+            return Err(Status::unknown("unexpected end of JSON input"));
         }
         let request = serde_json::from_str::<Option<Request>>(input.get())
             .map_err(|error| Status::unknown(error.to_string()))?
@@ -373,10 +377,13 @@ async fn main() -> std::process::ExitCode {
         config.validate()?;
         let limiter = Arc::new(Limiter::new(config));
         let inspection = limiter.clone();
-        host.handle_raw_with_context("request.inspect", move |context, input| {
-            let inspection = inspection.clone();
-            async move { inspection.inspect(input, context).await }
-        })?;
+        host.handle_raw_with_context_presence(
+            "request.inspect",
+            move |context, input, payload_present| {
+                let inspection = inspection.clone();
+                async move { inspection.inspect(input, context, payload_present).await }
+            },
+        )?;
         let status = limiter.clone();
         host.handle("rate-limit.status", move |_| {
             let status = status.clone();

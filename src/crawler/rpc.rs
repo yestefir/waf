@@ -251,7 +251,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
         let verifier = Verifier::open(&config, None)?.ok_or("crawler unavailable")?;
         let inspection = verifier.clone();
         let refresh_ranges = config.refresh_ranges;
-        host.handle_raw_with_context("crawler.verify", move |context, input| {
+        host.handle_raw_with_context_presence("crawler.verify", move |context, input, payload_present| {
             let verifier = inspection.clone();
             async move {
                 if context
@@ -262,6 +262,9 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                 }
                 if context.is_cancelled() {
                     return Err(Status::cancelled("context canceled"));
+                }
+                if !payload_present {
+                    return Err(Status::unknown("unexpected end of JSON input"));
                 }
                 let request = serde_json::from_str::<Option<Request>>(input.get())
                     .map_err(|_| Status::unknown("invalid crawler verification request"))?
