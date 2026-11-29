@@ -11,7 +11,7 @@ use axum::body::Body;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Uri, header};
 use percent_encoding::percent_decode_str;
-use regex::RegexSet;
+use regex::RegexSetBuilder;
 use ring::digest::{Context, SHA256};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -113,13 +113,17 @@ impl RuleEngine {
             directory,
             max_inspect_bytes: config.max_inspect_bytes,
             exclusions: config.exclusions.unwrap_or_default(),
-            skip_paths: RegexSet::new(
-                config
-                    .skip_paths
-                    .unwrap_or_default()
-                    .iter()
-                    .map(|pattern| go_regex_pattern(pattern)),
-            )?,
+            skip_paths: {
+                let mut builder = RegexSetBuilder::new(
+                    config
+                        .skip_paths
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|pattern| go_regex_pattern(pattern)),
+                );
+                builder.octal(true);
+                builder.build()?
+            },
             snapshot: ArcSwap::from_pointee(snapshot),
             reloads: Mutex::default(),
         })

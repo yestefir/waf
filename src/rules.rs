@@ -220,6 +220,7 @@ pub struct Exclusion {
 fn deserialize_regex<'de, D: de::Deserializer<'de>>(deserializer: D) -> Result<Regex, D::Error> {
     let pattern = String::deserialize(deserializer)?;
     RegexBuilder::new(&go_regex_pattern(&pattern))
+        .octal(true)
         .build()
         .map_err(de::Error::custom)
 }
@@ -498,6 +499,7 @@ impl RuleSet {
             }
             let source_pattern = pattern.pattern.clone();
             let regex = RegexBuilder::new(&go_regex_pattern(&source_pattern))
+                .octal(true)
                 .build()
                 .map_err(|err| error(format!("invalid regex: {err}")))?;
             if pattern.min_status != 0 && !(100..=599).contains(&pattern.min_status) {
