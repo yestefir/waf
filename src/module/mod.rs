@@ -1365,8 +1365,13 @@ impl Client {
         method: &str,
         payload: T,
     ) -> Result<R, Status> {
-        self.call_with_context_timeout(context, method, payload, Duration::from_secs(5))
-            .await
+        if context.deadline.is_some() {
+            self.call_with_caller_context(context, method, payload)
+                .await
+        } else {
+            self.call_with_context_timeout(context, method, payload, Duration::from_secs(5))
+                .await
+        }
     }
 
     pub async fn call_with_context_timeout<T: Serialize, R: DeserializeOwned>(
