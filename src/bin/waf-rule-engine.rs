@@ -92,10 +92,17 @@ fn go_decode_uri_path(path: &str) -> String {
     decoded
 }
 
-fn go_body_uri_path(raw_uri: &str, uri: &Uri) -> String {
+fn go_uri_path(raw_uri: &str, uri: &Uri, phase: Phase) -> String {
     if raw_uri == "*" {
         return "*".to_owned();
     }
+    let raw_uri = if matches!(phase, Phase::Request) {
+        raw_uri
+            .split_once('#')
+            .map_or(raw_uri, |(before_fragment, _)| before_fragment)
+    } else {
+        raw_uri
+    };
     let path_and_authority = raw_uri
         .split_once('?')
         .map_or(raw_uri, |(before_query, _)| before_query);
@@ -111,6 +118,17 @@ fn go_body_uri_path(raw_uri: &str, uri: &Uri) -> String {
             );
         }
         return go_decode_uri_path(if rest.starts_with('/') { rest } else { "" });
+    }
+    if matches!(phase, Phase::Request)
+        && path_and_authority.starts_with("//")
+        && !path_and_authority.starts_with("///")
+    {
+        let authority_and_path = &path_and_authority[2..];
+        return go_decode_uri_path(
+            authority_and_path
+                .find('/')
+                .map_or("", |slash| &authority_and_path[slash..]),
+        );
     }
     go_decode_uri_path(path_and_authority)
 }
@@ -316,11 +334,7 @@ impl RuleEngine {
         {
             return Err(Status::unknown("invalid request URI"));
         }
-        let path = if matches!(phase, Phase::Body) {
-            go_body_uri_path(&request.uri, &uri)
-        } else {
-            go_decode_uri_path(uri.path())
-        };
+        let path = go_uri_path(&request.uri, &uri, phase);
         if matches!(phase, Phase::Body) {
             let method = request.method.as_str();
             let scope = Scope::decoded(&current.categories, &self.exclusions, method, &path);
