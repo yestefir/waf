@@ -1,6 +1,5 @@
 use std::{
     fmt,
-    future::Future,
     time::{Duration, Instant},
 };
 
@@ -129,7 +128,16 @@ fn status(error: Error) -> Status {
             "Redis counter delta must be 0..1000000" => "counter delta must be 0..1000000",
             message => message,
         }),
+        Error::ContextCancelled => Status::cancelled("context canceled"),
         error => Status::unknown(error.to_string()),
+    }
+}
+
+fn status_with_context(error: Error, context: &CallContext) -> Status {
+    if matches!(error, Error::ContextCancelled) {
+        context_error(context)
+    } else {
+        status(error)
     }
 }
 
@@ -141,17 +149,6 @@ fn context_error(context: &CallContext) -> Status {
         Status::deadline_exceeded("context deadline exceeded")
     } else {
         Status::cancelled("context canceled")
-    }
-}
-
-async fn in_context<T>(
-    context: &CallContext,
-    operation: impl Future<Output = Result<T, Error>>,
-) -> Result<T, Status> {
-    tokio::select! {
-        biased;
-        result = operation => result.map_err(status),
-        () = context.cancelled() => Err(context_error(context)),
     }
 }
 
@@ -171,31 +168,51 @@ async fn dispatch(
     let key = &request.key;
     match method {
         "redis.get" => {
-            let value = in_context(&context, store.get(key)).await?;
+            let value = store
+                .get_with_context(key, &context)
+                .await
+                .map_err(|error| status_with_context(error, &context))?;
             Ok(json!({"found": value.is_some(), "value": value.unwrap_or_default()}))
         }
         "redis.set" => {
-            in_context(&context, store.set(key, &request.value, ttl)).await?;
+            store
+                .set_with_context(key, &request.value, ttl, &context)
+                .await
+                .map_err(|error| status_with_context(error, &context))?;
             Ok(json!({}))
         }
         "redis.delete" => {
-            in_context(&context, store.delete(key)).await?;
+            store
+                .delete_with_context(key, &context)
+                .await
+                .map_err(|error| status_with_context(error, &context))?;
             Ok(json!({}))
         }
         "redis.increment" => {
-            let value = in_context(&context, store.increment(key, request.delta, ttl)).await?;
+            let value = store
+                .increment_with_context(key, request.delta, ttl, &context)
+                .await
+                .map_err(|error| status_with_context(error, &context))?;
             Ok(json!({"value": value}))
         }
         "redis.compare-set" => {
-            let updated = in_context(
-                &context,
-                store.compare_and_swap(key, request.expected.as_deref(), &request.value, ttl),
-            )
-            .await?;
+            let updated = store
+                .compare_and_swap_with_context(
+                    key,
+                    request.expected.as_deref(),
+                    &request.value,
+                    ttl,
+                    &context,
+                )
+                .await
+                .map_err(|error| status_with_context(error, &context))?;
             Ok(json!({"updated": updated}))
         }
         "redis.status" => {
-            in_context(&context, store.ping()).await?;
+            store
+                .ping_with_context(&context)
+                .await
+                .map_err(|error| status_with_context(error, &context))?;
             Ok(json!({"ready": true}))
         }
         _ => Err(Status::unimplemented("unknown Redis operation")),

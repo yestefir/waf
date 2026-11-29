@@ -1,6 +1,7 @@
 use std::{
     error::Error as StdError,
     fmt,
+    future::Future,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -8,6 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::module::CallContext;
 use redis::{
     Cmd, FromRedisValue, Script, ScriptInvocation,
     aio::{ConnectionManager, ConnectionManagerConfig},
@@ -44,6 +46,7 @@ pub enum Error {
     Busy,
     Timeout,
     Closed,
+    ContextCancelled,
     Redis(redis::RedisError),
 }
 
@@ -54,6 +57,7 @@ impl fmt::Display for Error {
             Self::Busy => f.write_str("redis: connection pool timeout"),
             Self::Timeout => f.write_str("Redis state operation timed out"),
             Self::Closed => f.write_str("redis: client is closed"),
+            Self::ContextCancelled => f.write_str("context canceled"),
             Self::Redis(err) => match (err.code(), err.detail()) {
                 (Some(code), Some(detail)) => write!(f, "{code} {detail}"),
                 (Some(code), None) => f.write_str(code),
@@ -434,6 +438,13 @@ impl Store {
         Ok(())
     }
 
+    pub async fn ping_with_context(&self, context: &CallContext) -> Result<(), Error> {
+        let _: () = self
+            .query_with_context(&redis::cmd("PING"), Some(context))
+            .await?;
+        Ok(())
+    }
+
     pub fn close(&self) {
         if self.state.closed.swap(true, Ordering::AcqRel) {
             return;
@@ -451,24 +462,95 @@ impl Store {
     }
 
     pub async fn get(&self, key: &str) -> Result<Option<String>, Error> {
-        let value: Option<Vec<u8>> = self.query(redis::cmd("GET").arg(self.key(key)?)).await?;
+        self.get_inner(key, None).await
+    }
+
+    pub async fn get_with_context(
+        &self,
+        key: &str,
+        context: &CallContext,
+    ) -> Result<Option<String>, Error> {
+        self.get_inner(key, Some(context)).await
+    }
+
+    async fn get_inner(
+        &self,
+        key: &str,
+        context: Option<&CallContext>,
+    ) -> Result<Option<String>, Error> {
+        let value: Option<Vec<u8>> = self
+            .query_with_context(&redis::cmd("GET").arg(self.key(key)?), context)
+            .await?;
         Ok(value.map(|value| String::from_utf8_lossy(&value).into_owned()))
     }
 
     pub async fn set(&self, key: &str, value: &str, ttl: Duration) -> Result<(), Error> {
+        self.set_inner(key, value, ttl, None).await
+    }
+
+    pub async fn set_with_context(
+        &self,
+        key: &str,
+        value: &str,
+        ttl: Duration,
+        context: &CallContext,
+    ) -> Result<(), Error> {
+        self.set_inner(key, value, ttl, Some(context)).await
+    }
+
+    async fn set_inner(
+        &self,
+        key: &str,
+        value: &str,
+        ttl: Duration,
+        context: Option<&CallContext>,
+    ) -> Result<(), Error> {
         let key = self.key(key)?;
         let ttl = ttl_ms(ttl)?;
         validate_value(value)?;
-        self.query(redis::cmd("SET").arg(key).arg(value).arg("PX").arg(ttl))
-            .await
+        self.query_with_context(
+            &redis::cmd("SET").arg(key).arg(value).arg("PX").arg(ttl),
+            context,
+        )
+        .await
     }
 
     pub async fn delete(&self, key: &str) -> Result<(), Error> {
-        let _: u64 = self.query(redis::cmd("DEL").arg(self.key(key)?)).await?;
+        self.delete_inner(key, None).await
+    }
+
+    pub async fn delete_with_context(&self, key: &str, context: &CallContext) -> Result<(), Error> {
+        self.delete_inner(key, Some(context)).await
+    }
+
+    async fn delete_inner(&self, key: &str, context: Option<&CallContext>) -> Result<(), Error> {
+        let _: u64 = self
+            .query_with_context(&redis::cmd("DEL").arg(self.key(key)?), context)
+            .await?;
         Ok(())
     }
 
     pub async fn increment(&self, key: &str, delta: i64, ttl: Duration) -> Result<i64, Error> {
+        self.increment_inner(key, delta, ttl, None).await
+    }
+
+    pub async fn increment_with_context(
+        &self,
+        key: &str,
+        delta: i64,
+        ttl: Duration,
+        context: &CallContext,
+    ) -> Result<i64, Error> {
+        self.increment_inner(key, delta, ttl, Some(context)).await
+    }
+
+    async fn increment_inner(
+        &self,
+        key: &str,
+        delta: i64,
+        ttl: Duration,
+        context: Option<&CallContext>,
+    ) -> Result<i64, Error> {
         let key = self.key(key)?;
         let ttl = ttl_ms(ttl)?;
         if !(0..=1_000_000).contains(&delta) {
@@ -476,7 +558,7 @@ impl Store {
         }
         let mut call = self.state.increment.prepare_invoke();
         call.key(key).arg(delta).arg(ttl);
-        self.invoke(&call).await
+        self.invoke_with_context(&call, context).await
     }
 
     pub async fn compare_and_swap(
@@ -485,6 +567,30 @@ impl Store {
         expected: Option<&str>,
         value: &str,
         ttl: Duration,
+    ) -> Result<bool, Error> {
+        self.compare_and_swap_inner(key, expected, value, ttl, None)
+            .await
+    }
+
+    pub async fn compare_and_swap_with_context(
+        &self,
+        key: &str,
+        expected: Option<&str>,
+        value: &str,
+        ttl: Duration,
+        context: &CallContext,
+    ) -> Result<bool, Error> {
+        self.compare_and_swap_inner(key, expected, value, ttl, Some(context))
+            .await
+    }
+
+    async fn compare_and_swap_inner(
+        &self,
+        key: &str,
+        expected: Option<&str>,
+        value: &str,
+        ttl: Duration,
+        context: Option<&CallContext>,
     ) -> Result<bool, Error> {
         let key = self.key(key)?;
         let ttl = ttl_ms(ttl)?;
@@ -499,7 +605,7 @@ impl Store {
             .arg(expected.unwrap_or_default())
             .arg(value)
             .arg(ttl);
-        self.invoke(&call).await
+        self.invoke_with_context(&call, context).await
     }
 
     pub async fn take_crawler_quota(
@@ -530,17 +636,25 @@ impl Store {
     }
 
     async fn query<T: FromRedisValue>(&self, cmd: &Cmd) -> Result<T, Error> {
+        self.query_with_context(cmd, None).await
+    }
+
+    async fn query_with_context<T: FromRedisValue>(
+        &self,
+        cmd: &Cmd,
+        context: Option<&CallContext>,
+    ) -> Result<T, Error> {
         let deadline = self
             .state
             .deadline
             .map(|deadline| tokio::time::Instant::now() + deadline);
         for attempt in 0..=self.state.max_retries {
-            let lease = match self.acquire(deadline, false).await {
+            let lease = match self.acquire(deadline, false, context).await {
                 Ok(lease) => lease,
                 Err(error)
                     if attempt < self.state.max_retries && redis_error_should_retry(&error) =>
                 {
-                    self.wait_retry(deadline, attempt).await?;
+                    self.wait_retry(deadline, attempt, context).await?;
                     continue;
                 }
                 Err(error) => return Err(error),
@@ -571,7 +685,7 @@ impl Store {
                         self.mark_connected(&lease.slot);
                     }
                     drop(lease);
-                    self.wait_retry(deadline, attempt).await?;
+                    self.wait_retry(deadline, attempt, context).await?;
                 }
                 Ok(Err(error)) => {
                     let disconnected = error.is_io_error();
@@ -594,17 +708,25 @@ impl Store {
     }
 
     async fn invoke<T: FromRedisValue>(&self, call: &ScriptInvocation<'_>) -> Result<T, Error> {
+        self.invoke_with_context(call, None).await
+    }
+
+    async fn invoke_with_context<T: FromRedisValue>(
+        &self,
+        call: &ScriptInvocation<'_>,
+        context: Option<&CallContext>,
+    ) -> Result<T, Error> {
         let deadline = self
             .state
             .deadline
             .map(|deadline| tokio::time::Instant::now() + deadline);
         for attempt in 0..=self.state.max_retries {
-            let lease = match self.acquire(deadline, false).await {
+            let lease = match self.acquire(deadline, false, context).await {
                 Ok(lease) => lease,
                 Err(error)
                     if attempt < self.state.max_retries && redis_error_should_retry(&error) =>
                 {
-                    self.wait_retry(deadline, attempt).await?;
+                    self.wait_retry(deadline, attempt, context).await?;
                     continue;
                 }
                 Err(error) => return Err(error),
@@ -635,7 +757,7 @@ impl Store {
                         self.mark_connected(&lease.slot);
                     }
                     drop(lease);
-                    self.wait_retry(deadline, attempt).await?;
+                    self.wait_retry(deadline, attempt, context).await?;
                 }
                 Ok(Err(error)) => {
                     let disconnected = error.is_io_error();
@@ -661,12 +783,16 @@ impl Store {
         &self,
         operation_deadline: Option<tokio::time::Instant>,
         cold_only: bool,
+        context: Option<&CallContext>,
     ) -> Result<ConnectionLease, Error> {
         let now = tokio::time::Instant::now();
         let pool_deadline = operation_deadline.map_or(now + self.state.pool_timeout, |deadline| {
             (now + self.state.pool_timeout).min(deadline)
         });
         loop {
+            if context.is_some_and(CallContext::is_cancelled) {
+                return Err(Error::ContextCancelled);
+            }
             if self.state.closed.load(Ordering::Acquire) {
                 return Err(Error::Closed);
             }
@@ -724,10 +850,13 @@ impl Store {
                         Some(if let Ok(permit) = permits.clone().try_acquire_owned() {
                             permit
                         } else {
-                            tokio::time::timeout_at(pool_deadline, permits.acquire_owned())
-                                .await
-                                .map_err(|_| Error::Busy)?
-                                .map_err(|_| Error::Busy)?
+                            wait_for_cancellation(
+                                context,
+                                tokio::time::timeout_at(pool_deadline, permits.acquire_owned()),
+                            )
+                            .await?
+                            .map_err(|_| Error::Busy)?
+                            .map_err(|_| Error::Busy)?
                         })
                 }
                 self.ensure_connection(&lease.slot)?;
@@ -757,8 +886,8 @@ impl Store {
                 }
                 return Ok(lease);
             }
-            tokio::time::timeout_at(pool_deadline, notified)
-                .await
+            wait_for_cancellation(context, tokio::time::timeout_at(pool_deadline, notified))
+                .await?
                 .map_err(|_| Error::Busy)?;
         }
     }
@@ -811,7 +940,7 @@ impl Store {
             .deadline
             .map(|deadline| tokio::time::Instant::now() + deadline);
         for _ in connected_idle..target {
-            let Ok(lease) = self.acquire(deadline, true).await else {
+            let Ok(lease) = self.acquire(deadline, true, None).await else {
                 return;
             };
             let mut connection = clone_connection(&lease.slot);
@@ -835,13 +964,20 @@ impl Store {
         &self,
         deadline: Option<tokio::time::Instant>,
         attempt: usize,
+        context: Option<&CallContext>,
     ) -> Result<(), Error> {
         let delay = redis_retry_delay(
             attempt + 1,
             self.state.min_retry_delay,
             self.state.max_retry_delay,
         );
-        if let Some(deadline) = deadline {
+        if let Some(context) = context {
+            tokio::select! {
+                biased;
+                _ = context.cancelled() => return Err(Error::ContextCancelled),
+                () = tokio::time::sleep(delay) => {}
+            }
+        } else if let Some(deadline) = deadline {
             tokio::time::timeout_at(deadline, tokio::time::sleep(delay))
                 .await
                 .map_err(|_| Error::Timeout)?;
@@ -849,6 +985,20 @@ impl Store {
             tokio::time::sleep(delay).await;
         }
         Ok(())
+    }
+}
+
+async fn wait_for_cancellation<T>(
+    context: Option<&CallContext>,
+    future: impl Future<Output = T>,
+) -> Result<T, Error> {
+    let Some(context) = context else {
+        return Ok(future.await);
+    };
+    tokio::select! {
+        biased;
+        _ = context.cancelled() => Err(Error::ContextCancelled),
+        value = future => Ok(value),
     }
 }
 
@@ -986,7 +1136,7 @@ fn redis_error_should_retry(error: &Error) -> bool {
     match error {
         Error::Busy => true,
         Error::Redis(error) => redis_command_should_retry(error),
-        Error::Invalid(_) | Error::Timeout | Error::Closed => false,
+        Error::Invalid(_) | Error::Timeout | Error::Closed | Error::ContextCancelled => false,
     }
 }
 
