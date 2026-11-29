@@ -1,6 +1,7 @@
 use std::{
     collections::HashMap,
     net::IpAddr,
+    pin::Pin,
     sync::{Arc, atomic::AtomicUsize},
     time::{Duration, Instant},
 };
@@ -11,7 +12,7 @@ use axum::{
     http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, Version, header},
     response::{IntoResponse, Response},
 };
-use futures_util::{StreamExt, stream};
+use futures_util::{Stream, StreamExt, stream};
 use ipnet::IpNet;
 use reqwest::Url;
 use tokio::{sync::Semaphore, time::timeout};
@@ -563,8 +564,15 @@ pub async fn handle(
         ),
     };
     let upload = upload_body || is_upload_operation(request.method(), target_uri.path());
-    if upload && let Some(limit) = state.upstreams.header_timeout(true) {
-        let deadline = tokio::time::Instant::now() + limit;
+    let upload_deadline = if upload {
+        state
+            .upstreams
+            .header_timeout(true)
+            .map(|limit| tokio::time::Instant::now() + limit)
+    } else {
+        None
+    };
+    if let Some(deadline) = upload_deadline {
         read_deadline = Some(read_deadline.map_or(deadline, |current| current.min(deadline)));
     }
     if content_length.is_some_and(|length| length > body_limit) {
@@ -1539,7 +1547,16 @@ pub async fn handle(
         && response.content_length() != Some(0);
     let mut upstream_stream = response.bytes_stream();
     let (prefix, remainder) = if inspect_response {
-        match read_prefix(&mut upstream_stream, state.limits.response_inspection_bytes).await {
+        let prefix_read = read_prefix(&mut upstream_stream, state.limits.response_inspection_bytes);
+        let prefix_result = if let Some(deadline) = upload_deadline {
+            match tokio::time::timeout_at(deadline, prefix_read).await {
+                Ok(result) => result,
+                Err(_) => return error(StatusCode::GATEWAY_TIMEOUT, "upstream timed out"),
+            }
+        } else {
+            prefix_read.await
+        };
+        match prefix_result {
             Ok((prefix, remainder)) => {
                 if let (Some(clients), Some(inspection)) = (modules, inspect) {
                     let result = clients
@@ -1584,6 +1601,32 @@ pub async fn handle(
         let _permits = &permits;
         chunk
     });
+    let response_stream: Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send + '_>> =
+        if let Some(deadline) = upload_deadline {
+            let input = Box::pin(response_stream.map(|item| item.map_err(std::io::Error::other)));
+            Box::pin(stream::unfold(
+                (input, deadline, false),
+                |(mut input, deadline, stopped)| async move {
+                    if stopped {
+                        return None;
+                    }
+                    let (item, stopped) = tokio::select! {
+                        biased;
+                        () = tokio::time::sleep_until(deadline) => (
+                            Some(Err(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "upload timed out",
+                            ))),
+                            true,
+                        ),
+                        item = input.next() => (item, false),
+                    };
+                    item.map(|item| (item, (input, deadline, stopped)))
+                },
+            ))
+        } else {
+            Box::pin(response_stream.map(|item| item.map_err(std::io::Error::other)))
+        };
     let mut out = Response::new(Body::from_stream(response_stream));
     *out.status_mut() = status;
     strip_hop_headers(&mut headers);
