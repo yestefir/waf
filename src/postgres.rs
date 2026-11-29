@@ -687,18 +687,7 @@ impl Database {
     }
 
     pub async fn ready(&self) -> bool {
-        self.migrated.load(Relaxed)
-            && matches!(
-                time::timeout(
-                    Duration::from_millis(1500),
-                    sqlx::query_scalar::<_, i64>(
-                        "SELECT total_requests FROM waf_request_stats WHERE id"
-                    )
-                    .fetch_one(&self.pool),
-                )
-                .await,
-                Ok(Ok(_))
-            )
+        self.ping().await
     }
 
     pub async fn ping(&self) -> bool {
