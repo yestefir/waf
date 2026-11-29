@@ -158,8 +158,14 @@ impl<'de> Deserialize<'de> for AllowedPaths {
         if patterns.is_empty() {
             return Ok(Self::default());
         }
+        let patterns = patterns
+            .iter()
+            .map(|pattern| crate::rules::go_regex_pattern(pattern))
+            .collect::<Vec<_>>();
         let compiled = RegexSetBuilder::new(patterns)
-            .unicode(false)
+            .unicode(true)
+            .nest_limit(crate::rules::GO_REGEX_NEST_LIMIT)
+            .size_limit(crate::rules::GO_REGEX_SIZE_LIMIT)
             .build()
             .map_err(de::Error::custom)?;
         Ok(Self(Some(compiled)))
