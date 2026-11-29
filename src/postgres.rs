@@ -288,6 +288,7 @@ impl Database {
             .filter(|timeout| !timeout.is_zero())
             .unwrap_or(Duration::from_secs(10));
         let ping_timeout = options.ping_timeout;
+        let max_lifetime = options.max_lifetime;
         let pool = PgPoolOptions::new()
             .max_connections(options.max_connections)
             .min_connections(options.min_connections)
@@ -297,6 +298,9 @@ impl Database {
             .test_before_acquire(false)
             .before_acquire(move |connection, metadata| {
                 Box::pin(async move {
+                    if max_lifetime.is_some_and(|lifetime| metadata.age > lifetime) {
+                        return Ok(false);
+                    }
                     if metadata.idle_for <= Duration::from_secs(1) {
                         return Ok(true);
                     }
