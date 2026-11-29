@@ -236,6 +236,9 @@ pub fn go_regex_error(pattern: &str, error: regex::Error) -> String {
     if let Some(expression) = go_invalid_repeat_size(pattern) {
         return format!("error parsing regexp: invalid repeat count: `{expression}`");
     }
+    if let Some(expression) = invalid_go_unicode_property(pattern) {
+        return format!("error parsing regexp: invalid character class range: `{expression}`");
+    }
     let normalized = go_regex_pattern(pattern);
     if normalized != pattern {
         return error.to_string();
@@ -339,6 +342,82 @@ pub fn go_regex_error(pattern: &str, error: regex::Error) -> String {
         Err(_) => return error.to_string(),
         Ok(_) => return error.to_string(),
     }
+}
+
+fn invalid_go_unicode_property(pattern: &str) -> Option<String> {
+    let chars = pattern.chars().collect::<Vec<_>>();
+    let mut index = 0;
+    let mut in_class = false;
+    let mut in_posix_class = false;
+    let mut previous_unescaped = None;
+    while index < chars.len() {
+        if chars[index] == '\\' {
+            let Some(&next) = chars.get(index + 1) else {
+                break;
+            };
+            if next == 'Q' && !in_class {
+                index += 2;
+                while index < chars.len() {
+                    if chars[index] == '\\' && chars.get(index + 1) == Some(&'E') {
+                        index += 2;
+                        break;
+                    }
+                    index += 1;
+                }
+                previous_unescaped = None;
+                continue;
+            }
+            if matches!(next, 'p' | 'P') {
+                let (end, name) = if chars.get(index + 2) == Some(&'{') {
+                    let start = index + 3;
+                    let Some(offset) = chars[start..].iter().position(|&ch| ch == '}') else {
+                        return Some(chars[index..].iter().collect());
+                    };
+                    let end = start + offset + 1;
+                    (end, chars[start..start + offset].iter().collect::<String>())
+                } else if let Some(&name) = chars.get(index + 2) {
+                    (index + 3, name.to_string())
+                } else {
+                    index += 2;
+                    continue;
+                };
+                let name = name.strip_prefix('^').unwrap_or(&name);
+                let canonical = name
+                    .chars()
+                    .filter(|&ch| !matches!(ch, '_' | '-' | ' '))
+                    .map(|ch| ch.to_ascii_lowercase())
+                    .collect::<String>();
+                if !GO_UNICODE_PROPERTY_NAMES
+                    .split_whitespace()
+                    .any(|supported| supported == canonical)
+                {
+                    return Some(chars[index..end].iter().collect());
+                }
+                index = end;
+                previous_unescaped = None;
+                continue;
+            }
+            index += 2;
+            previous_unescaped = None;
+            continue;
+        }
+        if chars[index] == '[' {
+            if in_class && chars.get(index + 1) == Some(&':') {
+                in_posix_class = true;
+            } else if !in_class {
+                in_class = true;
+            }
+        } else if chars[index] == ']' {
+            if in_posix_class && previous_unescaped == Some(':') {
+                in_posix_class = false;
+            } else if in_class {
+                in_class = false;
+            }
+        }
+        previous_unescaped = Some(chars[index]);
+        index += 1;
+    }
+    None
 }
 
 fn go_invalid_repeat_size(pattern: &str) -> Option<String> {
