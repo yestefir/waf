@@ -254,10 +254,30 @@ async fn response_policy(request: Request<Body>, next: Next) -> Response {
 async fn dispatch(State(state): State<HttpState>, request: Request<Body>) -> Response {
     use axum::body::to_bytes;
     let headers = request.headers().clone();
-    let header_bytes: usize = headers
-        .iter()
-        .map(|(name, value)| name.as_str().len() + value.as_bytes().len())
-        .sum();
+    let header_bytes = match request.version() {
+        axum::http::Version::HTTP_10 | axum::http::Version::HTTP_11 => {
+            let version_len = if request.version() == axum::http::Version::HTTP_10 {
+                "HTTP/1.0".len()
+            } else {
+                "HTTP/1.1".len()
+            };
+            let request_line = request.method().as_str().len()
+                + 1
+                + request.uri().to_string().len()
+                + 1
+                + version_len
+                + 2;
+            headers
+                .iter()
+                .fold(request_line + 2, |total, (name, value)| {
+                    total.saturating_add(name.as_str().len() + 2 + value.as_bytes().len() + 2)
+                })
+        }
+        _ => headers
+            .iter()
+            .map(|(name, value)| name.as_str().len() + value.as_bytes().len())
+            .sum(),
+    };
     if header_bytes > MAX_HEADER_BYTES {
         return api_error(
             StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
