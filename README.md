@@ -48,10 +48,12 @@ devam eder. Bir istek ve yanıtı aynı kural sürümüyle değerlendirilir.
   tutar. `ws_upstream` ayarlanırsa socket rotaları ve normal HTTP polling
   istekleri bu upstream'e gider. `ws_routes` varsayılan `/socket.io` rotasını
   değiştirir. Eşleşme yol segmenti sınırında yapılır, isteğe bağlı
-  `strip_prefix` uygulanır ve query korunur.
+  `strip_prefix` uygulanır ve query korunur. Frame içeriği tünelde opak
+  aktarıldığından HTTP body kuralları WebSocket mesajlarını incelemez.
 - `mode: block` varsayılandır. `mode: monitor` kural, IP filtresi ve hız
-  kotası eşleşmelerini günlüğe kaydeder ve akışı sürdürür. Trafik limitleri,
-  kapalı rotalar ve başarısız Redis kararları iki modda da uygulanır.
+  kotası eşleşmelerini modüler ve yerel çalışma kiplerinde günlüğe kaydeder,
+  akışı sürdürür. Trafik limitleri, kapalı rotalar ve başarısız Redis kararları
+  iki modda da uygulanır.
 - Sürüm 1 YAML kuralları User-Agent, path, query, başlıklar ve metin
   gövdelerine uygulanır. JSON dizgileri ayrıştırılır. `rules` haritasında bir
   kategori `false` ile kapatılabilir. `exclusions` yolu regex ile seçer ve
@@ -71,7 +73,7 @@ devam eder. Bir istek ve yanıtı aynı kural sürümüyle değerlendirilir.
   hedeflerini kontrol eder. Görsel hedef denetimi URL’deki ana makineye
   bakar ve DNS sorgusu yapmaz. Bu kontroller `nextjs` kategorisine bağlıdır.
 - `paths.shielded` ile seçilen yollar çapraz site isteğini, güvenilmeyen
-  referer’ı ve Origin veya Referer içermeyen POST’u denetler.
+  Origin/Referer değerlerini ve ikisini de içermeyen POST’u denetler.
   `trusted_domains`, aynı alanın alt alanları arasında referer kabulüne
   izin verir. Tarayıcı clearance gereksinimi challenge aşamasına bağlıdır.
 - Metin, JSON ve XML yanıtlarının tamamı `response_inspection_bytes` sınırı
@@ -192,10 +194,12 @@ gösterir.
 adres `127.0.0.1:9090` olur. Aşağıdaki yönetim uçları için
 `Authorization: Bearer <token>` veya eski `X-WAF-Token` başlığı gerekir.
 `GET /healthz` yönetim sürecinin sağlık kontrolüdür. Yönetim dinleyicisi
-HTTP kullanır.
-
-`data_api.token` okuma ve ban yazma yetkisi verir. İsteğe bağlı
-`WAF_READ_TOKEN` yalnızca Bearer ile okuma yetkisi verir. Bakım ve kimlik
+`tls.enabled` açıksa yapılandırılmış TLS sertifikasını kullanır; loopback
+dışına bağlamak için TLS zorunludur.
+`data_api.token` en az 32 baytlık bir sır olmalıdır. Tanımlanan `WAF_READ_TOKEN`
+ve `WAF_CALLBACK_TOKEN` değerleri de en az 32 bayt ve birbirinden ayrı olmalı;
+`data_api.token` ile paylaşılmamalıdır. `data_api.token` okuma ve ban yazma yetkisi
+verir. `WAF_READ_TOKEN` yalnızca Bearer ile okuma yetkisi verir. Bakım ve kimlik
 callback’leri `WAF_CALLBACK_TOKEN` ile çalışır. Challenge ayarları da aynı
 callback tokenını kullanabilir. `WAF_CHALLENGE_WRITE_TOKEN` tanımlanırsa
 challenge yazma yetkisi bu ayrı tokena verilir. Tanınmayan kimlik bilgisi

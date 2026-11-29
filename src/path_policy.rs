@@ -59,6 +59,7 @@ impl InspectionPaths {
         uri: &Uri,
         method: &Method,
         headers: &HeaderMap,
+        scheme: &str,
         host: &str,
         trusted: &[String],
     ) -> Option<ShieldViolation> {
@@ -66,25 +67,68 @@ impl InspectionPaths {
             return None;
         }
         if headers
-            .get("sec-fetch-site")
-            .is_some_and(|value| value == "cross-site")
+            .get_all("sec-fetch-site")
+            .iter()
+            .any(|value| value == "cross-site")
         {
             return Some(ShieldViolation::CrossSite);
         }
-        if let Some(referer) = headers
-            .get(header::REFERER)
-            .filter(|value| !value.is_empty())
-        {
-            let referer = referer.to_str().ok()?;
+        let mut origins = headers.get_all(header::ORIGIN).iter();
+        if let Some(origin) = origins.next() {
+            if origins.next().is_some() {
+                return Some(ShieldViolation::InvalidOrigin);
+            }
+            let Ok(origin) = origin.to_str() else {
+                return Some(ShieldViolation::InvalidOrigin);
+            };
+            let Ok(origin) = url::Url::parse(origin) else {
+                return Some(ShieldViolation::InvalidOrigin);
+            };
+            let Some(origin_host) = origin.host_str() else {
+                return Some(ShieldViolation::InvalidOrigin);
+            };
+            if !matches!(scheme, "http" | "https")
+                || origin.scheme() != scheme
+                || !origin.username().is_empty()
+                || origin.password().is_some()
+                || origin.path() != "/"
+                || origin.query().is_some()
+                || origin.fragment().is_some()
+            {
+                return Some(ShieldViolation::InvalidOrigin);
+            }
+            if !same_site(origin_host, host, trusted) {
+                return Some(ShieldViolation::ForeignOrigin);
+            }
+        }
+        let mut referers = headers.get_all(header::REFERER).iter();
+        let referer_header = referers.next();
+        if referer_header.is_some() && referers.next().is_some() {
+            return Some(ShieldViolation::InvalidReferer);
+        }
+        if let Some(referer) = referer_header.filter(|value| !value.is_empty()) {
+            let Ok(referer) = referer.to_str() else {
+                return Some(ShieldViolation::InvalidReferer);
+            };
             let referer = if referer.starts_with("//") {
                 url::Url::parse(&format!("http:{referer}"))
             } else {
                 url::Url::parse(referer)
-            }
-            .ok()?;
-            if let Some(referer) = referer.host_str()
-                && !same_site(referer, host, trusted)
+            };
+            let Ok(referer) = referer else {
+                return Some(ShieldViolation::InvalidReferer);
+            };
+            let Some(referer_host) = referer.host_str() else {
+                return Some(ShieldViolation::InvalidReferer);
+            };
+            if !matches!(scheme, "http" | "https")
+                || referer.scheme() != scheme
+                || !referer.username().is_empty()
+                || referer.password().is_some()
             {
+                return Some(ShieldViolation::InvalidReferer);
+            }
+            if !same_site(referer_host, host, trusted) {
                 return Some(ShieldViolation::ForeignReferer);
             }
         } else if method == Method::POST
@@ -100,7 +144,10 @@ impl InspectionPaths {
 
 pub enum ShieldViolation {
     CrossSite,
+    ForeignOrigin,
+    InvalidOrigin,
     ForeignReferer,
+    InvalidReferer,
     MissingOrigin,
 }
 
@@ -108,7 +155,10 @@ impl ShieldViolation {
     pub fn decision(&self) -> (&'static str, &'static str) {
         match self {
             Self::CrossSite => ("shield-cross-site-forbidden", "cross-site access forbidden"),
+            Self::ForeignOrigin => ("shield-untrusted-origin", "untrusted origin"),
+            Self::InvalidOrigin => ("shield-invalid-origin", "invalid origin"),
             Self::ForeignReferer => ("shield-untrusted-referer", "untrusted referer"),
+            Self::InvalidReferer => ("shield-invalid-referer", "invalid referer"),
             Self::MissingOrigin => ("shield-missing-origin", "request missing origin"),
         }
     }
@@ -118,7 +168,6 @@ fn same_site(referer: &str, host: &str, trusted: &[String]) -> bool {
     let referer = crate::config::normalize_host(referer);
     let host = crate::config::normalize_host(host);
     referer == host
-        || host.is_empty()
         || matches!(referer.as_str(), "localhost" | "127.0.0.1")
             && matches!(host.as_str(), "localhost" | "127.0.0.1")
         || trusted
@@ -297,6 +346,7 @@ mod tests {
                 &protected,
                 &Method::POST,
                 &headers,
+                "https",
                 "api.example.org",
                 &domains
             ),
@@ -308,6 +358,7 @@ mod tests {
                     &public,
                     &Method::POST,
                     &headers,
+                    "https",
                     "api.example.org",
                     &domains
                 )
@@ -322,6 +373,7 @@ mod tests {
                 &protected,
                 &Method::GET,
                 &headers,
+                "https",
                 "api.example.org",
                 &domains
             ),
@@ -337,6 +389,7 @@ mod tests {
                     &protected,
                     &Method::POST,
                     &headers,
+                    "https",
                     "api.example.org",
                     &domains
                 )
@@ -348,6 +401,7 @@ mod tests {
                 &protected,
                 &Method::GET,
                 &headers,
+                "https",
                 "api.example.org",
                 &domains
             ),

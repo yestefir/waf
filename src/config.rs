@@ -190,11 +190,13 @@ impl DataApi {
         if !self.enabled {
             return Ok(None);
         }
-        if self.token.trim().is_empty()
+        if self.token.as_bytes().len() < 32
+            || self.token.trim() != self.token
             || self.token.contains("${")
+            || self.token.bytes().any(|byte| byte.is_ascii_whitespace())
             || http::HeaderValue::from_str(&self.token).is_err()
         {
-            return Err("data_api.enabled requires a valid data_api.token".into());
+            return Err("data_api.enabled requires a 32-byte data_api.token".into());
         }
         let listen = self.listen.trim();
         let addr = if listen.starts_with(':') {
@@ -587,24 +589,28 @@ impl Config {
                 }
             }
         }
-        if let Some(admin) = self.data_api.address()?
-            && admin.port() != 0
-            && self.sites.iter().any(|site| {
-                let Some((host, port)) = site.listen.rsplit_once(':') else {
-                    return false;
-                };
-                port.parse::<u16>().is_ok_and(|port| {
-                    admin.port() == port
-                        && site.listen.parse::<SocketAddr>().map_or(true, |listen| {
-                            admin.ip() == listen.ip()
-                                || admin.ip().is_unspecified()
-                                || listen.ip().is_unspecified()
-                                || host.eq_ignore_ascii_case("localhost")
-                        })
+        if let Some(admin) = self.data_api.address()? {
+            if !admin.ip().is_loopback() && !self.tls.enabled {
+                return Err("data_api.listen requires TLS when bound outside loopback".into());
+            }
+            if admin.port() != 0
+                && self.sites.iter().any(|site| {
+                    let Some((host, port)) = site.listen.rsplit_once(':') else {
+                        return false;
+                    };
+                    port.parse::<u16>().is_ok_and(|port| {
+                        admin.port() == port
+                            && site.listen.parse::<SocketAddr>().map_or(true, |listen| {
+                                admin.ip() == listen.ip()
+                                    || admin.ip().is_unspecified()
+                                    || listen.ip().is_unspecified()
+                                    || host.eq_ignore_ascii_case("localhost")
+                            })
+                    })
                 })
-            })
-        {
-            return Err("data_api.listen overlaps a proxy listener".into());
+            {
+                return Err("data_api.listen overlaps a proxy listener".into());
+            }
         }
         if self.limits.chunk_paths.is_empty() {
             self.limits.chunk_paths = vec!["upload/chunk".into(), "chunked/chunk".into()];

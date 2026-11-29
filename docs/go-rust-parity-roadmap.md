@@ -39,11 +39,11 @@
 
 ## Öncelikli yol haritası
 
-1. **İstek koruması:** body inspection atlatmalarını kapat; multipart ve streaming parser kaynak sınırlarını daralt; response gövdesi inceleme sınırını aşınca kapalı kal.
+1. **İstek koruması:** body inspection atlatmalarını kapat; multipart ve streaming parser kaynak sınırlarını daralt; response gövdesi inceleme sınırını aşınca kapalı kal; WebSocket frame incelemesini değerlendir.
 2. **Kimlik güveni:** tekrarlı forwarding header'larını tek zincir olarak çöz; yalnızca doğrulanmış CDN peer'inden CDN kimliği kabul et; belirsiz proxy zincirinde IP kontrolünü atlama.
 3. **Kaynak tüketimi:** crawler DNS/cache, RPC girdileri, site/tenant anahtarları, cache'ler ve eşzamanlı işler için bellek/CPU/timeout üst sınırları koy.
-4. **Hata politikası:** reputation, IP paylaşımı, kural motoru ve identity bağımlılıklarında kesinti davranışlarını açıkça tanımla, güvenlik kritik kontrollerde fail-closed uygula.
-5. **İşletim:** güvenlik kararlarını metrik/audit'e bağla; config örnekleri, dağıtım ve hazır olma kontrollerini güvenli varsayılanlarla tamamla.
+4. **Hata politikası:** reputation, IP paylaşımı, kural motoru ve identity bağımlılıklarında kesinti davranışlarını açıkça tanımla, güvenlik kritik kontrollerde fail-closed uygula; block/monitor davranışını tüm çalışma kiplerinde doğrula.
+5. **İşletim:** yönetim dinleyicisini TLS ve güçlü ayrı sırlarla koru; güvenlik kararlarını metrik/audit'e bağla; config örnekleri, dağıtım ve hazır olma kontrollerini güvenli varsayılanlarla tamamla.
 6. Her aşamayı derleme ve hedefli entegrasyon doğrulamasıyla kapat; eski Go envanterini yalnızca faydalı koruma özelliği ya da uyumluluk ihtiyacı varsa geçir.
 
 ## Çalışma notları
@@ -227,3 +227,6 @@
 - Response inspection artık yanıttan yalnızca sınırlı bir prefix geçirip kalanını atlamıyor; inspect edilen yanıt yapılandırılmış sınırı aşarsa upstream içeriği istemciye vermeden `502` ile kesiliyor.
 - IP çözümlemesi tekrarlı X-Forwarded-For alanlarını sırayla birleştiriyor; çoklu `CF-Connecting-IP` belirsiz sayılıyor ve bu başlık yalnızca yapılandırılmış Cloudflare peer'inden güveniliyor. XFF zincirinde güvenilmeyen hop bulunmazsa istemci IP'si doğrudan peer kabul ediliyor.
 - Crawler doğrulamasında cache 100.000 kayıt, eşzamanlı miss 256 istek, sistem reverse-DNS işi 64 çağrı ve cache TTL 24 saat ile sınırlandırıldı.
+- Shielded yollarda Origin ve Referer ayrı ayrı doğrulanıyor; yinelenen/geçersiz başlıklar reddediliyor. Modüler proxy block/monitor modunu rate-limit, IP-filter ve rule-engine kararlarına uyguluyor; koruma RPC kesintileri her iki modda da kapalı kalıyor.
+- Data API tokenları en az 32 bayt ve farklı olmalı; loopback dışındaki yönetim dinleyicisi yapılandırılmış TLS olmadan başlatılmıyor.
+- WebSocket handshake ve tünel kotası denetleniyor; uygulama frame'leri şu an opak aktarılıyor ve HTTP body kurallarına tabi değil.

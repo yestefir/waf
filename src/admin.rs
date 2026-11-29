@@ -60,6 +60,27 @@ pub(crate) struct IdentityCallback {
 }
 
 pub(crate) fn callback_options(cfg: &Config) -> Result<Option<IdentityCallback>, &'static str> {
+    if cfg.data_api.enabled {
+        let read = std::env::var("WAF_READ_TOKEN")
+            .ok()
+            .filter(|token| !token.is_empty());
+        let callback = std::env::var("WAF_CALLBACK_TOKEN")
+            .ok()
+            .filter(|token| !token.is_empty());
+        if read
+            .as_deref()
+            .is_some_and(|token| !valid_admin_token(token) || token == cfg.data_api.token)
+        {
+            return Err("WAF_READ_TOKEN must be a separate token of at least 32 bytes");
+        }
+        if callback.as_deref().is_some_and(|token| {
+            !valid_admin_token(token)
+                || token == cfg.data_api.token
+                || read.as_deref() == Some(token)
+        }) {
+            return Err("WAF_CALLBACK_TOKEN must be a separate token of at least 32 bytes");
+        }
+    }
     let hours = cfg.identity.link_trust_hours;
     if hours == 0 {
         return Ok(None);
@@ -74,12 +95,19 @@ pub(crate) fn callback_options(cfg: &Config) -> Result<Option<IdentityCallback>,
         );
     }
     let token = std::env::var("WAF_CALLBACK_TOKEN").unwrap_or_default();
-    if token.len() < 32 || HeaderValue::from_str(&token).is_err() || token == cfg.data_api.token {
+    if !valid_admin_token(&token) || token == cfg.data_api.token {
         return Err(
             "identity callback requires a separate WAF_CALLBACK_TOKEN of at least 32 bytes",
         );
     }
     Ok(Some(IdentityCallback { hours }))
+}
+
+fn valid_admin_token(token: &str) -> bool {
+    token.len() >= 32
+        && token.trim() == token
+        && !token.bytes().any(|byte| byte.is_ascii_whitespace())
+        && HeaderValue::from_str(token).is_ok()
 }
 
 pub fn router(cfg: &Config, services: Services) -> Router {

@@ -377,7 +377,13 @@ impl<'a> Audit<'a> {
         self.ip
     }
 
-    pub(crate) fn module_event(&self, stage: &str, category: &str, rule: &str) -> Value {
+    pub(crate) fn module_event(
+        &self,
+        stage: &str,
+        category: &str,
+        rule: &str,
+        action: &str,
+    ) -> Value {
         let category = match stage {
             "request-limits" => "limit",
             "rate-limit" => "rate_limit",
@@ -400,7 +406,7 @@ impl<'a> Audit<'a> {
             "category":category,
             "rule":rule,
             "severity":"high",
-            "action":"blocked",
+            "action":action,
             "user_agent":truncate(user_agent.as_deref().unwrap_or_default()),
             "detail":truncate(&format!("stage={stage}"))
         })

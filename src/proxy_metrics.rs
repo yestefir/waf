@@ -91,7 +91,7 @@ pub fn render() -> String {
             metrics.count.load(Ordering::Relaxed)
         ));
     }
-    output.push_str("# HELP waf_proxy_stage_errors_total Failed RPCs per stage; each one fails the request closed (ip-share fails open).\n");
+    output.push_str("# HELP waf_proxy_stage_errors_total Failed RPCs per stage; each one fails the request closed.\n");
     output.push_str("# TYPE waf_proxy_stage_errors_total counter\n");
     for (name, metrics) in STAGES.iter().zip(&METRICS) {
         output.push_str(&format!(

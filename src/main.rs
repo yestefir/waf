@@ -246,7 +246,7 @@ async fn serve(
                 challenge,
             },
         );
-        listeners.push((listener, app, None, None));
+        listeners.push((listener, app, tls.clone(), None));
     }
     if let Some(addr) = modular
         .as_ref()

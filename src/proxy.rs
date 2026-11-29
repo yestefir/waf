@@ -302,8 +302,9 @@ impl AppState {
         method: &Method,
         headers: &HeaderMap,
         authority: Option<&HeaderValue>,
+        scheme: &str,
     ) -> Option<Response<Body>> {
-        self.shield_violation(target, method, headers, authority)
+        self.shield_violation(target, method, headers, authority, scheme)
             .and_then(|violation| Detection::Shield(violation).apply(audit, self.mode, false))
     }
 
@@ -313,6 +314,7 @@ impl AppState {
         method: &Method,
         headers: &HeaderMap,
         authority: Option<&HeaderValue>,
+        scheme: &str,
     ) -> Option<ShieldViolation> {
         let authority = authority.and_then(|value| {
             value
@@ -323,7 +325,7 @@ impl AppState {
         });
         let host = authority.as_ref().map_or("", |authority| authority.host());
         self.paths
-            .shield(target, method, headers, host, &self.trusted_domains)
+            .shield(target, method, headers, scheme, host, &self.trusted_domains)
     }
 
     fn site(&self, request: &Request<Body>) -> Option<&SiteRuntime> {
@@ -619,7 +621,16 @@ pub async fn handle(
         modules.map(|_| Inspection::new(&site.site.name, client_ip, &request, &target_uri));
     if let (Some(clients), Some(inspection)) = (modules, modular_inspection.as_ref()) {
         let rate = clients.rate(inspection).await;
-        if let Some(response) = module_gate(clients, &audit, "rate-limit", rate, false, false).await
+        if let Some(response) = module_gate(
+            clients,
+            &audit,
+            "rate-limit",
+            state.mode,
+            rate,
+            false,
+            false,
+        )
+        .await
         {
             return response;
         }
@@ -627,6 +638,7 @@ pub async fn handle(
             clients,
             &audit,
             "ip-filter",
+            state.mode,
             clients.filter(inspection).await,
             false,
             false,
@@ -701,6 +713,7 @@ pub async fn handle(
                 clients,
                 &audit,
                 "rule-engine",
+                state.mode,
                 clients.inspect(&original, &[], None).await,
                 false,
                 false,
@@ -714,6 +727,7 @@ pub async fn handle(
             clients,
             &audit,
             "rule-engine",
+            state.mode,
             clients.inspect(inspection, &[], None).await,
             false,
             false,
@@ -893,6 +907,7 @@ pub async fn handle(
             &method,
             request.headers(),
             original_authority(request.uri(), request.headers()).as_ref(),
+            forwarded_proto.to_str().unwrap_or("http"),
         )
     {
         let (rule, _) = violation.decision();
@@ -1191,6 +1206,7 @@ pub async fn handle(
     let stream_body = inspect_body && !buffer_body;
     let mut observed = false;
     let inspect = modular_inspection.as_ref();
+    let mode = state.mode;
     let audit_ref = &audit;
     let mut inspect_window = |bytes: Bytes| {
         let mut local = Ok(());
@@ -1207,7 +1223,7 @@ pub async fn handle(
             if let (Some(clients), Some(inspection)) = (modules, inspect) {
                 let result = clients.windows(inspection, SamplePhase::Body, &bytes).await;
                 if let Some(response) =
-                    module_gate(clients, audit_ref, "rule-engine", result, false, true).await
+                    module_gate(clients, audit_ref, "rule-engine", mode, result, false, true).await
                 {
                     return Err(Box::new(response));
                 }
@@ -1267,7 +1283,7 @@ pub async fn handle(
                     .await
             };
             if let Some(response) =
-                module_gate(clients, &audit, "rule-engine", result, false, true).await
+                module_gate(clients, &audit, "rule-engine", mode, result, false, true).await
             {
                 return response;
             }
@@ -1289,6 +1305,7 @@ pub async fn handle(
             &method,
             &parts.headers,
             original_host.as_ref(),
+            forwarded_proto.to_str().unwrap_or("http"),
         )
     {
         return response;
@@ -1603,7 +1620,7 @@ pub async fn handle(
                         )
                         .await;
                     if let Some(response) =
-                        module_gate(clients, &audit, "rule-engine", result, true, false).await
+                        module_gate(clients, &audit, "rule-engine", mode, result, true, false).await
                     {
                         return response;
                     }
@@ -1684,6 +1701,7 @@ async fn module_gate(
     clients: &Clients,
     audit: &Audit<'_>,
     stage: &str,
+    mode: Mode,
     result: Result<modular_proxy::Decision, tonic::Status>,
     response_body: bool,
     body_inspection: bool,
@@ -1691,6 +1709,14 @@ async fn module_gate(
     match result {
         Ok(decision) if decision.allowed => None,
         Ok(decision) => {
+            if mode == Mode::Monitor && matches!(stage, "rate-limit" | "ip-filter" | "rule-engine")
+            {
+                let reason = decision.reason.as_deref().unwrap_or("rejected");
+                let (category, rule) = reason.split_once(':').unwrap_or((stage, reason));
+                audit.record(category, rule, "medium", "monitored", "");
+                record_module_monitored(clients, audit, stage, category, rule, reason).await;
+                return None;
+            }
             if matches!(
                 decision.status(),
                 StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS
@@ -1774,9 +1800,23 @@ async fn record_module_blocked(
     reason: &str,
     emit: bool,
 ) {
-    let event = audit.module_event(stage, category, rule);
+    let event = audit.module_event(stage, category, rule, "blocked");
     clients
         .record_blocked(event, audit.site, audit.client_ip(), reason, stage, emit)
+        .await;
+}
+
+async fn record_module_monitored(
+    clients: &Clients,
+    audit: &Audit<'_>,
+    stage: &str,
+    category: &str,
+    rule: &str,
+    reason: &str,
+) {
+    let event = audit.module_event(stage, category, rule, "monitored");
+    clients
+        .record_blocked(event, audit.site, audit.client_ip(), reason, stage, false)
         .await;
 }
 
