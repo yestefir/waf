@@ -245,12 +245,13 @@ pub fn go_regex_error(pattern: &str, error: regex::Error) -> String {
         invalid_go_inline_flags(pattern)
             .map(|(offset, expression)| (offset, "invalid or unsupported Perl syntax", expression)),
         invalid_go_escape(pattern).map(|(offset, code, expression)| (offset, code, expression)),
+        invalid_go_parentheses(pattern),
     ]
     .into_iter()
     .flatten()
     .collect::<Vec<_>>();
     if !rewrite_errors.is_empty() {
-        rewrite_errors.sort_unstable_by_key(|(offset, _, _)| *offset);
+        rewrite_errors.sort_by_key(|(offset, _, _)| *offset);
         let (_, code, expression) = rewrite_errors.remove(0);
         return format!("error parsing regexp: {code}: `{expression}`");
     }
@@ -790,6 +791,64 @@ fn invalid_go_escape(pattern: &str) -> Option<(usize, &'static str, String)> {
         index += 1;
     }
     None
+}
+
+fn invalid_go_parentheses(pattern: &str) -> Option<(usize, &'static str, String)> {
+    let chars = pattern.chars().collect::<Vec<_>>();
+    let mut index = 0;
+    let mut in_class = false;
+    let mut in_posix_class = false;
+    let mut class_first = false;
+    let mut previous_unescaped = None;
+    let mut open_parens = Vec::new();
+    while index < chars.len() {
+        if chars[index] == '\\' {
+            if chars.get(index + 1) == Some(&'Q') && !in_class {
+                index += 2;
+                while index < chars.len() {
+                    if chars[index] == '\\' && chars.get(index + 1) == Some(&'E') {
+                        index += 2;
+                        break;
+                    }
+                    index += 1;
+                }
+            } else {
+                index += 2;
+            }
+            previous_unescaped = None;
+            continue;
+        }
+        if in_class && chars[index] == '[' && chars.get(index + 1) == Some(&':') {
+            in_posix_class = true;
+        } else if !in_class && chars[index] == '[' {
+            in_class = true;
+            class_first = true;
+        } else if chars[index] == ']' {
+            if in_posix_class && previous_unescaped == Some(':') {
+                in_posix_class = false;
+                class_first = false;
+            } else if in_class && class_first {
+                class_first = false;
+            } else if in_class && !in_posix_class {
+                in_class = false;
+            }
+        }
+        if !in_class {
+            match chars[index] {
+                '(' => open_parens.push(index),
+                ')' if open_parens.pop().is_none() => {
+                    return Some((index, "unexpected )", pattern.to_owned()));
+                }
+                _ => {}
+            }
+        }
+        if in_class && !(class_first && chars[index] == '^') {
+            class_first = false;
+        }
+        previous_unescaped = Some(chars[index]);
+        index += 1;
+    }
+    (!open_parens.is_empty()).then(|| (chars.len(), "missing closing )", pattern.to_owned()))
 }
 
 fn go_invalid_repeat_size(pattern: &str) -> Option<(usize, String)> {
