@@ -1,7 +1,4 @@
-use std::{
-    borrow::Cow,
-    future::{Future, ready},
-};
+use std::future::{Future, ready};
 
 use axum::body::{Body, Bytes};
 use bytes::{Buf, BytesMut};
@@ -423,37 +420,166 @@ fn part_headers(raw: &[u8]) -> Option<(String, Option<String>, bool)> {
         .iter()
         .find(|field| field.name.eq_ignore_ascii_case("content-disposition"))
         .and_then(|field| std::str::from_utf8(field.value).ok())
-        .and_then(|raw| format!("application/{raw}").parse::<mime::Mime>().ok());
+        .and_then(parse_disposition);
     let name = disposition
         .as_ref()
-        .filter(|metadata| metadata.subtype().as_str() == "form-data")
-        .and_then(|metadata| metadata.get_param("name"))
-        .map_or_else(String::new, |value| value.as_str().to_owned());
-    let filename = disposition.as_ref().and_then(filename_parameter);
+        .filter(|(kind, _)| kind == "form-data")
+        .and_then(|(_, parameters)| disposition_parameter(parameters, "name"))
+        .unwrap_or_default();
+    let filename = disposition
+        .as_ref()
+        .and_then(|(_, parameters)| disposition_parameter(parameters, "filename"));
     let transfer = fields
         .iter()
         .find(|field| field.name.eq_ignore_ascii_case("content-transfer-encoding"));
     let quoted =
         transfer.is_some_and(|field| field.value.eq_ignore_ascii_case(b"quoted-printable"));
-    Some((
-        name,
-        filename.map(|filename| unquote_name(&filename).into_owned()),
-        quoted,
-    ))
+    Some((name, filename, quoted))
 }
 
-fn filename_parameter(metadata: &mime::Mime) -> Option<String> {
-    let parameters = metadata
-        .params()
-        .map(|(name, value)| {
-            (
-                name.as_str().to_ascii_lowercase(),
-                value.as_str().to_owned(),
-            )
-        })
-        .collect::<std::collections::HashMap<_, _>>();
-    let plain = parameters.get("filename").cloned();
-    if let Some(extended) = parameters.get("filename*") {
+fn parse_disposition(raw: &str) -> Option<(String, std::collections::HashMap<String, String>)> {
+    let end = raw.find(';').unwrap_or(raw.len());
+    let kind = raw[..end].trim();
+    if !valid_disposition_kind(kind) {
+        return None;
+    }
+    let kind = kind.to_ascii_lowercase();
+    let bytes = raw.as_bytes();
+    let mut index = end;
+    let mut parameters = std::collections::HashMap::new();
+    loop {
+        skip_space(raw, &mut index);
+        if index == bytes.len() {
+            break;
+        }
+        if bytes[index] != b';' {
+            return None;
+        }
+        index += 1;
+        skip_space(raw, &mut index);
+        if index == bytes.len() {
+            break;
+        }
+        let key_start = index;
+        while bytes.get(index).is_some_and(|byte| is_mime_token(*byte)) {
+            index += 1;
+        }
+        if index == key_start {
+            return None;
+        }
+        let key = raw[key_start..index].to_ascii_lowercase();
+        skip_space(raw, &mut index);
+        if bytes.get(index) != Some(&b'=') {
+            return None;
+        }
+        index += 1;
+        skip_space(raw, &mut index);
+        let value = if bytes.get(index) == Some(&b'"') {
+            index += 1;
+            let mut value = Vec::new();
+            let mut closed = false;
+            while let Some(&byte) = bytes.get(index) {
+                match byte {
+                    b'"' => {
+                        index += 1;
+                        closed = true;
+                        break;
+                    }
+                    b'\r' | b'\n' => return None,
+                    b'\\'
+                        if bytes
+                            .get(index + 1)
+                            .is_some_and(|next| is_mime_special(*next)) =>
+                    {
+                        value.push(bytes[index + 1]);
+                        index += 2;
+                    }
+                    _ => {
+                        value.push(byte);
+                        index += 1;
+                    }
+                }
+            }
+            if !closed {
+                return None;
+            }
+            String::from_utf8_lossy(&value).into_owned()
+        } else {
+            let value_start = index;
+            while bytes.get(index).is_some_and(|byte| is_mime_token(*byte)) {
+                index += 1;
+            }
+            if index == value_start {
+                return None;
+            }
+            raw[value_start..index].to_owned()
+        };
+        if parameters
+            .insert(key, value.clone())
+            .is_some_and(|previous| previous != value)
+        {
+            return None;
+        }
+    }
+    Some((kind, parameters))
+}
+
+fn valid_disposition_kind(kind: &str) -> bool {
+    let mut parts = kind.split('/');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    if first.is_empty() || !first.bytes().all(is_mime_token) {
+        return false;
+    }
+    match parts.next() {
+        None => true,
+        Some(second) => {
+            !second.is_empty() && second.bytes().all(is_mime_token) && parts.next().is_none()
+        }
+    }
+}
+
+fn skip_space(value: &str, index: &mut usize) {
+    while let Some(ch) = value[*index..].chars().next() {
+        if !ch.is_whitespace() {
+            break;
+        }
+        *index += ch.len_utf8();
+    }
+}
+
+fn is_mime_token(byte: u8) -> bool {
+    (33..=126).contains(&byte) && !is_mime_special(byte)
+}
+
+fn is_mime_special(byte: u8) -> bool {
+    matches!(
+        byte,
+        b'(' | b')'
+            | b'<'
+            | b'>'
+            | b'@'
+            | b','
+            | b';'
+            | b':'
+            | b'\\'
+            | b'"'
+            | b'/'
+            | b'['
+            | b']'
+            | b'?'
+            | b'='
+    )
+}
+
+fn disposition_parameter(
+    parameters: &std::collections::HashMap<String, String>,
+    name: &str,
+) -> Option<String> {
+    let plain = parameters.get(name).cloned();
+    let extended_key = format!("{name}*");
+    if let Some(extended) = parameters.get(&extended_key) {
         return decode_filename_star(extended)
             .map(|decoded| String::from_utf8_lossy(&decoded).into_owned())
             .or(plain);
@@ -461,8 +587,8 @@ fn filename_parameter(metadata: &mime::Mime) -> Option<String> {
     let mut decoded = Vec::new();
     let mut found = false;
     for index in 0usize.. {
-        let plain_key = format!("filename*{index}");
-        let encoded_key = format!("filename*{index}*");
+        let plain_key = format!("{name}*{index}");
+        let encoded_key = format!("{name}*{index}*");
         if let Some(value) = parameters.get(&plain_key) {
             decoded.extend_from_slice(value.as_bytes());
             found = true;
@@ -521,29 +647,6 @@ fn hex_digit(byte: u8) -> Option<u8> {
         b'A'..=b'F' => Some(byte - b'A' + 10),
         _ => None,
     }
-}
-
-fn unquote_name(value: &str) -> Cow<'_, str> {
-    if !value.contains('\\') {
-        return Cow::Borrowed(value);
-    }
-    let mut out = String::with_capacity(value.len());
-    let mut chars = value.chars();
-    while let Some(ch) = chars.next() {
-        if ch == '\\' {
-            match chars.next() {
-                Some(next @ ('\\' | '"')) => out.push(next),
-                Some(next) => {
-                    out.push(ch);
-                    out.push(next);
-                }
-                None => out.push(ch),
-            }
-        } else {
-            out.push(ch);
-        }
-    }
-    Cow::Owned(out)
 }
 
 #[cfg(test)]
