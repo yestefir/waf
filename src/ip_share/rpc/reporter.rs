@@ -562,6 +562,7 @@ impl Reporter {
     }
 
     fn save(&mut self, state: State) -> Result<(), Error> {
+        self.state = state.clone();
         let data = serde_json::to_vec(&state)?;
         if data.len() as u64 > MAX_STATE {
             return Err("IP share state exceeds size limit".into());
@@ -586,7 +587,6 @@ impl Reporter {
             let _ = fs::remove_file(&temp);
             return Err(error.into());
         }
-        self.state = state;
         #[cfg(unix)]
         File::open(
             self.path
