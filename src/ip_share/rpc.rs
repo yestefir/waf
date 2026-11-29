@@ -184,53 +184,10 @@ pub struct Inspection {
     pub mode: ShareMode,
 }
 
-struct RawFields(Vec<(String, Box<serde_json::value::RawValue>)>);
-
-impl<'de> Deserialize<'de> for RawFields {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        struct FieldsVisitor;
-
-        impl<'de> serde::de::Visitor<'de> for FieldsVisitor {
-            type Value = RawFields;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a JSON object")
-            }
-
-            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-            where
-                A: serde::de::MapAccess<'de>,
-            {
-                let mut fields = Vec::new();
-                while let Some(key) = map.next_key::<String>()? {
-                    fields.push((key, map.next_value()?));
-                }
-                Ok(RawFields(fields))
-            }
-        }
-
-        deserializer.deserialize_map(FieldsVisitor)
-    }
-}
-
 fn decode_client_ip(raw: &serde_json::value::RawValue) -> Result<String, Status> {
-    if raw.get().trim() == "null" {
-        return Ok(String::new());
-    }
-
-    let fields: RawFields =
+    let request: module::Request =
         serde_json::from_str(raw.get()).map_err(|_| Status::unknown("invalid IP share request"))?;
-    let mut client_ip = String::new();
-    for (key, value) in fields.0 {
-        if key.eq_ignore_ascii_case("client_ip") && value.get().trim() != "null" {
-            client_ip = serde_json::from_str(value.get())
-                .map_err(|_| Status::unknown("invalid IP share request"))?;
-        }
-    }
-    Ok(client_ip)
+    Ok(request.client_ip)
 }
 
 struct Service {

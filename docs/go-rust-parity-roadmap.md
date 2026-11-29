@@ -198,3 +198,4 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 - Proxy Start, Go gibi hazır olmayan dependency için modül kimlikli plain-error Unknown kodunu; module/proxy çakışmaları ve request-limits/rule inspection policy doğrulaması da Go startup error’ları gibi Unknown kodunu kullanıyor.
 - Modular proxy listener bind hataları gerçek hata ayrıntısıyla Start çağrısına dönüyor; yalnız başarıyla başladıktan sonraki Serve hataları Go gibi `Host.fail` çağırıyor.
 - `ip-share` Go main’in bağlamadığı `Pusher.Offenders` feed’ini artık çalıştırmıyor; offender config doğrulaması ve state alanları korunuyor, PostgreSQL dependency metadata’sı Go’daki `storage.postgres` ve `no_trusted_reports` değerlerine eşitlendi.
+- `ipshare.inspect` Go SDK `Request` struct’ının tamamını decode ediyor; kullanılmayan `site`/`method`/`uri`/`header` alanlarındaki geçersiz tipler de Go gibi `Unknown` decode hatası veriyor.
