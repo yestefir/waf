@@ -199,7 +199,6 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
         } else {
             Signer::new(&explicit)?
         };
-        let timeout = Duration::from_secs(5);
         let backends = Arc::new(RwLock::new(Backends::default()));
         let service = Arc::new(Service {
             signer,
@@ -230,13 +229,14 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
         Ok(Hooks {
             start: Some(Arc::new(move |host| {
                 let backends = backends.clone();
+                let cancellation = host.context();
                 Box::pin(async move {
                     let geoip = host.optional_service("geoip")?;
                     let postgres = host.optional_service("postgres")?;
                     for (id, client) in [("geoip", &geoip), ("postgres", &postgres)] {
                         if let Some(client) = client {
                             let status: Value = client
-                                .call_with_timeout("runtime.status", json!({}), timeout)
+                                .call_with_cancellation(&cancellation, "runtime.status", json!({}))
                                 .await?;
                             if status["ready"].as_bool() != Some(true) {
                                 return Err(Status::unknown(format!("{id} not ready")));

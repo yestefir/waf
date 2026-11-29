@@ -1389,6 +1389,20 @@ impl Client {
         }
     }
 
+    pub async fn call_with_cancellation<T: Serialize, R: DeserializeOwned>(
+        &self,
+        cancellation: &CancellationToken,
+        method: &str,
+        payload: T,
+    ) -> Result<R, Status> {
+        tokio::select! {
+            biased;
+            () = self.closed.cancelled() => Err(Status::unavailable("module client connection is closed")),
+            () = cancellation.cancelled() => Err(Status::cancelled("context canceled")),
+            result = self.send_with_deadline(method, payload, None) => result,
+        }
+    }
+
     pub async fn call_with_timeout<T: Serialize, R: DeserializeOwned>(
         &self,
         method: &str,
