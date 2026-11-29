@@ -203,6 +203,19 @@ impl RuleEngine {
                 current.rules.response_body(status, &body, &scope),
             ));
         }
+        let request_method = if matches!(phase, Phase::Request) {
+            Some(
+                request
+                    .method
+                    .as_deref()
+                    .filter(|method| !method.is_empty())
+                    .unwrap_or("GET")
+                    .parse::<Method>()
+                    .map_err(|_| Status::unknown("invalid request method"))?,
+            )
+        } else {
+            None
+        };
         let uri: Uri = request
             .uri
             .parse()
@@ -217,13 +230,7 @@ impl RuleEngine {
                     .flatten(),
             ));
         }
-        let method = request
-            .method
-            .as_deref()
-            .filter(|method| !method.is_empty())
-            .unwrap_or("GET")
-            .parse::<Method>()
-            .map_err(|_| Status::unknown("invalid request method"))?;
+        let method = request_method.expect("request method validated");
         let scope = Scope::decoded(
             &current.categories,
             &self.exclusions,
