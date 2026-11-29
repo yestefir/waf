@@ -799,30 +799,27 @@ pub fn read_files(dir: &Path, optional: bool) -> io::Result<Files> {
             ));
         }
     };
-    let mut paths = entries
-        .map(|entry| entry.map(|entry| entry.path()))
-        .collect::<Result<Vec<_>, _>>()?;
-    paths.retain(|path| {
-        path.extension()
+    let mut paths = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            continue;
+        }
+        let path = entry.path();
+        if path
+            .extension()
             .and_then(|ext| ext.to_str())
             .is_some_and(|ext| ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml"))
-    });
+        {
+            paths.push(path);
+        }
+    }
     paths.sort_unstable();
     let mut files = Vec::new();
     for path in paths {
         let context = |err: io::Error| {
             io::Error::new(err.kind(), format!("rule file {}: {err}", path.display()))
         };
-        let metadata = fs::metadata(&path).map_err(context)?;
-        if metadata.is_dir() {
-            continue;
-        }
-        if !metadata.is_file() {
-            return Err(io::Error::other(format!(
-                "rule file {} is not a regular file",
-                path.display()
-            )));
-        }
         let data = fs::read(&path).map_err(context)?;
         files.push((path, data));
     }
