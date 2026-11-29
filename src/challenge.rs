@@ -599,7 +599,7 @@ impl Challenge {
             self.sites
                 .keys()
                 .chain(overrides.keys())
-                .chain(requested)
+                .chain(requested.iter().filter(|site| valid_site_id(site)))
                 .map(|site| {
                     (
                         site.clone(),

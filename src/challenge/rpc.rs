@@ -292,7 +292,6 @@ impl Service {
                 if requested.len() > 256 {
                     return Err(Status::invalid_argument("invalid challenge sites"));
                 }
-                requested.retain(|id| valid_site_id(id));
                 let sites = self
                     .challenge
                     .site_states(&requested)
