@@ -875,9 +875,8 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                 let content_type = response
                     .headers()
                     .get(header::CONTENT_TYPE)
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("")
-                    .to_owned();
+                    .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
+                    .unwrap_or_default();
                 if response.content_length().is_some_and(|size| size > MAX_BODY as u64) {
                     return Err(Status::resource_exhausted("backend response too large"));
                 }
