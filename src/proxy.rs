@@ -1519,13 +1519,8 @@ pub async fn handle(
         && response.content_length() != Some(0);
     let mut upstream_stream = response.bytes_stream();
     let (prefix, remainder) = if inspect_response {
-        match timeout(
-            state.upstream_timeout,
-            read_prefix(&mut upstream_stream, state.limits.response_inspection_bytes),
-        )
-        .await
-        {
-            Ok(Ok((prefix, remainder))) => {
+        match read_prefix(&mut upstream_stream, state.limits.response_inspection_bytes).await {
+            Ok((prefix, remainder)) => {
                 if let (Some(clients), Some(inspection)) = (modules, inspect) {
                     let result = clients
                         .windows(
@@ -1547,16 +1542,10 @@ pub async fn handle(
                 }
                 (prefix, remainder)
             }
-            Ok(Err(_)) => {
+            Err(_) => {
                 return error(
                     StatusCode::BAD_GATEWAY,
                     "upstream body could not be inspected",
-                );
-            }
-            Err(_) => {
-                return error(
-                    StatusCode::GATEWAY_TIMEOUT,
-                    "upstream body inspection timed out",
                 );
             }
         }
