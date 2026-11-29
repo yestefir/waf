@@ -163,19 +163,27 @@ impl PgConnectOptions {
                     .is_none()
                     .then(|| std::env::var("PGPORT").ok())
                     .flatten()
+                    .filter(|value| !value.is_empty())
             });
+        let explicit_port_values = port_values.is_some();
         let ports = port_values
             .as_deref()
             .unwrap_or("")
             .split(',')
             .map(|value| {
                 if value.is_empty() {
-                    Ok(default_port)
+                    Ok(if explicit_port_values { 5432 } else { default_port })
                 } else {
                     value.parse::<u16>().map_err(Error::config)
                 }
             })
             .collect::<Result<Vec<_>, _>>()?;
+        if ports.contains(&0) {
+            return Err(Error::config(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid port",
+            )));
+        }
         if ports.len() > 1 && ports.len() != hosts.len() {
             return Err(Error::config(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
