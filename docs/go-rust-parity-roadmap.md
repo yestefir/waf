@@ -1,6 +1,6 @@
-# Go → Rust Eşitlik Yol Haritası
+# Rust WAF Genel Koruma Yol Haritası
 
-Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlarının Rust karşılığının bulunduğunu değil, Go davranışıyla karşılaştırma ve doğrulama işinin durumunu izler. Hiçbir modül henüz uçtan uca eşitlik denetiminden geçmiş sayılmıyor.
+`../waf-old` eski davranış ve özellik kapsamı için referanstır; hedef birebir Go eşitliği değil, Rust WAF servisinin etkili ve dayanıklı bir genel koruma katmanı olmasıdır. Aşağıdaki eski modül envanteri geçişte nelerin bulunduğunu izler. Öncelik; koruma boşlukları, güvenli hata davranışı, kaynak sınırları, gözlemlenebilirlik ve canlı entegrasyon doğrulamasıdır.
 
 ## Modül sırası ve durumu
 
@@ -29,21 +29,22 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 | 21 | `audit` | `src/audit.rs` | Kaynak karşılaştırması tamamlandı: `audit.stats` uint64 sayacı ve `request.blocked` event aboneliği/teslimi, başlangıç ve event log alanları aynı; `prefix` eksik/null ise Go gibi boş string, yalnız default config dosyasında `audit` değeri; requirement dependency açıklaması Go metadata’sıyla eşit. Canlı event delivery/lifecycle denetimi sürüyor |
 | 22 | `ip-share` | `src/ip_share/` | Push worker Go gibi bağımlı modüller bulunmadığında da çalışıp uzak batch sequence’i senkronize ediyor; startup önce optional dependency/state hazırlığını tamamlayıp sonra pull/push worker’larını başlatıyor; Go rapor adımı için 2 dakikalık toplam deadline ile PostgreSQL offender/visitor ve reputation ban-list çağrıları aynı sınıra hizalandı; kapanışta yarıda kalan push tick’i Go’daki gibi hata durumuna kaydediliyor; push/pull hataları Go gibi dakikada en çok bir kez uyarı veriyor ve tam senkron/batch sonucu loglanıyor; `ipshare.status` push alanı Go’daki üç sağlık alanıyla eşitlendi; Go’daki gibi ban/offender/visitor kaynak sorgusu hataları push adımını başarısız saymadan loglanıp eski cache korunuyor; state.json kaydetme hatasında yeni state Go gibi bellekte tutuluyor; üst düzey alanlar case-insensitive okunuyor ve ban/offender mark anahtarları ham string olarak korunuyor ve omitempty yazımı eşit (boş pending/offender_marks/reason atlanıyor); report acknowledgement alanları Go gibi tip denetiminden geçiyor ve status metni kabul kararını değiştirmiyor; trust gönderim işaretleri Go gibi yalnızca süreç belleğinde tutuluyor; visitor RPC kayıtları Go gibi case-insensitive, sıralı duplicate, null ve zero-value çözümü kullanıyor; First/Strike alanları Go time.Time.IsZero gibi yalnızca tam UTC sıfır anında boş sayılıyor; trust FIFO kuyruğu boşalmadan visitor taraması yenilenmiyor; batch kapasitesi kaldıktan sonra offender ve visitor kaynakları Go’daki sırayla okunuyor; her batch toplamasında ban kaynağı Go gibi yeniden okunuyor; visitor sayfalama 100 sayfa sınırı ve truncation davranışı Go’yla hizalandı; offender_weight=0 durumunda kullanılmayan offender ayarları Go gibi doğrulanmadan geçiliyor; mode off iken anahtar varsa Go’daki gibi config doğrulaması yapılıyor; pull_interval Go’daki gibi yalnızca 1 saniye alt sınırıyla doğrulanıyor ve timeout/pull sürelerinin kesirli saniye hassasiyeti korunuyor; attacker ve trusted listeleri aynı 2 dakikalık toplam tick sınırında Go’daki sırayla yenileniyor; cursor=0 full sync’i tamamlanana kadar atomik, delta sayfaları ise Go gibi geldikçe uygulanıyor; pull sayfa JSON’u Go gibi case-insensitive, sıralı duplicate, null ve zero-value davranışıyla çözülüyor, cursor signed int64; uzak batch sequence boş tick’te de senkronize edilip kalıcılaştırılıyor; Rust’a özgü endpoint/credential stream kilidi kaldırıldı, sequence uzlaşması Go akışına bırakıldı; config şeması Go'daki sabit endpoint ile hizalandı ve mode off iken API key/timeout doğrulama sırası Go'ya taşındı. Eski Go `main.go` `rpcOffenders` adaptörünü tanımlıyor ancak `Pusher.Offenders` alanına bağlamıyor; Rust PostgreSQL varsa bu feed’i etkinleştiriyor. Canlı rapor/retry/lifecycle denetimi bekliyor; `src/ip_share/rpc.rs` üzerinde korunması gereken kullanıcı değişikliği var |
 
-## Tamamlanma ölçütleri
+## Koruma hedefleri
 
-- Her modülün Go config alanları, varsayılanları, doğrulaması, RPC/HTTP sözleşmesi, hata/fallback davranışı ve lifecycle’ı karşılaştırılıp farklar kapatılmış olmalı.
-- Redis ve PostgreSQL wire sözleşmeleri, atomik işlemleri, tabloları, indeksleri, migration sırası ve hata davranışı Go ile eşleşmeli.
-- Proxy için IP çözümleme, kontrol sırası, telemetry, header/body streaming, WebSocket, timeout ve response inspection davranışları karşılaştırılmalı.
-- Modül manifestleri, dependency/capability açıklamaları, build çıktıları, config şablonları ve dağıtım dosyaları aynı özellik setini sunmalı.
-- Uçtan uca davranış Go referansıyla doğrulanmalı; yalnızca başarılı derleme eşitlik kanıtı sayılmaz.
+- Güvenlik kontrolleri belirsiz/bozuk girdide tutarlı ve güvenli karar vermeli; kritik koruma bağımlılıkları sessizce devre dışı kalmamalı.
+- İstek ve yanıt gövdeleri, içerik türü saldırgan tarafından seçilse bile tanımlı boyut, süre ve bellek bütçeleriyle incelenmeli.
+- Ağdan veya yerel RPC'den büyüyebilen cache, sayaç ve monitor yapıları üst sınır taşımalı.
+- IP/kimlik, rate limit, reputation, challenge, kurallar, audit ve yönetim katmanları birlikte değerlendirilip fail-open noktaları gözden geçirilmeli.
+- Performans, yanlış pozitif ve operasyonel görünürlük canlı trafik benzeri entegrasyonlarla doğrulanmalı; Go davranış farkı tek başına kusur sayılmamalı.
 
-## Sonraki işler
+## Öncelikli yol haritası
 
-1. `sdk` ve modül runtime wire/lifecycle uyumunu baştan sona denetle.
-2. `challenge` → `challenge-agear` → `maintenance` sırasıyla state, Redis ve cancellation farklarını kapat.
-3. `postgres` RPC/şema/migration denetimini yap; ardından `reputation` ve diğer depolama tüketicilerini tekrar doğrula.
-4. `rule-engine`, `proxy`, `rest-api` ve `admin` uçtan uca sözleşmelerini karşılaştır.
-5. Kalan modülleri ve deployment/build çıktısını denetle; bütün maddeler kanıtlandıktan sonra eşitlik hedefini tamamla.
+1. **İstek koruması:** body inspection atlatmalarını kapat; multipart ve streaming parser kaynak sınırlarını daralt; koruma modlarını ve boyut/süre limitlerini netleştir.
+2. **Hata politikası:** reputation, IP paylaşımı, kural motoru ve identity bağımlılıklarında kesinti davranışlarını açıkça tanımla, güvenlik kritik kontrollerde fail-closed uygula.
+3. **Kaynak tüketimi:** RPC girdileri, site/tenant anahtarları, cache'ler ve eşzamanlı işler için bellek/CPU/timeout üst sınırları koy.
+4. **Kapsam ve doğruluk:** IP spoofing, proxy header güveni, path normalization, parser uyuşmazlıkları, response/header/body kontrolleri ve IPv6 sınırlarını saldırı senaryolarıyla denetle.
+5. **İşletim:** güvenlik kararlarını metrik/audit'e bağla; config örnekleri, dağıtım ve hazır olma kontrollerini güvenli varsayılanlarla tamamla.
+6. Her aşamayı derleme ve hedefli entegrasyon doğrulamasıyla kapat; eski Go envanterini yalnızca faydalı koruma özelliği ya da uyumluluk ihtiyacı varsa geçir.
 
 ## Çalışma notları
 
@@ -221,3 +222,5 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 - Rule-engine config’inde eksik/null `rules_dir` module directory zero-value’suna, eksik/null/negatif `max_inspect_bytes` Go `int64` zero-value üzerinden aynı aralık hatasına düşüyor; unsupported severity hata değeri Unicode lower-case ile yazılıyor.
 - Concurrent rule reload sırasında Rust her inspect için tek immutable snapshot kullanıyor; Go aşamalar arasında farklı snapshot görebiliyor. İstek içi tutarlılığı bozacak Go yarışını kopyalamıyoruz.
 - Proxy `/__waf/modules` tüm method’larda çalışıyor ve site `allowed_paths` filtresinden geçiyor; unknown-host plain-text nosniff header’ları, X-Forwarded-For peer zinciri ve trusted X-Forwarded-Proto değeri Go akışına hizalandı.
+- Admin query parsing Go `url.ParseQuery` gibi semicolon içeren pair’leri atlıyor, 10.000 parametre üstünde boş values döndürüyor, `+`/percent decode hatalarını yok sayıyor ve yinelenen değerlerin ilkini kullanıyor.
+- Admin identity-link public IP kontrolü Go `netip.Addr` gibi IPv4-mapped adresleri unmap ediyor, IPv4/IPv6 multicast’i ve private/loopback/link-local/unspecified/broadcast adreslerini reddediyor.

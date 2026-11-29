@@ -1441,22 +1441,89 @@ fn valid_account_ref(value: &str) -> bool {
 }
 
 fn is_public_ip(value: &str) -> bool {
-    value.parse::<std::net::IpAddr>().is_ok_and(|ip| match ip {
-        std::net::IpAddr::V4(ip) => {
-            !ip.is_private()
-                && !ip.is_loopback()
-                && !ip.is_link_local()
-                && !ip.is_unspecified()
-                && !ip.is_broadcast()
-        }
-        std::net::IpAddr::V6(ip) => {
-            !ip.is_loopback()
-                && !ip.is_unique_local()
-                && !ip.is_unicast_link_local()
-                && !ip.is_unspecified()
-                && ip.segments()[0] & 0xe000 != 0
+    value.parse::<std::net::IpAddr>().is_ok_and(|ip| {
+        let ip = match ip {
+            std::net::IpAddr::V6(ip) => ip
+                .to_ipv4_mapped()
+                .map(std::net::IpAddr::V4)
+                .unwrap_or(std::net::IpAddr::V6(ip)),
+            ip => ip,
+        };
+        match ip {
+            std::net::IpAddr::V4(ip) => {
+                let octets = ip.octets();
+                !ip.is_private()
+                    && !ip.is_loopback()
+                    && !ip.is_link_local()
+                    && !ip.is_unspecified()
+                    && !ip.is_broadcast()
+                    && !ip.is_multicast()
+                    && !(octets[0] == 100 && (64..=127).contains(&octets[1]))
+            }
+            std::net::IpAddr::V6(ip) => {
+                !ip.is_loopback()
+                    && !ip.is_unique_local()
+                    && !ip.is_unicast_link_local()
+                    && !ip.is_unspecified()
+                    && !ip.is_multicast()
+            }
         }
     })
+}
+
+fn query_values(url: &url::Url) -> BTreeMap<String, Vec<String>> {
+    let Some(query) = url.query() else {
+        return BTreeMap::new();
+    };
+    if query.split('&').count() > 10_000 {
+        return BTreeMap::new();
+    }
+    let mut values = BTreeMap::<String, Vec<String>>::new();
+    for pair in query.split('&') {
+        if pair.is_empty() || pair.contains(';') {
+            continue;
+        }
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if key.is_empty() {
+            continue;
+        }
+        let (Some(key), Some(value)) = (query_unescape(key), query_unescape(value)) else {
+            continue;
+        };
+        values.entry(key).or_default().push(value);
+    }
+    values
+}
+
+fn query_unescape(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'+' => {
+                decoded.push(b' ');
+                index += 1;
+            }
+            b'%' => {
+                let high = *bytes.get(index + 1)?;
+                let low = *bytes.get(index + 2)?;
+                let digit = |byte| match byte {
+                    b'0'..=b'9' => Some(byte - b'0'),
+                    b'a'..=b'f' => Some(byte - b'a' + 10),
+                    b'A'..=b'F' => Some(byte - b'A' + 10),
+                    _ => None,
+                };
+                decoded.push((digit(high)? << 4) | digit(low)?);
+                index += 3;
+            }
+            byte => {
+                decoded.push(byte);
+                index += 1;
+            }
+        }
+    }
+    Some(String::from_utf8_lossy(&decoded).into_owned())
 }
 
 fn query_number(
@@ -1466,11 +1533,8 @@ fn query_number(
     min: i64,
     max: i64,
 ) -> Result<i64, String> {
-    let Some(value) = url
-        .query_pairs()
-        .find(|(name, _)| name == key)
-        .map(|(_, value)| value.into_owned())
-    else {
+    let values = query_values(url);
+    let Some(value) = values.get(key).and_then(|values| values.first()) else {
         return Ok(default);
     };
     if value.is_empty() {
@@ -1486,8 +1550,9 @@ fn query_number(
 }
 
 fn query_value_str(url: &url::Url, key: &str) -> String {
-    url.query_pairs()
-        .find(|(name, _)| name == key)
-        .map(|(_, value)| value.into_owned())
+    query_values(url)
+        .get(key)
+        .and_then(|values| values.first())
+        .cloned()
         .unwrap_or_default()
 }

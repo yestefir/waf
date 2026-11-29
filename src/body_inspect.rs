@@ -7,7 +7,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 const STEP: usize = 32 * 1024;
-const HEADER_LIMIT: usize = 10 * 1024 * 1024;
+const HEADER_LIMIT: usize = 64 * 1024;
 const MAX_PART_HEADERS: usize = 10_000;
 const WINDOW: usize = 256 * 1024;
 const OVERLAP: usize = 4096;

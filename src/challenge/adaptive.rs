@@ -21,6 +21,9 @@ const BUCKET_NS: i64 = 5_000_000_000;
 const NS_PER_SECOND: i64 = 1_000_000_000;
 const NS_PER_MILLISECOND: i64 = 1_000_000;
 const MAX_OFFENDERS: usize = 1_024;
+const MAX_MONITORS: usize = 1_024;
+const MAX_SITE_BYTES: usize = 253;
+const MAX_WINDOW_SECONDS: i64 = 3_600;
 const DIRTY_DELTA: u32 = 64;
 const WARMUP: u64 = 12;
 const LABELS: [&str; 4] = ["normal", "elevated", "attack", "severe"];
@@ -146,6 +149,9 @@ impl Config {
         if self.window_seconds <= 0 || self.window_ns() <= 0 {
             self.window_seconds = defaults.window_seconds;
         }
+        if self.window_seconds > MAX_WINDOW_SECONDS {
+            self.window_seconds = defaults.window_seconds;
+        }
         if self.cooldown_seconds <= 0 || self.cooldown_ns() <= 0 {
             self.cooldown_seconds = defaults.cooldown_seconds;
         }
@@ -162,6 +168,7 @@ impl Config {
 
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.window_seconds <= 0
+            || self.window_seconds > MAX_WINDOW_SECONDS
             || self.cooldown_seconds <= 0
             || self.eval_interval_ms <= 0
             || self.window_ns() <= 0
@@ -253,12 +260,20 @@ impl Controller {
         }
     }
 
-    fn monitor(&self, site: &str) -> Arc<Monitor> {
+    fn monitor(&self, site: &str) -> Option<Arc<Monitor>> {
+        if site.is_empty() || site.len() > MAX_SITE_BYTES {
+            return None;
+        }
         let mut monitors = self.monitors.write().expect("adaptive sites");
-        monitors
-            .entry(site.to_owned())
-            .or_insert_with(|| Arc::new(Monitor::new(now_ns(), &self.config)))
-            .clone()
+        if let Some(monitor) = monitors.get(site) {
+            return Some(monitor.clone());
+        }
+        if monitors.len() >= MAX_MONITORS {
+            return None;
+        }
+        let monitor = Arc::new(Monitor::new(now_ns(), &self.config));
+        monitors.insert(site.to_owned(), monitor.clone());
+        Some(monitor)
     }
 
     fn visitors(&self, ip: &str) -> std::sync::MutexGuard<'_, HashMap<String, Visitor>> {
@@ -277,7 +292,9 @@ impl Controller {
     }
 
     pub fn observe_raw(&self, site: &str, ip: &str, kind: Observation) {
-        let monitor = self.monitor(site);
+        let Some(monitor) = self.monitor(site) else {
+            return;
+        };
         self.observe_on(&monitor, (!ip.is_empty()).then(|| ip.to_owned()), kind);
     }
 
@@ -361,7 +378,9 @@ impl Controller {
 
     pub fn decide(&self, site: &str, always: bool, base: u32) -> Decision {
         let now = now_ns();
-        let monitor = self.monitor(site);
+        let Some(monitor) = self.monitor(site) else {
+            return Decision::fixed(always, base);
+        };
         monitor.evaluate(now, &self.config);
         self.decision_for(&monitor.state.lock().expect("adaptive site"), always, base)
     }

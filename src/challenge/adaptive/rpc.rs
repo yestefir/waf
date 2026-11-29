@@ -204,10 +204,15 @@ struct Gear {
 
 impl Service {
     fn monitor(&self, site: &str) -> Result<Arc<super::Monitor>, Status> {
-        if site.is_empty() {
-            return Err(Status::unknown("site is required"));
-        }
-        Ok(self.controller.monitor(site))
+        self.controller.monitor(site).ok_or_else(|| {
+            if site.is_empty() {
+                Status::unknown("site is required")
+            } else if site.len() > super::MAX_SITE_BYTES {
+                Status::invalid_argument("site is too long")
+            } else {
+                Status::resource_exhausted("adaptive site limit reached")
+            }
+        })
     }
 
     fn decide(&self, request: Request) -> Result<Gear, Status> {

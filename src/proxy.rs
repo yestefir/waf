@@ -692,7 +692,7 @@ pub async fn handle(
                     .await;
                 }
                 Ok(_) => {}
-                Err(error) => tracing::debug!(code = %error.code(), "IP share check failed open"),
+                Err(error) => return module_unavailable("ip-share", error),
             }
         }
         if &target_uri != request.uri() {
@@ -1112,14 +1112,9 @@ pub async fn handle(
         );
     }
 
-    let binary = media == "application/octet-stream"
-        || ["image/", "audio/", "video/"]
-            .iter()
-            .any(|prefix| media.starts_with(prefix));
     let inspect_body = inspect_requests
         && body_present
-        && (modules.is_some() || rules.has_request_body_rules(&scope))
-        && !binary;
+        && (modules.is_some() || rules.has_request_body_rules(&scope));
     let mut boundary = None;
     if inspect_requests && body_present {
         let content_type = if let Some(value) = parts.headers.get(header::CONTENT_TYPE) {
