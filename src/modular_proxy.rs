@@ -51,7 +51,7 @@ struct ModuleConfig {
     idle_timeout: Option<String>,
     response_header_timeout: Option<String>,
     upload_timeout: Option<String>,
-    max_buffered_body_bytes: Option<usize>,
+    max_buffered_body_bytes: Option<i64>,
     response_scan_bytes: Option<i64>,
     admin_token_env: Option<String>,
     #[serde(flatten)]
@@ -147,10 +147,10 @@ impl ModuleConfig {
             }
         }
         if let Some(bytes) = self.max_buffered_body_bytes.filter(|bytes| *bytes != 0) {
-            if bytes > 16 << 20 {
-                return Err("max_buffered_body_bytes exceeds 16 MiB".into());
+            if !(1..=16 * 1024 * 1024).contains(&bytes) {
+                return Err("max_buffered_body_bytes must be 1..16777216".into());
             }
-            self.config.limits.request_inspection_bytes = bytes;
+            self.config.limits.request_inspection_bytes = usize::try_from(bytes)?;
         }
         if let Some(bytes) = self.response_scan_bytes.filter(|bytes| *bytes != 0) {
             self.config.limits.response_inspection_bytes = usize::try_from(bytes.max(0))?;
