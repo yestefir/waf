@@ -113,6 +113,10 @@ pub struct Postgres {
     pub retention_days: i32,
     pub purge_interval_minutes: u32,
     pub migrations_run: bool,
+    pub migrations_allow_drift: bool,
+    pub migrations_table: String,
+    pub migrations_lock_timeout_seconds: i64,
+    pub migrations_timeout_seconds: i64,
 }
 
 impl Default for Postgres {
@@ -122,6 +126,10 @@ impl Default for Postgres {
             retention_days: 90,
             purge_interval_minutes: 60,
             migrations_run: true,
+            migrations_allow_drift: false,
+            migrations_table: "waf_migrations".into(),
+            migrations_lock_timeout_seconds: 60,
+            migrations_timeout_seconds: 600,
         }
     }
 }
@@ -440,6 +448,15 @@ impl Default for UpstreamPool {
     }
 }
 
+pub(crate) fn valid_migration_table(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    (1..=63).contains(&bytes.len())
+        && matches!(bytes[0], b'a'..=b'z' | b'_')
+        && bytes[1..]
+            .iter()
+            .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'_'))
+}
+
 impl Config {
     pub fn load(path: &str) -> Result<Self, Box<dyn std::error::Error>> {
         let selected = PathBuf::from(path);
@@ -467,6 +484,13 @@ impl Config {
             return Err(
                 "postgres retention_days and purge_interval_minutes must be positive".into(),
             );
+        }
+        if !valid_migration_table(&self.postgres.migrations_table) {
+            return Err(format!(
+                "config: database.migrations_table {:?} is not a valid lowercase identifier",
+                self.postgres.migrations_table
+            )
+            .into());
         }
         if self.sites.is_empty() {
             return Err("configuration must define at least one site".into());

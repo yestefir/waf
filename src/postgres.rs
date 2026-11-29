@@ -12,7 +12,7 @@ use std::{
 use serde::Serialize;
 use serde_json::Value;
 use sqlx::{
-    ConnectOptions, Connection, PgPool,
+    AssertSqlSafe, ConnectOptions, Connection, PgPool,
     postgres::{PgConnectOptions, PgConnection, PgPoolOptions},
     types::Json,
 };
@@ -89,11 +89,38 @@ const FLUSH_ATTEMPTS: usize = 3;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(10);
 const RETENTION_TIMEOUT: Duration = Duration::from_secs(30);
-const MIGRATION_TIMEOUT: Duration = Duration::from_secs(10 * 60);
-const MIGRATION_LOCK_TIMEOUT: Duration = Duration::from_secs(60);
+#[derive(Clone)]
+struct MigrationSettings {
+    allow_drift: bool,
+    table: String,
+    lock_timeout: Duration,
+    timeout: Duration,
+}
 
-async fn acquire_migration_lock(connection: &mut PgConnection) -> Result<(), sqlx::Error> {
-    let deadline = std::time::Instant::now() + MIGRATION_LOCK_TIMEOUT;
+impl MigrationSettings {
+    fn from_config(cfg: &config::Postgres) -> Self {
+        Self {
+            allow_drift: cfg.migrations_allow_drift,
+            table: cfg.migrations_table.clone(),
+            lock_timeout: Duration::from_secs(if cfg.migrations_lock_timeout_seconds > 0 {
+                cfg.migrations_lock_timeout_seconds as u64
+            } else {
+                60
+            }),
+            timeout: Duration::from_secs(if cfg.migrations_timeout_seconds > 0 {
+                cfg.migrations_timeout_seconds as u64
+            } else {
+                600
+            }),
+        }
+    }
+}
+
+async fn acquire_migration_lock(
+    connection: &mut PgConnection,
+    timeout: Duration,
+) -> Result<(), sqlx::Error> {
+    let deadline = std::time::Instant::now() + timeout;
     let mut waiting_logged = false;
     loop {
         let acquired: bool =
@@ -104,12 +131,20 @@ async fn acquire_migration_lock(connection: &mut PgConnection) -> Result<(), sql
             return Ok(());
         }
         if !waiting_logged {
-            tracing::info!("migrate: another instance is migrating, waiting up to 60s");
+            tracing::info!(
+                timeout_seconds = timeout.as_secs(),
+                "migrate: another instance is migrating, waiting up to {}s",
+                timeout.as_secs()
+            );
             waiting_logged = true;
         }
         if std::time::Instant::now() >= deadline {
             return Err(sqlx::Error::Protocol(
-                "migrate: timed out after 60s waiting for the migration lock".into(),
+                format!(
+                    "migrate: timed out after {}s waiting for the migration lock",
+                    timeout.as_secs()
+                )
+                .into(),
             ));
         }
         time::sleep(Duration::from_millis(250)).await;
@@ -118,7 +153,7 @@ async fn acquire_migration_lock(connection: &mut PgConnection) -> Result<(), sql
 
 #[derive(Serialize)]
 pub(crate) struct MigrationSummary {
-    table: &'static str,
+    table: String,
     clean: bool,
     applied: Vec<MigrationItem>,
     pending: Vec<MigrationItem>,
@@ -160,6 +195,7 @@ pub struct Database {
     max_connections: u32,
     min_idle_connections: u32,
     health_check_period: Duration,
+    migrations: MigrationSettings,
     queue: mpsc::Sender<Arc<Event>>,
     pending_requests: AtomicU64,
     migrated: AtomicBool,
@@ -337,6 +373,9 @@ fn parse_keyword_value(input: &str) -> Result<BTreeMap<String, String>, &'static
 pub fn options(cfg: &config::Postgres) -> Result<Option<ConnectionOptions>, &'static str> {
     if cfg.url.is_empty() {
         return Ok(None);
+    }
+    if !config::valid_migration_table(&cfg.migrations_table) {
+        return Err("database.migrations_table is not a valid lowercase identifier");
     }
     let invalid = "postgres.url must be a valid PostgreSQL URL";
     let mut url = if cfg.url.starts_with("postgres://") || cfg.url.starts_with("postgresql://") {
@@ -553,6 +592,7 @@ impl Database {
         let max_connections = options.max_connections;
         let min_idle_connections = options.min_idle_connections;
         let health_check_period = options.health_check_period;
+        let migrations = MigrationSettings::from_config(cfg);
         let pool = PgPoolOptions::new()
             .max_connections(options.max_connections)
             .min_connections(options.min_connections)
@@ -587,6 +627,7 @@ impl Database {
             max_connections,
             min_idle_connections,
             health_check_period,
+            migrations: migrations.clone(),
             queue,
             pending_requests: AtomicU64::new(0),
             migrated: AtomicBool::new(false),
@@ -600,6 +641,7 @@ impl Database {
             cfg.retention_days,
             Duration::from_secs(u64::from(cfg.purge_interval_minutes) * 60),
             cfg.migrations_run,
+            migrations,
             startup_tx,
         ));
         (
@@ -977,14 +1019,16 @@ impl Database {
 
     pub async fn migration_summary(&self) -> Result<MigrationSummary, sqlx::Error> {
         time::timeout(QUERY_TIMEOUT, async {
+            let table = &self.migrations.table;
             let exists: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
-                .bind("waf_migrations")
+                .bind(table)
                 .fetch_one(&self.pool)
                 .await?;
             let rows = if exists {
                 sqlx::query_as::<_, (i64, String, String, ::time::OffsetDateTime, i32)>(
-                    "SELECT id, name, checksum, applied_at, duration_ms
-                     FROM waf_migrations ORDER BY id",
+                    AssertSqlSafe(format!(
+                        "SELECT id, name, checksum, applied_at, duration_ms FROM {table} ORDER BY id"
+                    )),
                 )
                 .fetch_all(&self.pool)
                 .await?
@@ -1033,7 +1077,7 @@ impl Database {
                 }
             }
             Ok(MigrationSummary {
-                table: "waf_migrations",
+                table: table.clone(),
                 clean: pending.is_empty() && drifted.is_empty(),
                 applied,
                 pending,
@@ -1067,32 +1111,32 @@ impl Database {
     }
 
     async fn migrate_locked(&self, connection: &mut PgConnection) -> Result<(), sqlx::Error> {
-        acquire_migration_lock(connection).await?;
+        acquire_migration_lock(connection, self.migrations.lock_timeout).await?;
+        let table = &self.migrations.table;
         let mut tx = connection.begin().await?;
-        sqlx::raw_sql(
-            "SET LOCAL statement_timeout = '10min';
-             CREATE TABLE IF NOT EXISTS waf_rust_migrations (
+        sqlx::raw_sql(AssertSqlSafe(format!(
+            "CREATE TABLE IF NOT EXISTS waf_rust_migrations (
                  version BIGINT PRIMARY KEY,
                  checksum BYTEA NOT NULL
              );
              ALTER TABLE waf_rust_migrations ADD COLUMN IF NOT EXISTS applied_at TIMESTAMPTZ,
                  ADD COLUMN IF NOT EXISTS duration_ms BIGINT;
-             CREATE TABLE IF NOT EXISTS waf_migrations (
+             CREATE TABLE IF NOT EXISTS {table} (
                  id BIGINT PRIMARY KEY,
                  name TEXT NOT NULL,
                  checksum TEXT NOT NULL,
                  applied_at TIMESTAMPTZ NOT NULL DEFAULT now(),
                  duration_ms INTEGER NOT NULL DEFAULT 0
-             );",
-        )
+             );"
+        )))
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
 
         let mut tx = connection.begin().await?;
-        let applied_go = sqlx::query_as::<_, (i64, String, String)>(
-            "SELECT id, name, checksum FROM waf_migrations ORDER BY id",
-        )
+        let applied_go = sqlx::query_as::<_, (i64, String, String)>(AssertSqlSafe(format!(
+            "SELECT id, name, checksum FROM {table} ORDER BY id"
+        )))
         .fetch_all(&mut *tx)
         .await?;
         for (id, applied_name, applied_checksum) in applied_go {
@@ -1101,9 +1145,14 @@ impl Database {
                     if !applied_name.eq_ignore_ascii_case(expected_name)
                         || applied_checksum != *expected_checksum =>
                 {
-                    return Err(sqlx::Error::Protocol(format!(
+                    let detail = format!(
                         "Go migration {id} {expected_name} differs from the applied migration"
-                    )));
+                    );
+                    if self.migrations.allow_drift {
+                        tracing::warn!(%detail, "PostgreSQL migration drift is allowed");
+                    } else {
+                        return Err(sqlx::Error::Protocol(detail));
+                    }
                 }
                 None => tracing::warn!(
                     id,
@@ -1117,9 +1166,6 @@ impl Database {
 
         for &(version, _, migration) in MIGRATIONS {
             let mut tx = connection.begin().await?;
-            sqlx::raw_sql("SET LOCAL statement_timeout = '10min';")
-                .execute(&mut *tx)
-                .await?;
             let checksum = migration_checksum(migration);
             let applied: Option<Vec<u8>> =
                 sqlx::query_scalar("SELECT checksum FROM waf_rust_migrations WHERE version = $1")
@@ -1128,9 +1174,12 @@ impl Database {
                     .await?;
             if let Some(applied) = applied {
                 if applied != checksum.as_ref() {
-                    return Err(sqlx::Error::Protocol(format!(
-                        "migration {version} checksum mismatch"
-                    )));
+                    let detail = format!("migration {version} checksum mismatch");
+                    if self.migrations.allow_drift {
+                        tracing::warn!(%detail, "PostgreSQL migration drift is allowed");
+                    } else {
+                        return Err(sqlx::Error::Protocol(detail));
+                    }
                 }
             } else {
                 let started = std::time::Instant::now();
@@ -1149,17 +1198,17 @@ impl Database {
         }
         for &(id, name, checksum) in GO_MIGRATIONS {
             let mut tx = connection.begin().await?;
-            sqlx::raw_sql("SET LOCAL statement_timeout = '10min';")
-                .execute(&mut *tx)
-                .await?;
-            let applied: Option<(String, String)> =
-                sqlx::query_as("SELECT name, checksum FROM waf_migrations WHERE id = $1")
-                    .bind(id)
-                    .fetch_optional(&mut *tx)
-                    .await?;
+            let applied: Option<(String, String)> = sqlx::query_as(AssertSqlSafe(format!(
+                "SELECT name, checksum FROM {table} WHERE id = $1"
+            )))
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
             match applied {
                 Some((applied_name, applied_checksum))
-                    if !applied_name.eq_ignore_ascii_case(name) || applied_checksum != checksum =>
+                    if (!applied_name.eq_ignore_ascii_case(name)
+                        || applied_checksum != checksum)
+                        && !self.migrations.allow_drift =>
                 {
                     return Err(sqlx::Error::Protocol(format!(
                         "Go migration {id} {name} differs from the applied migration"
@@ -1167,9 +1216,9 @@ impl Database {
                 }
                 Some(_) => {}
                 None => {
-                    sqlx::query(
-                        "INSERT INTO waf_migrations (id, name, checksum, duration_ms) VALUES ($1, $2, $3, 0)",
-                    )
+                    sqlx::query(AssertSqlSafe(format!(
+                        "INSERT INTO {table} (id, name, checksum, duration_ms) VALUES ($1, $2, $3, 0)"
+                    )))
                     .bind(id)
                     .bind(name)
                     .bind(checksum)
@@ -1204,6 +1253,7 @@ impl Database {
         retention_days: i32,
         purge_interval: Duration,
         migrations_run: bool,
+        migrations: MigrationSettings,
         startup: oneshot::Sender<Result<(), String>>,
     ) {
         let startup_result = tokio::select! {
@@ -1228,7 +1278,7 @@ impl Database {
                 let _ = startup.send(Err("PostgreSQL startup cancelled".to_owned()));
                 return;
             }
-            result = time::timeout(MIGRATION_TIMEOUT, self.prepare_schema(migrations_run)) => match result {
+            result = time::timeout(migrations.timeout, self.prepare_schema(migrations_run)) => match result {
                 Ok(Ok(())) => Ok(()),
                 Ok(Err(error)) => Err(error.to_string()),
                 Err(_) => Err("PostgreSQL migration timed out".to_owned()),

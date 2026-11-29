@@ -128,7 +128,17 @@ fn convert(
     }
     positive(&mut database, &mut postgres, "retention_days", 90)?;
     positive(&mut database, &mut postgres, "purge_interval_minutes", 60)?;
-    copy_same(&mut database, &mut postgres, &["migrations_run"]);
+    copy_same(
+        &mut database,
+        &mut postgres,
+        &[
+            "migrations_run",
+            "migrations_allow_drift",
+            "migrations_table",
+            "migrations_lock_timeout_seconds",
+            "migrations_timeout_seconds",
+        ],
+    );
     report(&database, "database", notices);
     insert_map(&mut output, "postgres", postgres);
 

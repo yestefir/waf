@@ -18,6 +18,26 @@ struct Config {
     retention_days: i32,
     purge_interval_minutes: i32,
     migrations_run: bool,
+    #[serde(default)]
+    migrations_allow_drift: bool,
+    #[serde(default = "default_migrations_table")]
+    migrations_table: String,
+    #[serde(default = "default_migrations_lock_timeout")]
+    migrations_lock_timeout_seconds: i64,
+    #[serde(default = "default_migrations_timeout")]
+    migrations_timeout_seconds: i64,
+}
+
+fn default_migrations_table() -> String {
+    "waf_migrations".into()
+}
+
+fn default_migrations_lock_timeout() -> i64 {
+    60
+}
+
+fn default_migrations_timeout() -> i64 {
+    600
 }
 
 impl Default for Config {
@@ -27,6 +47,10 @@ impl Default for Config {
             retention_days: 90,
             purge_interval_minutes: 60,
             migrations_run: true,
+            migrations_allow_drift: false,
+            migrations_table: default_migrations_table(),
+            migrations_lock_timeout_seconds: default_migrations_lock_timeout(),
+            migrations_timeout_seconds: default_migrations_timeout(),
         }
     }
 }
@@ -363,6 +387,10 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
             retention_days,
             purge_interval_minutes: purge_interval_minutes as u32,
             migrations_run: cfg.migrations_run,
+            migrations_allow_drift: cfg.migrations_allow_drift,
+            migrations_table: cfg.migrations_table,
+            migrations_lock_timeout_seconds: cfg.migrations_lock_timeout_seconds,
+            migrations_timeout_seconds: cfg.migrations_timeout_seconds,
         };
         let options =
             super::options(&pg_config)?.ok_or("PostgreSQL connection secret is missing")?;
