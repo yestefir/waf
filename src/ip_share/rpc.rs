@@ -295,9 +295,14 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
             tasks: Mutex::default(),
         });
         let inspect = state.clone();
-        host.handle_raw("ipshare.inspect", move |raw| {
+        host.handle_raw_with_presence("ipshare.inspect", move |raw, payload_present| {
             let inspect = inspect.clone();
-            async move { Ok(inspect.inspect(decode_client_ip(&raw)?.parse().ok())) }
+            async move {
+                if !payload_present {
+                    return Err(Status::unknown("unexpected end of JSON input"));
+                }
+                Ok(inspect.inspect(decode_client_ip(&raw)?.parse().ok()))
+            }
         })?;
         let service = state.clone();
         host.handle("ipshare.status", move |_| {

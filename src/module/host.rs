@@ -36,7 +36,9 @@ use super::{
 };
 
 type Service = Arc<
-    dyn Fn(Box<RawValue>, CallContext) -> BoxFuture<'static, Result<Value, Status>> + Send + Sync,
+    dyn Fn(Box<RawValue>, bool, CallContext) -> BoxFuture<'static, Result<Value, Status>>
+        + Send
+        + Sync,
 >;
 type LifecycleHook = Arc<dyn Fn(Host) -> BoxFuture<'static, Result<(), Status>> + Send + Sync>;
 type ContextLifecycleHook =
@@ -98,7 +100,7 @@ impl HostBuilder {
         let handler = Arc::new(handler);
         self.register(
             method,
-            Arc::new(move |raw, _context| {
+            Arc::new(move |raw, _payload_present, _context| {
                 let handler = handler.clone();
                 Box::pin(async move {
                     let value = serde_json::from_str::<Value>(raw.get())
@@ -118,9 +120,29 @@ impl HostBuilder {
         let handler = Arc::new(handler);
         self.register(
             method,
-            Arc::new(move |raw, _context| {
+            Arc::new(move |raw, _payload_present, _context| {
                 let handler = handler.clone();
                 Box::pin(async move { encode(handler(raw).await?) })
+            }),
+        )
+    }
+
+    pub fn handle_raw_with_presence<F, Fut, R>(
+        &mut self,
+        method: &str,
+        handler: F,
+    ) -> Result<(), String>
+    where
+        F: Fn(Box<RawValue>, bool) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<R, Status>> + Send + 'static,
+        R: Serialize + 'static,
+    {
+        let handler = Arc::new(handler);
+        self.register(
+            method,
+            Arc::new(move |raw, payload_present, _context| {
+                let handler = handler.clone();
+                Box::pin(async move { encode(handler(raw, payload_present).await?) })
             }),
         )
     }
@@ -134,7 +156,7 @@ impl HostBuilder {
         let handler = Arc::new(handler);
         self.register(
             method,
-            Arc::new(move |raw, context| {
+            Arc::new(move |raw, _payload_present, context| {
                 let handler = handler.clone();
                 Box::pin(async move {
                     let value = serde_json::from_str::<Value>(raw.get())
@@ -158,7 +180,7 @@ impl HostBuilder {
         let handler = Arc::new(handler);
         self.register(
             method,
-            Arc::new(move |raw, context| {
+            Arc::new(move |raw, _payload_present, context| {
                 let handler = handler.clone();
                 Box::pin(async move { encode(handler(context, raw).await?) })
             }),
@@ -613,7 +635,7 @@ impl Host {
             .services
             .get(&message.method)
             .ok_or_else(|| Status::unimplemented("unknown service method"))?;
-        service(message.payload, call_context).await
+        service(message.payload, message.payload_present, call_context).await
     }
 
     pub async fn serve(

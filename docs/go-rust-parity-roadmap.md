@@ -199,3 +199,5 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 - Modular proxy listener bind hataları gerçek hata ayrıntısıyla Start çağrısına dönüyor; yalnız başarıyla başladıktan sonraki Serve hataları Go gibi `Host.fail` çağırıyor.
 - `ip-share` Go main’in bağlamadığı `Pusher.Offenders` feed’ini artık çalıştırmıyor; offender config doğrulaması ve state alanları korunuyor, PostgreSQL dependency metadata’sı Go’daki `storage.postgres` ve `no_trusted_reports` değerlerine eşitlendi.
 - `ipshare.inspect` Go SDK `Request` struct’ının tamamını decode ediyor; kullanılmayan `site`/`method`/`uri`/`header` alanlarındaki geçersiz tipler de Go gibi `Unknown` decode hatası veriyor.
+- SDK envelope eksik `payload` bilgisini saklıyor; ancak normal Rust service handler’larına bu durumda `null` iletiliyor. Go `json.RawMessage` handler’ları `nil` alır; boş payload’u kabul eden ve JSON decode eden endpointler için farklar tek tek eşitlenmeli.
+- SDK raw service kaydı payload varlığını handler’a aktarabiliyor; `ipshare.inspect`, payload eksik olduğunda Go’nun `json.Unmarshal(nil, &Request)` EOF hatasını döndürüyor.
