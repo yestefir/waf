@@ -14,7 +14,7 @@ use axum::{
 use ring::hkdf;
 use serde::{
     Deserialize, Deserializer, Serialize,
-    de::{DeserializeOwned, MapAccess, Visitor},
+    de::{DeserializeOwned, IgnoredAny, MapAccess, Visitor},
 };
 use serde_json::{Value, json, value::RawValue};
 use tonic::Status;
@@ -149,6 +149,52 @@ struct Event {
     #[serde(rename = "type")]
     #[serde(deserialize_with = "super::default_on_null")]
     kind: String,
+}
+
+#[derive(Default)]
+struct GearReply {
+    required: Option<bool>,
+    difficulty: Option<i64>,
+}
+
+impl<'de> Deserialize<'de> for GearReply {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct GearReplyVisitor;
+
+        impl<'de> Visitor<'de> for GearReplyVisitor {
+            type Value = GearReply;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a challenge gear response object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut reply = GearReply::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    if key.eq_ignore_ascii_case("required") {
+                        if let Some(value) = map.next_value::<Option<bool>>()? {
+                            reply.required = Some(value);
+                        }
+                    } else if key.eq_ignore_ascii_case("difficulty") {
+                        if let Some(value) = map.next_value::<Option<i64>>()? {
+                            reply.difficulty = Some(value);
+                        }
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(reply)
+            }
+        }
+
+        deserializer.deserialize_map(GearReplyVisitor)
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -355,7 +401,7 @@ impl Service {
         if gateway && let Some(gear) = &self.gear {
             let always = self.challenge.always_for(site);
             decision = super::Decision::fixed(always, self.challenge.difficulty);
-            let reply: Value = peer_call(
+            let reply: GearReply = peer_call(
                 gear,
                 context,
                 "challenge.gear",
@@ -364,31 +410,8 @@ impl Service {
                 }),
             )
             .await?;
-            let fields = reply
-                .as_object()
-                .ok_or_else(|| Status::internal("invalid module response"))?;
-            let required = fields
-                .get("required")
-                .or_else(|| fields.get("Required"))
-                .filter(|value| !value.is_null())
-                .map(|value| {
-                    value
-                        .as_bool()
-                        .ok_or_else(|| Status::internal("invalid module response"))
-                })
-                .transpose()?
-                .unwrap_or(always);
-            let difficulty = fields
-                .get("difficulty")
-                .or_else(|| fields.get("Difficulty"))
-                .filter(|value| !value.is_null())
-                .map(|value| {
-                    value
-                        .as_i64()
-                        .ok_or_else(|| Status::internal("invalid module response"))
-                })
-                .transpose()?
-                .unwrap_or(0);
+            let required = reply.required.unwrap_or(always);
+            let difficulty = reply.difficulty.unwrap_or(0);
             if !(0..=20).contains(&difficulty) {
                 return Err(Status::unknown("invalid gear difficulty"));
             }
