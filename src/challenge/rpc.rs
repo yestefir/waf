@@ -244,14 +244,9 @@ impl Service {
     ) -> Result<super::Decision, Status> {
         let mut decision = self.challenge.decision(site);
         if gateway && let Some(gear) = &self.gear {
-            #[derive(Deserialize)]
-            struct Reply {
-                required: bool,
-                difficulty: u32,
-            }
             let always = self.challenge.always_for(site);
             decision = super::Decision::fixed(always, self.challenge.difficulty);
-            let reply: Reply = gear
+            let reply: Value = gear
                 .call_with_timeout(
                     "challenge.gear",
                     json!({
@@ -260,14 +255,39 @@ impl Service {
                     TIMEOUT,
                 )
                 .await?;
-            if reply.difficulty > 20 {
-                return Err(Status::unknown("invalid adaptive challenge difficulty"));
+            let fields = reply
+                .as_object()
+                .ok_or_else(|| Status::internal("invalid module response"))?;
+            let required = fields
+                .get("required")
+                .or_else(|| fields.get("Required"))
+                .filter(|value| !value.is_null())
+                .map(|value| {
+                    value
+                        .as_bool()
+                        .ok_or_else(|| Status::internal("invalid module response"))
+                })
+                .transpose()?
+                .unwrap_or(always);
+            let difficulty = fields
+                .get("difficulty")
+                .or_else(|| fields.get("Difficulty"))
+                .filter(|value| !value.is_null())
+                .map(|value| {
+                    value
+                        .as_i64()
+                        .ok_or_else(|| Status::internal("invalid module response"))
+                })
+                .transpose()?
+                .unwrap_or(0);
+            if !(0..=20).contains(&difficulty) {
+                return Err(Status::unknown("invalid gear difficulty"));
             }
-            decision.required = reply.required;
+            decision.required = required;
             if always {
-                decision.floor = reply.difficulty;
-            } else if reply.difficulty > 0 {
-                decision.risk_base = reply.difficulty;
+                decision.floor = difficulty as u32;
+            } else if difficulty > 0 {
+                decision.risk_base = difficulty as u32;
             }
         } else if gateway
             && !self.challenge.always_for(site)
