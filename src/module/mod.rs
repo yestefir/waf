@@ -1340,8 +1340,19 @@ impl Client {
         method: &str,
         payload: T,
     ) -> Result<R, Status> {
-        let deadline = context.deadline.map_or(Duration::from_secs(5), |deadline| {
-            deadline.saturating_duration_since(Instant::now())
+        self.call_with_context_timeout(context, method, payload, Duration::from_secs(5))
+            .await
+    }
+
+    pub async fn call_with_context_timeout<T: Serialize, R: DeserializeOwned>(
+        &self,
+        context: &CallContext,
+        method: &str,
+        payload: T,
+        timeout: Duration,
+    ) -> Result<R, Status> {
+        let deadline = context.deadline.map_or(timeout, |deadline| {
+            timeout.min(deadline.saturating_duration_since(Instant::now()))
         });
         tokio::select! {
             biased;

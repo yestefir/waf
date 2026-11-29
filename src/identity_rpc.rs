@@ -16,7 +16,7 @@ use tonic::Status;
 use waf::{
     geoip::Network,
     identity::{Claims, Signer},
-    module::{self, Client, Hooks, Manifest},
+    module::{self, CallContext, Client, Hooks, Manifest},
 };
 
 #[derive(Deserialize)]
@@ -136,9 +136,9 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
             last_warning: AtomicI64::new(0),
         });
         let asserting = service.clone();
-        host.handle("identity.assert", move |value| {
+        host.handle_with_context("identity.assert", move |context, value| {
             let service = asserting.clone();
-            async move { assertion(&service, value).await }
+            async move { assertion(&service, &context, value).await }
         })?;
         let verifying = service.clone();
         host.handle("identity.verify", move |value| {
@@ -184,7 +184,11 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
     .await
 }
 
-async fn assertion(service: &Service, value: Value) -> Result<Value, Status> {
+async fn assertion(
+    service: &Service,
+    context: &CallContext,
+    value: Value,
+) -> Result<Value, Status> {
     let request: AssertionRequest = serde_json::from_value(value)
         .map_err(|_| Status::invalid_argument("invalid identity assertion request"))?;
     let ip = request
@@ -202,7 +206,12 @@ async fn assertion(service: &Service, value: Value) -> Result<Value, Status> {
     };
     if let Some(geoip) = geoip {
         let result = geoip
-            .call_with_timeout::<_, Value>("geo.lookup", json!({"ip":claims.ip}), service.timeout)
+            .call_with_context_timeout::<_, Value>(
+                context,
+                "geo.lookup",
+                json!({"ip":claims.ip}),
+                service.timeout,
+            )
             .await
             .and_then(|value| {
                 serde_json::from_value::<GeoLookup>(value)
@@ -229,7 +238,8 @@ async fn assertion(service: &Service, value: Value) -> Result<Value, Status> {
     }
     if let Some(postgres) = postgres {
         let result = postgres
-            .call_with_timeout::<_, Value>(
+            .call_with_context_timeout::<_, Value>(
+                context,
                 "postgres.visitors.touch",
                 json!({"ip":claims.ip}),
                 service.timeout,
