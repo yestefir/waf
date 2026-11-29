@@ -194,7 +194,7 @@ impl Reporter {
         for _ in 0..budget {
             let now = OffsetDateTime::now_utc();
             let bans = match &self.reputation {
-                Some(peer) => Some(peer.list().await),
+                Some(peer) => Some(peer.list_with_timeout(RPC_TIMEOUT).await),
                 None => None,
             };
             let mut active = BTreeSet::new();

@@ -59,12 +59,16 @@ impl Peer {
             .is_ok_and(|status| status.ready)
     }
 
-    pub async fn list(&self) -> Result<Vec<Ban>, Status> {
+    pub async fn list_with_timeout(&self, timeout: Duration) -> Result<Vec<Ban>, Status> {
         let result: Option<Vec<Ban>> = self
             .client
-            .call_with_timeout("reputation.bans.list", (), TIMEOUT)
+            .call_with_timeout("reputation.bans.list", (), timeout)
             .await?;
         Ok(result.unwrap_or_default())
+    }
+
+    pub async fn list(&self) -> Result<Vec<Ban>, Status> {
+        self.list_with_timeout(self.timeout).await
     }
 
     pub async fn add(&self, ip: IpAddr, reason: &str, hours: i32) -> Result<(), Status> {
