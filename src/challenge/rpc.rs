@@ -17,6 +17,7 @@ use serde::{
     de::{DeserializeOwned, IgnoredAny, MapAccess, Visitor},
 };
 use serde_json::{Value, json, value::RawValue};
+use tokio_util::sync::CancellationToken;
 use tonic::Status;
 use waf::module::{
     self, CallContext, Client, Hooks, Manifest, ModuleStatus,

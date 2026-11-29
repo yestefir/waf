@@ -409,7 +409,7 @@ impl Verifier {
                 continue;
             }
             match tokio::net::lookup_host((host.trim_end_matches('.'), 0)).await {
-                Ok(confirmed) => {
+                Ok(mut confirmed) => {
                     if confirmed.any(|address| ip == address.ip().to_canonical()) {
                         return Outcome::Verified;
                     }
