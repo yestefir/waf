@@ -10,7 +10,7 @@ use std::time::Duration;
 
 impl PgConnectOptions {
     pub(crate) fn parse_from_url(url: &Url) -> Result<Self, Error> {
-        let mut options = Self::new_without_pgpass();
+        let mut options = Self::new_without_pgpass_raw();
 
         if let Some(host) = url.host_str() {
             let host_decoded = percent_decode_str(host);
@@ -66,7 +66,12 @@ impl PgConnectOptions {
                 "sslsni" => options.ssl_options.enable_sni = value == "1",
 
                 "sslrootcert" | "ssl-root-cert" | "ssl-ca" => {
-                    options = options.ssl_root_cert(&*value);
+                    if value == "system" {
+                        options.ssl_options.ssl_root_cert = None;
+                        options.ssl_options.ssl_root_cert_system = true;
+                    } else {
+                        options = options.ssl_root_cert(&*value);
+                    }
                 }
 
                 "sslcert" | "ssl-cert" => options = options.ssl_client_cert(&*value),
@@ -156,6 +161,8 @@ impl PgConnectOptions {
                 }
             }
         }
+
+        options.apply_system_root_cert();
 
         let hosts = url
             .query_pairs()
@@ -330,7 +337,9 @@ impl PgConnectOptions {
             url_query.append_pair("sslsni", "0");
         }
 
-        if let Some(ssl_root_cert) = &self.ssl_options.ssl_root_cert {
+        if self.ssl_options.ssl_root_cert_system {
+            url_query.append_pair("sslrootcert", "system");
+        } else if let Some(ssl_root_cert) = &self.ssl_options.ssl_root_cert {
             url_query.append_pair("sslrootcert", &ssl_root_cert.to_string());
         }
 

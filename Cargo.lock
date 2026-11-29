@@ -2260,6 +2260,7 @@ dependencies = [
  "percent-encoding",
  "rand",
  "rustls",
+ "rustls-native-certs",
  "serde",
  "serde_json",
  "sha2",
@@ -2270,7 +2271,6 @@ dependencies = [
  "tokio-stream",
  "tracing",
  "url",
- "webpki-roots",
 ]
 
 [[package]]

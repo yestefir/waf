@@ -83,6 +83,7 @@ pub(crate) struct SslOptions {
     pub(crate) ssl_mode: PgSslMode,
     pub(crate) enable_sni: bool,
     pub(crate) ssl_root_cert: Option<CertificateInput>,
+    pub(crate) ssl_root_cert_system: bool,
     pub(crate) ssl_client_cert: Option<CertificateInput>,
     pub(crate) ssl_client_key: Option<CertificateInput>,
     pub(crate) cached_connector: Arc<OnceLock<TlsConnector>>,
@@ -129,6 +130,12 @@ impl PgConnectOptions {
     ///
     /// See the type-level documentation for details.
     pub fn new_without_pgpass() -> Self {
+        let mut options = Self::new_without_pgpass_raw();
+        options.apply_system_root_cert();
+        options
+    }
+
+    fn new_without_pgpass_raw() -> Self {
         let (default_ssl_client_cert, default_ssl_client_key, default_ssl_root_cert) =
             default_ssl_certificates();
         let port = var("PGPORT")
@@ -152,6 +159,8 @@ impl PgConnectOptions {
         let ssl_mode = ssl_mode_setting
             .as_deref()
             .and_then(|value| value.parse().ok());
+        let ssl_root_cert_setting = env_nonempty("PGSSLROOTCERT");
+        let ssl_root_cert_system = ssl_root_cert_setting.as_deref() == Some("system");
         let ssl_mode_error = ssl_mode_setting.filter(|_| ssl_mode.is_none());
         let enable_sni = env_nonempty("PGSSLSNI").is_none_or(|value| value == "1");
         let connect_timeout_setting = env_nonempty("PGCONNECT_TIMEOUT");
@@ -174,9 +183,14 @@ impl PgConnectOptions {
             password: env_nonempty("PGPASSWORD"),
             database,
             ssl_options: SslOptions {
-                ssl_root_cert: env_nonempty("PGSSLROOTCERT")
-                    .map(CertificateInput::from)
-                    .or_else(|| default_ssl_root_cert.map(CertificateInput::File)),
+                ssl_root_cert: if ssl_root_cert_system {
+                    None
+                } else {
+                    ssl_root_cert_setting
+                        .map(CertificateInput::from)
+                        .or_else(|| default_ssl_root_cert.map(CertificateInput::File))
+                },
+                ssl_root_cert_system,
                 ssl_client_cert: env_nonempty("PGSSLCERT")
                     .map(CertificateInput::from)
                     .or_else(|| default_ssl_client_cert.map(CertificateInput::File)),
@@ -205,6 +219,13 @@ impl PgConnectOptions {
             runtime_params: env_nonempty("PGTZ")
                 .map(|timezone| vec![("timezone".into(), timezone)])
                 .unwrap_or_default(),
+        }
+    }
+
+    pub(crate) fn apply_system_root_cert(&mut self) {
+        if self.ssl_options.ssl_root_cert_system {
+            self.ssl_options.ssl_mode = PgSslMode::VerifyFull;
+            self.ssl_mode_error = None;
         }
     }
 
@@ -387,6 +408,7 @@ impl PgConnectOptions {
     pub fn ssl_root_cert(mut self, cert: impl AsRef<Path>) -> Self {
         self.ssl_options_mut().ssl_root_cert =
             Some(CertificateInput::File(cert.as_ref().to_path_buf()));
+        self.ssl_options_mut().ssl_root_cert_system = false;
         self
     }
 
@@ -491,6 +513,7 @@ impl PgConnectOptions {
     /// ```
     pub fn ssl_root_cert_from_pem(mut self, pem_certificate: Vec<u8>) -> Self {
         self.ssl_options_mut().ssl_root_cert = Some(CertificateInput::Inline(pem_certificate));
+        self.ssl_options_mut().ssl_root_cert_system = false;
         self
     }
 
