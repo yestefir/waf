@@ -372,15 +372,11 @@ impl Store {
     }
 
     pub async fn set(&self, key: &str, value: &str, ttl: Duration) -> Result<(), Error> {
+        let key = self.key(key)?;
+        let ttl = ttl_ms(ttl)?;
         validate_value(value)?;
-        self.query(
-            redis::cmd("SET")
-                .arg(self.key(key)?)
-                .arg(value)
-                .arg("PX")
-                .arg(ttl_ms(ttl)?),
-        )
-        .await
+        self.query(redis::cmd("SET").arg(key).arg(value).arg("PX").arg(ttl))
+            .await
     }
 
     pub async fn delete(&self, key: &str) -> Result<(), Error> {
@@ -389,11 +385,13 @@ impl Store {
     }
 
     pub async fn increment(&self, key: &str, delta: i64, ttl: Duration) -> Result<i64, Error> {
+        let key = self.key(key)?;
+        let ttl = ttl_ms(ttl)?;
         if !(0..=1_000_000).contains(&delta) {
             return Err(Error::Invalid("Redis counter delta must be 0..1000000"));
         }
         let mut call = self.state.increment.prepare_invoke();
-        call.key(self.key(key)?).arg(delta).arg(ttl_ms(ttl)?);
+        call.key(key).arg(delta).arg(ttl);
         self.invoke(&call).await
     }
 
@@ -404,9 +402,11 @@ impl Store {
         value: &str,
         ttl: Duration,
     ) -> Result<bool, Error> {
+        let key = self.key(key)?;
+        let ttl = ttl_ms(ttl)?;
         validate_value(value)?;
         let mut call = self.state.compare_set.prepare_invoke();
-        call.key(self.key(key)?)
+        call.key(key)
             .arg(if expected.is_some() {
                 "present"
             } else {
@@ -414,7 +414,7 @@ impl Store {
             })
             .arg(expected.unwrap_or_default())
             .arg(value)
-            .arg(ttl_ms(ttl)?);
+            .arg(ttl);
         self.invoke(&call).await
     }
 
