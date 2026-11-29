@@ -1497,11 +1497,14 @@ impl Client {
         method: &str,
         payload: T,
     ) -> Result<R, Status> {
+        let timeout = Duration::from_secs(5);
         tokio::select! {
             biased;
             () = self.closed.cancelled() => Err(Status::unavailable("module client connection is closed")),
             () = cancellation.cancelled() => Err(Status::cancelled("context canceled")),
-            result = self.send_with_deadline(method, payload, None) => result,
+            result = tokio::time::timeout(timeout, self.send(method, payload, timeout)) => {
+                result.map_err(|_| Status::deadline_exceeded("context deadline exceeded"))?
+            }
         }
     }
 
