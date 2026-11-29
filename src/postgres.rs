@@ -756,6 +756,7 @@ impl Database {
         let mut purge = time::interval(purge_interval);
         flush.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
         purge.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+        flush.tick().await;
         loop {
             tokio::select! {
                 biased;
