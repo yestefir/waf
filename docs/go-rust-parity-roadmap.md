@@ -132,3 +132,4 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 - Challenge site override Redis okuma/yazmaları caller cancellation ve deadline’ını taşıyor.
 - Challenge verify, assess, vouch, blocked observation, trust/risk ve replay Redis çağrıları caller cancellation/deadline’ını taşıyor; storage RPC’lerinin 500 ms sınırı korunuyor.
 - Admin provider `/metrics` Content-Type başlığı Go ile aynı `text/plain; version=0.0.4` değerini ve metrik ailelerinin yazım sırasını kullanıyor.
+- Admin `PUT /internal/maintenance` başarılı yanıtı Go gibi backend cevabı yerine gönderilen `{enabled, version}` durumunu döndürüyor.

@@ -972,24 +972,21 @@ async fn dispatch(
                 return make_response(400, json!({"error":"enabled ve pozitif version gerekli"}));
             }
             let state = json!({"enabled":input["enabled"],"version":input["version"]});
-            let result = client
+            if let Err(error) = client
                 .call_with_context_timeout::<_, Value>(
                     &context,
                     "maintenance.set",
                     state.clone(),
                     timeout,
                 )
-                .await;
-            let result = match result {
-                Ok(value) => value,
-                Err(error) if error.message().contains("stale maintenance version") => {
+                .await
+            {
+                if error.message().contains("stale maintenance version") {
                     return make_response(409, json!({"error":"stale maintenance version"}));
                 }
-                Err(_) => {
-                    return make_response(503, json!({"error":"maintenance state unavailable"}));
-                }
-            };
-            (200, if result.is_null() { state } else { result })
+                return make_response(503, json!({"error":"maintenance state unavailable"}));
+            }
+            (200, state)
         }
         ("POST", "/internal/identity/link") => {
             if identity_ttl <= 0 {
