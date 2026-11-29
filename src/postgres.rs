@@ -1110,7 +1110,7 @@ impl Database {
                     .await?;
             match applied {
                 Some((applied_name, applied_checksum))
-                    if applied_name != name || applied_checksum != checksum =>
+                    if !applied_name.eq_ignore_ascii_case(name) || applied_checksum != checksum =>
                 {
                     return Err(sqlx::Error::Protocol(format!(
                         "Go migration {id} {name} differs from the applied migration"
