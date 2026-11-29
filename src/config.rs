@@ -3,7 +3,7 @@ use serde::Deserialize;
 use std::{
     collections::HashMap,
     env, fs,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
 };
 use waf::client_ip::deserialize_networks;
@@ -536,11 +536,13 @@ impl Config {
                 hosts.push("");
             } else {
                 for host in &site.hosts {
-                    if host.is_empty()
-                        || !host
+                    let valid_host = host
+                        .parse::<IpAddr>()
+                        .is_ok_and(|address| address.is_ipv6())
+                        || host
                             .parse::<http::uri::Authority>()
-                            .is_ok_and(|authority| authority.host() == host)
-                    {
+                            .is_ok_and(|authority| authority.host() == host);
+                    if host.is_empty() || !valid_host {
                         return Err(format!("site {}: invalid host {host:?}", site.name).into());
                     }
                     hosts.push(host);
@@ -647,7 +649,17 @@ impl Config {
     }
 }
 pub fn normalize_host(host: &str) -> String {
-    host.trim().trim_end_matches('.').to_ascii_lowercase()
+    let host = if let Some(bracketed) = host.strip_prefix('[') {
+        match bracketed.split_once(']') {
+            Some((host, suffix)) if suffix.is_empty() || suffix.starts_with(':') => host,
+            _ => host,
+        }
+    } else if host.matches(':').count() == 1 {
+        host.split_once(':').map_or(host, |(host, _)| host)
+    } else {
+        host
+    };
+    host.trim_end_matches('.').to_ascii_lowercase()
 }
 
 fn normalize_upstream(value: &str) -> Result<String, &'static str> {
