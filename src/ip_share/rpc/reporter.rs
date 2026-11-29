@@ -326,6 +326,7 @@ impl Reporter {
     pub(super) async fn run(mut self, status: &Status, stop: CancellationToken) {
         let mut ticker = tokio::time::interval(self.policy.interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut last_warning = None;
         loop {
             tokio::select! {
                 biased;
@@ -339,7 +340,17 @@ impl Reporter {
                     return;
                 }
                 result = tokio::time::timeout(Duration::from_secs(120), self.tick()) => {
-                    status.record(result.unwrap_or_else(|error| Err(error.into())));
+                    let result: Result<(), Error> = match result {
+                        Ok(result) => result,
+                        Err(error) => Err(Box::new(error)),
+                    };
+                    if let Err(error) = &result
+                        && last_warning.is_none_or(|last: tokio::time::Instant| last.elapsed() >= Duration::from_secs(60))
+                    {
+                        tracing::warn!(%error, "ip-share: push failed");
+                        last_warning = Some(tokio::time::Instant::now());
+                    }
+                    status.record(result);
                 }
             }
         }
@@ -542,7 +553,14 @@ impl Reporter {
             .await?;
         match status {
             StatusCode::OK => {
-                let _result: ReportResult = decode_service_struct(&body)?;
+                let result: ReportResult = decode_service_struct(&body)?;
+                tracing::info!(
+                    "ip-share: batch {} {} ({} accepted, {} rejected)",
+                    batch.seq,
+                    result.status,
+                    result.accepted,
+                    result.rejected
+                );
                 state.next_seq = next_seq(batch.seq)?;
                 state.pending = None;
                 self.save(state)

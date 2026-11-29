@@ -97,7 +97,6 @@ impl Status {
         } else {
             self.last_error.store(now, Relaxed);
             self.failures.fetch_add(1, Relaxed);
-            tracing::debug!("IP evidence reporting failed");
         }
     }
 }
@@ -131,11 +130,11 @@ pub(super) struct ReportState {
 #[serde(rename_all = "camelCase")]
 pub(super) struct ReportResult {
     #[serde(rename = "status", default, deserialize_with = "default_on_null")]
-    _status: String,
+    pub(super) status: String,
     #[serde(rename = "accepted", default, deserialize_with = "default_on_null")]
-    _accepted: isize,
+    pub(super) accepted: isize,
     #[serde(rename = "rejected", default, deserialize_with = "default_on_null")]
-    _rejected: isize,
+    pub(super) rejected: isize,
     #[serde(rename = "lastSeq", default, deserialize_with = "default_on_null")]
     _last_seq: i64,
 }
@@ -198,6 +197,7 @@ impl Lists {
         let stream = digest.finish();
         let mut ticker = tokio::time::interval(Duration::from_secs(self.push.interval_seconds));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut last_warning = None;
         loop {
             tokio::select! {
                 biased;
@@ -208,7 +208,14 @@ impl Lists {
                 biased;
                 _ = stop.wait_for(|stop| *stop) => return,
                 result = tokio::time::timeout(Duration::from_secs(120), self.push_tick(&database, stream.as_ref())) => {
-                    self.push_status.record(result.unwrap_or_else(|error| Err(error.into())));
+                    let result = result.unwrap_or_else(|error| Err(error.into()));
+                    if let Err(error) = &result
+                        && last_warning.is_none_or(|last: tokio::time::Instant| last.elapsed() >= Duration::from_secs(60))
+                    {
+                        tracing::warn!(%error, "ip-share: push failed");
+                        last_warning = Some(tokio::time::Instant::now());
+                    }
+                    self.push_status.record(result);
                 }
             }
         }
@@ -300,7 +307,14 @@ impl Lists {
             .await?;
         match status {
             StatusCode::OK => {
-                let _result: ReportResult = decode_service_struct(&body)?;
+                let result: ReportResult = decode_service_struct(&body)?;
+                tracing::info!(
+                    "ip-share: batch {} {} ({} accepted, {} rejected)",
+                    seq,
+                    result.status,
+                    result.accepted,
+                    result.rejected
+                );
                 let next = seq.checked_add(1).ok_or("IP report sequence exhausted")?;
                 sqlx::query("UPDATE waf_rust_ip_share_reports SET next_seq = $2, pending = NULL WHERE stream = $1")
                     .bind(stream).bind(next).execute(tx.as_mut()).await?;

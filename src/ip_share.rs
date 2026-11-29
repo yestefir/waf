@@ -256,6 +256,7 @@ impl Lists {
     pub async fn run(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
         let mut tick = tokio::time::interval(self.interval);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut last_warning = None;
         loop {
             tokio::select! {
                 biased;
@@ -274,7 +275,12 @@ impl Lists {
                 if let Err(reason) = result {
                     self.last_error.store(now, Relaxed);
                     self.failures.fetch_add(1, Relaxed);
-                    tracing::debug!(reason, "shared IP list refresh failed");
+                    if last_warning.is_none_or(|last: tokio::time::Instant| {
+                        last.elapsed() >= Duration::from_secs(60)
+                    }) {
+                        tracing::warn!(reason, "ip-share: pull failed");
+                        last_warning = Some(tokio::time::Instant::now());
+                    }
                 } else {
                     self.last_ok.store(now, Relaxed);
                 }
@@ -314,7 +320,9 @@ impl Lists {
             cursor = page.cursor;
             if !page.more {
                 if let Some(next) = staging {
+                    let count = next.ips.len();
                     list.store(Arc::new(next));
+                    tracing::info!("ip-share: {name} list synchronised ({count} entries)");
                 }
                 return Ok(());
             }
