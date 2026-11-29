@@ -315,16 +315,24 @@ fn input<T: DeserializeOwned>(value: Value) -> Result<T, Status> {
 
 pub(crate) async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
     let mut manifest = Manifest::new("challenge-agear", "1.1.0");
-    manifest.description = "Adaptive challenge difficulty and visitor history".into();
+    manifest.description = "Adaptive challenge gear and visitor reputation (prototype)".into();
     manifest.capabilities = METHODS.map(str::to_owned).into();
     manifest.subscriptions = vec!["request.blocked".into()];
     manifest.optional.insert("postgres".into(), "^1.0.0".into());
     manifest.requirements = Some(json!({
         "module": "challenge-agear", "name": "Challenge Adaptive Gear", "provides": manifest.capabilities,
-        "dependencies": [{"module": "postgres", "required": false, "version": "^1.0.0",
-            "active_when_missing": true, "fallback_behavior": "memory_only_history",
-            "capabilities_used": ["postgres.visitors.cursor", "postgres.visitors.load-page",
-                "postgres.visitors.changes-page", "postgres.visitors.save", "postgres.visitors.purge"]}],
+        "description": "Adaptive challenge difficulty gears (0-3) and visitor reputation tracking",
+        "dependencies": [
+            {"module": "events", "required": false, "version": "^1.0.0",
+                "active_when_missing": true, "fallback_behavior": "drop_events",
+                "capabilities_used": ["events.store"],
+                "description": "Optional event publisher for gear change notifications."},
+            {"module": "postgres", "required": false, "version": "^1.0.0",
+                "active_when_missing": true, "fallback_behavior": "memory_only_history",
+                "capabilities_used": ["postgres.visitors.load-page", "postgres.visitors.changes-page",
+                    "postgres.visitors.save", "postgres.visitors.purge"],
+                "description": "Optional shared visitor history. Without it known-visitor history lives in memory and is lost on restart; with it the history survives restarts and is shared by every instance."}
+        ],
         "subscribes": manifest.subscriptions, "consumers": ["challenge", "proxy", "rest-api"],
     }));
     module::run_with_args(manifest, args, |host| {
