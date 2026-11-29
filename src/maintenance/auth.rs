@@ -79,14 +79,9 @@ impl Authorizer {
             || !endpoint.username().is_empty()
             || endpoint.password().is_some()
             || endpoint.fragment().is_some()
-            || !(endpoint.scheme() == "https"
-                || endpoint.scheme() == "http"
-                    && matches!(
-                        endpoint.host_str(),
-                        Some("localhost" | "127.0.0.1" | "[::1]")
-                    ))
+            || !matches!(endpoint.scheme(), "http" | "https")
         {
-            return Err("maintenance.auth_url requires HTTPS or a loopback HTTP endpoint".into());
+            return Err("invalid maintenance.auth_url".into());
         }
         if config.access_cookie.is_empty()
             || !config
@@ -109,7 +104,6 @@ impl Authorizer {
         Ok(Some(Self {
             client: Client::builder()
                 .timeout(Duration::from_millis(800))
-                .redirect(reqwest::redirect::Policy::none())
                 .build()?,
             endpoint,
             token: secret("WAF_MAINTENANCE_AUTH_TOKEN", auth_token)?,
