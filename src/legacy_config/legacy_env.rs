@@ -325,6 +325,7 @@ const FIELDS: &[(&str, &[&str], Kind)] = &[
         &["WAF_BLOCKED_USER_AGENTS"],
         List,
     ),
+    ("limits.max_connections", &["WAF_MAX_CONNECTIONS"], Int),
     ("limits.max_body_bytes", &["WAF_MAX_BODY_BYTES"], Int),
     (
         "limits.max_nextjs_action_body_bytes",

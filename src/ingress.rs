@@ -43,11 +43,13 @@ use crate::{
 #[derive(Clone, Copy)]
 pub struct Peer(pub SocketAddr);
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct ConnectionPolicy {
     header_timeout: Option<Duration>,
     idle_timeout: Option<Duration>,
     write_timeout: Option<Duration>,
+    max_connections: usize,
+    max_concurrent_requests: usize,
     max_header_bytes: u32,
 }
 
@@ -63,6 +65,8 @@ impl ConnectionPolicy {
             header_timeout,
             idle_timeout: idle_timeout.or_else(|| duration(cfg.timeouts.idle_seconds)),
             write_timeout: duration(cfg.timeouts.write_seconds),
+            max_connections: cfg.limits.max_connections,
+            max_concurrent_requests: cfg.limits.max_concurrent_requests,
             max_header_bytes: u32::try_from(cfg.limits.max_header_bytes).unwrap_or(u32::MAX),
         }
     }
@@ -89,7 +93,16 @@ pub async fn serve(
         .max_header_list_size(policy.max_header_bytes);
     let builder = Arc::new(builder);
     let connections = TaskTracker::new();
+    let connection_permits = Arc::new(tokio::sync::Semaphore::new(policy.max_connections));
+    let request_permits = Arc::new(tokio::sync::Semaphore::new(policy.max_concurrent_requests));
     loop {
+        let permit = tokio::select! {
+            biased;
+            _ = stop.wait_for(|stopping| *stopping) => break,
+            permit = connection_permits.clone().acquire_owned() => {
+                permit.map_err(io::Error::other)?
+            }
+        };
         let (io, peer) = tokio::select! {
             biased;
             _ = stop.wait_for(|stopping| *stopping) => break,
@@ -99,42 +112,62 @@ pub async fn serve(
         let builder = builder.clone();
         let mut stop_connection = stop.clone();
         let (idle_tx, idle_rx) = watch::channel(None::<Instant>);
+        if let Some(idle_timeout) = policy.idle_timeout {
+            idle_tx.send_replace(Some(Instant::now() + idle_timeout));
+        }
         let active_responses = Arc::new(tokio::sync::Mutex::new(0_usize));
         let idle_timeout = policy.idle_timeout;
+        let request_permits = request_permits.clone();
         connections.spawn(async move {
+            let _permit = permit;
             let handler = service_fn(move |request: hyper::Request<Incoming>| {
                 let is_head = request.method().as_str() == "HEAD";
+                let request_permits = request_permits.clone();
                 let mut request = request.map(Body::new);
                 request.extensions_mut().insert(ConnectInfo(Peer(peer)));
                 let app = app.clone();
                 let idle_tx = idle_tx.clone();
                 let active_responses = active_responses.clone();
                 async move {
+                    let Ok(permit) = request_permits.try_acquire_owned() else {
+                        let mut response =
+                            Response::new(Body::from("request capacity exhausted\n"));
+                        *response.status_mut() = http::StatusCode::SERVICE_UNAVAILABLE;
+                        response.headers_mut().insert(
+                            http::header::RETRY_AFTER,
+                            http::HeaderValue::from_static("1"),
+                        );
+                        return Ok::<_, std::convert::Infallible>(response);
+                    };
+                    let permit = Arc::new(permit);
                     if idle_timeout.is_some() {
                         *active_responses.lock().await += 1;
                         idle_tx.send_replace(None);
                     }
                     let response = app.oneshot(request).await?;
-                    let Some(idle_timeout) = idle_timeout else {
-                        return Ok::<_, std::convert::Infallible>(response);
-                    };
                     if is_head || response.body().size_hint().exact() == Some(0) {
-                        mark_response_complete(&active_responses, &idle_tx, idle_timeout).await;
+                        if let Some(idle_timeout) = idle_timeout {
+                            mark_response_complete(&active_responses, &idle_tx, idle_timeout).await;
+                        }
                         return Ok(response);
                     }
                     let response = {
                         let (parts, body) = response.into_parts();
                         let frames = BodyStream::new(body);
                         let tracked = futures_util::stream::unfold(
-                            (frames, active_responses, idle_tx, idle_timeout),
-                            |(mut frames, active, idle_tx, idle_timeout)| async move {
+                            (frames, active_responses, idle_tx, idle_timeout, permit),
+                            |(mut frames, active, idle_tx, idle_timeout, permit)| async move {
                                 match frames.next().await {
-                                    Some(frame) => {
-                                        Some((frame, (frames, active, idle_tx, idle_timeout)))
-                                    }
+                                    Some(frame) => Some((
+                                        frame,
+                                        (frames, active, idle_tx, idle_timeout, permit),
+                                    )),
                                     None => {
-                                        mark_response_complete(&active, &idle_tx, idle_timeout)
-                                            .await;
+                                        if let Some(idle_timeout) = idle_timeout {
+                                            mark_response_complete(&active, &idle_tx, idle_timeout)
+                                                .await;
+                                        }
+                                        drop(permit);
                                         None
                                     }
                                 }

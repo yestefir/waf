@@ -238,3 +238,4 @@
 - Upstream'e yeniden çerçevelemeden önce yinelenen Content-Length ve Content-Length/Transfer-Encoding çakışmaları reddediliyor.
 - Response kuralı etkin ve upstream yanıtı kodlanmışsa block kipinde içerik incelemeden geçirilmez; monitor kipinde atlanan tarama kaydedilir.
 - CONNECT tüneli, TRACE/TRACK yöntemleri ve origin’in WAF denetlediği hedefi değiştirebilecek method/path override başlıkları varsayılan olarak engellenir; monitor kipinde olay kaydedilir.
+- Proxy ingress, bağlantı ve çalışan istek/yanıt sayılarını dinleyici başına sınırlar; idle timeout ilk isteği bekleyen HTTP/2 bağlantılarını da kapsar.

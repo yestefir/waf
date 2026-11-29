@@ -289,9 +289,10 @@ async fn serve(
         let addr = listener.local_addr()?;
         let stop = shutdown.subscribe();
         info!(%addr, tls = tls.is_some(), "WAF listener ready");
-        let listener_policy = max_header_bytes.map_or(connection_policy, |bytes| {
-            connection_policy.with_max_header_bytes(bytes)
-        });
+        let listener_policy = max_header_bytes.map_or_else(
+            || connection_policy.clone(),
+            |bytes| connection_policy.clone().with_max_header_bytes(bytes),
+        );
         servers.spawn(async move {
             match tls {
                 Some(tls) => {

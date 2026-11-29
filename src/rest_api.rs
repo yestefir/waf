@@ -1482,6 +1482,7 @@ async fn serve_http(
 ) -> Result<(), std::io::Error> {
     let mut connections = tokio::task::JoinSet::new();
     loop {
+        while connections.try_join_next().is_some() {}
         tokio::select! {
             biased;
             () = shutdown.cancelled() => break,

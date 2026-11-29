@@ -132,6 +132,7 @@ ip_filter:
   block_empty_user_agent: false
 
 limits:
+  max_connections: 2048
   max_header_bytes: 65536
   max_url_length: 16384
   max_body_bytes: 1048576

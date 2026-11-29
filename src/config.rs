@@ -281,6 +281,7 @@ pub struct WsRoute {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Limits {
+    pub max_connections: usize,
     pub max_header_bytes: usize,
     pub max_url_length: usize,
     pub max_body_bytes: u64,
@@ -296,6 +297,7 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
+            max_connections: 2048,
             max_header_bytes: 64 * 1024,
             max_url_length: 16 * 1024,
             max_body_bytes: 1024 * 1024,
@@ -615,14 +617,16 @@ impl Config {
         if self.limits.chunk_paths.is_empty() {
             self.limits.chunk_paths = vec!["upload/chunk".into(), "chunked/chunk".into()];
         }
-        if self.limits.max_url_length == 0
+        if self.limits.max_connections == 0
+            || self.limits.max_connections > tokio::sync::Semaphore::MAX_PERMITS
+            || self.limits.max_url_length == 0
             || self.limits.max_header_bytes == 0
             || self.limits.max_body_bytes == 0
             || self.limits.max_action_bytes == 0
             || self.limits.max_concurrent_requests == 0
             || self.limits.max_concurrent_requests > tokio::sync::Semaphore::MAX_PERMITS
         {
-            return Err("invalid URL/header/body/concurrency limits".into());
+            return Err("invalid connection/URL/header/body/concurrency limits".into());
         }
         if self.upstream_pool.max_in_flight_per_origin > tokio::sync::Semaphore::MAX_PERMITS
             || self.upstream_pool.dial_timeout_seconds == 0
