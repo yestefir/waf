@@ -15,6 +15,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use redis::aio::{ConnectionManager, ConnectionManagerConfig};
+use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use tokio::{
     sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore, watch},
@@ -91,11 +92,11 @@ pub enum SetError {
 struct RedisState {
     connections: Arc<Vec<Arc<RedisPoolSlot>>>,
     permits: Arc<Semaphore>,
+    dial_permits: Arc<Semaphore>,
     available: Arc<Notify>,
     pool_timeout: Duration,
     pool_fifo: bool,
     idle_timeout: Option<Duration>,
-    max_lifetime: Option<Duration>,
     max_idle_conns: Option<usize>,
     min_idle_conns: usize,
     warming: AtomicBool,
@@ -109,9 +110,11 @@ struct RedisState {
 struct RedisPoolSlot {
     connection: Mutex<ConnectionManager>,
     permit: Arc<Semaphore>,
-    created_at: StdMutex<Instant>,
+    expires_at: StdMutex<Option<Instant>>,
     last_used: StdMutex<Instant>,
     connected: AtomicBool,
+    max_lifetime: Option<Duration>,
+    max_lifetime_jitter: Duration,
 }
 
 struct RedisPoolLease {
@@ -119,6 +122,7 @@ struct RedisPoolLease {
     slot: Arc<RedisPoolSlot>,
     slot_permit: Option<OwnedSemaphorePermit>,
     pool_permit: Option<OwnedSemaphorePermit>,
+    dial_permit: Option<OwnedSemaphorePermit>,
     available: Arc<Notify>,
     connections: Arc<Vec<Arc<RedisPoolSlot>>>,
     client: redis::Client,
@@ -131,6 +135,7 @@ impl Drop for RedisPoolLease {
         *self.slot.last_used.lock().expect("Redis slot timestamp") = Instant::now();
         self.slot_permit.take();
         self.pool_permit.take();
+        self.dial_permit.take();
         self.available.notify_one();
         let Some(max_idle) = self.max_idle_conns.filter(|limit| *limit > 0) else {
             return;
@@ -166,7 +171,7 @@ impl Drop for RedisPoolLease {
             ) {
                 *manager = connection;
                 slot.connected.store(false, Ordering::Relaxed);
-                *slot.created_at.lock().expect("Redis slot timestamp") = Instant::now();
+                *slot.expires_at.lock().expect("Redis slot expiration") = None;
             }
         }
     }
@@ -174,7 +179,13 @@ impl Drop for RedisPoolLease {
 
 impl RedisPoolLease {
     fn mark_connected(&self) {
-        self.slot.connected.store(true, Ordering::Relaxed);
+        if self.slot.connected.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let expires = self.slot.max_lifetime.map(|lifetime| {
+            Instant::now() + jittered_lifetime(lifetime, self.slot.max_lifetime_jitter)
+        });
+        *self.slot.expires_at.lock().expect("Redis slot expiration") = expires;
     }
 }
 
@@ -230,18 +241,35 @@ impl RedisState {
                     now.duration_since(*slot.last_used.lock().expect("Redis slot timestamp"))
                         >= limit
                 });
-                let age_expired = self.max_lifetime.is_some_and(|limit| {
-                    now.duration_since(*slot.created_at.lock().expect("Redis slot timestamp"))
-                        >= limit
-                });
+                let age_expired = slot
+                    .expires_at
+                    .lock()
+                    .expect("Redis slot expiration")
+                    .is_some_and(|expires| now >= expires);
                 if idle_expired || age_expired {
                     *manager = ConnectionManager::new_lazy_with_config(
                         self.client.clone(),
                         self.connection_options.clone(),
                     )
                     .ok()?;
-                    *slot.created_at.lock().expect("Redis slot timestamp") = now;
+                    *slot.expires_at.lock().expect("Redis slot expiration") = None;
+                    slot.connected.store(false, Ordering::Relaxed);
                 }
+                let dial_permit = if slot.connected.load(Ordering::Relaxed) {
+                    None
+                } else {
+                    let dial_permits = self.dial_permits.clone();
+                    Some(
+                        if let Ok(permit) = dial_permits.clone().try_acquire_owned() {
+                            permit
+                        } else {
+                            timeout_at(deadline, dial_permits.acquire_owned())
+                                .await
+                                .ok()?
+                                .ok()?
+                        },
+                    )
+                };
                 let connection = manager.clone();
                 drop(manager);
                 return Some(RedisPoolLease {
@@ -249,6 +277,7 @@ impl RedisState {
                     slot,
                     slot_permit: Some(slot_permit),
                     pool_permit: Some(pool_permit),
+                    dial_permit,
                     available: self.available.clone(),
                     connections: self.connections.clone(),
                     client: self.client.clone(),
@@ -444,6 +473,10 @@ impl Maintenance {
                 .filter(|value| *value > 0)
                 .map(|value| value as usize);
             let connection_count = max_active.map_or(pool_size, |limit| limit.min(pool_size));
+            let max_concurrent_dials = option("max_concurrent_dials")
+                .and_then(|value| value.parse::<i64>().ok())
+                .filter(|value| *value > 0)
+                .map_or(pool_size, |limit| (limit as usize).min(pool_size));
             let pool_timeout = redis_pool_timeout(
                 option("pool_timeout"),
                 response_timeout
@@ -459,6 +492,10 @@ impl Maintenance {
                 option("conn_max_lifetime").or_else(|| option("max_conn_age")),
                 None,
             )?;
+            let max_lifetime_jitter =
+                redis_pool_duration(option("conn_max_lifetime_jitter"), None)?
+                    .unwrap_or_default()
+                    .min(max_lifetime.unwrap_or_default());
             let max_idle_conns = option("max_idle_conns")
                 .and_then(|value| value.parse::<i32>().ok())
                 .filter(|value| *value > 0)
@@ -506,19 +543,22 @@ impl Maintenance {
                             options.clone(),
                         )?),
                         permit: Arc::new(Semaphore::new(1)),
-                        created_at: StdMutex::new(now),
+                        expires_at: StdMutex::new(None),
                         last_used: StdMutex::new(now),
+                        connected: AtomicBool::new(false),
+                        max_lifetime,
+                        max_lifetime_jitter,
                     }))
                 })
                 .collect::<Result<Vec<_>, redis::RedisError>>()?;
             Some(Arc::new(RedisState {
                 connections: Arc::new(connections),
                 permits: Arc::new(Semaphore::new(connection_count)),
+                dial_permits: Arc::new(Semaphore::new(max_concurrent_dials)),
                 available: Arc::new(Notify::new()),
                 pool_timeout,
                 pool_fifo,
                 idle_timeout,
-                max_lifetime,
                 max_idle_conns,
                 min_idle_conns,
                 warming: AtomicBool::new(false),
@@ -978,4 +1018,19 @@ fn redis_pool_duration(
     parse_duration(value)
         .map(Some)
         .ok_or_else(|| "invalid maintenance Redis pool duration".into())
+}
+
+fn jittered_lifetime(lifetime: Duration, jitter: Duration) -> Duration {
+    let jitter_ns = jitter.as_nanos().min(i64::MAX as u128);
+    if jitter_ns == 0 {
+        return lifetime;
+    }
+    let mut bytes = [0; 8];
+    if SystemRandom::new().fill(&mut bytes).is_err() {
+        return lifetime;
+    }
+    let width = jitter_ns * 2;
+    let offset = u64::from_ne_bytes(bytes) as u128 % width;
+    let nanos = lifetime.as_nanos() as i128 + offset as i128 - jitter_ns as i128;
+    Duration::from_nanos(nanos.max(0) as u64)
 }
