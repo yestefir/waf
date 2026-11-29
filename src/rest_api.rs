@@ -13,12 +13,12 @@ use std::{
 };
 
 use axum::{
-    Json, Router,
+    Router,
     body::{Body, HttpBody},
     extract::State,
     http::{HeaderValue, Request, StatusCode, header},
     middleware::{self, Next},
-    response::{IntoResponse, Response},
+    response::Response,
 };
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use futures_util::{StreamExt, stream};
@@ -26,7 +26,7 @@ use serde::{
     Deserialize, Deserializer, Serialize,
     de::{self, IgnoredAny, MapAccess, Visitor},
 };
-use serde_json::{Value, json};
+use serde_json::json;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::{net::TcpListener, sync::Mutex, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
@@ -196,8 +196,8 @@ impl<'de> Deserialize<'de> for ProviderResponse {
     }
 }
 
-async fn health() -> Json<Value> {
-    Json(json!({"status": "ok"}))
+async fn health() -> Response {
+    go_json_response(StatusCode::OK, &json!({"status": "ok"}))
 }
 
 async fn response_policy(request: Request<Body>, next: Next) -> Response {
@@ -276,7 +276,7 @@ async fn dispatch(State(state): State<HttpState>, request: Request<Body>) -> Res
     let context = CallContext::with_timeout(state.timeout);
     if path == "/healthz" {
         return if method == "GET" {
-            health().await.into_response()
+            health().await
         } else {
             api_error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")
         };
@@ -351,7 +351,7 @@ async fn dispatch(State(state): State<HttpState>, request: Request<Body>) -> Res
     }
     if module_status {
         return match state.host.statuses_with_context(&context).await {
-            Ok(statuses) => Json(statuses).into_response(),
+            Ok(statuses) => go_json_response(StatusCode::OK, &statuses),
             Err(_) => api_error(StatusCode::SERVICE_UNAVAILABLE, "module status unavailable"),
         };
     }
@@ -515,8 +515,9 @@ async fn ready(state: &HttpState, context: &CallContext) -> Response {
             return api_error(StatusCode::SERVICE_UNAVAILABLE, "provider unavailable");
         }
     }
-    management_response
-        .unwrap_or_else(|| Json(json!({"status":"ready", "ready":true})).into_response())
+    management_response.unwrap_or_else(|| {
+        go_json_response(StatusCode::OK, &json!({"status":"ready", "ready":true}))
+    })
 }
 
 fn provider_response(result: ProviderResponse) -> Response {
@@ -702,15 +703,23 @@ fn masked_match(data: &[u8], pattern: &[u8], mask: &[u8]) -> bool {
 }
 
 fn api_error(status: StatusCode, message: &str) -> Response {
-    (
-        status,
-        [
-            (header::CACHE_CONTROL, "no-store"),
-            (header::CONTENT_TYPE, "application/json"),
-        ],
-        Json(json!({"error": message})),
-    )
-        .into_response()
+    go_json_response(status, &json!({"error": message}))
+}
+
+fn go_json_response(status: StatusCode, value: &impl Serialize) -> Response {
+    let body = module::go_json_to_vec(value)
+        .map(|mut body| {
+            body.push(b'\n');
+            body
+        })
+        .unwrap_or_default();
+    let mut response = Response::new(Body::from(body));
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        "application/json".parse().expect("valid JSON content type"),
+    );
+    response
 }
 
 impl Default for Config {
