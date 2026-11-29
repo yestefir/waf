@@ -158,6 +158,15 @@ async fn acquire_migration_lock(
     }
 }
 
+async fn release_migration_lock(connection: &mut PgConnection) {
+    let _ = time::timeout(
+        Duration::from_secs(5),
+        sqlx::query("SELECT pg_advisory_unlock(hashtext('waf:migrations'))")
+            .execute(&mut *connection),
+    )
+    .await;
+}
+
 #[derive(Serialize)]
 pub(crate) struct MigrationSummary {
     table: String,
@@ -1127,26 +1136,19 @@ impl Database {
     async fn migrate(&self) -> Result<(), sqlx::Error> {
         let pooled = self.pool.acquire().await?;
         let mut connection = pooled.detach();
-        if let Err(error) = self.migrate_locked(&mut connection).await {
+        if let Err(error) =
+            acquire_migration_lock(&mut connection, self.migrations.lock_timeout).await
+        {
             let _ = connection.close().await;
             return Err(error);
         }
-        let unlocked =
-            sqlx::query_scalar::<_, bool>("SELECT pg_advisory_unlock(hashtext('waf:migrations'))")
-                .fetch_one(&mut connection)
-                .await;
-        let closed = connection.close().await;
-        if !unlocked? {
-            return Err(sqlx::Error::Protocol(
-                "migration advisory lock was not held at unlock".into(),
-            ));
-        }
-        closed?;
-        Ok(())
+        let result = self.migrate_locked(&mut connection).await;
+        release_migration_lock(&mut connection).await;
+        let _ = connection.close().await;
+        result
     }
 
     async fn migrate_locked(&self, connection: &mut PgConnection) -> Result<(), sqlx::Error> {
-        acquire_migration_lock(connection, self.migrations.lock_timeout).await?;
         let table = &self.migrations.table;
         let mut tx = connection.begin().await?;
         sqlx::raw_sql(AssertSqlSafe(format!(
