@@ -449,8 +449,10 @@ fn truncate(field: &str) -> String {
     if field.len() <= FIELD_BYTES {
         return field.to_owned();
     }
-    let end = field.floor_char_boundary(FIELD_BYTES);
-    format!("{}...", &field[..end])
+    format!(
+        "{}...",
+        String::from_utf8_lossy(&field.as_bytes()[..FIELD_BYTES])
+    )
 }
 
 pub struct LogWriter {
