@@ -1,7 +1,10 @@
 use std::{env, error::Error, ffi::OsString, sync::Arc, time::Duration};
 
-use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::{Value, json};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{MapAccess, Visitor},
+};
+use serde_json::{Value, json, value::RawValue};
 use tokio::sync::{Mutex, RwLock};
 use tonic::Status;
 use waf::module::{self, Hooks, Manifest};
@@ -116,6 +119,174 @@ fn empty_list_as_null<T: Serialize>(items: Vec<T>) -> Value {
     }
 }
 
+#[derive(Default)]
+struct RawFields(Vec<(String, Box<RawValue>)>);
+
+impl<'de> Deserialize<'de> for RawFields {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct FieldsVisitor;
+
+        impl<'de> Visitor<'de> for FieldsVisitor {
+            type Value = RawFields;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut fields = Vec::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    fields.push((key, map.next_value()?));
+                }
+                Ok(RawFields(fields))
+            }
+        }
+
+        deserializer.deserialize_map(FieldsVisitor)
+    }
+}
+
+const REQUEST_FIELDS: &[&str] = &[
+    "ip",
+    "reason",
+    "source",
+    "expires_at",
+    "hours",
+    "threshold",
+    "days",
+    "limit",
+    "before_id",
+    "site",
+    "category",
+    "severity",
+    "ray",
+    "event",
+    "records",
+    "since",
+    "cursor",
+    "cursor_ip",
+    "before",
+    "before_ip",
+    "account_ref",
+    "old_ip",
+    "new_ip",
+    "vouched",
+    "set",
+    "directory",
+];
+const EVENT_FIELDS: &[&str] = &[
+    "id",
+    "time",
+    "site",
+    "ip",
+    "method",
+    "path",
+    "category",
+    "rule",
+    "severity",
+    "action",
+    "user_agent",
+    "detail",
+];
+const VISITOR_FIELDS: &[&str] = &["IP", "First", "Last", "Strike", "Clean", "Slots"];
+const SET_FIELDS: &[&str] = &["Requests", "Responses", "UserAgents", "Digest"];
+const PATTERN_FIELDS: &[&str] = &[
+    "Name",
+    "Category",
+    "Pattern",
+    "Targets",
+    "Severity",
+    "MinStatus",
+    "Description",
+];
+
+fn normalize_object(raw: &RawValue, fields: &[&str]) -> Result<Value, Status> {
+    if !raw.get().trim_start().starts_with('{') {
+        return serde_json::from_str(raw.get())
+            .map_err(|_| Status::invalid_argument("invalid PostgreSQL request"));
+    }
+    let raw_fields: RawFields = serde_json::from_str(raw.get())
+        .map_err(|_| Status::invalid_argument("invalid PostgreSQL request"))?;
+    let mut normalized = serde_json::Map::new();
+    for (key, value) in raw_fields.0 {
+        let canonical = fields
+            .iter()
+            .find(|field| key.eq_ignore_ascii_case(field))
+            .copied()
+            .unwrap_or(&key);
+        let value = match canonical {
+            "event" => normalize_object(&value, EVENT_FIELDS)?,
+            "records" => normalize_array(&value, VISITOR_FIELDS)?,
+            "set" => normalize_set(&value)?,
+            _ => serde_json::from_str(value.get())
+                .map_err(|_| Status::invalid_argument("invalid PostgreSQL request"))?,
+        };
+        normalized.insert(canonical.to_owned(), value);
+    }
+    Ok(Value::Object(normalized))
+}
+
+fn normalize_set(raw: &RawValue) -> Result<Value, Status> {
+    if !raw.get().trim_start().starts_with('{') {
+        return serde_json::from_str(raw.get())
+            .map_err(|_| Status::invalid_argument("invalid PostgreSQL request"));
+    }
+    let raw_fields: RawFields = serde_json::from_str(raw.get())
+        .map_err(|_| Status::invalid_argument("invalid PostgreSQL request"))?;
+    let mut normalized = serde_json::Map::new();
+    for (key, value) in raw_fields.0 {
+        let canonical = SET_FIELDS
+            .iter()
+            .find(|field| key.eq_ignore_ascii_case(field))
+            .copied()
+            .unwrap_or(&key);
+        let value = if ["Requests", "Responses", "UserAgents"]
+            .iter()
+            .any(|field| canonical.eq_ignore_ascii_case(field))
+        {
+            normalize_array(&value, PATTERN_FIELDS)?
+        } else {
+            serde_json::from_str(value.get())
+                .map_err(|_| Status::invalid_argument("invalid PostgreSQL request"))?
+        };
+        normalized.insert(canonical.to_owned(), value);
+    }
+    Ok(Value::Object(normalized))
+}
+
+fn normalize_array(raw: &RawValue, fields: &[&str]) -> Result<Value, Status> {
+    if !raw.get().trim_start().starts_with('[') {
+        return serde_json::from_str(raw.get())
+            .map_err(|_| Status::invalid_argument("invalid PostgreSQL request"));
+    }
+    let items: Vec<Box<RawValue>> = serde_json::from_str(raw.get())
+        .map_err(|_| Status::invalid_argument("invalid PostgreSQL request"))?;
+    items
+        .iter()
+        .map(|item| {
+            if fields == PATTERN_FIELDS && item.get().trim() == "null" {
+                Ok(Value::Object(serde_json::Map::new()))
+            } else {
+                normalize_object(item, fields)
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(|items| json!(items))
+}
+
+fn normalize_request(raw: &RawValue) -> Result<Value, Status> {
+    if raw.get().trim() == "null" {
+        return Ok(Value::Null);
+    }
+    normalize_object(raw, REQUEST_FIELDS)
+}
+
 fn normalize_rule_patterns(mut patterns: Value) -> Value {
     if let Value::Array(patterns) = &mut patterns {
         for pattern in patterns {
@@ -215,7 +386,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
         let lifecycle = Arc::new(RwLock::new(false));
         let db = database.clone();
         let lifecycle_status = lifecycle.clone();
-        host.handle("postgres.status", move |value| {
+        host.handle_raw("postgres.status", move |raw| {
             let db = db.clone();
             let lifecycle = lifecycle_status.clone();
             async move {
@@ -223,7 +394,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                 if *stopped {
                     return Err(Status::unavailable("PostgreSQL module stopped"));
                 }
-                decode_request(value)?;
+                decode_request(normalize_request(raw.as_ref())?)?;
                 Ok(json!({"ready":db.ping().await}))
             }
         })?;
@@ -257,7 +428,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
             let db = database.clone();
             let visitor_store = visitors.clone();
             let lifecycle = lifecycle.clone();
-            host.handle(op, move |value| {
+            host.handle_raw(op, move |raw| {
                 let db = db.clone();
                 let visitor_store = visitor_store.clone();
                 let lifecycle = lifecycle.clone();
@@ -267,7 +438,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                     if *stopped {
                         return Err(Status::unavailable("PostgreSQL module stopped"));
                     }
-                    call(&db, &visitor_store, &op, value).await
+                    call(&db, &visitor_store, &op, raw).await
                 }
             })?;
         }
@@ -308,8 +479,9 @@ async fn call(
     db: &Database,
     visitors: &crate::visitors::History,
     op: &str,
-    value: Value,
+    raw: Box<RawValue>,
 ) -> Result<Value, Status> {
+    let value = normalize_request(raw.as_ref())?;
     let event = value
         .as_object()
         .and_then(|object| {
@@ -533,10 +705,14 @@ async fn call(
         "postgres.rules.activate" => {
             let get_set_value =
                 |lower: &str, upper: &str| input.set.get(lower).or_else(|| input.set.get(upper));
-            let digest = get_set_value("digest", "Digest")
-                .and_then(Value::as_str)
-                .filter(|value| !value.is_empty())
-                .ok_or_else(|| Status::invalid_argument("rule digest required"))?;
+            if !input.set.is_null() && !input.set.is_object() {
+                return Err(Status::invalid_argument("invalid rule set"));
+            }
+            let digest = match get_set_value("digest", "Digest") {
+                None | Some(Value::Null) => "",
+                Some(Value::String(digest)) => digest,
+                Some(_) => return Err(Status::invalid_argument("invalid rule set")),
+            };
             let core: crate::rules::RulePatterns = serde_json::from_value(json!({
                 "requests":get_set_value("requests", "Requests").cloned().unwrap_or(Value::Null),
                 "responses":get_set_value("responses", "Responses").cloned().unwrap_or(Value::Null),
