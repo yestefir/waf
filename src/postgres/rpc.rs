@@ -398,8 +398,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
         };
         let options =
             super::options(&pg_config)?.ok_or("PostgreSQL connection secret is missing")?;
-        let (database, writer) =
-            Database::start(options.application_name("waf-postgres-module"), &pg_config);
+        let (database, writer) = Database::start(options, &pg_config);
         let visitors = Arc::new(crate::visitors::History::new(database.clone()));
         let lifecycle = Arc::new(RwLock::new(false));
         let db = database.clone();

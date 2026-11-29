@@ -197,7 +197,7 @@ pub fn options(cfg: &config::Postgres) -> Result<Option<PgConnectOptions>, &'sta
         return Err(invalid);
     }
     let parsed = PgConnectOptions::from_url(&url).map_err(|_| invalid)?;
-    Ok(Some(parsed.application_name("waf")))
+    Ok(Some(parsed))
 }
 
 impl Database {
