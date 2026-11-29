@@ -11,12 +11,22 @@ pub fn load_config<T: DeserializeOwned>(directory: &Path) -> Result<T, Box<dyn s
     create_directory(directory)?;
     let config = directory.join("config.yml");
     match read(&config) {
-        Ok(bytes) => Ok(serde_yaml::from_slice(&bytes)?),
+        Ok(bytes) => decode_config(&config, &bytes),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let defaults = read(&directory.join("config.default.yml"))?;
-            serde_yaml::from_slice::<T>(&defaults)?;
+            let defaults_path = directory.join("config.default.yml");
+            let defaults = read(&defaults_path).map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!(
+                        "configuration missing; supply {} or {}: {error}",
+                        config.display(),
+                        defaults_path.display()
+                    ),
+                )
+            })?;
+            decode_config::<T>(&defaults_path, &defaults)?;
             install_default(&config, &defaults)?;
-            Ok(serde_yaml::from_slice(&read(&config)?)?)
+            decode_config(&config, &read(&config)?)
         }
         Err(error) => Err(error.into()),
     }
@@ -43,7 +53,22 @@ pub fn load_config_with_defaults<T: DeserializeOwned>(
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error.into()),
     }
-    Ok(serde_yaml::from_slice(&read(&config)?)?)
+    decode_config(&config, &read(&config)?)
+}
+
+fn decode_config<T: DeserializeOwned>(
+    path: &Path,
+    bytes: &[u8],
+) -> Result<T, Box<dyn std::error::Error>> {
+    let mut ignored = Vec::new();
+    let value = serde_ignored::deserialize(serde_yaml::Deserializer::from_slice(bytes), |field| {
+        ignored.push(field.to_string());
+    })
+    .map_err(|error| io::Error::other(format!("{}: {error}", path.display())))?;
+    if let Some(field) = ignored.first() {
+        return Err(io::Error::other(format!("{}: unknown field {field}", path.display())).into());
+    }
+    Ok(value)
 }
 
 fn create_directory(directory: &Path) -> io::Result<()> {
