@@ -557,7 +557,12 @@ impl Host {
         call_context: CallContext,
     ) -> Result<Value, Status> {
         match message.method.as_str() {
-            "runtime.configure" => return self.configure(&message.payload),
+            "runtime.configure" => {
+                if !message.payload_present {
+                    return Err(Status::invalid_argument("invalid configuration"));
+                }
+                return self.configure(&message.payload);
+            }
             "runtime.start" => return self.start().await,
             "runtime.status" => return encode(self.status()),
             "runtime.resources" => return encode(resources::process_resources()),
@@ -571,6 +576,9 @@ impl Host {
             return Err(Status::unavailable("module is not ready"));
         }
         if message.method == "event.deliver" {
+            if !message.payload_present {
+                return Err(Status::invalid_argument("invalid event"));
+            }
             let event = serde_json::from_str::<Option<Event>>(message.payload.get())
                 .map_err(|_| Status::invalid_argument("invalid event"))?;
             let event = event.unwrap_or_default();

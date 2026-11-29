@@ -1231,6 +1231,8 @@ where
 struct Envelope {
     method: String,
     payload: Box<RawValue>,
+    #[serde(skip)]
+    payload_present: bool,
 }
 
 impl Default for Envelope {
@@ -1238,6 +1240,7 @@ impl Default for Envelope {
         Self {
             method: String::new(),
             payload: raw_null(),
+            payload_present: false,
         }
     }
 }
@@ -1273,9 +1276,11 @@ impl<'de> Deserialize<'de> for Envelope {
                         map.next_value::<IgnoredAny>()?;
                     }
                 }
+                let payload_present = payload.is_some();
                 Ok(Envelope {
                     method,
                     payload: payload.unwrap_or_else(raw_null),
+                    payload_present,
                 })
             }
         }
@@ -1527,6 +1532,7 @@ impl Client {
             method: method.into(),
             payload: go_json_to_raw_value(&payload)
                 .map_err(|error| Status::unknown(error.to_string()))?,
+            payload_present: true,
         };
         let mut request = RpcRequest::new(
             go_json_to_vec(&message)

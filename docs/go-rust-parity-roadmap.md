@@ -127,3 +127,4 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 - Next.js image target denetimi Go `url.Parse` hatasında alarm üretmiyor; scheme ve hostname sonundaki tek nokta Go ile aynı karşılaştırılıyor.
 - SDK bilinmeyen service method için Go’nun `Unimplemented: unknown service method` wire detail’ını döndürüyor.
 - SDK event delivery’da Go gibi handler yokluğu abonelik doğrulamasından önce `Unimplemented` döndürüyor.
+- SDK envelope’ında eksik `payload`, açık `null`’dan ayrılıyor; configure ve event delivery Go’nun decode hata sırasını koruyor.
