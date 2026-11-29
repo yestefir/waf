@@ -1152,7 +1152,12 @@ where
         .header_read_timeout(Duration::from_secs(5))
         .max_buf_size(16 * 1024);
     let mut connection = Box::pin(builder.serve_connection_with_upgrades(
-        TokioIo::new(TimeoutIo::new(io, Duration::from_secs(30), write_deadline)),
+        TokioIo::new(TimeoutIo::new(
+            io,
+            Duration::from_secs(10),
+            Duration::from_secs(30),
+            write_deadline,
+        )),
         service,
     ));
     tokio::select! {
@@ -1167,6 +1172,8 @@ where
 struct TimeoutIo<T> {
     inner: T,
     read_timeout: Duration,
+    idle_timeout: Duration,
+    request_read_started: bool,
     write_deadline_state: Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
     applied_write_deadline: Option<tokio::time::Instant>,
     read_deadline: Pin<Box<tokio::time::Sleep>>,
@@ -1177,12 +1184,15 @@ impl<T> TimeoutIo<T> {
     fn new(
         inner: T,
         read_timeout: Duration,
+        idle_timeout: Duration,
         write_deadline_state: Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
     ) -> Self {
         let now = tokio::time::Instant::now();
         Self {
             inner,
             read_timeout,
+            idle_timeout,
+            request_read_started: true,
             write_deadline_state,
             applied_write_deadline: None,
             read_deadline: Box::pin(tokio::time::sleep_until(now + read_timeout)),
@@ -1216,13 +1226,12 @@ impl<T: AsyncRead + Unpin> AsyncRead for TimeoutIo<T> {
                 "REST API read timeout",
             )));
         }
-        let before = buffer.filled().len();
-        let result = Pin::new(&mut self.inner).poll_read(context, buffer);
-        if matches!(&result, Poll::Ready(Ok(())) if buffer.filled().len() > before) {
+        if !self.request_read_started {
+            self.request_read_started = true;
             let deadline = tokio::time::Instant::now() + self.read_timeout;
             self.read_deadline.as_mut().reset(deadline);
         }
-        result
+        Pin::new(&mut self.inner).poll_read(context, buffer)
     }
 }
 
@@ -1258,7 +1267,13 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for TimeoutIo<T> {
                 "REST API write timeout",
             )));
         }
-        Pin::new(&mut self.inner).poll_flush(context)
+        let result = Pin::new(&mut self.inner).poll_flush(context);
+        if matches!(result, Poll::Ready(Ok(()))) {
+            self.request_read_started = false;
+            let deadline = tokio::time::Instant::now() + self.idle_timeout;
+            self.read_deadline.as_mut().reset(deadline);
+        }
+        result
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
