@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -8,7 +9,7 @@ use moka::{Expiry, future::Cache};
 use reqwest::{Client, Url};
 use ring::digest::{SHA256, digest};
 use serde::{Deserialize, Serialize};
-use tokio::sync::Semaphore;
+use tokio::sync::{Mutex, OnceCell, Semaphore};
 
 use super::Config;
 
@@ -60,6 +61,7 @@ pub(super) struct Authorizer {
     origin: Option<HeaderValue>,
     cookie: String,
     cache: Cache<[u8; 32], Arc<Access>>,
+    uncached: Mutex<HashMap<[u8; 32], Arc<OnceCell<Arc<Access>>>>>,
     permits: Semaphore,
 }
 
@@ -122,6 +124,7 @@ impl Authorizer {
                 .max_capacity(MAX_CACHE_ENTRIES)
                 .expire_after(Expiration)
                 .build(),
+            uncached: Mutex::new(HashMap::new()),
             permits: Semaphore::new(64),
         }))
     }
@@ -157,10 +160,35 @@ impl Authorizer {
         }
         self.cache.run_pending_tasks().await;
         if self.cache.entry_count() >= MAX_CACHE_ENTRIES {
-            let Ok(_permit) = self.permits.try_acquire() else {
-                return Arc::default();
+            let flight = {
+                let mut uncached = self.uncached.lock().await;
+                if let Some(flight) = uncached.get(&key) {
+                    flight.clone()
+                } else if uncached.len() >= 64 {
+                    return Arc::default();
+                } else {
+                    let flight = Arc::new(OnceCell::new());
+                    uncached.insert(key, flight.clone());
+                    flight
+                }
             };
-            return Arc::new(self.fetch(token).await.unwrap_or_default());
+            let access = flight
+                .get_or_init(|| async {
+                    let Ok(_permit) = self.permits.try_acquire() else {
+                        return Arc::default();
+                    };
+                    Arc::new(self.fetch(token).await.unwrap_or_default())
+                })
+                .await
+                .clone();
+            let mut uncached = self.uncached.lock().await;
+            if uncached
+                .get(&key)
+                .is_some_and(|existing| Arc::ptr_eq(existing, &flight))
+            {
+                uncached.remove(&key);
+            }
+            return access;
         }
         self.cache
             .try_get_with(key, async {
