@@ -93,13 +93,15 @@ impl PgConnectOptions {
                     );
                 }
 
+                "passfile" => options.passfile = Some(value.into_owned().into()),
+
                 "port" => {
                     if let Some(port) = value.split(',').next().filter(|port| !port.is_empty()) {
                         options = options.port(port.parse().map_err(Error::config)?);
                     }
                 }
 
-                "dbname" => options = options.database(&value),
+                "dbname" | "database" => options = options.database(&value),
 
                 "user" => options = options.username(&value),
 
@@ -108,6 +110,8 @@ impl PgConnectOptions {
                 "application_name" => options = options.application_name(&value),
 
                 "target_session_attrs" => options.target_session_attrs = value.into_owned(),
+
+                "service" | "servicefile" => {}
 
                 "options" => {
                     if let Some(options) = options.options.as_mut() {
@@ -124,7 +128,21 @@ impl PgConnectOptions {
                     }
                 }
 
-                _ => tracing::warn!(%key, %value, "ignoring unrecognized connect parameter"),
+                _ if is_non_runtime_parameter(&key) => {}
+
+                _ => {
+                    let key = key.into_owned();
+                    let value = value.into_owned();
+                    if let Some((_, current)) = options
+                        .runtime_params
+                        .iter_mut()
+                        .find(|(name, _)| name == &key)
+                    {
+                        *current = value;
+                    } else {
+                        options.runtime_params.push((key, value));
+                    }
+                }
             }
         }
 
@@ -300,6 +318,44 @@ impl PgConnectOptions {
 
         url
     }
+}
+
+fn is_non_runtime_parameter(key: &str) -> bool {
+    matches!(
+        key,
+        "host"
+            | "port"
+            | "database"
+            | "user"
+            | "password"
+            | "passfile"
+            | "connect_timeout"
+            | "ssl"
+            | "sslmode"
+            | "sslnegotiation"
+            | "sslpassword"
+            | "sslsni"
+            | "sslkey"
+            | "sslcert"
+            | "sslrootcert"
+            | "krbspn"
+            | "krbsrvname"
+            | "target_session_attrs"
+            | "service"
+            | "servicefile"
+            | "min_protocol_version"
+            | "max_protocol_version"
+            | "channel_binding"
+            | "require_auth"
+            | "pool_max_conns"
+            | "pool_min_conns"
+            | "pool_min_idle_conns"
+            | "pool_max_conn_lifetime"
+            | "pool_max_conn_idle_time"
+            | "pool_max_conn_lifetime_jitter"
+            | "pool_health_check_period"
+            | "pool_ping_timeout"
+    )
 }
 
 impl FromStr for PgConnectOptions {

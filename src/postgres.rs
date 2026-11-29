@@ -1,5 +1,7 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
+    env, fs,
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
@@ -309,7 +311,7 @@ pub fn options(cfg: &config::Postgres) -> Result<Option<ConnectionOptions>, &'st
         return Ok(None);
     }
     let invalid = "postgres.url must be a valid PostgreSQL URL";
-    let url = if cfg.url.starts_with("postgres://") || cfg.url.starts_with("postgresql://") {
+    let mut url = if cfg.url.starts_with("postgres://") || cfg.url.starts_with("postgresql://") {
         url::Url::parse(&cfg.url).map_err(|_| invalid)?
     } else {
         let settings = parse_keyword_value(&cfg.url)?;
@@ -326,6 +328,7 @@ pub fn options(cfg: &config::Postgres) -> Result<Option<ConnectionOptions>, &'st
     if !matches!(url.scheme(), "postgres" | "postgresql") {
         return Err(invalid);
     }
+    apply_service_file(&mut url, invalid)?;
     let parsed = PgConnectOptions::from_url(&url).map_err(|_| invalid)?;
     let connect_timeout = url
         .query_pairs()
@@ -404,6 +407,121 @@ pub fn options(cfg: &config::Postgres) -> Result<Option<ConnectionOptions>, &'st
         health_check_period,
         ping_timeout: ping_timeout.filter(|timeout| !timeout.is_zero()),
     }))
+}
+
+fn apply_service_file(url: &mut url::Url, invalid: &'static str) -> Result<(), &'static str> {
+    let query = url
+        .query_pairs()
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect::<Vec<_>>();
+    let service = query
+        .iter()
+        .filter(|(key, _)| key == "service")
+        .map(|(_, value)| value.clone())
+        .last()
+        .or_else(|| env::var("PGSERVICE").ok().filter(|value| !value.is_empty()));
+    let Some(service) = service else {
+        return Ok(());
+    };
+    let path = query
+        .iter()
+        .filter(|(key, _)| key == "servicefile")
+        .map(|(_, value)| value.clone())
+        .last()
+        .or_else(|| {
+            env::var("PGSERVICEFILE")
+                .ok()
+                .filter(|value| !value.is_empty())
+        })
+        .map(PathBuf::from)
+        .or_else(default_service_file)
+        .ok_or(invalid)?;
+    let contents = fs::read_to_string(path).map_err(|_| invalid)?;
+    let settings = parse_service_settings(&contents, &service, invalid)?;
+
+    let mut explicit = query
+        .iter()
+        .map(|(key, _)| canonical_pg_key(key).to_owned())
+        .collect::<BTreeSet<_>>();
+    if url.host_str().is_some() {
+        explicit.insert("host".to_owned());
+    }
+    if url.port().is_some() {
+        explicit.insert("port".to_owned());
+    }
+    if !url.username().is_empty() {
+        explicit.insert("user".to_owned());
+    }
+    if url.password().is_some() {
+        explicit.insert("password".to_owned());
+    }
+    if !url.path().trim_matches('/').is_empty() {
+        explicit.insert("database".to_owned());
+    }
+
+    let mut query = url.query_pairs_mut();
+    for (key, value) in settings {
+        let canonical = canonical_pg_key(&key);
+        if explicit.contains(canonical) || matches!(canonical, "service" | "servicefile") {
+            continue;
+        }
+        let key = if canonical == "database" {
+            "dbname"
+        } else {
+            key.as_str()
+        };
+        query.append_pair(key, &value);
+    }
+    Ok(())
+}
+
+fn parse_service_settings(
+    contents: &str,
+    service: &str,
+    invalid: &'static str,
+) -> Result<BTreeMap<String, String>, &'static str> {
+    let mut sections = BTreeMap::<String, BTreeMap<String, String>>::new();
+    let mut current = None::<String>;
+    for line in contents.lines() {
+        if line.len() > 65_536 {
+            return Err(invalid);
+        }
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let name = line[1..line.len() - 1].to_owned();
+            sections.insert(name.clone(), BTreeMap::new());
+            current = Some(name);
+            continue;
+        }
+        let Some(section) = current.as_ref() else {
+            return Err(invalid);
+        };
+        let Some((key, value)) = line.split_once('=') else {
+            return Err(invalid);
+        };
+        sections
+            .get_mut(section)
+            .expect("current service section exists")
+            .insert(key.trim().to_owned(), value.trim().to_owned());
+    }
+    sections.remove(service).ok_or(invalid)
+}
+
+fn canonical_pg_key(key: &str) -> &str {
+    if key == "dbname" { "database" } else { key }
+}
+
+#[cfg(windows)]
+fn default_service_file() -> Option<PathBuf> {
+    env::var_os("APPDATA").map(|path| PathBuf::from(path).join("postgresql/pg_service.conf"))
+}
+
+#[cfg(not(windows))]
+fn default_service_file() -> Option<PathBuf> {
+    env::var_os("HOME").map(|path| PathBuf::from(path).join(".pg_service.conf"))
 }
 
 impl Database {

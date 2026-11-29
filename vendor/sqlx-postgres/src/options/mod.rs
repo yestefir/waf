@@ -34,6 +34,8 @@ pub struct PgConnectOptions {
     pub(crate) options: Option<String>,
     pub(crate) host_candidates: Vec<PgHostCandidate>,
     pub(crate) target_session_attrs: String,
+    pub(crate) passfile: Option<PathBuf>,
+    pub(crate) runtime_params: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -146,16 +148,31 @@ impl PgConnectOptions {
             options: var("PGOPTIONS").ok(),
             host_candidates: Vec::new(),
             target_session_attrs: var("PGTARGETSESSIONATTRS").unwrap_or_else(|_| "any".into()),
+            passfile: None,
+            runtime_params: Vec::new(),
         }
     }
 
     pub(crate) fn apply_pgpass(mut self) -> Self {
         if self.password.is_none() {
-            self.password = pgpass::load_password(
-                self.host.original(),
-                self.port,
-                &self.username,
-                self.database.as_deref(),
+            self.password = self.passfile.as_ref().map_or_else(
+                || {
+                    pgpass::load_password(
+                        self.host.original(),
+                        self.port,
+                        &self.username,
+                        self.database.as_deref(),
+                    )
+                },
+                |path| {
+                    pgpass::load_password_from_path(
+                        path.clone(),
+                        self.host.original(),
+                        self.port,
+                        &self.username,
+                        self.database.as_deref(),
+                    )
+                },
             );
         }
 

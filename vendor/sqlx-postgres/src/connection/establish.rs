@@ -100,6 +100,10 @@ impl PgConnection {
             params.push(("options", options));
         }
 
+        for (key, value) in &options.runtime_params {
+            params.push((key, value));
+        }
+
         stream.write(Startup {
             username: Some(&options.username),
             database: options.database.as_deref(),

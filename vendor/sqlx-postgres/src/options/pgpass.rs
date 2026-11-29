@@ -91,6 +91,16 @@ fn load_password_from_file(
     load_password_from_reader(reader, host, port, username, database)
 }
 
+pub(crate) fn load_password_from_path(
+    path: PathBuf,
+    host: &str,
+    port: u16,
+    username: &str,
+    database: Option<&str>,
+) -> Option<String> {
+    load_password_from_file(path, host, port, username, database)
+}
+
 fn load_password_from_reader(
     mut reader: impl BufRead,
     host: &str,
