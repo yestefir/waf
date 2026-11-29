@@ -118,15 +118,20 @@ fn normalize_go_repeat_syntax(pattern: &str) -> (String, bool) {
     let mut in_class = false;
     let mut in_posix_class = false;
     let mut previous_unescaped = None;
+    let mut class_last_simple = false;
+    let mut class_first = true;
+    let mut range_endpoint = None;
     let mut invalid_repeat_size = false;
     while index < chars.len() {
         let ch = chars[index];
         if ch == '\\' {
+            let escape_start = index;
             output.push(ch);
             if let Some(&next) = chars.get(index + 1) {
                 output.push(next);
                 index += 2;
                 if next == 'Q' {
+                    let mut quoted = false;
                     while index < chars.len() {
                         if chars[index] == '\\' && chars.get(index + 1) == Some(&'E') {
                             output.push('\\');
@@ -135,12 +140,33 @@ fn normalize_go_repeat_syntax(pattern: &str) -> (String, bool) {
                             break;
                         }
                         output.push(chars[index]);
+                        quoted = true;
                         index += 1;
                     }
+                    class_last_simple = in_class && quoted;
+                } else if matches!(next, 'x' | 'p' | 'P') && chars.get(index) == Some(&'{') {
+                    output.push('{');
+                    index += 1;
+                    while index < chars.len() {
+                        output.push(chars[index]);
+                        index += 1;
+                        if chars[index - 1] == '}' {
+                            break;
+                        }
+                    }
+                    class_last_simple = in_class && next == 'x';
+                } else if in_class {
+                    class_last_simple =
+                        !matches!(next, 'd' | 'D' | 's' | 'S' | 'w' | 'W' | 'p' | 'P');
                 }
             } else {
                 index += 1;
             }
+            if range_endpoint == Some(escape_start) {
+                class_last_simple = false;
+                range_endpoint = None;
+            }
+            class_first = false;
             previous_unescaped = None;
             continue;
         }
@@ -158,26 +184,89 @@ fn normalize_go_repeat_syntax(pattern: &str) -> (String, bool) {
             previous_unescaped = None;
             continue;
         }
+        if in_class && ch == '-' && chars.get(index + 1) == Some(&'-') {
+            if class_last_simple {
+                output.push('-');
+                output.push_str(r"\x{2D}");
+                class_last_simple = false;
+                index += 2;
+            } else if chars.get(index + 2) == Some(&']') {
+                output.push_str(r"\x{2D}\x{2D}");
+                class_last_simple = true;
+                index += 2;
+            } else {
+                output.push_str(r"\x{2D}-");
+                class_last_simple = false;
+                range_endpoint = Some(index + 2);
+                index += 2;
+            }
+            class_first = false;
+            previous_unescaped = None;
+            continue;
+        }
+        if in_class
+            && ch != '-'
+            && chars.get(index + 1) == Some(&'-')
+            && chars.get(index + 2) == Some(&'-')
+        {
+            output.push(ch);
+            output.push('-');
+            output.push_str(r"\x{2D}");
+            class_last_simple = false;
+            class_first = false;
+            index += 3;
+            previous_unescaped = None;
+            continue;
+        }
         if in_class && chars.get(index + 1) == Some(&ch) && matches!(ch, '&' | '~') {
             let escaped = if ch == '&' { r"\x{26}" } else { r"\x{7E}" };
             output.push_str(escaped);
             output.push_str(escaped);
             index += 2;
+            class_last_simple = true;
+            class_first = false;
             previous_unescaped = None;
             continue;
         }
+        let opens_class = ch == '[' && !in_class;
+        let closes_posix_class = ch == ']' && in_posix_class && previous_unescaped == Some(':');
+        let closes_class = ch == ']' && in_class && !in_posix_class && !class_first;
         if ch == '[' {
             if in_class && chars.get(index + 1) == Some(&':') {
                 in_posix_class = true;
             } else if !in_class {
                 in_class = true;
+                class_first = true;
+                class_last_simple = false;
             }
         } else if ch == ']' {
-            if in_posix_class && previous_unescaped == Some(':') {
+            if closes_posix_class {
                 in_posix_class = false;
-            } else if in_class {
+                class_last_simple = false;
+            } else if closes_class {
                 in_class = false;
+                class_last_simple = false;
             }
+        }
+        if in_class
+            && !opens_class
+            && !closes_posix_class
+            && !closes_class
+            && !(class_first && ch == '^')
+        {
+            if range_endpoint == Some(index) {
+                class_last_simple = false;
+                range_endpoint = None;
+            } else {
+                class_last_simple = ch != '-';
+                if ch != '-'
+                    && chars.get(index + 1) == Some(&'-')
+                    && chars.get(index + 2) != Some(&']')
+                {
+                    range_endpoint = Some(index + 2);
+                }
+            }
+            class_first = false;
         }
         output.push(ch);
         previous_unescaped = Some(ch);
