@@ -347,6 +347,7 @@ pub struct Rule {
     pub name: String,
     pub category: String,
     pub severity: String,
+    source_pattern: String,
     regex: Regex,
     targets: Vec<Target>,
     targets_present: bool,
@@ -480,7 +481,8 @@ impl RuleSet {
             if !matches!(severity.as_str(), "low" | "medium" | "high" | "critical") {
                 return Err(error(format!("unsupported severity {severity:?}")).into());
             }
-            let regex = RegexBuilder::new(&go_regex_pattern(&pattern.pattern))
+            let source_pattern = pattern.pattern.clone();
+            let regex = RegexBuilder::new(&go_regex_pattern(&source_pattern))
                 .build()
                 .map_err(|err| error(format!("invalid regex: {err}")))?;
             if pattern.min_status != 0 && !(100..=599).contains(&pattern.min_status) {
@@ -503,6 +505,7 @@ impl RuleSet {
                 name: pattern.name,
                 category: pattern.category,
                 severity,
+                source_pattern,
                 regex,
                 targets,
                 targets_present,
@@ -560,7 +563,7 @@ impl RuleSet {
                 .map(|rule| Pattern {
                     name: rule.name.clone(),
                     category: rule.category.clone(),
-                    pattern: rule.regex.as_str().into(),
+                    pattern: rule.source_pattern.clone(),
                     targets: rule.targets_present.then(|| {
                         rule.targets
                             .iter()
