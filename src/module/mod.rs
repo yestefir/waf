@@ -695,6 +695,9 @@ fn raw_null() -> Box<RawValue> {
 }
 
 pub fn local_address(address: &str) -> Option<SocketAddr> {
+    if address.contains('%') {
+        return None;
+    }
     address
         .parse::<SocketAddr>()
         .ok()
