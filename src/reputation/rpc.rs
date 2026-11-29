@@ -684,14 +684,25 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                     Ok(())
                 })
             })),
-            stop: Some(Arc::new(move |_| {
+            stop_with_context: Some(Arc::new(move |_, context| {
                 let service = service.clone();
                 Box::pin(async move {
                     if let Some(service) = service.get()
-                        && let Some(task) = service.task.lock().await.take()
+                        && let Some(mut task) = service.task.lock().await.take()
                     {
-                        task.await
-                            .map_err(|_| Status::internal("reputation task failed"))?;
+                        tokio::select! {
+                            biased;
+                            result = &mut task => {
+                                result.map_err(|_| Status::internal("reputation task failed"))?;
+                            }
+                            () = context.cancelled() => {
+                                return Err(if context.deadline().is_some_and(|deadline| deadline <= std::time::Instant::now()) {
+                                    Status::deadline_exceeded("context deadline exceeded")
+                                } else {
+                                    Status::cancelled("context canceled")
+                                });
+                            }
+                        }
                     }
                     Ok(())
                 })

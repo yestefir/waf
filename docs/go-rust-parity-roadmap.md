@@ -150,3 +150,4 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 - `ip-share` HTTP client idle connection pool’u Go `MaxIdleConnsPerHost = 4` ayarıyla hizalı.
 - Modular proxy Stop hook’u Go gibi caller cancellation/deadline’ında server task’ini kapatıyor.
 - Modular proxy shutdown sırasında WebSocket tunnel’ları Go gibi Host.Stop cancellation’ında kapatılıyor.
+- Reputation worker Stop beklemesi Go gibi caller cancellation/deadline’ını izliyor.
