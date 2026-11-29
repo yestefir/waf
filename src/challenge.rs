@@ -11,7 +11,6 @@ use std::{
 };
 
 use axum::{
-    Json,
     body::{Body, to_bytes},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
@@ -1018,16 +1017,19 @@ impl Challenge {
         match self.verify_proof(scope, proof, database, decision).await {
             Ok(cookie) => {
                 self.verified.fetch_add(1, Relaxed);
-                (
-                    StatusCode::OK,
-                    [
-                        ("cache-control", "no-store"),
-                        ("x-content-type-options", "nosniff"),
-                        ("set-cookie", &cookie),
-                    ],
-                    Json(serde_json::json!({"ok":true})),
-                )
-                    .into_response()
+                let mut response = json_response(StatusCode::OK, serde_json::json!({"ok":true}));
+                response
+                    .headers_mut()
+                    .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                response.headers_mut().insert(
+                    header::X_CONTENT_TYPE_OPTIONS,
+                    HeaderValue::from_static("nosniff"),
+                );
+                response.headers_mut().insert(
+                    header::SET_COOKIE,
+                    HeaderValue::from_bytes(cookie.as_bytes()).expect("valid challenge cookie"),
+                );
+                response
             }
             Err(error) => error.into_response(),
         }
@@ -1395,16 +1397,30 @@ fn matches_ip(value: &str, ip: IpAddr) -> bool {
 }
 
 fn reject(status: StatusCode, reason: &'static str, error: &'static str) -> Response<Body> {
-    (
-        status,
-        [
-            ("cache-control", "no-store"),
-            ("x-content-type-options", "nosniff"),
-            ("x-waf-challenge-failure", reason),
-        ],
-        Json(serde_json::json!({"ok": false, "error": error})),
-    )
-        .into_response()
+    let mut response = json_response(status, serde_json::json!({"ok": false, "error": error}));
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    response
+        .headers_mut()
+        .insert("x-waf-challenge-failure", HeaderValue::from_static(reason));
+    response
+}
+
+fn json_response(status: StatusCode, value: serde_json::Value) -> Response<Body> {
+    let mut bytes = serde_json::to_vec(&value).expect("serializing JSON value");
+    bytes.push(b'\n');
+    let mut response = Response::new(Body::from(bytes));
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    response
 }
 
 struct Rejection(StatusCode, &'static str, &'static str);
