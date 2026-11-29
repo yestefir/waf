@@ -153,19 +153,19 @@ impl<'de> Deserialize<'de> for Request {
             {
                 let mut request = Request::default();
                 while let Some(key) = map.next_key::<String>()? {
-                    if key.eq_ignore_ascii_case("site") {
+                    if module::go_json_field_eq(&key, "site") {
                         if let Some(value) = map.next_value::<Option<String>>()? {
                             request.site = value;
                         }
-                    } else if key.eq_ignore_ascii_case("client_ip") {
+                    } else if module::go_json_field_eq(&key, "client_ip") {
                         if let Some(value) = map.next_value::<Option<String>>()? {
                             request.client_ip = value;
                         }
-                    } else if key.eq_ignore_ascii_case("always_challenge") {
+                    } else if module::go_json_field_eq(&key, "always_challenge") {
                         if let Some(value) = map.next_value::<Option<bool>>()? {
                             request.always_challenge = value;
                         }
-                    } else if key.eq_ignore_ascii_case("type") {
+                    } else if module::go_json_field_eq(&key, "type") {
                         if let Some(value) = map.next_value::<Option<String>>()? {
                             request.kind = value;
                         }
