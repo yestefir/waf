@@ -94,9 +94,26 @@ struct Policy {
     max_url_bytes: i64,
     #[serde(deserialize_with = "deserialize_go_i64")]
     max_header_bytes: i64,
+    #[serde(deserialize_with = "deserialize_go_sites")]
     sites: Option<BTreeMap<String, SiteLimits>>,
     #[serde(flatten, skip_serializing)]
     unknown: BTreeMap<String, IgnoredAny>,
+}
+
+fn deserialize_go_sites<'de, D>(
+    deserializer: D,
+) -> Result<Option<BTreeMap<String, SiteLimits>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(
+        Option::<BTreeMap<String, Option<SiteLimits>>>::deserialize(deserializer)?.map(|sites| {
+            sites
+                .into_iter()
+                .filter_map(|(name, limits)| limits.map(|limits| (name, limits)))
+                .collect()
+        }),
+    )
 }
 
 fn deserialize_go_i64<'de, D>(deserializer: D) -> Result<i64, D::Error>
@@ -230,23 +247,23 @@ impl<'de> Deserialize<'de> for Request {
             {
                 let mut request = Request::default();
                 while let Some(key) = map.next_key::<String>()? {
-                    if key.eq_ignore_ascii_case("site") {
+                    if module::go_json_field_eq(&key, "site") {
                         decode_string(map.next_value()?, &mut request.site)?;
-                    } else if key.eq_ignore_ascii_case("method") {
+                    } else if module::go_json_field_eq(&key, "method") {
                         decode_string(map.next_value()?, &mut request._method)?;
-                    } else if key.eq_ignore_ascii_case("uri") {
+                    } else if module::go_json_field_eq(&key, "uri") {
                         decode_string(map.next_value()?, &mut request.uri)?;
-                    } else if key.eq_ignore_ascii_case("path") {
+                    } else if module::go_json_field_eq(&key, "path") {
                         decode_string(map.next_value()?, &mut request.path)?;
-                    } else if key.eq_ignore_ascii_case("content_type") {
+                    } else if module::go_json_field_eq(&key, "content_type") {
                         decode_string(map.next_value()?, &mut request.content_type)?;
-                    } else if key.eq_ignore_ascii_case("next_action") {
+                    } else if module::go_json_field_eq(&key, "next_action") {
                         decode_bool(map.next_value()?, &mut request.next_action)?;
-                    } else if key.eq_ignore_ascii_case("length") {
+                    } else if module::go_json_field_eq(&key, "length") {
                         decode_i64(map.next_value()?, &mut request.length)?;
-                    } else if key.eq_ignore_ascii_case("has_body") {
+                    } else if module::go_json_field_eq(&key, "has_body") {
                         decode_bool(map.next_value()?, &mut request.has_body)?;
-                    } else if key.eq_ignore_ascii_case("header_bytes") {
+                    } else if module::go_json_field_eq(&key, "header_bytes") {
                         decode_i64(map.next_value()?, &mut request.header_bytes)?;
                     } else {
                         map.next_value::<IgnoredAny>()?;

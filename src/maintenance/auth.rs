@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    future::Future,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -13,6 +14,7 @@ use serde::{
     de::{IgnoredAny, MapAccess, Visitor},
 };
 use tokio::sync::{Mutex, OnceCell, Semaphore};
+use waf::module::CallContext;
 
 use super::Config;
 
@@ -46,12 +48,16 @@ impl<'de> Deserialize<'de> for User {
                 let mut username = None;
                 let mut avatar_url = None;
                 while let Some(key) = map.next_key::<String>()? {
-                    match key.to_ascii_lowercase().as_str() {
-                        "username" => username = map.next_value::<Option<String>>()?,
-                        "avatarurl" => avatar_url = map.next_value::<Option<String>>()?,
-                        _ => {
-                            map.next_value::<IgnoredAny>()?;
+                    if waf::module::go_json_field_eq(&key, "username") {
+                        if let Some(value) = map.next_value::<Option<String>>()? {
+                            username = Some(value);
                         }
+                    } else if waf::module::go_json_field_eq(&key, "avatarUrl") {
+                        if let Some(value) = map.next_value::<Option<String>>()? {
+                            avatar_url = Some(value);
+                        }
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
                     }
                 }
                 Ok(User {
@@ -97,16 +103,14 @@ impl<'de> Deserialize<'de> for Access {
             {
                 let mut access = Access::default();
                 while let Some(key) = map.next_key::<String>()? {
-                    match key.to_ascii_lowercase().as_str() {
-                        "allowed" => {
-                            if let Some(allowed) = map.next_value::<Option<bool>>()? {
-                                access.allowed = allowed;
-                            }
+                    if waf::module::go_json_field_eq(&key, "allowed") {
+                        if let Some(allowed) = map.next_value::<Option<bool>>()? {
+                            access.allowed = allowed;
                         }
-                        "user" => access.user = map.next_value()?,
-                        _ => {
-                            map.next_value::<IgnoredAny>()?;
-                        }
+                    } else if waf::module::go_json_field_eq(&key, "user") {
+                        access.user = map.next_value()?;
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
                     }
                 }
                 Ok(access)
@@ -145,17 +149,16 @@ impl<'de> Deserialize<'de> for WireResponse {
                 let mut direct = Access::default();
                 let mut response = None;
                 while let Some(key) = map.next_key::<String>()? {
-                    match key.to_ascii_lowercase().as_str() {
-                        "allowed" => {
-                            if let Some(allowed) = map.next_value::<Option<bool>>()? {
-                                direct.allowed = allowed;
-                            }
+                    if waf::module::go_json_field_eq(&key, "allowed") {
+                        if let Some(allowed) = map.next_value::<Option<bool>>()? {
+                            direct.allowed = allowed;
                         }
-                        "user" => direct.user = map.next_value()?,
-                        "response" => response = map.next_value()?,
-                        _ => {
-                            map.next_value::<IgnoredAny>()?;
-                        }
+                    } else if waf::module::go_json_field_eq(&key, "user") {
+                        direct.user = map.next_value()?;
+                    } else if waf::module::go_json_field_eq(&key, "response") {
+                        response = map.next_value()?;
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
                     }
                 }
                 Ok(WireResponse { direct, response })
@@ -231,6 +234,22 @@ impl Authorizer {
     }
 
     pub async fn authorize(&self, headers: &HeaderMap) -> Arc<Access> {
+        self.authorize_inner(headers, None).await
+    }
+
+    pub async fn authorize_with_context(
+        &self,
+        headers: &HeaderMap,
+        context: &CallContext,
+    ) -> Arc<Access> {
+        self.authorize_inner(headers, Some(context)).await
+    }
+
+    async fn authorize_inner(
+        &self,
+        headers: &HeaderMap,
+        context: Option<&CallContext>,
+    ) -> Arc<Access> {
         let token = headers
             .get_all(header::COOKIE)
             .iter()
@@ -245,10 +264,22 @@ impl Authorizer {
             .strip_prefix('"')
             .and_then(|value| value.strip_suffix('"'))
             .unwrap_or(token);
-        self.authorize_token(token).await
+        self.authorize_token_inner(token, context).await
     }
 
-    pub async fn authorize_token(&self, token: &str) -> Arc<Access> {
+    pub async fn authorize_token_with_context(
+        &self,
+        token: &str,
+        context: &CallContext,
+    ) -> Arc<Access> {
+        self.authorize_token_inner(token, Some(context)).await
+    }
+
+    async fn authorize_token_inner(
+        &self,
+        token: &str,
+        context: Option<&CallContext>,
+    ) -> Arc<Access> {
         if token.trim().is_empty() {
             return Arc::default();
         }
@@ -258,6 +289,9 @@ impl Authorizer {
             .expect("SHA256 size");
         if let Some(access) = self.cache.get(&key).await {
             return access;
+        }
+        if context.is_some_and(CallContext::is_cancelled) {
+            return Arc::default();
         }
         self.cache.run_pending_tasks().await;
         if self.cache.entry_count() >= MAX_CACHE_ENTRIES {
@@ -273,15 +307,21 @@ impl Authorizer {
                     flight
                 }
             };
-            let access = flight
-                .get_or_init(|| async {
-                    let Ok(_permit) = self.permits.try_acquire() else {
-                        return Arc::default();
-                    };
-                    Arc::new(self.fetch(token).await.unwrap_or_default())
-                })
+            let lookup = flight.get_or_init(|| async {
+                let Ok(_permit) = self.permits.try_acquire() else {
+                    return Arc::default();
+                };
+                Arc::new(
+                    self.fetch_with_context(token, context)
+                        .await
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default(),
+                )
+            });
+            let access = wait_for_context(context, async { lookup.await.clone() })
                 .await
-                .clone();
+                .unwrap_or_default();
             let mut uncached = self.uncached.lock().await;
             if uncached
                 .get(&key)
@@ -291,13 +331,26 @@ impl Authorizer {
             }
             return access;
         }
-        self.cache
-            .try_get_with(key, async {
-                let _permit = self.permits.try_acquire().map_err(|_| ())?;
-                Ok::<_, ()>(Arc::new(self.fetch(token).await.unwrap_or_default()))
-            })
+        let lookup = self.cache.try_get_with(key, async {
+            let _permit = self.permits.try_acquire().map_err(|_| ())?;
+            Ok::<_, ()>(Arc::new(
+                self.fetch_with_context(token, context)
+                    .await?
+                    .unwrap_or_default(),
+            ))
+        });
+        wait_for_context(context, async { lookup.await.ok() })
             .await
+            .flatten()
             .unwrap_or_default()
+    }
+
+    async fn fetch_with_context(
+        &self,
+        token: &str,
+        context: Option<&CallContext>,
+    ) -> Result<Option<Access>, ()> {
+        wait_for_context(context, self.fetch(token)).await.ok_or(())
     }
 
     async fn fetch(&self, token: &str) -> Option<Access> {
@@ -342,5 +395,28 @@ impl Authorizer {
         let mut access = data.response.unwrap_or(data.direct);
         access.cache_ttl = Some(Duration::from_secs(5));
         Some(access)
+    }
+}
+
+async fn wait_for_context<T>(
+    context: Option<&CallContext>,
+    future: impl Future<Output = T>,
+) -> Option<T> {
+    let Some(context) = context else {
+        return Some(future.await);
+    };
+    if let Some(deadline) = context.deadline() {
+        tokio::select! {
+            biased;
+            _ = context.cancelled() => None,
+            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => None,
+            result = future => Some(result),
+        }
+    } else {
+        tokio::select! {
+            biased;
+            _ = context.cancelled() => None,
+            result = future => Some(result),
+        }
     }
 }

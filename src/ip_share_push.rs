@@ -133,15 +133,17 @@ impl<'de> Deserialize<'de> for Entry {
     {
         let mut entry = Self::default();
         for (key, raw) in RawFields::deserialize(deserializer)?.0 {
-            if key.eq_ignore_ascii_case("ip") {
+            if waf::module::go_json_field_eq(&key, "ip") {
                 decode_scalar::<D::Error, _>(&raw, &mut entry.ip)?;
-            } else if key.eq_ignore_ascii_case("kind") {
+            } else if waf::module::go_json_field_eq(&key, "kind") {
                 decode_scalar::<D::Error, _>(&raw, &mut entry.kind)?;
-            } else if key.eq_ignore_ascii_case("weight") {
+            } else if waf::module::go_json_field_eq(&key, "weight") {
                 decode_scalar::<D::Error, _>(&raw, &mut entry.weight)?;
-            } else if key.eq_ignore_ascii_case("reason") {
+            } else if waf::module::go_json_field_eq(&key, "reason") {
                 decode_scalar::<D::Error, _>(&raw, &mut entry.reason)?;
-            } else if key.eq_ignore_ascii_case("observedAt") && raw.get().trim() != "null" {
+            } else if waf::module::go_json_field_eq(&key, "observedAt")
+                && raw.get().trim() != "null"
+            {
                 let value: String =
                     serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)?;
                 entry.observed_at =
@@ -227,7 +229,7 @@ impl<'de> Deserialize<'de> for ReportState {
     {
         let mut state = Self::default();
         for (key, raw) in RawFields::deserialize(deserializer)?.0 {
-            if key.eq_ignore_ascii_case("lastSeq") {
+            if waf::module::go_json_field_eq(&key, "lastSeq") {
                 state.last_seq = if raw.get().trim() == "null" {
                     None
                 } else {
@@ -246,13 +248,13 @@ impl<'de> Deserialize<'de> for ReportResult {
     {
         let mut result = Self::default();
         for (key, raw) in RawFields::deserialize(deserializer)?.0 {
-            if key.eq_ignore_ascii_case("status") {
+            if waf::module::go_json_field_eq(&key, "status") {
                 decode_scalar::<D::Error, _>(&raw, &mut result.status)?;
-            } else if key.eq_ignore_ascii_case("accepted") {
+            } else if waf::module::go_json_field_eq(&key, "accepted") {
                 decode_scalar::<D::Error, _>(&raw, &mut result.accepted)?;
-            } else if key.eq_ignore_ascii_case("rejected") {
+            } else if waf::module::go_json_field_eq(&key, "rejected") {
                 decode_scalar::<D::Error, _>(&raw, &mut result.rejected)?;
-            } else if key.eq_ignore_ascii_case("lastSeq") {
+            } else if waf::module::go_json_field_eq(&key, "lastSeq") {
                 decode_scalar::<D::Error, _>(&raw, &mut result._last_seq)?;
             }
         }
@@ -267,7 +269,7 @@ impl<'de> Deserialize<'de> for SequenceGap {
     {
         let mut gap = Self::default();
         for (key, raw) in RawFields::deserialize(deserializer)?.0 {
-            if key.eq_ignore_ascii_case("expectedSeq") {
+            if waf::module::go_json_field_eq(&key, "expectedSeq") {
                 decode_scalar::<D::Error, _>(&raw, &mut gap.expected_seq)?;
             }
         }

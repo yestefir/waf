@@ -162,7 +162,7 @@ fn authorize(identities: &[Identity], request: AuthRequest) -> AuthDecision {
         let Some((scheme, value)) = request.authorization.split_once(' ') else {
             return denied(401);
         };
-        if !scheme.eq_ignore_ascii_case("Bearer")
+        if !module::go_json_field_eq(scheme, "Bearer")
             || value.is_empty()
             || value
                 .bytes()

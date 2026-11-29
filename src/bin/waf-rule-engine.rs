@@ -602,23 +602,26 @@ impl<'de> Deserialize<'de> for Inspection {
             {
                 let mut request = Inspection::default();
                 while let Some(key) = fields.next_key::<String>()? {
-                    match key.to_ascii_lowercase().as_str() {
-                        "client_ip" => {
+                    let field = ["client_ip", "method", "uri", "header", "body", "status"]
+                        .into_iter()
+                        .find(|field| waf::module::go_json_field_eq(&key, field));
+                    match field {
+                        Some("client_ip") => {
                             if let Some(value) = fields.next_value::<Option<String>>()? {
                                 request.client_ip = value;
                             }
                         }
-                        "method" => {
+                        Some("method") => {
                             if let Some(value) = fields.next_value::<Option<String>>()? {
                                 request.method = value;
                             }
                         }
-                        "uri" => {
+                        Some("uri") => {
                             if let Some(value) = fields.next_value::<Option<String>>()? {
                                 request.uri = value;
                             }
                         }
-                        "header" => {
+                        Some("header") => {
                             let value = fields
                                 .next_value::<Option<HashMap<String, Option<Vec<Option<String>>>>>>(
                                 )?;
@@ -631,10 +634,10 @@ impl<'de> Deserialize<'de> for Inspection {
                                 request.header = None;
                             }
                         }
-                        "body" => {
+                        Some("body") => {
                             request.body = fields.next_value::<Option<String>>()?;
                         }
-                        "status" => {
+                        Some("status") => {
                             if let Some(value) = fields.next_value::<Option<i64>>()? {
                                 request.status = value;
                             }

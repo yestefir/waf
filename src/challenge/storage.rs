@@ -47,7 +47,12 @@ impl Storage {
                     value: String,
                 }
                 let reply: Reply = client
-                    .call_with_context(context, "redis.get", json!({"key": key}))
+                    .call_with_context_timeout(
+                        context,
+                        "redis.get",
+                        json!({"key": key}),
+                        Duration::from_millis(500),
+                    )
                     .await?;
                 Ok(reply.found.then_some(reply.value))
             }
@@ -103,7 +108,7 @@ impl Storage {
                     updated: bool,
                 }
                 let reply: Reply = client
-                    .call_with_context(
+                    .call_with_context_timeout(
                         context,
                         "redis.compare-set",
                         json!({
@@ -112,6 +117,7 @@ impl Storage {
                             "value": value,
                             "ttl_ms": ttl.as_millis() as u64,
                         }),
+                        Duration::from_millis(500),
                     )
                     .await?;
                 Ok(reply.updated)

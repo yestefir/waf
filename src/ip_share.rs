@@ -114,16 +114,16 @@ impl<'de> Deserialize<'de> for Page {
                 let mut page = Page::default();
                 while let Some(key) = map.next_key::<String>()? {
                     let raw = map.next_value::<Box<RawValue>>()?;
-                    if key.eq_ignore_ascii_case("full") {
+                    if waf::module::go_json_field_eq(&key, "full") {
                         decode_page_bool::<A::Error>(&raw, &mut page._full)?;
-                    } else if key.eq_ignore_ascii_case("more") {
+                    } else if waf::module::go_json_field_eq(&key, "more") {
                         decode_page_bool::<A::Error>(&raw, &mut page.more)?;
-                    } else if key.eq_ignore_ascii_case("cursor") {
+                    } else if waf::module::go_json_field_eq(&key, "cursor") {
                         decode_page_i64::<A::Error>(&raw, &mut page.cursor)?;
-                    } else if key.eq_ignore_ascii_case("add") {
+                    } else if waf::module::go_json_field_eq(&key, "add") {
                         page.add =
                             serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)?;
-                    } else if key.eq_ignore_ascii_case("remove") {
+                    } else if waf::module::go_json_field_eq(&key, "remove") {
                         page.remove =
                             serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)?;
                     }

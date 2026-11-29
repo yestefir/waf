@@ -9,7 +9,7 @@ use serde::{
     Deserialize, Deserializer, Serialize,
     de::{DeserializeOwned, IgnoredAny, MapAccess, Visitor},
 };
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 use tokio::sync::Mutex;
 use tonic::Status;
 use waf::module::{self, Hooks, Manifest};
@@ -27,13 +27,13 @@ struct ModuleConfig {
     window_seconds: i64,
     #[serde(deserialize_with = "super::super::default_on_null")]
     cooldown_seconds: i64,
-    difficulties: Option<Vec<i64>>,
+    difficulties: Option<Vec<Option<i64>>>,
     #[serde(deserialize_with = "super::super::default_on_null")]
     min_baseline_rps: f64,
     #[serde(deserialize_with = "super::super::default_on_null")]
     max_known_visitors: i64,
-    blocked_thresholds: Option<Vec<i64>>,
-    offender_thresholds: Option<Vec<i64>>,
+    blocked_thresholds: Option<Vec<Option<i64>>>,
+    offender_thresholds: Option<Vec<Option<i64>>>,
     #[serde(deserialize_with = "super::super::default_on_null")]
     eval_interval_ms: i64,
 }
@@ -46,10 +46,10 @@ impl ModuleConfig {
             .filter(|values| values.len() == 3)
             .map(|values| {
                 std::array::from_fn(|index| {
-                    if values[index] <= 0 {
+                    if values[index].unwrap_or_default() <= 0 {
                         [9, 13, 17][index]
                     } else {
-                        values[index].min(20) as u32
+                        values[index].unwrap_or_default().min(20) as u32
                     }
                 })
             })
@@ -59,10 +59,10 @@ impl ModuleConfig {
             .filter(|values| values.len() == 3)
             .map(|values| {
                 std::array::from_fn(|index| {
-                    if values[index] <= 0 {
+                    if values[index].unwrap_or_default() <= 0 {
                         [20, 100, 500][index]
                     } else {
-                        values[index] as u64
+                        values[index].unwrap_or_default() as u64
                     }
                 })
             })
@@ -72,10 +72,10 @@ impl ModuleConfig {
             .filter(|values| values.len() == 3)
             .map(|values| {
                 std::array::from_fn(|index| {
-                    if values[index] <= 0 {
+                    if values[index].unwrap_or_default() <= 0 {
                         [5, 20, 100][index]
                     } else {
-                        values[index] as usize
+                        values[index].unwrap_or_default() as usize
                     }
                 })
             })
@@ -255,15 +255,17 @@ impl Service {
         Ok(())
     }
 
-    fn dispatch(&self, method: &str, value: Value) -> Result<Value, Status> {
+    fn dispatch(&self, method: &str, raw: Option<&RawValue>) -> Result<Value, Status> {
         match method {
             "challenge.gear" => {
-                let request = input::<Option<Request>>(value)?.unwrap_or_default();
+                let raw = raw.ok_or_else(|| Status::unknown("unexpected end of JSON input"))?;
+                let request = input::<Option<Request>>(raw)?.unwrap_or_default();
                 serde_json::to_value(self.decide(request)?)
                     .map_err(|_| Status::internal("invalid gear response"))
             }
             "challenge.observe" => {
-                let request = input::<Option<Request>>(value)?.unwrap_or_default();
+                let raw = raw.ok_or_else(|| Status::unknown("unexpected end of JSON input"))?;
+                let request = input::<Option<Request>>(raw)?.unwrap_or_default();
                 if request.site.is_empty() {
                     return Err(Status::unknown("site is required"));
                 }
@@ -318,8 +320,9 @@ impl Service {
     }
 }
 
-fn input<T: DeserializeOwned>(value: Value) -> Result<T, Status> {
-    serde_json::from_value(value).map_err(|_| Status::unknown("invalid adaptive challenge request"))
+fn input<T: DeserializeOwned>(raw: &RawValue) -> Result<T, Status> {
+    serde_json::from_str(raw.get())
+        .map_err(|_| Status::unknown("invalid adaptive challenge request"))
 }
 
 fn go_quote(value: &str) -> String {
@@ -403,14 +406,12 @@ pub(crate) async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<
                         .get()
                         .ok_or_else(|| Status::unknown("challenge-agear is not started"))?;
                     if method == "challenge.status" {
-                        return service.dispatch(method, Value::Null);
+                        return service.dispatch(method, None);
                     }
                     if !payload_present {
                         return Err(Status::unknown("unexpected end of JSON input"));
                     }
-                    let value = serde_json::from_str::<Value>(raw.get())
-                        .map_err(|error| Status::unknown(error.to_string()))?;
-                    service.dispatch(method, value)
+                    service.dispatch(method, Some(raw.as_ref()))
                 }
             })?;
         }
@@ -461,8 +462,7 @@ pub(crate) async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<
                     if event.name == "request.blocked"
                         && event.source != "proxy"
                         && let Some(service) = service.get()
-                        && let Ok(value) = serde_json::from_str::<Value>(event.data.get())
-                        && let Ok(event) = input::<Request>(value)
+                        && let Ok(event) = input::<Request>(&event.data)
                         && !event.site.is_empty()
                     {
                         service.observe(event.site, event.client_ip, Observation::Blocked)?;

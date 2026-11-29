@@ -1331,7 +1331,11 @@ fn raw_null() -> Box<RawValue> {
 }
 
 pub fn go_json_to_vec(value: &impl Serialize) -> Result<Vec<u8>, serde_json::Error> {
-    let json = serde_json::to_vec(value)?;
+    let mut json = Vec::new();
+    value.serialize(&mut serde_json::Serializer::with_formatter(
+        &mut json,
+        GoJsonFormatter,
+    ))?;
     let mut output = Vec::with_capacity(json.len());
     let mut in_string = false;
     let mut index = 0;
@@ -1381,6 +1385,48 @@ pub fn go_json_to_vec(value: &impl Serialize) -> Result<Vec<u8>, serde_json::Err
     Ok(output)
 }
 
+struct GoJsonFormatter;
+
+fn unsupported_json_float(value: &str) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!("json: unsupported value: {value}"),
+    )
+}
+
+impl serde_json::ser::Formatter for GoJsonFormatter {
+    fn write_f32<W>(&mut self, writer: &mut W, value: f32) -> std::io::Result<()>
+    where
+        W: ?Sized + std::io::Write,
+    {
+        if !value.is_finite() {
+            return Err(unsupported_json_float(if value.is_nan() {
+                "NaN"
+            } else if value.is_sign_positive() {
+                "+Inf"
+            } else {
+                "-Inf"
+            }));
+        }
+        serde_json::ser::Formatter::write_f32(&mut serde_json::ser::CompactFormatter, writer, value)
+    }
+
+    fn write_f64<W>(&mut self, writer: &mut W, value: f64) -> std::io::Result<()>
+    where
+        W: ?Sized + std::io::Write,
+    {
+        if !value.is_finite() {
+            return Err(unsupported_json_float(if value.is_nan() {
+                "NaN"
+            } else if value.is_sign_positive() {
+                "+Inf"
+            } else {
+                "-Inf"
+            }));
+        }
+        serde_json::ser::Formatter::write_f64(&mut serde_json::ser::CompactFormatter, writer, value)
+    }
+}
 pub(crate) fn go_json_to_raw_value(
     value: &impl Serialize,
 ) -> Result<Box<RawValue>, serde_json::Error> {

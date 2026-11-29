@@ -446,22 +446,25 @@ impl<'de> Deserialize<'de> for BehaviorPatch {
                             )
                         };
                     }
-                    match key.to_ascii_lowercase().as_str() {
-                        "elapsed_ms" => decode!(elapsed_ms, i64),
-                        "visible_ms" => decode!(visible_ms, i64),
-                        "pointer_events" => decode!(pointer_events, i64),
-                        "pointer_travel" => decode!(pointer_travel, i64),
-                        "touch_events" => decode!(touch_events, i64),
-                        "target_hits" => decode!(target_hits, i64),
-                        "focus_changes" => decode!(focus_changes, i64),
-                        "viewport" => decode!(viewport, String),
-                        "interaction_mode" => decode!(interaction_mode, String),
-                        "webdriver" => decode!(webdriver, bool),
-                        "screen_w" => decode!(screen_w, i64),
-                        "screen_h" => decode!(screen_h, i64),
-                        "plugins_len" => decode!(plugins, i64),
-                        "languages" => decode!(languages, i64),
-                        "hardware_concurrency" => decode!(concurrency, i64),
+                    let field = BEHAVIOR_FIELDS
+                        .iter()
+                        .find(|field| waf::module::go_json_field_eq(&key, field));
+                    match field.copied() {
+                        Some("elapsed_ms") => decode!(elapsed_ms, i64),
+                        Some("visible_ms") => decode!(visible_ms, i64),
+                        Some("pointer_events") => decode!(pointer_events, i64),
+                        Some("pointer_travel") => decode!(pointer_travel, i64),
+                        Some("touch_events") => decode!(touch_events, i64),
+                        Some("target_hits") => decode!(target_hits, i64),
+                        Some("focus_changes") => decode!(focus_changes, i64),
+                        Some("viewport") => decode!(viewport, String),
+                        Some("interaction_mode") => decode!(interaction_mode, String),
+                        Some("webdriver") => decode!(webdriver, bool),
+                        Some("screen_w") => decode!(screen_w, i64),
+                        Some("screen_h") => decode!(screen_h, i64),
+                        Some("plugins_len") => decode!(plugins, i64),
+                        Some("languages") => decode!(languages, i64),
+                        Some("hardware_concurrency") => decode!(concurrency, i64),
                         _ => return Err(A::Error::unknown_field(&key, BEHAVIOR_FIELDS)),
                     }
                 }
@@ -543,22 +546,24 @@ impl<'de> Deserialize<'de> for Submission {
             {
                 let mut submission = Submission::default();
                 while let Some(key) = map.next_key::<String>()? {
-                    let field = key.to_ascii_lowercase();
-                    match field.as_str() {
-                        "token" | "nonce" | "target_id" => {
+                    let field = ["token", "nonce", "target_id", "behavior"]
+                        .into_iter()
+                        .find(|field| waf::module::go_json_field_eq(&key, field));
+                    match field {
+                        Some("token" | "nonce" | "target_id") => {
                             let raw = map.next_value::<Box<serde_json::value::RawValue>>()?;
                             if raw.get().trim() == "null" {
                                 continue;
                             }
                             let value = serde_json::from_str::<String>(raw.get())
                                 .map_err(A::Error::custom)?;
-                            match field.as_str() {
-                                "token" => submission.token = value,
-                                "nonce" => submission.nonce = value,
+                            match field {
+                                Some("token") => submission.token = value,
+                                Some("nonce") => submission.nonce = value,
                                 _ => submission.target_id = value,
                             }
                         }
-                        "behavior" => {
+                        Some("behavior") => {
                             let raw = map.next_value::<Box<serde_json::value::RawValue>>()?;
                             if raw.get().trim() != "null" {
                                 serde_json::from_str::<BehaviorPatch>(raw.get())

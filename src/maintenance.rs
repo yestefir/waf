@@ -20,7 +20,7 @@ use tokio::{
     sync::{Notify, OwnedSemaphorePermit, Semaphore, watch},
     time::timeout_at,
 };
-use waf::modruntime::parse_duration;
+use waf::{modruntime::parse_duration, module::CallContext};
 
 use crate::path_policy::AllowedPaths;
 
@@ -766,6 +766,11 @@ impl Maintenance {
         self.state()
     }
 
+    pub async fn current_state_with_context(&self, context: &CallContext) -> Option<State> {
+        self.refresh_with_context(context).await;
+        self.state()
+    }
+
     pub fn status(&self) -> &'static str {
         let current = self.cached.read().expect("maintenance state");
         if current.state.is_none() {
@@ -778,6 +783,18 @@ impl Maintenance {
     }
 
     pub async fn refresh(&self, operation_deadline: Option<Instant>) {
+        self.refresh_inner(operation_deadline, None).await;
+    }
+
+    async fn refresh_with_context(&self, context: &CallContext) {
+        self.refresh_inner(context.deadline(), Some(context)).await;
+    }
+
+    async fn refresh_inner(
+        &self,
+        operation_deadline: Option<Instant>,
+        context: Option<&CallContext>,
+    ) {
         let Some(redis) = &self.redis else {
             return;
         };
@@ -794,7 +811,22 @@ impl Maintenance {
         let state_deadline = Instant::now() + STATE_TIMEOUT;
         let state_deadline =
             operation_deadline.map_or(state_deadline, |deadline| deadline.min(state_deadline));
-        let next = redis.load_state(state_deadline).await;
+        let next = if let Some(context) = context {
+            tokio::select! {
+                biased;
+                _ = context.cancelled() => None,
+                _ = async {
+                    if let Some(deadline) = context.deadline() {
+                        tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => None,
+                next = redis.load_state(state_deadline) => next,
+            }
+        } else {
+            redis.load_state(state_deadline).await
+        };
         let mut cached = self.cached.write().expect("maintenance state");
         if let Some(state) = next {
             cached.state = Some(state);
@@ -826,10 +858,44 @@ impl Maintenance {
         next: State,
         operation_deadline: Option<Instant>,
     ) -> Result<(), SetError> {
+        self.set_inner(next, operation_deadline, None).await
+    }
+
+    pub async fn set_with_context(
+        &self,
+        next: State,
+        context: &CallContext,
+    ) -> Result<(), SetError> {
+        self.set_inner(next, context.deadline(), Some(context))
+            .await
+    }
+
+    async fn set_inner(
+        &self,
+        next: State,
+        operation_deadline: Option<Instant>,
+        context: Option<&CallContext>,
+    ) -> Result<(), SetError> {
         if let Some(redis) = &self.redis {
             let mut answer: Option<bool> = None;
             for attempt in 0..=redis.max_retries {
-                let Some(lease) = redis.acquire(operation_deadline).await else {
+                let acquired = if let Some(context) = context {
+                    tokio::select! {
+                        biased;
+                        _ = context.cancelled() => None,
+                        _ = async {
+                            if let Some(deadline) = context.deadline() {
+                                tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        } => None,
+                        lease = redis.acquire(operation_deadline) => lease,
+                    }
+                } else {
+                    redis.acquire(operation_deadline).await
+                };
+                let Some(lease) = acquired else {
                     if attempt == redis.max_retries {
                         break;
                     }
@@ -838,7 +904,20 @@ impl Maintenance {
                         redis.min_retry_delay,
                         redis.max_retry_delay,
                     );
-                    if let Some(deadline) = operation_deadline {
+                    if let Some(context) = context {
+                        tokio::select! {
+                            biased;
+                            _ = context.cancelled() => break,
+                            _ = async {
+                                if let Some(deadline) = context.deadline() {
+                                    tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                                } else {
+                                    std::future::pending::<()>().await;
+                                }
+                            } => break,
+                            () = tokio::time::sleep(delay) => {}
+                        }
+                    } else if let Some(deadline) = operation_deadline {
                         if timeout_at(
                             tokio::time::Instant::from_std(deadline),
                             tokio::time::sleep(delay),
@@ -855,19 +934,33 @@ impl Maintenance {
                 };
                 let state_key = redis.state_key.clone();
                 let version_key = redis.version_key.clone();
-                match lease
-                    .execute(move |connection| {
-                        let script = redis::Script::new(SET_STATE);
-                        let mut command = script.prepare_invoke();
-                        command
-                            .key(state_key)
-                            .key(version_key)
-                            .arg(next.enabled.to_string())
-                            .arg(next.version.to_string());
-                        command.invoke(connection)
-                    })
-                    .await
-                {
+                let execution = lease.execute(move |connection| {
+                    let script = redis::Script::new(SET_STATE);
+                    let mut command = script.prepare_invoke();
+                    command
+                        .key(state_key)
+                        .key(version_key)
+                        .arg(next.enabled.to_string())
+                        .arg(next.version.to_string());
+                    command.invoke(connection)
+                });
+                let execution = if let Some(context) = context {
+                    tokio::select! {
+                        biased;
+                        _ = context.cancelled() => break,
+                        _ = async {
+                            if let Some(deadline) = context.deadline() {
+                                tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        } => break,
+                        result = execution => result,
+                    }
+                } else {
+                    execution.await
+                };
+                match execution {
                     Ok(value) => {
                         answer = Some(value);
                         break;
@@ -884,7 +977,20 @@ impl Maintenance {
                             redis.min_retry_delay,
                             redis.max_retry_delay,
                         );
-                        if let Some(deadline) = operation_deadline {
+                        if let Some(context) = context {
+                            tokio::select! {
+                                biased;
+                                _ = context.cancelled() => break,
+                                _ = async {
+                                    if let Some(deadline) = context.deadline() {
+                                        tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                                    } else {
+                                        std::future::pending::<()>().await;
+                                    }
+                                } => break,
+                                () = tokio::time::sleep(delay) => {}
+                            }
+                        } else if let Some(deadline) = operation_deadline {
                             if timeout_at(
                                 tokio::time::Instant::from_std(deadline),
                                 tokio::time::sleep(delay),
@@ -964,6 +1070,17 @@ impl Maintenance {
     async fn authorize(&self, headers: &HeaderMap) -> Arc<auth::Access> {
         match &self.authorizer {
             Some(authorizer) => authorizer.authorize(headers).await,
+            None => Arc::default(),
+        }
+    }
+
+    async fn authorize_with_context(
+        &self,
+        headers: &HeaderMap,
+        context: &CallContext,
+    ) -> Arc<auth::Access> {
+        match &self.authorizer {
+            Some(authorizer) => authorizer.authorize_with_context(headers, context).await,
             None => Arc::default(),
         }
     }

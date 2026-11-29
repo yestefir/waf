@@ -59,13 +59,13 @@ impl<'de> Deserialize<'de> for Resolve {
                     header: None,
                 };
                 while let Some(key) = map.next_key::<String>()? {
-                    if key.eq_ignore_ascii_case("remote_addr") {
+                    if waf::module::go_json_field_eq(&key, "remote_addr") {
                         let raw = map.next_value::<Box<RawValue>>()?;
                         if raw.get().trim() != "null" {
                             request.remote_addr = serde_json::from_str(raw.get())
                                 .map_err(serde::de::Error::custom)?;
                         }
-                    } else if key.eq_ignore_ascii_case("header") {
+                    } else if waf::module::go_json_field_eq(&key, "header") {
                         let raw = map.next_value::<Box<RawValue>>()?;
                         if raw.get().trim() == "null" {
                             request.header = None;

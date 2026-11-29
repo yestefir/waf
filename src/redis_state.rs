@@ -91,7 +91,7 @@ struct State {
     max_lifetime_jitter: Duration,
     client_name: Option<String>,
     namespace: String,
-    deadline: Duration,
+    deadline: Option<Duration>,
     max_retries: usize,
     min_retry_delay: Duration,
     max_retry_delay: Duration,
@@ -170,30 +170,83 @@ fn clone_connection(slot: &ConnectionSlot) -> ConnectionManager {
 
 impl Store {
     pub fn new(url: &str, namespace: &str, deadline: Duration) -> Result<Self, Error> {
+        Self::new_with_deadline(url, namespace, Some(deadline))
+    }
+
+    pub fn new_for_module(url: &str, namespace: &str) -> Result<Self, Error> {
+        Self::new_with_deadline(url, namespace, None)
+    }
+
+    fn new_with_deadline(
+        url: &str,
+        namespace: &str,
+        deadline: Option<Duration>,
+    ) -> Result<Self, Error> {
         if namespace.is_empty() || namespace.len() > 128 {
             return Err(Error::Invalid("Redis namespace is required"));
         }
-        if !(Duration::from_millis(1)..=Duration::from_secs(5)).contains(&deadline) {
+        if deadline.is_some_and(|deadline| {
+            !(Duration::from_millis(1)..=Duration::from_secs(5)).contains(&deadline)
+        }) {
             return Err(Error::Invalid("Redis state timeout must be 1..5000ms"));
         }
         let invalid_url = Error::Invalid("invalid redis.url");
         let mut url = url::Url::parse(url).map_err(|_| invalid_url)?;
-        if !matches!(url.scheme(), "redis" | "rediss") || url.host().is_none() {
+        let unix_socket = url.scheme() == "unix";
+        if !matches!(url.scheme(), "redis" | "rediss" | "unix") {
             return Err(Error::Invalid(
-                "redis.url must be a redis:// or rediss:// TCP endpoint",
+                "redis.url must be a redis://, rediss://, or unix:// endpoint",
             ));
         }
-        let path_parts = url
-            .path()
-            .split('/')
-            .filter(|part| !part.is_empty())
-            .collect::<Vec<_>>();
-        if path_parts.len() > 1
-            || path_parts
-                .first()
-                .is_some_and(|part| part.parse::<i64>().is_err())
-        {
-            return Err(Error::Invalid("invalid redis.url database number"));
+        if !unix_socket && url.host().is_none() {
+            url.set_host(Some("localhost"))
+                .map_err(|_| Error::Invalid("invalid redis.url"))?;
+        }
+        if unix_socket {
+            if url.path().is_empty() || url.path() == "/" {
+                return Err(Error::Invalid("invalid redis.url"));
+            }
+            let decode_userinfo = |value: &str| {
+                let encoded = format!("value={}", value.replace('+', "%2B"));
+                url::form_urlencoded::parse(encoded.as_bytes())
+                    .next()
+                    .map(|(_, value)| value.into_owned())
+                    .unwrap_or_default()
+            };
+            let username = decode_userinfo(url.username());
+            let password = url.password().map(decode_userinfo);
+            url.set_username("")
+                .map_err(|_| Error::Invalid("invalid redis.url"))?;
+            url.set_password(None)
+                .map_err(|_| Error::Invalid("invalid redis.url"))?;
+            if url
+                .to_file_path()
+                .map_err(|_| Error::Invalid("invalid redis.url"))?
+                .to_string_lossy()
+                .trim()
+                .is_empty()
+            {
+                return Err(Error::Invalid("invalid redis.url"));
+            }
+            if !username.is_empty() {
+                url.query_pairs_mut().append_pair("user", &username);
+            }
+            if let Some(password) = password {
+                url.query_pairs_mut().append_pair("pass", &password);
+            }
+        } else {
+            let path_parts = url
+                .path()
+                .split('/')
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>();
+            if path_parts.len() > 1
+                || path_parts
+                    .first()
+                    .is_some_and(|part| part.parse::<i64>().is_err())
+            {
+                return Err(Error::Invalid("invalid redis.url database number"));
+            }
         }
         let mut db = None;
         let mut protocol = None;
@@ -244,6 +297,8 @@ impl Store {
                     "dial_timeout" => dial_timeout = Some(value.into_owned()),
                     "read_timeout" => read_timeout = Some(value.into_owned()),
                     "write_timeout" => write_timeout = Some(value.into_owned()),
+                    "user" if unix_socket => {}
+                    "pass" if unix_socket => {}
                     _ => return Err(Error::Invalid("unsupported redis.url option")),
                 }
             }
@@ -266,7 +321,9 @@ impl Store {
             if db.parse::<i64>().is_err() {
                 return Err(Error::Invalid("invalid redis.url database number"));
             }
-            url.set_path(&format!("/{db}"));
+            if !unix_socket {
+                url.set_path(&format!("/{db}"));
+            }
         }
         let protocol = protocol
             .as_deref()
@@ -321,9 +378,11 @@ impl Store {
             .min(max_lifetime.unwrap_or_default());
         url.set_fragment((url.scheme() == "rediss" && skip_verify).then_some("insecure"));
         let client = redis::Client::open(url).map_err(|_| Error::Invalid("invalid redis.url"))?;
-        let io_timeout = Duration::from_secs(2).min(deadline);
+        let io_timeout = Duration::from_secs(2).min(deadline.unwrap_or(Duration::from_secs(2)));
         let options = ConnectionManagerConfig::new()
-            .set_connection_timeout(Some(Duration::from_secs(3).min(deadline)))
+            .set_connection_timeout(Some(
+                Duration::from_secs(3).min(deadline.unwrap_or(Duration::from_secs(3))),
+            ))
             .set_response_timeout(Some(io_timeout))
             .set_concurrency_limit(1)
             .set_number_of_retries(0);
@@ -470,7 +529,10 @@ impl Store {
     }
 
     async fn query<T: FromRedisValue>(&self, cmd: &Cmd) -> Result<T, Error> {
-        let deadline = tokio::time::Instant::now() + self.state.deadline;
+        let deadline = self
+            .state
+            .deadline
+            .map(|deadline| tokio::time::Instant::now() + deadline);
         for attempt in 0..=self.state.max_retries {
             let lease = match self.acquire(deadline, false).await {
                 Ok(lease) => lease,
@@ -483,7 +545,13 @@ impl Store {
                 Err(error) => return Err(error),
             };
             let mut connection = clone_connection(&lease.slot);
-            match tokio::time::timeout_at(deadline, cmd.query_async(&mut connection)).await {
+            let response = match deadline {
+                Some(deadline) => {
+                    tokio::time::timeout_at(deadline, cmd.query_async(&mut connection)).await
+                }
+                None => Ok(cmd.query_async(&mut connection).await),
+            };
+            match response {
                 Ok(Ok(value)) => {
                     drop(connection);
                     self.mark_connected(&lease.slot);
@@ -525,7 +593,10 @@ impl Store {
     }
 
     async fn invoke<T: FromRedisValue>(&self, call: &ScriptInvocation<'_>) -> Result<T, Error> {
-        let deadline = tokio::time::Instant::now() + self.state.deadline;
+        let deadline = self
+            .state
+            .deadline
+            .map(|deadline| tokio::time::Instant::now() + deadline);
         for attempt in 0..=self.state.max_retries {
             let lease = match self.acquire(deadline, false).await {
                 Ok(lease) => lease,
@@ -538,7 +609,13 @@ impl Store {
                 Err(error) => return Err(error),
             };
             let mut connection = clone_connection(&lease.slot);
-            match tokio::time::timeout_at(deadline, call.invoke_async(&mut connection)).await {
+            let response = match deadline {
+                Some(deadline) => {
+                    tokio::time::timeout_at(deadline, call.invoke_async(&mut connection)).await
+                }
+                None => Ok(call.invoke_async(&mut connection).await),
+            };
+            match response {
                 Ok(Ok(value)) => {
                     drop(connection);
                     self.mark_connected(&lease.slot);
@@ -581,11 +658,13 @@ impl Store {
 
     async fn acquire(
         &self,
-        operation_deadline: tokio::time::Instant,
+        operation_deadline: Option<tokio::time::Instant>,
         cold_only: bool,
     ) -> Result<ConnectionLease, Error> {
-        let pool_deadline =
-            (tokio::time::Instant::now() + self.state.pool_timeout).min(operation_deadline);
+        let now = tokio::time::Instant::now();
+        let pool_deadline = operation_deadline.map_or(now + self.state.pool_timeout, |deadline| {
+            (now + self.state.pool_timeout).min(deadline)
+        });
         loop {
             if self.state.closed.load(Ordering::Acquire) {
                 return Err(Error::Closed);
@@ -726,18 +805,22 @@ impl Store {
             .filter(|slot| slot.connected.load(Ordering::Relaxed))
             .filter(|slot| slot.permit.available_permits() > 0)
             .count();
-        let deadline = tokio::time::Instant::now() + self.state.deadline;
+        let deadline = self
+            .state
+            .deadline
+            .map(|deadline| tokio::time::Instant::now() + deadline);
         for _ in connected_idle..target {
             let Ok(lease) = self.acquire(deadline, true).await else {
                 return;
             };
             let mut connection = clone_connection(&lease.slot);
-            match tokio::time::timeout_at(
-                deadline,
-                redis::cmd("PING").query_async::<String>(&mut connection),
-            )
-            .await
-            {
+            let command = redis::cmd("PING");
+            let ping = command.query_async::<String>(&mut connection);
+            let response = match deadline {
+                Some(deadline) => tokio::time::timeout_at(deadline, ping).await,
+                None => Ok(ping.await),
+            };
+            match response {
                 Ok(Ok(_)) => self.mark_connected(&lease.slot),
                 _ => {
                     self.mark_disconnected(&lease.slot);
@@ -749,7 +832,7 @@ impl Store {
 
     async fn wait_retry(
         &self,
-        deadline: tokio::time::Instant,
+        deadline: Option<tokio::time::Instant>,
         attempt: usize,
     ) -> Result<(), Error> {
         let delay = redis_retry_delay(
@@ -757,9 +840,14 @@ impl Store {
             self.state.min_retry_delay,
             self.state.max_retry_delay,
         );
-        tokio::time::timeout_at(deadline, tokio::time::sleep(delay))
-            .await
-            .map_err(|_| Error::Timeout)
+        if let Some(deadline) = deadline {
+            tokio::time::timeout_at(deadline, tokio::time::sleep(delay))
+                .await
+                .map_err(|_| Error::Timeout)?;
+        } else {
+            tokio::time::sleep(delay).await;
+        }
+        Ok(())
     }
 }
 

@@ -53,11 +53,11 @@ impl<'de> Deserialize<'de> for Request {
             {
                 let mut request = Request::default();
                 while let Some(key) = map.next_key::<String>()? {
-                    if key.eq_ignore_ascii_case("key") {
+                    if waf::module::go_json_field_eq(&key, "key") {
                         decode_string(map.next_value()?, &mut request.key)?;
-                    } else if key.eq_ignore_ascii_case("value") {
+                    } else if waf::module::go_json_field_eq(&key, "value") {
                         decode_string(map.next_value()?, &mut request.value)?;
-                    } else if key.eq_ignore_ascii_case("expected") {
+                    } else if waf::module::go_json_field_eq(&key, "expected") {
                         let raw = map.next_value::<Box<serde_json::value::RawValue>>()?;
                         request.expected = if raw.get().trim() == "null" {
                             None
@@ -67,9 +67,9 @@ impl<'de> Deserialize<'de> for Request {
                                     .map_err(serde::de::Error::custom)?,
                             )
                         };
-                    } else if key.eq_ignore_ascii_case("delta") {
+                    } else if waf::module::go_json_field_eq(&key, "delta") {
                         decode_i64(map.next_value()?, &mut request.delta)?;
-                    } else if key.eq_ignore_ascii_case("ttl_ms") {
+                    } else if waf::module::go_json_field_eq(&key, "ttl_ms") {
                         decode_i64(map.next_value()?, &mut request.ttl_ms)?;
                     } else {
                         map.next_value::<IgnoredAny>()?;
@@ -220,7 +220,7 @@ async fn main() -> std::process::ExitCode {
             .ok()
             .filter(|url| !url.is_empty())
             .ok_or("Redis connection secret is missing")?;
-        let store = Store::new(&url, &config.namespace, Duration::from_secs(5))?;
+        let store = Store::new_for_module(&url, &config.namespace)?;
         for method in OPERATIONS {
             let store = store.clone();
             host.handle_raw_with_context(method, move |context, input| {
@@ -237,7 +237,12 @@ async fn main() -> std::process::ExitCode {
                     tokio::select! {
                         biased;
                         () = context.cancelled() => Err(Status::cancelled("context canceled")),
-                        result = store.ping() => result.map_err(status),
+                        result = tokio::time::timeout(Duration::from_secs(5), store.ping()) => {
+                            match result {
+                                Ok(result) => result.map_err(status),
+                                Err(_) => Err(Status::deadline_exceeded("context deadline exceeded")),
+                            }
+                        },
                     }
                 })
             })),

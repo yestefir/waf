@@ -10,7 +10,10 @@ use std::{
 
 use reqwest::{Method, StatusCode};
 use ring::rand;
-use serde::{Deserialize, Deserializer, Serialize, de::MapAccess, de::Visitor as DeVisitor};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{DeserializeSeed, MapAccess, Visitor as DeVisitor},
+};
 use serde_json::{json, value::RawValue};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio_util::sync::CancellationToken;
@@ -65,12 +68,12 @@ impl<'de> Deserialize<'de> for Batch {
                 let mut batch = Batch::default();
                 while let Some(key) = map.next_key::<String>()? {
                     let raw = map.next_value::<Box<RawValue>>()?;
-                    if key.eq_ignore_ascii_case("seq") {
+                    if waf::module::go_json_field_eq(&key, "seq") {
                         if raw.get().trim() != "null" {
                             batch.seq = serde_json::from_str(raw.get())
                                 .map_err(serde::de::Error::custom)?;
                         }
-                    } else if key.eq_ignore_ascii_case("entries") {
+                    } else if waf::module::go_json_field_eq(&key, "entries") {
                         batch.entries = if raw.get().trim() == "null" {
                             Vec::new()
                         } else {
@@ -126,14 +129,18 @@ impl<'de> Deserialize<'de> for State {
                 let mut state = State::default();
                 while let Some(key) = map.next_key::<String>()? {
                     let raw = map.next_value::<Box<serde_json::value::RawValue>>()?;
-                    if key.eq_ignore_ascii_case("next_seq") {
+                    if waf::module::go_json_field_eq(&key, "next_seq") {
                         decode_field::<A::Error, _>(&raw, &mut state.next_seq)?;
-                    } else if key.eq_ignore_ascii_case("pending") {
-                        state.pending =
-                            serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)?;
-                    } else if key.eq_ignore_ascii_case("ban_marks") {
+                    } else if waf::module::go_json_field_eq(&key, "pending") {
+                        if raw.get().trim() == "null" {
+                            state.pending = None;
+                        } else {
+                            let pending = state.pending.get_or_insert_with(Batch::default);
+                            merge_batch(raw.get(), pending).map_err(serde::de::Error::custom)?;
+                        }
+                    } else if waf::module::go_json_field_eq(&key, "ban_marks") {
                         merge_marks::<A::Error>(&raw, &mut state.ban_marks)?;
-                    } else if key.eq_ignore_ascii_case("offender_marks") {
+                    } else if waf::module::go_json_field_eq(&key, "offender_marks") {
                         merge_marks::<A::Error>(&raw, &mut state.offender_marks)?;
                     }
                 }
@@ -143,6 +150,57 @@ impl<'de> Deserialize<'de> for State {
 
         deserializer.deserialize_any(StateVisitor)
     }
+}
+
+fn merge_batch(raw: &str, batch: &mut Batch) -> serde_json::Result<()> {
+    struct BatchSeed<'a>(&'a mut Batch);
+
+    impl<'de> DeserializeSeed<'de> for BatchSeed<'_> {
+        type Value = ();
+
+        fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            struct BatchMergeVisitor<'a>(&'a mut Batch);
+
+            impl<'de> DeVisitor<'de> for BatchMergeVisitor<'_> {
+                type Value = ();
+
+                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    formatter.write_str("an IP report batch")
+                }
+
+                fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+                where
+                    A: MapAccess<'de>,
+                {
+                    while let Some(key) = map.next_key::<String>()? {
+                        let raw = map.next_value::<Box<RawValue>>()?;
+                        if waf::module::go_json_field_eq(&key, "seq") {
+                            if raw.get().trim() != "null" {
+                                self.0.seq = serde_json::from_str(raw.get())
+                                    .map_err(serde::de::Error::custom)?;
+                            }
+                        } else if waf::module::go_json_field_eq(&key, "entries") {
+                            self.0.entries = if raw.get().trim() == "null" {
+                                Vec::new()
+                            } else {
+                                serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)?
+                            };
+                        }
+                    }
+                    Ok(())
+                }
+            }
+
+            deserializer.deserialize_any(BatchMergeVisitor(self.0))
+        }
+    }
+
+    let mut deserializer = serde_json::Deserializer::from_str(raw);
+    BatchSeed(batch).deserialize(&mut deserializer)?;
+    deserializer.end()
 }
 
 fn merge_marks<E>(raw: &serde_json::value::RawValue, marks: &mut Marks) -> Result<(), E>
@@ -210,15 +268,15 @@ impl<'de> Deserialize<'de> for Visitor {
                 let mut visitor = Visitor::default();
                 while let Some(key) = map.next_key::<String>()? {
                     let raw = map.next_value::<Box<serde_json::value::RawValue>>()?;
-                    if key.eq_ignore_ascii_case("IP") {
+                    if waf::module::go_json_field_eq(&key, "IP") {
                         decode_field::<A::Error, _>(&raw, &mut visitor.ip)?;
-                    } else if key.eq_ignore_ascii_case("First") {
+                    } else if waf::module::go_json_field_eq(&key, "First") {
                         decode_field::<A::Error, _>(&raw, &mut visitor.first)?;
-                    } else if key.eq_ignore_ascii_case("Last") {
+                    } else if waf::module::go_json_field_eq(&key, "Last") {
                         decode_field::<A::Error, _>(&raw, &mut visitor.last)?;
-                    } else if key.eq_ignore_ascii_case("Strike") {
+                    } else if waf::module::go_json_field_eq(&key, "Strike") {
                         decode_field::<A::Error, _>(&raw, &mut visitor.strike)?;
-                    } else if key.eq_ignore_ascii_case("Clean") {
+                    } else if waf::module::go_json_field_eq(&key, "Clean") {
                         decode_field::<A::Error, _>(&raw, &mut visitor.clean)?;
                     }
                 }
@@ -274,7 +332,7 @@ impl<'de> Deserialize<'de> for Page {
                 let mut page = Page::default();
                 while let Some(key) = map.next_key::<String>()? {
                     let raw = map.next_value::<Box<serde_json::value::RawValue>>()?;
-                    if key.eq_ignore_ascii_case("records") {
+                    if waf::module::go_json_field_eq(&key, "records") {
                         page.records =
                             serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)?;
                     }

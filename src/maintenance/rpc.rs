@@ -1,4 +1,4 @@
-use std::{error::Error, ffi::OsString, future::Future, path::PathBuf, sync::Arc};
+use std::{error::Error, ffi::OsString, path::PathBuf, sync::Arc};
 
 use crate::path_policy::AllowedPaths;
 use axum::http::{HeaderMap, Uri};
@@ -15,28 +15,6 @@ use waf::module::{
 };
 
 use super::{Config, Maintenance, SetError, State, auth};
-
-async fn with_call_context<T>(
-    context: CallContext,
-    future: impl Future<Output = Result<T, Status>>,
-) -> Result<T, Status> {
-    if let Some(deadline) = context.deadline() {
-        tokio::select! {
-            biased;
-            _ = context.cancelled() => Err(Status::cancelled("maintenance call canceled")),
-            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
-                Err(Status::deadline_exceeded("maintenance call deadline exceeded"))
-            },
-            result = future => result,
-        }
-    } else {
-        tokio::select! {
-            biased;
-            _ = context.cancelled() => Err(Status::cancelled("maintenance call canceled")),
-            result = future => result,
-        }
-    }
-}
 
 const OPERATIONS: [&str; 5] = [
     "maintenance.check",
@@ -177,20 +155,16 @@ impl<'de> Deserialize<'de> for UserPatch {
             {
                 let mut patch = UserPatch::default();
                 while let Some(key) = map.next_key::<String>()? {
-                    match key.to_ascii_lowercase().as_str() {
-                        "username" => {
-                            if let Some(value) = map.next_value::<Option<String>>()? {
-                                patch.username = Some(value);
-                            }
+                    if module::go_json_field_eq(&key, "username") {
+                        if let Some(value) = map.next_value::<Option<String>>()? {
+                            patch.username = Some(value);
                         }
-                        "avatarurl" => {
-                            if let Some(value) = map.next_value::<Option<String>>()? {
-                                patch.avatar_url = Some(value);
-                            }
+                    } else if module::go_json_field_eq(&key, "avatarUrl") {
+                        if let Some(value) = map.next_value::<Option<String>>()? {
+                            patch.avatar_url = Some(value);
                         }
-                        _ => {
-                            map.next_value::<IgnoredAny>()?;
-                        }
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
                     }
                 }
                 Ok(patch)
@@ -225,7 +199,7 @@ impl<'de> Deserialize<'de> for PageRequest {
             {
                 let mut request = PageRequest::default();
                 while let Some(key) = map.next_key::<String>()? {
-                    if key.eq_ignore_ascii_case("user") {
+                    if module::go_json_field_eq(&key, "user") {
                         if let Some(patch) = map.next_value::<Option<UserPatch>>()? {
                             let user = request.user.get_or_insert_with(|| auth::User {
                                 username: String::new(),
@@ -287,7 +261,7 @@ impl<'de> Deserialize<'de> for Authorize {
             {
                 let mut request = Authorize::default();
                 while let Some(key) = map.next_key::<String>()? {
-                    if key.eq_ignore_ascii_case("access_token") {
+                    if module::go_json_field_eq(&key, "access_token") {
                         decode_field(
                             map.next_value::<Box<RawValue>>()?.as_ref(),
                             &mut request.access_token,
@@ -328,12 +302,12 @@ impl<'de> Deserialize<'de> for SetRequest {
             {
                 let mut request = SetRequest::default();
                 while let Some(key) = map.next_key::<String>()? {
-                    if key.eq_ignore_ascii_case("enabled") {
+                    if module::go_json_field_eq(&key, "enabled") {
                         decode_field(
                             map.next_value::<Box<RawValue>>()?.as_ref(),
                             &mut request.enabled,
                         )?;
-                    } else if key.eq_ignore_ascii_case("version") {
+                    } else if module::go_json_field_eq(&key, "version") {
                         decode_field(
                             map.next_value::<Box<RawValue>>()?.as_ref(),
                             &mut request.version,
@@ -368,34 +342,26 @@ where
     Ok(())
 }
 
-async fn state(
-    store: &Maintenance,
-    operation_deadline: Option<std::time::Instant>,
-) -> Result<State, Status> {
+async fn state(store: &Maintenance, context: &CallContext) -> Result<State, Status> {
     store
-        .current_state(operation_deadline)
+        .current_state_with_context(context)
         .await
         .ok_or_else(|| Status::unknown("maintenance state unavailable"))
 }
 
-async fn check(
-    store: &Maintenance,
-    request: Check,
-    operation_deadline: Option<std::time::Instant>,
-) -> Result<Gate, Status> {
+async fn check(store: &Maintenance, request: Check, context: &CallContext) -> Result<Gate, Status> {
     let uri = request
         .uri
         .parse::<Uri>()
         .map_err(|error| Status::unknown(error.to_string()))?;
-    if !state(store, operation_deadline).await?.enabled || store.exempt(&request.method, uri.path())
-    {
+    if !state(store, context).await?.enabled || store.exempt(&request.method, uri.path()) {
         return Ok(Gate {
             allowed: true,
             page: None,
         });
     }
     let headers: HeaderMap = decode_headers(request.header.unwrap_or_default())?;
-    let access = store.authorize(&headers).await;
+    let access = store.authorize_with_context(&headers, context).await;
     if access.allowed {
         return Ok(Gate {
             allowed: true,
@@ -447,18 +413,14 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                                 .collect(),
                         ),
                     };
-                    let deadline = context.deadline();
-                    with_call_context(context, check(&store, request, deadline)).await
+                    check(&store, request, &context).await
                 }
             },
         )?;
         let service = store.clone();
-        host.handle_with_context("maintenance.state", move |context, _| {
+        host.handle_raw_with_context("maintenance.state", move |context, _| {
             let store = service.clone();
-            async move {
-                let deadline = context.deadline();
-                with_call_context(context, state(&store, deadline)).await
-            }
+            async move { state(&store, &context).await }
         })?;
         let service = store.clone();
         host.handle_raw_with_context_presence(
@@ -476,20 +438,16 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                         enabled: request.enabled,
                         version: request.version,
                     };
-                    let deadline = context.deadline();
-                    with_call_context(context, async move {
-                        store
-                            .set(next, deadline)
-                            .await
-                            .map_err(|error| match error {
-                                SetError::Stale => Status::unknown("stale maintenance version"),
-                                SetError::Unavailable => {
-                                    Status::unknown("maintenance state unavailable")
-                                }
-                            })?;
-                        Ok(json!({}))
-                    })
-                    .await
+                    store
+                        .set_with_context(next, &context)
+                        .await
+                        .map_err(|error| match error {
+                            SetError::Stale => Status::unknown("stale maintenance version"),
+                            SetError::Unavailable => {
+                                Status::unknown("maintenance state unavailable")
+                            }
+                        })?;
+                    Ok(json!({}))
                 }
             },
         )?;
@@ -518,20 +476,19 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                     let request = serde_json::from_str::<Option<Authorize>>(raw.get())
                         .map_err(|error| Status::unknown(error.to_string()))?
                         .unwrap_or_default();
-                    with_call_context(context, async move {
-                        let result = match &store.authorizer {
-                            Some(authorizer) => {
-                                authorizer.authorize_token(&request.access_token).await
-                            }
-                            None => Arc::default(),
-                        };
-                        serde_json::to_value(Access {
-                            allowed: result.allowed,
-                            user: result.user.as_ref(),
-                        })
-                        .map_err(|_| Status::internal("invalid maintenance authorization"))
+                    let result = match &store.authorizer {
+                        Some(authorizer) => {
+                            authorizer
+                                .authorize_token_with_context(&request.access_token, &context)
+                                .await
+                        }
+                        None => Arc::default(),
+                    };
+                    serde_json::to_value(Access {
+                        allowed: result.allowed,
+                        user: result.user.as_ref(),
                     })
-                    .await
+                    .map_err(|_| Status::internal("invalid maintenance authorization"))
                 }
             },
         )?;

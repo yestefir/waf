@@ -31,7 +31,7 @@ struct Settings {
     refresh_interval: String,
     #[serde(default)]
     refresh_ranges: bool,
-    crawlers: Option<Vec<CrawlerSpec>>,
+    crawlers: Option<Vec<Option<CrawlerSpec>>>,
     #[serde(default)]
     verified_ranges: Option<Vec<String>>,
 }
@@ -61,6 +61,7 @@ impl Settings {
             .crawlers
             .unwrap_or_default()
             .into_iter()
+            .map(Option::unwrap_or_default)
             .map(|spec| {
                 Ok(Rule {
                     name: spec.name,
@@ -141,11 +142,11 @@ impl<'de> Deserialize<'de> for Request {
             {
                 let mut request = Request::default();
                 while let Some(key) = map.next_key::<String>()? {
-                    if key.eq_ignore_ascii_case("ip") {
+                    if waf::module::go_json_field_eq(&key, "ip") {
                         if let Some(value) = map.next_value::<Option<String>>()? {
                             request.ip = value;
                         }
-                    } else if key.eq_ignore_ascii_case("user_agent") {
+                    } else if waf::module::go_json_field_eq(&key, "user_agent") {
                         if let Some(value) = map.next_value::<Option<String>>()? {
                             request.user_agent = value;
                         }

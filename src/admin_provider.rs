@@ -297,8 +297,10 @@ async fn dispatch(
     if request.body.len() > 256 * 1024 {
         return Err(Status::unknown("request exceeds RPC body limit"));
     }
-    let url = url::Url::parse(&format!("http://localhost{}", request.uri))
-        .map_err(|_| Status::invalid_argument("invalid request uri"))?;
+    let url = match url::Url::parse(&format!("http://localhost{}", request.uri)) {
+        Ok(url) => url,
+        Err(_) => return make_response(400, json!({"error":"invalid request uri"})),
+    };
     let services = {
         backends
             .read()

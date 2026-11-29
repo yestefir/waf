@@ -154,7 +154,11 @@ impl AllowedPaths {
 
 impl<'de> Deserialize<'de> for AllowedPaths {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let patterns = Vec::<String>::deserialize(deserializer)?;
+        let patterns = Option::<Vec<Option<String>>>::deserialize(deserializer)?
+            .unwrap_or_default()
+            .into_iter()
+            .map(Option::unwrap_or_default)
+            .collect::<Vec<_>>();
         if patterns.is_empty() {
             return Ok(Self::default());
         }

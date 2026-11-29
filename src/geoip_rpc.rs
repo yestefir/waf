@@ -73,7 +73,7 @@ impl<'de> Deserialize<'de> for LookupRequest {
             {
                 let mut request = LookupRequest::default();
                 while let Some(key) = map.next_key::<String>()? {
-                    if key.eq_ignore_ascii_case("ip") {
+                    if waf::module::go_json_field_eq(&key, "ip") {
                         if let Some(value) = map.next_value::<Option<String>>()? {
                             request.ip = value;
                         }

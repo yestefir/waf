@@ -5,8 +5,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+use hickory_resolver::TokioResolver;
+#[cfg(not(any(unix, windows)))]
 use hickory_resolver::{
-    TokioResolver,
     config::{LookupIpStrategy, NameServerConfig, ResolverConfig},
     net::runtime::TokioRuntimeProvider,
 };
@@ -140,7 +141,8 @@ fn compile_go_regex(pattern: &str) -> Result<Regex, String> {
 }
 
 pub struct Verifier {
-    dns: Option<TokioResolver>,
+    dns_enabled: bool,
+    dns: Option<Result<TokioResolver, String>>,
     rules: Vec<Rule>,
     ranges: Vec<IpNet>,
     timeout: Duration,
@@ -205,25 +207,30 @@ impl Verifier {
             }
         }
         let timeout = config.dns_timeout;
+        #[cfg(any(unix, windows))]
+        let dns = None;
+        #[cfg(not(any(unix, windows)))]
         let dns = if config.verify_dns {
-            let mut builder = match config.dns_server {
-                None => TokioResolver::builder_tokio()?,
-                Some(socket) => {
-                    let mut server = NameServerConfig::udp_and_tcp(socket.ip());
-                    for connection in &mut server.connections {
-                        connection.port = socket.port();
+            Some((|| {
+                let mut builder = match config.dns_server {
+                    None => TokioResolver::builder_tokio().map_err(|error| error.to_string())?,
+                    Some(socket) => {
+                        let mut server = NameServerConfig::udp_and_tcp(socket.ip());
+                        for connection in &mut server.connections {
+                            connection.port = socket.port();
+                        }
+                        TokioResolver::builder_with_config(
+                            ResolverConfig::from_parts(None, vec![], vec![server]),
+                            TokioRuntimeProvider::default(),
+                        )
                     }
-                    TokioResolver::builder_with_config(
-                        ResolverConfig::from_parts(None, vec![], vec![server]),
-                        TokioRuntimeProvider::default(),
-                    )
-                }
-            };
-            let options = builder.options_mut();
-            options.timeout = timeout;
-            options.cache_size = 0;
-            options.ip_strategy = LookupIpStrategy::Ipv4AndIpv6;
-            Some(builder.build()?)
+                };
+                let options = builder.options_mut();
+                options.timeout = timeout;
+                options.cache_size = 0;
+                options.ip_strategy = LookupIpStrategy::Ipv4AndIpv6;
+                builder.build().map_err(|error| error.to_string())
+            })())
         } else {
             None
         };
@@ -246,6 +253,7 @@ impl Verifier {
             });
         }
         Ok(Some(Arc::new(Self {
+            dns_enabled: config.verify_dns,
             dns,
             rules,
             ranges: config.verified_ranges.clone(),
@@ -302,12 +310,12 @@ impl Verifier {
                 fresh: false,
             };
         }
-        let Some(dns) = &self.dns else {
+        if !self.dns_enabled {
             return Claim::Unverified {
                 fresh: false,
                 inconclusive: true,
             };
-        };
+        }
         let Some(rule) = self.rules.iter().find(|rule| rule.ua.is_match(ua)) else {
             return Claim::Unverified {
                 fresh: false,
@@ -342,12 +350,16 @@ impl Verifier {
             return Box::pin(self.check(ua, ip)).await;
         }
         let cache = self.cache.clone();
-        let dns = dns.clone();
+        let dns = self
+            .dns
+            .as_ref()
+            .and_then(|resolver| resolver.as_ref().ok())
+            .cloned();
         let rule = rule.clone();
         let timeout = self.timeout;
         let ttl = self.ttl;
         tokio::spawn(async move {
-            let outcome = tokio::time::timeout(timeout, Self::confirm(&dns, &rule, ip))
+            let outcome = tokio::time::timeout(timeout, Self::confirm(dns.as_ref(), &rule, ip))
                 .await
                 .unwrap_or(Outcome::Unavailable);
             let ttl = if outcome == Outcome::Unavailable {
@@ -380,7 +392,7 @@ impl Verifier {
         claim(result.outcome, result.name, true)
     }
 
-    async fn confirm(_dns: &TokioResolver, rule: &Rule, ip: IpAddr) -> Outcome {
+    async fn confirm(_dns: Option<&TokioResolver>, rule: &Rule, ip: IpAddr) -> Outcome {
         #[cfg(unix)]
         let hosts = match system_reverse_lookup(ip).await {
             Ok(hosts) => hosts,
@@ -392,7 +404,11 @@ impl Verifier {
             Err(outcome) => return outcome,
         };
         #[cfg(not(any(unix, windows)))]
-        let hosts = match _dns.reverse_lookup(Name::from(ip)).await {
+        let Some(dns) = _dns else {
+            return Outcome::Unavailable;
+        };
+        #[cfg(not(any(unix, windows)))]
+        let hosts = match dns.reverse_lookup(Name::from(ip)).await {
             Ok(records) => records
                 .answers()
                 .iter()

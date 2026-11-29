@@ -599,7 +599,7 @@ async fn write_log(
         file: &mut BufWriter<tokio::fs::File>,
         event: Arc<Event>,
     ) -> std::io::Result<()> {
-        let mut line = serde_json::to_vec(&event)?;
+        let mut line = waf::module::go_json_to_vec(&event)?;
         line.push(b'\n');
         file.write_all(&line).await
     }

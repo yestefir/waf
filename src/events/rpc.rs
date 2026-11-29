@@ -43,7 +43,7 @@ impl<'de> Deserialize<'de> for RecentRequest {
             {
                 let mut request = RecentRequest::default();
                 while let Some(key) = map.next_key::<String>()? {
-                    if key.eq_ignore_ascii_case("limit") {
+                    if waf::module::go_json_field_eq(&key, "limit") {
                         if let Some(value) = map.next_value::<Option<i64>>()? {
                             request.limit = value;
                         }

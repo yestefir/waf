@@ -39,22 +39,59 @@ const MAX_HEADER_BYTES: usize = 16 * 1024;
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Config {
+    #[serde(deserialize_with = "deserialize_null_zero")]
     listen: String,
+    #[serde(deserialize_with = "deserialize_null_zero")]
     tls_cert: PathBuf,
+    #[serde(deserialize_with = "deserialize_null_zero")]
     tls_key: PathBuf,
+    #[serde(deserialize_with = "deserialize_null_zero")]
     allow_plaintext_network: bool,
+    #[serde(deserialize_with = "deserialize_null_duration")]
     timeout: String,
-    routes: Option<Vec<Route>>,
+    routes: Option<Vec<Option<Route>>>,
+    #[serde(deserialize_with = "deserialize_null_zero")]
     provider: String,
-    #[serde(default)]
+    #[serde(deserialize_with = "deserialize_backends")]
     backends: BTreeMap<String, BackendConfig>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+fn deserialize_backends<'de, D>(
+    deserializer: D,
+) -> Result<BTreeMap<String, BackendConfig>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(
+        Option::<BTreeMap<String, Option<BackendConfig>>>::deserialize(deserializer)?
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(name, config)| (name, config.unwrap_or_default()))
+            .collect(),
+    )
+}
+
+fn deserialize_null_zero<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn deserialize_null_duration<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_else(|| "0s".into()))
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 struct BackendConfig {
+    #[serde(deserialize_with = "deserialize_null_zero")]
     url: String,
-    #[serde(default)]
+    #[serde(deserialize_with = "deserialize_null_zero")]
     token_env: String,
 }
 
@@ -316,6 +353,9 @@ async fn dispatch(State(state): State<HttpState>, request: Request<Body>) -> Res
             .filter(|route| route.path == path)
             .map(|route| route.method.as_str())
             .collect();
+        if path == "/__waf/modules" {
+            methods.push("GET");
+        }
         methods.sort_unstable();
         methods.dedup();
         if !methods.is_empty() {
@@ -431,6 +471,11 @@ async fn dispatch(State(state): State<HttpState>, request: Request<Body>) -> Res
         .status(StatusCode::from_u16(result.status as u16).unwrap())
         .header(header::CACHE_CONTROL, "no-store");
     for name in [header::CONTENT_TYPE, header::RETRY_AFTER] {
+        let map_name = if name == header::CONTENT_TYPE {
+            "Content-Type"
+        } else {
+            "Retry-After"
+        };
         if result.status == i64::from(StatusCode::NOT_MODIFIED.as_u16())
             && name == header::CONTENT_TYPE
         {
@@ -439,7 +484,7 @@ async fn dispatch(State(state): State<HttpState>, request: Request<Body>) -> Res
         if let Some(Some(values)) = result
             .header
             .as_ref()
-            .and_then(|headers| headers.get(name.as_str()))
+            .and_then(|headers| headers.get(map_name))
         {
             for value in values {
                 response = response.header(&name, value);
@@ -550,13 +595,18 @@ fn provider_response(result: ProviderResponse) -> Response {
         .header(header::CACHE_CONTROL, "no-store");
     let mut has_content_type = false;
     for name in [header::CONTENT_TYPE, header::RETRY_AFTER] {
+        let map_name = if name == header::CONTENT_TYPE {
+            "Content-Type"
+        } else {
+            "Retry-After"
+        };
         if status == StatusCode::NOT_MODIFIED && name == header::CONTENT_TYPE {
             continue;
         }
         if let Some(Some(values)) = result
             .header
             .as_ref()
-            .and_then(|headers| headers.get(name.as_str()))
+            .and_then(|headers| headers.get(map_name))
         {
             for value in values {
                 if name == header::CONTENT_TYPE {
@@ -780,11 +830,16 @@ impl Default for Config {
     }
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 struct Route {
+    #[serde(deserialize_with = "deserialize_null_zero")]
     method: String,
+    #[serde(deserialize_with = "deserialize_null_zero")]
     path: String,
+    #[serde(deserialize_with = "deserialize_null_zero")]
     provider: String,
+    #[serde(deserialize_with = "deserialize_null_zero")]
     scope: String,
 }
 
@@ -917,13 +972,26 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
         "consumers": ["management providers"],
     }));
     module::run_with_args(manifest, args, |host| {
-        let config: Config = module::load_config(host.directory())?;
-        let timeout = waf::modruntime::parse_duration(&config.timeout)
-            .filter(|duration| !duration.is_zero() && *duration <= Duration::from_secs(60))
+        let mut config: Config = module::load_config(host.directory())?;
+        if config.listen.is_empty() {
+            config.listen = Config::default().listen;
+        }
+        if config.provider.is_empty() {
+            config.provider = Config::default().provider;
+        }
+        let parsed_timeout = waf::modruntime::parse_duration(&config.timeout)
             .ok_or("invalid REST API timeout")?;
+        let timeout = if parsed_timeout.is_zero() {
+            Duration::from_secs(5)
+        } else {
+            parsed_timeout
+        };
+        if timeout < Duration::from_millis(1) || timeout > Duration::from_secs(60) {
+            return Err("timeout must be between 1ms and 1m".into());
+        }
         let address_host = listen_host(&config.listen).ok_or("invalid listen address")?;
         if config.tls_cert.as_os_str().is_empty() != config.tls_key.as_os_str().is_empty() {
-            return Err("TLS certificate and key must be configured together".into());
+            return Err("TLS cert and key must be configured together".into());
         }
         let loopback = address_host
             .parse::<std::net::IpAddr>()
@@ -932,16 +1000,15 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
             && config.tls_cert.as_os_str().is_empty()
             && !config.allow_plaintext_network
         {
-            return Err(
-                "non-loopback REST listeners require TLS or allow_plaintext_network".into(),
-            );
+            return Err("non-loopback REST listeners require TLS (or allow_plaintext_network on a private network)".into());
         }
         if !module::valid_id(&config.provider) {
             return Err("invalid provider id".into());
         }
         let configured_routes = config
             .routes
-            .clone()
+            .take()
+            .map(|routes| routes.into_iter().map(Option::unwrap_or_default).collect())
             .unwrap_or_else(|| default_routes(&config.provider));
         let mut backend_map = BTreeMap::new();
         for (name, backend) in &config.backends {
@@ -1050,7 +1117,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                 let status: waf::module::ModuleStatus = client
                     .call_with_context(&context, "runtime.status", ())
                     .await?;
-                if !status.ready || status.manifest.id != id {
+                if status.manifest.id != id {
                     return Err(Status::failed_precondition(
                         "provider identity probe failed",
                     ));

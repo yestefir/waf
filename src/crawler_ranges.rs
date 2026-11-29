@@ -5,7 +5,6 @@ use std::{
 };
 
 use arc_swap::ArcSwap;
-use futures_util::{StreamExt, stream};
 use ipnet::IpNet;
 use regex::Regex;
 use reqwest::{Client, Url};
@@ -165,17 +164,27 @@ impl Registry {
         if self.providers.is_empty() {
             return;
         }
-        let mut tick = tokio::time::interval(interval);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        for provider in &self.providers {
+            tokio::select! {
+                biased;
+                _ = stop.wait_for(|stop| *stop) => return,
+                () = self.refresh_provider(provider) => {}
+            }
+        }
+        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 biased;
                 _ = stop.wait_for(|stop| *stop) => return,
                 _ = tick.tick() => {}
             }
-            tokio::select! {
-                _ = stop.wait_for(|stop| *stop) => return,
-                () = stream::iter(&self.providers).for_each_concurrent(4, |provider| self.refresh_provider(provider)) => {}
+            for provider in &self.providers {
+                tokio::select! {
+                    biased;
+                    _ = stop.wait_for(|stop| *stop) => return,
+                    () = self.refresh_provider(provider) => {}
+                }
             }
         }
     }

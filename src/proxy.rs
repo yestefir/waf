@@ -433,9 +433,6 @@ pub async fn handle(
         .events
         .audit(&site.site.name, client_ip, &request)
         .with_challenge(state.challenge.as_deref());
-    if request.method() == Method::CONNECT {
-        return error(StatusCode::NOT_IMPLEMENTED, "protocol upgrade unavailable");
-    }
     if modules.is_none() && request.uri().to_string().len() > state.limits.max_url_length {
         return blocked(
             &audit,
@@ -1355,10 +1352,8 @@ pub async fn handle(
         "x-forwarded-for",
         "x-forwarded-host",
         "x-forwarded-proto",
-        "x-forwarded-port",
         identity::HEADER,
         "cf-connecting-ip",
-        "true-client-ip",
     ] {
         parts.headers.remove(name);
     }
