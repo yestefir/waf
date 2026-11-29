@@ -21,6 +21,23 @@ struct Config {
     call_timeout_seconds: i64,
 }
 
+#[derive(Serialize)]
+struct AdminStatsTotals {
+    total_requests: u64,
+    total_events: u64,
+    by_category: BTreeMap<String, u64>,
+}
+
+#[derive(Serialize)]
+struct AdminStatsResponse {
+    capabilities: BTreeMap<String, bool>,
+    db: bool,
+    mode: String,
+    rate_limit: Box<RawValue>,
+    rules: Box<RawValue>,
+    stats: AdminStatsTotals,
+}
+
 #[derive(Clone, Serialize)]
 struct Endpoint {
     method: &'static str,
@@ -339,35 +356,57 @@ async fn dispatch(
             .ok()
             .flatten()
             .unwrap_or(json!({"mode":"block"}));
-            let rate = optional_call(
-                &context,
-                services.rate.as_ref(),
-                "rate-limit.status",
-                json!({"enabled":false}),
-                timeout,
-            )
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or(json!({"enabled":false}));
-            let rules = optional_call(
-                &context,
-                services.rules.as_ref(),
-                "rules.status",
-                json!({}),
-                timeout,
-            )
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or(json!({}));
+            let rate_limit = match services.rate.as_ref() {
+                Some(client) => client
+                    .call_with_context_timeout::<_, Box<RawValue>>(
+                        &context,
+                        "rate-limit.status",
+                        json!({}),
+                        timeout,
+                    )
+                    .await
+                    .unwrap_or_else(|_| disabled_rate_status()),
+                None => disabled_rate_status(),
+            };
+            let rules = match services.rules.as_ref() {
+                Some(client) => client
+                    .call_with_context_timeout::<_, Box<RawValue>>(
+                        &context,
+                        "rules.status",
+                        json!({}),
+                        timeout,
+                    )
+                    .await
+                    .unwrap_or_else(|_| RawValue::from_string("{}".into()).unwrap()),
+                None => RawValue::from_string("{}".into()).unwrap(),
+            };
             let total_requests = counter_value(&requests);
             let total_events = counter_value(&events["total_events"]);
             let by_category = category_totals(&events["by_category"]);
-            (
+            return make_serialized_response(
                 200,
-                json!({"stats":{"total_requests":total_requests,"total_events":total_events,"by_category":by_category},"mode":runtime["mode"].as_str().filter(|mode| !mode.is_empty()).unwrap_or("block"),"db":services.postgres.is_some(),"capabilities":{"database":services.postgres.is_some(),"reputation":services.reputation.is_some(),"challenge":services.challenge.is_some(),"maintenance":services.maintenance.is_some()},"rate_limit":rate,"rules":rules}),
-            )
+                &AdminStatsResponse {
+                    capabilities: BTreeMap::from([
+                        ("challenge".into(), services.challenge.is_some()),
+                        ("database".into(), services.postgres.is_some()),
+                        ("maintenance".into(), services.maintenance.is_some()),
+                        ("reputation".into(), services.reputation.is_some()),
+                    ]),
+                    db: services.postgres.is_some(),
+                    mode: runtime["mode"]
+                        .as_str()
+                        .filter(|mode| !mode.is_empty())
+                        .unwrap_or("block")
+                        .to_owned(),
+                    rate_limit,
+                    rules,
+                    stats: AdminStatsTotals {
+                        total_requests,
+                        total_events,
+                        by_category,
+                    },
+                },
+            );
         }
         ("GET", "/api/rules") => {
             let Some(client) = services.rules.as_ref() else {
@@ -1077,9 +1116,13 @@ async fn dispatch(
 }
 
 fn make_response(status: u16, body: Value) -> Result<Response, Status> {
+    make_serialized_response(status, &body)
+}
+
+fn make_serialized_response(status: u16, body: &impl Serialize) -> Result<Response, Status> {
     let mut headers = BTreeMap::new();
     headers.insert("Content-Type".into(), vec!["application/json".into()]);
-    let mut body = module::go_json_to_vec(&body)
+    let mut body = module::go_json_to_vec(body)
         .map_err(|_| Status::internal("admin response serialization failed"))?;
     body.push(b'\n');
     Ok(Response {
@@ -1087,6 +1130,13 @@ fn make_response(status: u16, body: Value) -> Result<Response, Status> {
         header: headers,
         body,
     })
+}
+
+fn disabled_rate_status() -> Box<RawValue> {
+    RawValue::from_string(
+        r#"{"active_bans":[],"backend":"none","ban_scope":"observed_on_this_instance","configurable":false,"enabled":false,"fallback":false,"profiles":[],"redis_errors":0,"skip_paths":[]}"#.into(),
+    )
+    .expect("valid disabled rate-limit JSON")
 }
 
 fn counter_value(value: &Value) -> u64 {
