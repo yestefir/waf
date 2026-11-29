@@ -92,13 +92,7 @@ pub async fn inspect_stream_async<E, F: Future<Output = Result<(), E>>>(
 pub fn multipart_boundary(content_type: &str) -> Option<String> {
     let media = content_type.parse::<mime::Mime>().ok()?;
     let boundary = media.get_param(mime::BOUNDARY)?.as_str();
-    (!boundary.is_empty()
-        && boundary.len() <= 70
-        && boundary
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"'()+_,-./:=? ".contains(&byte))
-        && !boundary.ends_with(' '))
-    .then(|| boundary.to_owned())
+    (!boundary.is_empty()).then(|| boundary.to_owned())
 }
 
 enum Scanner {
