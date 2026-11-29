@@ -198,6 +198,14 @@ impl RedisPoolLease {
     fn mark_disconnected(&self) {
         self.slot.connected.store(false, Ordering::Relaxed);
         *self.slot.expires_at.lock().expect("Redis slot expiration") = None;
+        if let Ok(mut manager) = self.slot.connection.try_lock()
+            && let Ok(replacement) = ConnectionManager::new_lazy_with_config(
+                self.client.clone(),
+                self.connection_options.clone(),
+            )
+        {
+            *manager = replacement;
+        }
     }
 }
 
