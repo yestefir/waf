@@ -2659,11 +2659,10 @@ impl RuleSet {
 }
 
 pub fn inspectable_text<'a>(body: &'a [u8], media: &str) -> std::borrow::Cow<'a, str> {
-    if media.contains("json")
-        && let Ok(raw) = serde_json::from_slice::<Box<serde_json::value::RawValue>>(body)
-        && let Ok(parsed) = json_text(raw.get())
-    {
-        return parsed.into();
+    if media.contains("json") {
+        if let Ok(parsed) = json_text_documents(body) {
+            return parsed.into();
+        }
     }
     String::from_utf8_lossy(body)
 }
@@ -2699,6 +2698,22 @@ fn json_text(raw: &str) -> Result<String, serde_json::Error> {
                 after_key = false;
             }
             JsonEvent::Reset => after_key = false,
+        }
+    }
+    Ok(text)
+}
+
+fn json_text_documents(body: &[u8]) -> Result<String, serde_json::Error> {
+    let mut documents =
+        serde_json::Deserializer::from_slice(body).into_iter::<Box<serde_json::value::RawValue>>();
+    let mut text = String::new();
+    while let Some(document) = documents.next() {
+        let parsed = json_text(document?.get())?;
+        if !parsed.is_empty() {
+            if !text.is_empty() {
+                text.push('\u{1f}');
+            }
+            text.push_str(&parsed);
         }
     }
     Ok(text)
