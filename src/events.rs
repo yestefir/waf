@@ -36,29 +36,29 @@ const FIELD_BYTES: usize = 512;
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Event {
-    #[serde(deserialize_with = "zero_on_null")]
+    #[serde(alias = "ID", deserialize_with = "zero_on_null")]
     id: u64,
-    #[serde(deserialize_with = "empty_on_null")]
+    #[serde(alias = "Time", deserialize_with = "empty_on_null")]
     time: String,
-    #[serde(deserialize_with = "empty_on_null")]
+    #[serde(alias = "Site", deserialize_with = "empty_on_null")]
     site: String,
-    #[serde(deserialize_with = "empty_on_null")]
+    #[serde(alias = "IP", alias = "Ip", deserialize_with = "empty_on_null")]
     ip: String,
-    #[serde(deserialize_with = "empty_on_null")]
+    #[serde(alias = "Method", deserialize_with = "empty_on_null")]
     method: String,
-    #[serde(deserialize_with = "empty_on_null")]
+    #[serde(alias = "Path", deserialize_with = "empty_on_null")]
     path: String,
-    #[serde(deserialize_with = "empty_on_null")]
+    #[serde(alias = "Category", deserialize_with = "empty_on_null")]
     category: String,
-    #[serde(deserialize_with = "empty_on_null")]
+    #[serde(alias = "Rule", deserialize_with = "empty_on_null")]
     rule: String,
-    #[serde(deserialize_with = "empty_on_null")]
+    #[serde(alias = "Severity", deserialize_with = "empty_on_null")]
     severity: String,
-    #[serde(deserialize_with = "empty_on_null")]
+    #[serde(alias = "Action", deserialize_with = "empty_on_null")]
     action: String,
-    #[serde(deserialize_with = "empty_on_null")]
+    #[serde(alias = "USER_AGENT", deserialize_with = "empty_on_null")]
     user_agent: String,
-    #[serde(deserialize_with = "empty_on_null")]
+    #[serde(alias = "Detail", deserialize_with = "empty_on_null")]
     detail: String,
 }
 

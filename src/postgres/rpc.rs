@@ -31,55 +31,57 @@ impl Default for Config {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct Request {
-    #[serde(deserialize_with = "default_on_null")]
+    #[serde(alias = "IP", alias = "Ip", deserialize_with = "default_on_null")]
     ip: String,
-    #[serde(deserialize_with = "default_on_null")]
+    #[serde(alias = "Reason", deserialize_with = "default_on_null")]
     reason: String,
-    #[serde(deserialize_with = "default_on_null")]
+    #[serde(alias = "Source", deserialize_with = "default_on_null")]
     source: String,
-    #[serde(with = "::time::serde::rfc3339::option")]
+    #[serde(alias = "EXPIRES_AT", with = "::time::serde::rfc3339::option")]
     expires_at: Option<::time::OffsetDateTime>,
-    #[serde(deserialize_with = "default_on_null")]
+    #[serde(alias = "Hours", deserialize_with = "default_on_null")]
     hours: i32,
-    #[serde(deserialize_with = "default_on_null")]
+    #[serde(alias = "Threshold", deserialize_with = "default_on_null")]
     threshold: i32,
-    #[serde(deserialize_with = "default_on_null")]
+    #[serde(alias = "Days", deserialize_with = "default_on_null")]
     days: i32,
-    #[serde(deserialize_with = "default_on_null")]
+    #[serde(alias = "Limit", deserialize_with = "default_on_null")]
     limit: i32,
-    #[serde(deserialize_with = "default_on_null")]
+    #[serde(alias = "BEFORE_ID", deserialize_with = "default_on_null")]
     before_id: i64,
-    #[serde(deserialize_with = "default_on_null")]
+    #[serde(alias = "Site", deserialize_with = "default_on_null")]
     site: String,
-    #[serde(deserialize_with = "default_on_null")]
+    #[serde(alias = "Category", deserialize_with = "default_on_null")]
     category: String,
-    #[serde(deserialize_with = "default_on_null")]
+    #[serde(alias = "Severity", deserialize_with = "default_on_null")]
     severity: String,
-    #[serde(deserialize_with = "default_on_null")]
+    #[serde(alias = "Ray", deserialize_with = "default_on_null")]
     ray: String,
+    #[serde(alias = "Event")]
     event: Option<crate::events::Event>,
-    #[serde(default, deserialize_with = "visitor_records")]
+    #[serde(alias = "Records", default, deserialize_with = "visitor_records")]
     records: Vec<crate::visitors::ReplicatedRecord>,
-    #[serde(default, with = "::time::serde::rfc3339::option")]
+    #[serde(alias = "Since", default, with = "::time::serde::rfc3339::option")]
     since: Option<::time::OffsetDateTime>,
-    #[serde(default, with = "::time::serde::rfc3339::option")]
+    #[serde(alias = "Cursor", default, with = "::time::serde::rfc3339::option")]
     cursor: Option<::time::OffsetDateTime>,
-    #[serde(deserialize_with = "default_on_null")]
+    #[serde(alias = "CURSOR_IP", deserialize_with = "default_on_null")]
     cursor_ip: String,
-    #[serde(default, with = "::time::serde::rfc3339::option")]
+    #[serde(alias = "Before", default, with = "::time::serde::rfc3339::option")]
     before: Option<::time::OffsetDateTime>,
-    #[serde(deserialize_with = "default_on_null")]
+    #[serde(alias = "BEFORE_IP", deserialize_with = "default_on_null")]
     before_ip: String,
-    #[serde(deserialize_with = "default_on_null")]
+    #[serde(alias = "ACCOUNT_REF", deserialize_with = "default_on_null")]
     account_ref: String,
-    #[serde(deserialize_with = "default_on_null")]
+    #[serde(alias = "OLD_IP", deserialize_with = "default_on_null")]
     old_ip: String,
-    #[serde(deserialize_with = "default_on_null")]
+    #[serde(alias = "NEW_IP", deserialize_with = "default_on_null")]
     new_ip: String,
-    #[serde(deserialize_with = "default_on_null")]
+    #[serde(alias = "Vouched", deserialize_with = "default_on_null")]
     vouched: bool,
+    #[serde(alias = "Set")]
     set: Value,
-    #[serde(deserialize_with = "default_on_null")]
+    #[serde(alias = "Directory", deserialize_with = "default_on_null")]
     directory: String,
 }
 
@@ -278,7 +280,14 @@ async fn call(
     op: &str,
     value: Value,
 ) -> Result<Value, Status> {
-    let event = value.get("event").cloned();
+    let event = value
+        .as_object()
+        .and_then(|object| {
+            object
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("event"))
+        })
+        .map(|(_, event)| event.clone());
     let input = decode_request(value)?;
     if op == "postgres.events.add"
         && event
@@ -287,8 +296,9 @@ async fn call(
             .is_none_or(|event| {
                 ["ip", "category"].iter().any(|field| {
                     event
-                        .get(*field)
-                        .and_then(Value::as_str)
+                        .iter()
+                        .find(|(name, _)| name.eq_ignore_ascii_case(field))
+                        .and_then(|(_, value)| value.as_str())
                         .is_none_or(str::is_empty)
                 })
             })
