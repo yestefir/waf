@@ -90,8 +90,13 @@ impl<'de> Deserialize<'de> for Gate {
                             &mut gate.allowed,
                         )?;
                     } else if super::go_json_field_eq(&key, "page") {
-                        gate.page = serde_json::from_str(map.next_value::<Box<RawValue>>()?.get())
-                            .map_err(serde::de::Error::custom)?;
+                        let raw = map.next_value::<Box<RawValue>>()?;
+                        if raw.get().trim() == "null" {
+                            gate.page = None;
+                        } else {
+                            let page = gate.page.get_or_insert_with(Page::default);
+                            merge_page(raw.as_ref(), page).map_err(serde::de::Error::custom)?;
+                        }
                     } else {
                         map.next_value::<serde::de::IgnoredAny>()?;
                     }
@@ -113,45 +118,70 @@ impl<'de> Deserialize<'de> for Page {
     where
         D: Deserializer<'de>,
     {
-        struct PageVisitor;
-        impl<'de> Visitor<'de> for PageVisitor {
-            type Value = Page;
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a module page object")
-            }
-            fn visit_unit<E>(self) -> Result<Page, E>
-            where
-                E: serde::de::Error,
-            {
-                Ok(Page::default())
-            }
-            fn visit_map<A>(self, mut map: A) -> Result<Page, A::Error>
-            where
-                A: MapAccess<'de>,
-            {
-                let mut page = Page::default();
-                while let Some(key) = map.next_key::<String>()? {
-                    if super::go_json_field_eq(&key, "status") {
-                        decode_field(
-                            map.next_value::<Box<RawValue>>()?.as_ref(),
-                            &mut page.status,
-                        )?;
-                    } else if super::go_json_field_eq(&key, "header") {
-                        decode_field(
-                            map.next_value::<Box<RawValue>>()?.as_ref(),
-                            &mut page.header,
-                        )?;
-                    } else if super::go_json_field_eq(&key, "body") {
-                        decode_field(map.next_value::<Box<RawValue>>()?.as_ref(), &mut page.body)?;
-                    } else {
-                        map.next_value::<serde::de::IgnoredAny>()?;
-                    }
+        let mut page = Page::default();
+        deserializer.deserialize_any(PageVisitor(&mut page))?;
+        Ok(page)
+    }
+}
+
+struct PageVisitor<'a>(&'a mut Page);
+
+impl<'de> Visitor<'de> for PageVisitor<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a module page object")
+    }
+
+    fn visit_unit<E>(self) -> Result<(), E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(())
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<(), A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        while let Some(key) = map.next_key::<String>()? {
+            if super::go_json_field_eq(&key, "status") {
+                decode_field(
+                    map.next_value::<Box<RawValue>>()?.as_ref(),
+                    &mut self.0.status,
+                )?;
+            } else if super::go_json_field_eq(&key, "header") {
+                let raw = map.next_value::<Box<RawValue>>()?;
+                if raw.get().trim() == "null" {
+                    self.0.header.clear();
+                } else {
+                    merge_headers(raw.as_ref(), &mut self.0.header)
+                        .map_err(serde::de::Error::custom)?;
                 }
-                Ok(page)
+            } else if super::go_json_field_eq(&key, "body") {
+                decode_field(
+                    map.next_value::<Box<RawValue>>()?.as_ref(),
+                    &mut self.0.body,
+                )?;
+            } else {
+                map.next_value::<serde::de::IgnoredAny>()?;
             }
         }
-        deserializer.deserialize_any(PageVisitor)
+        Ok(())
     }
+}
+
+fn merge_page(raw: &RawValue, page: &mut Page) -> Result<(), serde_json::Error> {
+    let mut deserializer = serde_json::Deserializer::from_str(raw.get());
+    deserializer.deserialize_any(PageVisitor(page))
+}
+
+fn merge_headers(raw: &RawValue, headers: &mut Headers) -> Result<(), serde_json::Error> {
+    let updates = serde_json::from_str::<BTreeMap<String, Option<Vec<String>>>>(raw.get())?;
+    for (name, values) in updates {
+        headers.insert(name, values.unwrap_or_default());
+    }
+    Ok(())
 }
 fn decode_field<E, T>(raw: &RawValue, value: &mut T) -> Result<(), E>
 where
