@@ -1,13 +1,14 @@
-use std::{collections::BTreeMap, net::IpAddr, sync::Arc};
+use std::{net::IpAddr, sync::Arc, time::Instant};
 
 use ipnet::IpNet;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, value::RawValue};
 use tonic::Status;
 use waf::{
     client_ip::deserialize_networks,
-    module::{self, Hooks, Manifest},
+    module::{self, CallContext, Hooks, Manifest, Request},
+    rules::{go_regex_error, go_regex_pattern},
 };
 
 #[derive(Default, Deserialize)]
@@ -60,7 +61,7 @@ fn ip_bits(ip: IpAddr) -> u128 {
 struct Filter {
     allow: NetworkIndex,
     block: NetworkIndex,
-    blocked_user_agents: Vec<Regex>,
+    blocked_user_agents: Vec<(String, Regex)>,
     block_empty_user_agent: bool,
 }
 
@@ -71,8 +72,14 @@ impl Filter {
             .unwrap_or_default()
             .iter()
             .map(|pattern| {
-                Regex::new(pattern)
-                    .map_err(|error| format!("blocked_user_agents {pattern:?}: {error}"))
+                Regex::new(&go_regex_pattern(pattern))
+                    .map(|regex| (pattern.clone(), regex))
+                    .map_err(|error| {
+                        format!(
+                            "blocked_user_agents {pattern:?}: {}",
+                            go_regex_error(pattern, error)
+                        )
+                    })
             })
             .collect::<Result<_, _>>()?;
         Ok(Self {
@@ -83,25 +90,55 @@ impl Filter {
         })
     }
 
-    fn inspect(&self, input: Value) -> Result<Decision, Status> {
-        let request: Request = serde_json::from_value(input)
-            .map_err(|_| Status::invalid_argument("invalid IP filter request"))?;
-        if self.allow.contains(request.client_ip) {
+    fn inspect(&self, input: Box<RawValue>, context: CallContext) -> Result<Decision, Status> {
+        let request = serde_json::from_str::<Option<Request>>(input.get())
+            .map_err(|error| Status::unknown(error.to_string()))?
+            .unwrap_or_default();
+        let ip = request
+            .client_ip
+            .parse::<IpAddr>()
+            .map(|ip| ip.to_canonical())
+            .map_err(|_| Status::unknown("valid resolved client_ip is required"))?;
+        if self.allow.contains(ip) {
             return Ok(Decision {
                 allowed: true,
                 reason: Some("allowlist".into()),
                 ..Decision::default()
             });
         }
-        let reason = if self.block.contains(request.client_ip) {
+        let user_agent = request
+            .header
+            .get("User-Agent")
+            .and_then(Option::as_ref)
+            .and_then(|values| values.first())
+            .map_or("", String::as_str);
+        let reason = if self.block.contains(ip) {
             Some("ip-blocklist")
         } else {
-            self.user_agent_reason(request.user_agent())
+            self.user_agent_reason(user_agent)
         };
+        if let Some(reason) = reason {
+            return Ok(Decision {
+                allowed: false,
+                status: Some(403),
+                reason: Some(reason.into()),
+            });
+        }
+        if context.is_cancelled() {
+            return Err(
+                if context
+                    .deadline()
+                    .is_some_and(|deadline| deadline <= Instant::now())
+                {
+                    Status::deadline_exceeded("context deadline exceeded")
+                } else {
+                    Status::cancelled("context canceled")
+                },
+            );
+        }
         Ok(Decision {
-            allowed: reason.is_none(),
-            status: reason.map(|_| 403),
-            reason: reason.map(str::to_owned),
+            allowed: true,
+            ..Decision::default()
         })
     }
 
@@ -111,25 +148,8 @@ impl Filter {
         }
         self.blocked_user_agents
             .iter()
-            .find(|pattern| pattern.is_match(user_agent))
-            .map(Regex::as_str)
-    }
-}
-
-#[derive(Deserialize)]
-struct Request {
-    client_ip: IpAddr,
-    header: Option<BTreeMap<String, Option<Vec<String>>>>,
-}
-
-impl Request {
-    fn user_agent(&self) -> &str {
-        self.header
-            .iter()
-            .flat_map(|headers| headers.iter())
-            .find(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
-            .and_then(|(_, values)| values.as_ref()?.first())
-            .map_or("", String::as_str)
+            .find(|(_, pattern)| pattern.is_match(user_agent))
+            .map(|(pattern, _)| pattern.as_str())
     }
 }
 
@@ -157,9 +177,9 @@ async fn main() -> std::process::ExitCode {
     }));
     module::run_and_exit(module::run(manifest, |host| {
         let filter = Arc::new(Filter::new(module::load_config(host.directory())?)?);
-        host.handle("ipfilter.inspect", move |input| {
+        host.handle_raw_with_context("ipfilter.inspect", move |context, input| {
             let filter = filter.clone();
-            async move { filter.inspect(input) }
+            async move { filter.inspect(input, context) }
         })?;
         Ok(Hooks::default())
     }))
