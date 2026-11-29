@@ -22,7 +22,10 @@ use ring::{
     hmac,
     rand::{SecureRandom, SystemRandom},
 };
-use serde::{Deserialize, Serialize, de::Deserializer};
+use serde::{
+    Deserialize, Serialize,
+    de::{Deserializer, Error as DeError, MapAccess, Visitor},
+};
 use time::OffsetDateTime;
 use tokio::sync::Semaphore;
 use waf::redis_state;
@@ -286,40 +289,155 @@ impl Scope {
     }
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Default)]
 struct Behavior {
-    #[serde(deserialize_with = "default_on_null")]
     elapsed_ms: i64,
-    #[serde(deserialize_with = "default_on_null")]
     visible_ms: i64,
-    #[serde(deserialize_with = "default_on_null")]
     pointer_events: i64,
-    #[serde(deserialize_with = "default_on_null")]
     pointer_travel: i64,
-    #[serde(deserialize_with = "default_on_null")]
     touch_events: i64,
-    #[serde(deserialize_with = "default_on_null")]
     target_hits: i64,
-    #[serde(deserialize_with = "default_on_null")]
     focus_changes: i64,
-    #[serde(deserialize_with = "default_on_null")]
     viewport: String,
-    #[serde(deserialize_with = "default_on_null")]
     interaction_mode: String,
-    #[serde(deserialize_with = "default_on_null")]
     webdriver: bool,
-    #[serde(deserialize_with = "default_on_null")]
     screen_w: i64,
-    #[serde(deserialize_with = "default_on_null")]
     screen_h: i64,
-    #[serde(rename = "plugins_len", deserialize_with = "default_on_null")]
     _plugins: i64,
-    #[serde(rename = "languages", deserialize_with = "default_on_null")]
     _languages: i64,
-    #[serde(rename = "hardware_concurrency", deserialize_with = "default_on_null")]
     _concurrency: i64,
 }
+
+#[derive(Default)]
+struct BehaviorPatch {
+    elapsed_ms: Option<i64>,
+    visible_ms: Option<i64>,
+    pointer_events: Option<i64>,
+    pointer_travel: Option<i64>,
+    touch_events: Option<i64>,
+    target_hits: Option<i64>,
+    focus_changes: Option<i64>,
+    viewport: Option<String>,
+    interaction_mode: Option<String>,
+    webdriver: Option<bool>,
+    screen_w: Option<i64>,
+    screen_h: Option<i64>,
+    plugins: Option<i64>,
+    languages: Option<i64>,
+    concurrency: Option<i64>,
+}
+
+impl BehaviorPatch {
+    fn apply(self, behavior: &mut Behavior) {
+        macro_rules! update {
+            ($($field:ident),+ $(,)?) => { $(
+                if let Some(value) = self.$field {
+                    behavior.$field = value;
+                }
+            )+ };
+        }
+        update!(
+            elapsed_ms,
+            visible_ms,
+            pointer_events,
+            pointer_travel,
+            touch_events,
+            target_hits,
+            focus_changes,
+            viewport,
+            interaction_mode,
+            webdriver,
+            screen_w,
+            screen_h,
+        );
+        if let Some(value) = self.plugins {
+            behavior._plugins = value;
+        }
+        if let Some(value) = self.languages {
+            behavior._languages = value;
+        }
+        if let Some(value) = self.concurrency {
+            behavior._concurrency = value;
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for BehaviorPatch {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct BehaviorVisitor;
+
+        impl<'de> Visitor<'de> for BehaviorVisitor {
+            type Value = BehaviorPatch;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a challenge behavior object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<BehaviorPatch, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut patch = BehaviorPatch::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    let raw = map.next_value::<Box<serde_json::value::RawValue>>()?;
+                    if raw.get().trim() == "null" {
+                        continue;
+                    }
+                    macro_rules! decode {
+                        ($field:ident, $type:ty) => {
+                            patch.$field = Some(
+                                serde_json::from_str::<$type>(raw.get())
+                                    .map_err(A::Error::custom)?,
+                            );
+                        };
+                    }
+                    match key.to_ascii_lowercase().as_str() {
+                        "elapsed_ms" => decode!(elapsed_ms, i64),
+                        "visible_ms" => decode!(visible_ms, i64),
+                        "pointer_events" => decode!(pointer_events, i64),
+                        "pointer_travel" => decode!(pointer_travel, i64),
+                        "touch_events" => decode!(touch_events, i64),
+                        "target_hits" => decode!(target_hits, i64),
+                        "focus_changes" => decode!(focus_changes, i64),
+                        "viewport" => decode!(viewport, String),
+                        "interaction_mode" => decode!(interaction_mode, String),
+                        "webdriver" => decode!(webdriver, bool),
+                        "screen_w" => decode!(screen_w, i64),
+                        "screen_h" => decode!(screen_h, i64),
+                        "plugins_len" => decode!(plugins, i64),
+                        "languages" => decode!(languages, i64),
+                        "hardware_concurrency" => decode!(concurrency, i64),
+                        _ => return Err(A::Error::unknown_field(&key, BEHAVIOR_FIELDS)),
+                    }
+                }
+                Ok(patch)
+            }
+        }
+
+        deserializer.deserialize_map(BehaviorVisitor)
+    }
+}
+
+const BEHAVIOR_FIELDS: &[&str] = &[
+    "elapsed_ms",
+    "visible_ms",
+    "pointer_events",
+    "pointer_travel",
+    "touch_events",
+    "target_hits",
+    "focus_changes",
+    "viewport",
+    "interaction_mode",
+    "webdriver",
+    "screen_w",
+    "screen_h",
+    "plugins_len",
+    "languages",
+    "hardware_concurrency",
+];
 
 impl Behavior {
     fn valid(&self) -> bool {
@@ -345,26 +463,69 @@ impl Behavior {
     }
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Default)]
 struct Submission {
-    #[serde(deserialize_with = "default_on_null")]
     token: String,
-    #[serde(deserialize_with = "default_on_null")]
     nonce: String,
-    #[serde(deserialize_with = "default_on_null")]
     target_id: String,
-    #[serde(deserialize_with = "default_on_null")]
     behavior: Behavior,
 }
 
-fn default_on_null<'de, D, T>(deserializer: D) -> Result<T, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Deserialize<'de> + Default,
-{
-    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+impl<'de> Deserialize<'de> for Submission {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct SubmissionVisitor;
+
+        impl<'de> Visitor<'de> for SubmissionVisitor {
+            type Value = Submission;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a challenge proof object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Submission, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut submission = Submission::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    let field = key.to_ascii_lowercase();
+                    match field.as_str() {
+                        "token" | "nonce" | "target_id" => {
+                            let raw = map.next_value::<Box<serde_json::value::RawValue>>()?;
+                            if raw.get().trim() == "null" {
+                                continue;
+                            }
+                            let value = serde_json::from_str::<String>(raw.get())
+                                .map_err(A::Error::custom)?;
+                            match field.as_str() {
+                                "token" => submission.token = value,
+                                "nonce" => submission.nonce = value,
+                                _ => submission.target_id = value,
+                            }
+                        }
+                        "behavior" => {
+                            let raw = map.next_value::<Box<serde_json::value::RawValue>>()?;
+                            if raw.get().trim() != "null" {
+                                serde_json::from_str::<BehaviorPatch>(raw.get())
+                                    .map_err(A::Error::custom)?
+                                    .apply(&mut submission.behavior);
+                            }
+                        }
+                        _ => return Err(A::Error::unknown_field(&key, SUBMISSION_FIELDS)),
+                    }
+                }
+                Ok(submission)
+            }
+        }
+
+        deserializer.deserialize_map(SubmissionVisitor)
+    }
 }
+
+const SUBMISSION_FIELDS: &[&str] = &["token", "nonce", "target_id", "behavior"];
 
 impl Challenge {
     pub fn open(
