@@ -147,6 +147,7 @@ impl Resolver {
         key.set_sensitive(true);
         let client = Client::builder()
             .timeout(timeout)
+            .user_agent("Go-http-client/1.1")
             .redirect(reqwest::redirect::Policy::none())
             .pool_max_idle_per_host(32)
             .build()?;
