@@ -78,7 +78,7 @@ fn apply_env(name: &str, fallback: &mut String) {
     if let Ok(value) = std::env::var(name)
         && !value.trim().is_empty()
     {
-        *fallback = value;
+        *fallback = value.trim().to_owned();
     }
 }
 
