@@ -25,7 +25,7 @@ const API_URL: &str = "https://api.yestefir.com/v1/geoip";
 struct Config {
     timeout: String,
     cache_ttl: String,
-    cache_entries: u64,
+    cache_entries: i64,
 }
 
 impl Default for Config {
@@ -165,7 +165,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
         let cache_entries = if config.cache_entries == 0 {
             10_000
         } else {
-            config.cache_entries
+            u64::try_from(config.cache_entries).unwrap_or_default()
         };
         let api_key = std::env::var("WAF_SERVICE_API_KEY").unwrap_or_default();
         let resolver = if api_key.trim().is_empty() {
