@@ -8,7 +8,7 @@ use std::{
 
 use serde::{
     Deserialize, Deserializer, Serialize,
-    de::{MapAccess, Visitor},
+    de::{IgnoredAny, MapAccess, Visitor},
 };
 use serde_json::{Value, json, value::RawValue};
 use tonic::Status;
@@ -50,12 +50,97 @@ struct Registration {
     endpoints: Vec<Endpoint>,
 }
 
-#[derive(Deserialize)]
 struct Request {
     method: String,
     uri: String,
-    #[serde(default, with = "module::go_bytes")]
+    _header: BTreeMap<String, Option<Vec<String>>>,
     body: Vec<u8>,
+    _principal: String,
+}
+
+impl Default for Request {
+    fn default() -> Self {
+        Self {
+            method: String::new(),
+            uri: String::new(),
+            _header: BTreeMap::new(),
+            body: Vec::new(),
+            _principal: String::new(),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Request {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct RequestVisitor;
+
+        impl<'de> Visitor<'de> for RequestVisitor {
+            type Value = Request;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a REST API provider request")
+            }
+
+            fn visit_unit<E>(self) -> Result<Request, E> {
+                Ok(Request::default())
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Request, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut request = Request::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    let value = map.next_value::<Box<RawValue>>()?;
+                    if module::go_json_field_eq(&key, "method") {
+                        decode_provider_string(value.as_ref(), &mut request.method)?;
+                    } else if module::go_json_field_eq(&key, "uri") {
+                        decode_provider_string(value.as_ref(), &mut request.uri)?;
+                    } else if module::go_json_field_eq(&key, "principal") {
+                        decode_provider_string(value.as_ref(), &mut request._principal)?;
+                    } else if module::go_json_field_eq(&key, "body") {
+                        if value.get() == "null" {
+                            request.body.clear();
+                        } else {
+                            let encoded = serde_json::from_str::<String>(value.get())
+                                .map_err(serde::de::Error::custom)?;
+                            request.body = module::go_bytes::decode(&encoded)
+                                .map_err(serde::de::Error::custom)?;
+                        }
+                    } else if module::go_json_field_eq(&key, "header") {
+                        if value.get() == "null" {
+                            request._header.clear();
+                        } else {
+                            let headers = serde_json::from_str::<
+                                BTreeMap<String, Option<Vec<String>>>,
+                            >(value.get())
+                            .map_err(serde::de::Error::custom)?;
+                            request._header.extend(headers);
+                        }
+                    } else {
+                        let _ = serde_json::from_str::<IgnoredAny>(value.get())
+                            .map_err(serde::de::Error::custom)?;
+                    }
+                }
+                Ok(request)
+            }
+        }
+
+        deserializer.deserialize_any(RequestVisitor)
+    }
+}
+
+fn decode_provider_string<E>(value: &RawValue, target: &mut String) -> Result<(), E>
+where
+    E: serde::de::Error,
+{
+    if value.get() != "null" {
+        *target = serde_json::from_str(value.get()).map_err(E::custom)?;
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -152,10 +237,20 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
         let identity_ttl = config.identity_link_ttl_seconds;
         let backends = Arc::new(RwLock::new(Backends::default()));
         let handler_backends = backends.clone();
-        host.handle_with_context("rest-api.handle", move |context, value| {
-            let backends = handler_backends.clone();
-            async move { dispatch(backends, timeout, identity_ttl, context, value).await }
-        })?;
+        host.handle_raw_with_context_presence(
+            "rest-api.handle",
+            move |context, raw, payload_present| {
+                let backends = handler_backends.clone();
+                async move {
+                    if !payload_present {
+                        return Err(Status::unknown("unexpected end of JSON input"));
+                    }
+                    let request = serde_json::from_str::<Request>(raw.get())
+                        .map_err(|error| Status::unknown(error.to_string()))?;
+                    dispatch(backends, timeout, identity_ttl, context, request).await
+                }
+            },
+        )?;
         Ok(Hooks {
             start: Some(Arc::new(move |host| {
                 let backends = backends.clone();
@@ -197,12 +292,10 @@ async fn dispatch(
     timeout: Duration,
     identity_ttl: i64,
     context: module::CallContext,
-    value: Value,
+    request: Request,
 ) -> Result<Response, Status> {
-    let request: Request = serde_json::from_value(value)
-        .map_err(|_| Status::invalid_argument("invalid admin request"))?;
     if request.body.len() > 256 * 1024 {
-        return Err(Status::resource_exhausted("request body too large"));
+        return Err(Status::unknown("request exceeds RPC body limit"));
     }
     let url = url::Url::parse(&format!("http://localhost{}", request.uri))
         .map_err(|_| Status::invalid_argument("invalid request uri"))?;
