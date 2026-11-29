@@ -1,5 +1,6 @@
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    cmp::Reverse,
+    collections::{BTreeMap, BinaryHeap, HashMap, VecDeque},
     fmt::Write,
     net::IpAddr,
     path::{Path, PathBuf},
@@ -175,7 +176,8 @@ pub struct Challenge {
 
 #[derive(Default)]
 struct Local {
-    used: HashMap<String, i64>,
+    used: HashMap<[u8; 32], i64>,
+    expiry: BinaryHeap<Reverse<(i64, [u8; 32])>>,
     risk: HashMap<IpAddr, i64>,
     risk_order: VecDeque<IpAddr>,
     revoked_before: i64,
@@ -1241,12 +1243,24 @@ impl Challenge {
     }
 
     async fn consume(&self, token: &str) -> Result<(), Rejection> {
-        let hash = hex(digest(&SHA256, token.as_bytes()).as_ref());
+        let digest = digest(&SHA256, token.as_bytes());
+        let mut hash = [0; 32];
+        hash.copy_from_slice(digest.as_ref());
         let replay = || rejection(StatusCode::FORBIDDEN, "replay", "token replay detected");
         let now = now_ms();
         {
             let mut local = self.local.lock().expect("challenge state");
-            local.used.retain(|_, expiry| *expiry > now);
+            while local
+                .expiry
+                .peek()
+                .is_some_and(|Reverse((expiry, _))| *expiry <= now)
+            {
+                if let Some(Reverse((expiry, expired_hash))) = local.expiry.pop()
+                    && local.used.get(&expired_hash) == Some(&expiry)
+                {
+                    local.used.remove(&expired_hash);
+                }
+            }
             if local.used.get(&hash).is_some_and(|expiry| *expiry > now) {
                 return Err(replay());
             }
@@ -1257,12 +1271,14 @@ impl Challenge {
                     "verification capacity exhausted",
                 ));
             }
-            local.used.insert(hash.clone(), now + FRESH_MS + SKEW_MS);
+            let expiry = now + FRESH_MS + SKEW_MS;
+            local.used.insert(hash, expiry);
+            local.expiry.push(Reverse((expiry, hash)));
         }
         if let Some(redis) = &self.redis {
             let consumed = redis
                 .compare_and_swap(
-                    &format!("{}:nonce:{hash}", self.prefix),
+                    &format!("{}:nonce:{}", self.prefix, hex(&hash)),
                     None,
                     "used",
                     REPLAY_TTL,
