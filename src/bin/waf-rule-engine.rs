@@ -175,7 +175,7 @@ impl RuleEngine {
     }
 
     async fn inspect(&self, phase: Phase, input: serde_json::Value) -> Result<Decision, Status> {
-        let request: Inspection = serde_json::from_value(input)
+        let request: Inspection = serde_json::from_value(normalize_inspection_keys(input))
             .map_err(|_| Status::unknown("invalid rule inspection request"))?;
         let body = request.body.as_deref().unwrap_or_default();
         if body.len() > self.max_inspect_bytes.div_ceil(3) * 4 {
@@ -329,6 +329,26 @@ impl RuleEngine {
                 .request_sample(&uri, &headers, body, &media, &scope),
         ))
     }
+}
+
+fn normalize_inspection_keys(input: serde_json::Value) -> serde_json::Value {
+    let serde_json::Value::Object(fields) = input else {
+        return input;
+    };
+    let mut normalized = serde_json::Map::new();
+    for (key, value) in fields {
+        let key = match key.to_ascii_lowercase().as_str() {
+            "client_ip" => "client_ip",
+            "method" => "method",
+            "uri" => "uri",
+            "header" => "header",
+            "body" => "body",
+            "status" => "status",
+            _ => key.as_str(),
+        };
+        normalized.insert(key.to_owned(), value);
+    }
+    serde_json::Value::Object(normalized)
 }
 
 #[derive(Deserialize)]
