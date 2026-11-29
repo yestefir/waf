@@ -409,12 +409,25 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                         .map_err(|_| Status::unavailable("proxy failed to start"))
                 })
             })),
-            stop: Some(Arc::new(move |_| {
+            stop_with_context: Some(Arc::new(move |_, context| {
                 let task = task.clone();
                 Box::pin(async move {
-                    if let Some(task) = task.lock().await.take() {
-                        task.await
-                            .map_err(|_| Status::internal("proxy task failed"))?;
+                    if let Some(mut task) = task.lock().await.take() {
+                        tokio::select! {
+                            biased;
+                            result = &mut task => {
+                                result.map_err(|_| Status::internal("proxy task failed"))?;
+                            }
+                            () = context.cancelled() => {
+                                task.abort();
+                                let _ = task.await;
+                                return Err(if context.deadline().is_some_and(|deadline| deadline <= std::time::Instant::now()) {
+                                    Status::deadline_exceeded("context deadline exceeded")
+                                } else {
+                                    Status::cancelled("context canceled")
+                                });
+                            }
+                        }
                     }
                     Ok(())
                 })
@@ -533,6 +546,10 @@ impl<'a> Inspection<'a> {
 }
 
 impl Clients {
+    pub fn stop_token(&self) -> CancellationToken {
+        self.host.context()
+    }
+
     async fn connect(
         host: &Host,
         timeout: Duration,

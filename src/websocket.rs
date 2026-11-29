@@ -9,6 +9,7 @@ use hyper::upgrade::OnUpgrade;
 use hyper_util::rt::TokioIo;
 use sha1_smol::Sha1;
 use tokio::{io, time::timeout};
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::{config::Site, path_policy::canonical_path};
@@ -60,16 +61,28 @@ impl Handshake {
         permits: impl Send + 'static,
         tracker: &TaskTracker,
         deadline: Duration,
+        stop: Option<CancellationToken>,
     ) {
         tracker.spawn(async move {
             let _permits = permits;
-            if let Ok(Ok(client)) = timeout(deadline, self.client).await {
-                let (mut client_read, mut client_write) = io::split(TokioIo::new(client));
-                let (mut upstream_read, mut upstream_write) = io::split(upstream);
-                tokio::select! {
-                    _ = io::copy(&mut client_read, &mut upstream_write) => {}
-                    _ = io::copy(&mut upstream_read, &mut client_write) => {}
+            let tunnel = async move {
+                if let Ok(Ok(client)) = timeout(deadline, self.client).await {
+                    let (mut client_read, mut client_write) = io::split(TokioIo::new(client));
+                    let (mut upstream_read, mut upstream_write) = io::split(upstream);
+                    tokio::select! {
+                        _ = io::copy(&mut client_read, &mut upstream_write) => {}
+                        _ = io::copy(&mut upstream_read, &mut client_write) => {}
+                    }
                 }
+            };
+            if let Some(stop) = stop {
+                tokio::select! {
+                    biased;
+                    () = stop.cancelled() => {}
+                    () = tunnel => {}
+                }
+            } else {
+                tunnel.await;
             }
         });
     }

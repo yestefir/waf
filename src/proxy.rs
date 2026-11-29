@@ -1497,7 +1497,14 @@ pub async fn handle(
             }
         };
         headers.insert("x-waf-site", site_header(site));
-        handshake.tunnel(upstream, permits, &state.tunnels, state.upstream_timeout);
+        let stop = state.modules.as_ref().map(|modules| modules.stop_token());
+        handshake.tunnel(
+            upstream,
+            permits,
+            &state.tunnels,
+            state.upstream_timeout,
+            stop,
+        );
         let mut out = Response::new(Body::empty());
         *out.status_mut() = status;
         *out.headers_mut() = headers;
