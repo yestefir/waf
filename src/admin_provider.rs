@@ -361,9 +361,12 @@ async fn dispatch(
             .ok()
             .flatten()
             .unwrap_or(json!({}));
+            let total_requests = counter_value(&requests);
+            let total_events = counter_value(&events["total_events"]);
+            let by_category = category_totals(&events["by_category"]);
             (
                 200,
-                json!({"stats":{"total_requests":requests,"total_events":events["total_events"],"by_category":events["by_category"]},"mode":runtime["mode"].as_str().unwrap_or("block"),"db":services.postgres.is_some(),"capabilities":{"database":services.postgres.is_some(),"reputation":services.reputation.is_some(),"challenge":services.challenge.is_some(),"maintenance":services.maintenance.is_some()},"rate_limit":rate,"rules":rules}),
+                json!({"stats":{"total_requests":total_requests,"total_events":total_events,"by_category":by_category},"mode":runtime["mode"].as_str().unwrap_or("block"),"db":services.postgres.is_some(),"capabilities":{"database":services.postgres.is_some(),"reputation":services.reputation.is_some(),"challenge":services.challenge.is_some(),"maintenance":services.maintenance.is_some()},"rate_limit":rate,"rules":rules}),
             )
         }
         ("GET", "/api/rules") => {
@@ -783,8 +786,8 @@ async fn dispatch(
             .unwrap_or(json!({}));
             let mut body = format!(
                 "# TYPE waf_requests_total counter\nwaf_requests_total {}\n# TYPE waf_events_total counter\nwaf_events_total {}\n# TYPE waf_rule_snapshot_version gauge\nwaf_rule_snapshot_version {}\n# TYPE waf_rule_persistent_version gauge\nwaf_rule_persistent_version {}\n# TYPE waf_rule_request_count gauge\nwaf_rule_request_count {}\n# TYPE waf_rule_response_count gauge\nwaf_rule_response_count {}\n# TYPE waf_rule_reload_attempts_total counter\nwaf_rule_reload_attempts_total {}\n# TYPE waf_rule_reload_successes_total counter\nwaf_rule_reload_successes_total {}\n# TYPE waf_rule_reload_failures_total counter\nwaf_rule_reload_failures_total {}\n# TYPE waf_runtime_applied_version gauge\nwaf_runtime_applied_version {}\n# TYPE waf_rate_limit_enabled gauge\nwaf_rate_limit_enabled {}\n# TYPE waf_rate_limit_configurable gauge\nwaf_rate_limit_configurable {}\n# TYPE waf_rate_limit_fallback gauge\nwaf_rate_limit_fallback {}\n# TYPE waf_rate_limit_redis_errors counter\nwaf_rate_limit_redis_errors {}\n",
-                requests.as_i64().unwrap_or(0),
-                events["total_events"].as_i64().unwrap_or(0),
+                counter_value(&requests),
+                counter_value(&events["total_events"]),
                 rules["version"].as_u64().unwrap_or(0),
                 rules["persistent_version"].as_u64().unwrap_or(0),
                 rules["request_rules"].as_u64().unwrap_or(0),
@@ -798,14 +801,12 @@ async fn dispatch(
                 i32::from(rate["fallback"].as_bool().unwrap_or(false)),
                 rate["redis_errors"].as_u64().unwrap_or(0)
             );
-            if let Some(categories) = events["by_category"].as_object() {
-                body.push_str("# TYPE waf_events_by_category counter\n");
-                for (category, count) in categories {
-                    body.push_str(&format!(
-                        "waf_events_by_category{{category={category:?}}} {}\n",
-                        count.as_i64().unwrap_or(0)
-                    ));
-                }
+            body.push_str("# TYPE waf_events_by_category counter\n");
+            for (category, count) in category_totals(&events["by_category"]) {
+                body.push_str(&format!(
+                    "waf_events_by_category{{category={category:?}}} {}\n",
+                    count
+                ));
             }
             if let Some(challenge) = optional_call(
                 &context,
@@ -1070,6 +1071,24 @@ fn make_response(status: u16, body: Value) -> Result<Response, Status> {
         header: headers,
         body,
     })
+}
+
+fn counter_value(value: &Value) -> u64 {
+    value.as_i64().unwrap_or(0).max(0) as u64
+}
+
+fn category_totals(value: &Value) -> BTreeMap<String, u64> {
+    value
+        .as_object()
+        .into_iter()
+        .flat_map(|categories| categories.iter())
+        .filter_map(|(category, count)| {
+            count
+                .as_i64()
+                .filter(|count| *count >= 0)
+                .map(|count| (category.clone(), count as u64))
+        })
+        .collect()
 }
 
 fn make_raw_response(status: u16, body: Box<RawValue>) -> Result<Response, Status> {
