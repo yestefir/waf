@@ -1056,6 +1056,23 @@ impl Database {
         .await?;
         tx.commit().await?;
 
+        let applied_go = sqlx::query_as::<_, (i64, String, String)>(
+            "SELECT id, name, checksum FROM waf_migrations ORDER BY id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        for (id, applied_name, applied_checksum) in applied_go {
+            if let Some((_, expected_name, expected_checksum)) =
+                GO_MIGRATIONS.iter().find(|migration| migration.0 == id)
+                && (!applied_name.eq_ignore_ascii_case(expected_name)
+                    || applied_checksum != *expected_checksum)
+            {
+                return Err(sqlx::Error::Protocol(format!(
+                    "Go migration {id} {expected_name} differs from the applied migration"
+                )));
+            }
+        }
+
         for &(version, _, migration) in MIGRATIONS {
             let mut tx = self.pool.begin().await?;
             sqlx::raw_sql(
