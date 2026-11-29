@@ -15,7 +15,10 @@ use axum::{
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use base64::{
+    Engine,
+    engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, URL_SAFE_NO_PAD, alphabet},
+};
 use ring::{
     digest::{Context, Digest, SHA256, digest},
     hmac,
@@ -50,6 +53,12 @@ const SKEW_MS: i64 = 60_000;
 const REPLAY_TTL: Duration = Duration::from_secs(360);
 const MAX_LOCAL_RISK: usize = 10_000;
 const BUCKETS: [u64; 9] = [100, 500, 1000, 2000, 5000, 10_000, 30_000, 60_000, 300_000];
+const GO_RAW_URL: GeneralPurpose = GeneralPurpose::new(
+    &alphabet::URL_SAFE,
+    GeneralPurposeConfig::new()
+        .with_encode_padding(false)
+        .with_decode_allow_trailing_bits(true),
+);
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -1387,7 +1396,13 @@ impl Challenge {
 
     fn decode(&self, token: &str) -> Option<String> {
         let (body, signature) = token.split_once('.')?;
-        let body = URL_SAFE_NO_PAD.decode(body).ok()?;
+        let body = GO_RAW_URL
+            .decode(
+                body.bytes()
+                    .filter(|byte| !matches!(byte, b'\r' | b'\n'))
+                    .collect::<Vec<_>>(),
+            )
+            .ok()?;
         let signature = URL_SAFE_NO_PAD.decode(signature).ok()?;
         hmac::verify(&self.key, &body, &signature).ok()?;
         String::from_utf8(body).ok()
