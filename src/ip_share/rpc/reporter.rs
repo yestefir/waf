@@ -26,6 +26,7 @@ type Marks = BTreeMap<IpAddr, Stamp>;
 const MAX_STATE: u64 = 16 * 1024 * 1024;
 const RPC_TIMEOUT: Duration = Duration::from_secs(120);
 const VISITOR_PAGE: usize = 1000;
+const GO_ZERO_TIME_UNIX_NANOS: i128 = -62_135_596_800_000_000_000;
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 struct Stamp(#[serde(with = "time::serde::rfc3339")] OffsetDateTime);
@@ -433,6 +434,10 @@ fn canonical_ip(raw: &str) -> Option<IpAddr> {
     raw.parse::<IpAddr>().ok().map(|ip| ip.to_canonical())
 }
 
+fn is_zero_time(value: OffsetDateTime) -> bool {
+    value.unix_timestamp_nanos() == GO_ZERO_TIME_UNIX_NANOS
+}
+
 fn next_seq(seq: i64) -> Result<i64, Error> {
     seq.checked_add(1)
         .filter(|seq| *seq > 0)
@@ -456,10 +461,10 @@ async fn trusted_visitors(
         let rows = page.records.unwrap_or_default();
         scanned += rows.len();
         for row in &rows {
-            if row.first.0.year() != 1
+            if !is_zero_time(row.first.0)
                 && now - row.first.0 >= policy.trust_min_age
                 && row.clean >= policy.trust_min_clean
-                && (row.strike.0.year() == 1 || now - row.strike.0 > time::Duration::days(30))
+                && (is_zero_time(row.strike.0) || now - row.strike.0 > time::Duration::days(30))
                 && let Some(ip) = canonical_ip(&row.ip)
             {
                 trusted.push(ip);
