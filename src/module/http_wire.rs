@@ -190,7 +190,9 @@ impl Page {
         *response.headers_mut() = decode_headers(
             self.header
                 .into_iter()
-                .filter(|(name, _)| page_header(&name.to_ascii_lowercase()))
+                .filter(|(name, _)| {
+                    is_canonical_header_key(name) && page_header(&name.to_ascii_lowercase())
+                })
                 .collect(),
         )?;
         Ok(response)
@@ -211,4 +213,17 @@ fn page_header(name: &str) -> bool {
             | "x-waf-challenge-failure"
             | "x-waf-ray"
     )
+}
+
+fn is_canonical_header_key(name: &str) -> bool {
+    let mut uppercase = true;
+    name.bytes().all(|byte| {
+        let canonical = if uppercase {
+            byte.to_ascii_uppercase()
+        } else {
+            byte.to_ascii_lowercase()
+        };
+        uppercase = byte == b'-';
+        canonical == byte
+    })
 }
