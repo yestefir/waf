@@ -91,10 +91,11 @@ devam eder. Bir istek ve yanıtı aynı kural sürümüyle değerlendirilir.
   içinde kalıyorsa istemciye gönderilmeden önce taranır. Sınırı aşan yanıtlar
   `502` ile reddedilir. Eşleşme, upstream gövde ve başlıkları
   yerine genel bir 500 yanıtı üretir. `min_status` her kural için korunur.
-  SSE ve NDJSON akışları gövde taramasının dışındadır. İncelenebilir türdeki
+  SSE, NDJSON, JSON-seq ve multipart mixed akışları kayıt bazında taranmaz;
+  block kipinde 502 ile reddedilir, monitor kipinde uyarı kaydedilip aktarılır.
+  `paths.no_inspect` ile açıkça istisna verilebilir. İncelenebilir türdeki
   yanıtlarda desteklenmeyen kodlama block kipinde 502 alır; monitor kipinde
   olay kaydedilip aktarılır. İkili yanıtlar içerik türünden dolayı taranmaz.
-  `paths.no_inspect` eşleşen yolların yanıt gövdesi taramasını kapatır.
   Varsayılan olarak yanıt taraması yol ile atlanmaz. Reqwest gzip yanıtlarını
   çözer ve açılmış gövdeyi yukarıdaki sınırda tarar. Modüler rule-engine yanıt örneği
   sınırı aşılır ve eşleşme genişliği bilinmiyorsa/uzunsa yanıt `502` ile reddedilir.

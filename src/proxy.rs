@@ -1890,6 +1890,30 @@ pub async fn handle(
         !ambiguous_response_content_type && response_content_type_inspectable(&headers);
     if response_inspection_enabled
         && response_has_body
+        && !ambiguous_response_content_type
+        && response_streaming_content_type(&headers)
+    {
+        if state.mode == Mode::Block {
+            return blocked(
+                &audit,
+                "rule-engine",
+                "streaming-response-uninspectable",
+                error(
+                    StatusCode::BAD_GATEWAY,
+                    "streaming upstream response cannot be inspected",
+                ),
+            );
+        }
+        audit.record(
+            "rule-engine",
+            "streaming-response-uninspectable",
+            "high",
+            "monitored",
+            "streaming upstream response body was not inspected",
+        );
+    }
+    if response_inspection_enabled
+        && response_has_body
         && response_type_inspectable
         && encoded_response
     {
@@ -2368,6 +2392,17 @@ fn response_content_type_inspectable(headers: &HeaderMap) -> bool {
             | "application/ecmascript"
             | "text/ecmascript"
     ) || request_inspectable(&media)
+}
+
+fn response_streaming_content_type(headers: &HeaderMap) -> bool {
+    matches!(
+        media_type(headers).as_str(),
+        "text/event-stream"
+            | "application/x-ndjson"
+            | "application/ndjson"
+            | "application/json-seq"
+            | "multipart/x-mixed-replace"
+    )
 }
 
 fn response_has_content_encoding(headers: &HeaderMap) -> bool {
