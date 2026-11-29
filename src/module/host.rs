@@ -1,4 +1,5 @@
 use std::{
+    any::Any,
     collections::BTreeMap,
     fmt::Display,
     future::Future,
@@ -471,7 +472,12 @@ impl Host {
         }
         tokio::spawn(self.clone().finish_start())
             .await
-            .map_err(|_| Status::internal("module handler failed"))?
+            .map_err(|error| {
+                if error.is_panic() {
+                    log_handler_panic(&*error.into_panic());
+                }
+                Status::internal("module handler failed")
+            })?
     }
 
     async fn finish_start(self) -> Result<Value, Status> {
@@ -520,7 +526,8 @@ impl Host {
                         AssertUnwindSafe(async { stop(host.clone(), call_context.clone()).await })
                             .catch_unwind()
                             .await
-                            .unwrap_or_else(|_| {
+                            .unwrap_or_else(|panic| {
+                                log_handler_panic(&*panic);
                                 Err(Status::internal("module stop handler failed"))
                             });
                     if let Some(timer) = timer {
@@ -535,7 +542,10 @@ impl Host {
                         .unwrap_or(Duration::from_secs(5));
                     match tokio::time::timeout(timeout, work).await {
                         Ok(Ok(result)) => result,
-                        Ok(Err(_)) => Err(Status::internal("module stop handler failed")),
+                        Ok(Err(panic)) => {
+                            log_handler_panic(&*panic);
+                            Err(Status::internal("module stop handler failed"))
+                        }
                         Err(_) => Err(Status::deadline_exceeded("context deadline exceeded")),
                     }
                 } else {
@@ -676,11 +686,23 @@ impl Runtime for Host {
         let response = AssertUnwindSafe(self.dispatch(message, call_context))
             .catch_unwind()
             .await
-            .map_err(|_| Status::internal("module handler failed"))??;
+            .map_err(|panic| {
+                log_handler_panic(&*panic);
+                Status::internal("module handler failed")
+            })??;
         let data = go_json_to_vec(&response)
             .map_err(|_| Status::internal("response serialization failed"))?;
         Ok(Response::new(data))
     }
+}
+
+fn log_handler_panic(panic: &(dyn Any + Send)) {
+    let detail = panic
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| panic.downcast_ref::<&str>().copied())
+        .unwrap_or("non-string panic");
+    tracing::error!("module handler panic: {detail}");
 }
 
 fn encode(value: impl Serialize) -> Result<Value, Status> {
