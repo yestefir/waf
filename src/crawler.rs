@@ -8,7 +8,11 @@ use std::{
 use hickory_resolver::{
     TokioResolver,
     config::{LookupIpStrategy, NameServerConfig, ResolverConfig},
-    net::{DnsError, NetError, runtime::TokioRuntimeProvider},
+    net::runtime::TokioRuntimeProvider,
+};
+#[cfg(not(any(target_os = "linux", windows)))]
+use hickory_resolver::{
+    net::{DnsError, NetError},
     proto::{
         op::ResponseCode,
         rr::{Name, RData},
@@ -376,22 +380,35 @@ impl Verifier {
         claim(result.outcome, result.name, true)
     }
 
-    async fn confirm(dns: &TokioResolver, rule: &Rule, ip: IpAddr) -> Outcome {
-        let records = match dns.reverse_lookup(Name::from(ip)).await {
-            Ok(records) => records,
+    async fn confirm(_dns: &TokioResolver, rule: &Rule, ip: IpAddr) -> Outcome {
+        #[cfg(target_os = "linux")]
+        let hosts = match system_reverse_lookup(ip).await {
+            Ok(hosts) => hosts,
+            Err(outcome) => return outcome,
+        };
+        #[cfg(windows)]
+        let hosts = match system_reverse_lookup(ip).await {
+            Ok(hosts) => hosts,
+            Err(outcome) => return outcome,
+        };
+        #[cfg(not(any(target_os = "linux", windows)))]
+        let hosts = match _dns.reverse_lookup(Name::from(ip)).await {
+            Ok(records) => records
+                .answers()
+                .iter()
+                .filter_map(|record| match &record.data {
+                    RData::PTR(ptr) => Some(ptr.0.to_utf8()),
+                    _ => None,
+                })
+                .collect(),
             Err(error) => return dns_failure(&error),
         };
         let mut outcome = Outcome::Mismatch;
-        for record in records.answers() {
-            let RData::PTR(ptr) = &record.data else {
-                continue;
-            };
-            let mut name = ptr.0.clone();
-            if !domain_matches(&name.to_utf8(), &rule.domains) {
+        for host in hosts {
+            if !domain_matches(&host, &rule.domains) {
                 continue;
             }
-            name.set_fqdn(false);
-            match tokio::net::lookup_host((name.to_utf8(), 0)).await {
+            match tokio::net::lookup_host((host.trim_end_matches('.'), 0)).await {
                 Ok(confirmed) => {
                     if confirmed.any(|address| ip == address.ip().to_canonical()) {
                         return Outcome::Verified;
@@ -405,6 +422,163 @@ impl Verifier {
     }
 }
 
+#[cfg(target_os = "linux")]
+async fn system_reverse_lookup(ip: IpAddr) -> Result<Vec<String>, Outcome> {
+    tokio::task::spawn_blocking(move || {
+        use std::mem::size_of;
+        use std::ptr;
+
+        let mut host = [0 as libc::c_char; 1025];
+        let result = match ip {
+            IpAddr::V4(address) => {
+                let socket = libc::sockaddr_in {
+                    sin_family: libc::AF_INET as libc::sa_family_t,
+                    sin_port: 0,
+                    sin_addr: libc::in_addr {
+                        s_addr: u32::from_ne_bytes(address.octets()),
+                    },
+                    sin_zero: [0; 8],
+                };
+                unsafe {
+                    libc::getnameinfo(
+                        (&socket as *const libc::sockaddr_in).cast(),
+                        size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                        host.as_mut_ptr(),
+                        host.len() as libc::socklen_t,
+                        ptr::null_mut(),
+                        0,
+                        libc::NI_NAMEREQD,
+                    )
+                }
+            }
+            IpAddr::V6(address) => {
+                let socket = libc::sockaddr_in6 {
+                    sin6_family: libc::AF_INET6 as libc::sa_family_t,
+                    sin6_port: 0,
+                    sin6_flowinfo: 0,
+                    sin6_addr: libc::in6_addr {
+                        s6_addr: address.octets(),
+                    },
+                    sin6_scope_id: 0,
+                };
+                unsafe {
+                    libc::getnameinfo(
+                        (&socket as *const libc::sockaddr_in6).cast(),
+                        size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+                        host.as_mut_ptr(),
+                        host.len() as libc::socklen_t,
+                        ptr::null_mut(),
+                        0,
+                        libc::NI_NAMEREQD,
+                    )
+                }
+            }
+        };
+        if result != 0 {
+            return Err(if result == libc::EAI_AGAIN || result == libc::EAI_SYSTEM {
+                Outcome::Unavailable
+            } else {
+                Outcome::Mismatch
+            });
+        }
+        let host = unsafe { std::ffi::CStr::from_ptr(host.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
+        Ok(vec![host])
+    })
+    .await
+    .unwrap_or(Err(Outcome::Unavailable))
+}
+
+#[cfg(windows)]
+async fn system_reverse_lookup(ip: IpAddr) -> Result<Vec<String>, Outcome> {
+    tokio::task::spawn_blocking(move || {
+        use std::mem::size_of;
+        use std::ptr;
+        use windows_sys::Win32::Networking::WinSock::{
+            AF_INET, AF_INET6, GetNameInfoW, IN_ADDR, IN_ADDR_0, IN6_ADDR, IN6_ADDR_0, NI_NAMEREQD,
+            SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_IN6_0, WSADATA, WSAHOST_NOT_FOUND, WSANO_DATA,
+            WSAStartup, WSATRY_AGAIN,
+        };
+
+        static WSA_INITIALIZED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let initialized = *WSA_INITIALIZED.get_or_init(|| {
+            let mut data = WSADATA::default();
+            unsafe { WSAStartup(0x0202, &mut data) == 0 }
+        });
+        if !initialized {
+            return Err(Outcome::Unavailable);
+        }
+
+        let mut host = [0u16; 1025];
+        let result = match ip {
+            IpAddr::V4(address) => {
+                let socket = SOCKADDR_IN {
+                    sin_family: AF_INET,
+                    sin_port: 0,
+                    sin_addr: IN_ADDR {
+                        S_un: IN_ADDR_0 {
+                            S_addr: u32::from_ne_bytes(address.octets()),
+                        },
+                    },
+                    sin_zero: [0; 8],
+                };
+                unsafe {
+                    GetNameInfoW(
+                        (&socket as *const SOCKADDR_IN).cast(),
+                        size_of::<SOCKADDR_IN>() as i32,
+                        host.as_mut_ptr(),
+                        host.len() as u32,
+                        ptr::null_mut(),
+                        0,
+                        NI_NAMEREQD as i32,
+                    )
+                }
+            }
+            IpAddr::V6(address) => {
+                let socket = SOCKADDR_IN6 {
+                    sin6_family: AF_INET6,
+                    sin6_port: 0,
+                    sin6_flowinfo: 0,
+                    sin6_addr: IN6_ADDR {
+                        u: IN6_ADDR_0 {
+                            Byte: address.octets(),
+                        },
+                    },
+                    Anonymous: SOCKADDR_IN6_0 { sin6_scope_id: 0 },
+                };
+                unsafe {
+                    GetNameInfoW(
+                        (&socket as *const SOCKADDR_IN6).cast(),
+                        size_of::<SOCKADDR_IN6>() as i32,
+                        host.as_mut_ptr(),
+                        host.len() as u32,
+                        ptr::null_mut(),
+                        0,
+                        NI_NAMEREQD as i32,
+                    )
+                }
+            }
+        };
+        if result != 0 {
+            return Err(if result == WSATRY_AGAIN {
+                Outcome::Unavailable
+            } else if result == WSAHOST_NOT_FOUND || result == WSANO_DATA {
+                Outcome::Mismatch
+            } else {
+                Outcome::Unavailable
+            });
+        }
+        let length = host
+            .iter()
+            .position(|unit| *unit == 0)
+            .unwrap_or(host.len());
+        Ok(vec![String::from_utf16_lossy(&host[..length])])
+    })
+    .await
+    .unwrap_or(Err(Outcome::Unavailable))
+}
+
 fn claim(outcome: Outcome, name: String, fresh: bool) -> Claim {
     match outcome {
         Outcome::Verified => Claim::Verified { name, fresh },
@@ -416,6 +590,7 @@ fn claim(outcome: Outcome, name: String, fresh: bool) -> Claim {
     }
 }
 
+#[cfg(not(any(target_os = "linux", windows)))]
 fn dns_failure(error: &NetError) -> Outcome {
     match error {
         NetError::Dns(DnsError::NoRecordsFound(records))
