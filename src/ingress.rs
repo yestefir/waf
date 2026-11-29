@@ -9,7 +9,15 @@ use std::{
     time::Duration,
 };
 
-use axum::{Router, body::Body, extract::ConnectInfo, serve::Listener};
+use axum::{
+    Router,
+    body::{Body, HttpBody},
+    extract::ConnectInfo,
+    response::Response,
+    serve::Listener,
+};
+use futures_util::StreamExt;
+use http_body_util::{BodyStream, StreamBody};
 use hyper::{body::Incoming, service::service_fn};
 use hyper_util::{
     rt::{TokioExecutor, TokioIo, TokioTimer},
@@ -21,7 +29,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
     sync::watch,
     task::JoinSet,
-    time::{Sleep, sleep, timeout},
+    time::{Instant, Sleep, sleep, sleep_until, timeout},
 };
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
 use tokio_util::task::TaskTracker;
@@ -38,6 +46,7 @@ pub struct Peer(pub SocketAddr);
 #[derive(Clone, Copy)]
 pub struct ConnectionPolicy {
     header_timeout: Option<Duration>,
+    idle_timeout: Option<Duration>,
     write_timeout: Option<Duration>,
     max_header_bytes: u32,
 }
@@ -50,9 +59,9 @@ impl ConnectionPolicy {
     ) -> Self {
         let header_timeout =
             read_header_timeout.or_else(|| duration(cfg.timeouts.read_header_seconds));
-        let idle_timeout = idle_timeout.or_else(|| duration(cfg.timeouts.idle_seconds));
         Self {
-            header_timeout: header_timeout.into_iter().chain(idle_timeout).min(),
+            header_timeout,
+            idle_timeout: idle_timeout.or_else(|| duration(cfg.timeouts.idle_seconds)),
             write_timeout: duration(cfg.timeouts.write_seconds),
             max_header_bytes: u32::try_from(cfg.limits.max_header_bytes).unwrap_or(u32::MAX),
         }
@@ -84,19 +93,63 @@ pub async fn serve(
         let app = app.clone();
         let builder = builder.clone();
         let mut stop_connection = stop.clone();
+        let (idle_tx, idle_rx) = watch::channel(None::<Instant>);
+        let active_responses = Arc::new(tokio::sync::Mutex::new(0_usize));
+        let idle_timeout = policy.idle_timeout;
         connections.spawn(async move {
             let handler = service_fn(move |request: hyper::Request<Incoming>| {
+                let is_head = request.method().as_str() == "HEAD";
                 let mut request = request.map(Body::new);
                 request.extensions_mut().insert(ConnectInfo(Peer(peer)));
-                app.clone().oneshot(request)
+                let app = app.clone();
+                let idle_tx = idle_tx.clone();
+                let active_responses = active_responses.clone();
+                async move {
+                    if idle_timeout.is_some() {
+                        *active_responses.lock().await += 1;
+                        idle_tx.send_replace(None);
+                    }
+                    let response = app.oneshot(request).await?;
+                    let Some(idle_timeout) = idle_timeout else {
+                        return Ok::<_, std::convert::Infallible>(response);
+                    };
+                    if is_head || response.body().size_hint().exact() == Some(0) {
+                        mark_response_complete(&active_responses, &idle_tx, idle_timeout).await;
+                        return Ok(response);
+                    }
+                    let response = {
+                        let (parts, body) = response.into_parts();
+                        let frames = BodyStream::new(body);
+                        let tracked = futures_util::stream::unfold(
+                            (frames, active_responses, idle_tx, idle_timeout),
+                            |(mut frames, active, idle_tx, idle_timeout)| async move {
+                                match frames.next().await {
+                                    Some(frame) => {
+                                        Some((frame, (frames, active, idle_tx, idle_timeout)))
+                                    }
+                                    None => {
+                                        mark_response_complete(&active, &idle_tx, idle_timeout)
+                                            .await;
+                                        None
+                                    }
+                                }
+                            },
+                        );
+                        Response::from_parts(parts, Body::new(StreamBody::new(tracked)))
+                    };
+                    Ok(response)
+                }
             });
             let connection = builder.serve_connection_with_upgrades(
                 TokioIo::new(WriteDeadline::new(io, policy.write_timeout)),
                 handler,
             );
             tokio::pin!(connection);
+            let idle = wait_for_idle(idle_rx);
+            tokio::pin!(idle);
             let result = tokio::select! {
                 result = &mut connection => result,
+                () = &mut idle, if policy.idle_timeout.is_some() => return,
                 () = async { let _ = stop_connection.wait_for(|stopping| *stopping).await; } => {
                     connection.as_mut().graceful_shutdown();
                     connection.await
@@ -111,6 +164,32 @@ pub async fn serve(
     connections.close();
     connections.wait().await;
     Ok(())
+}
+
+async fn mark_response_complete(
+    active: &tokio::sync::Mutex<usize>,
+    idle_tx: &watch::Sender<Option<Instant>>,
+    idle_timeout: Duration,
+) {
+    let mut active = active.lock().await;
+    *active -= 1;
+    if *active == 0 {
+        idle_tx.send_replace(Some(Instant::now() + idle_timeout));
+    }
+}
+
+async fn wait_for_idle(mut idle: watch::Receiver<Option<Instant>>) {
+    loop {
+        let deadline = *idle.borrow_and_update();
+        if let Some(deadline) = deadline {
+            tokio::select! {
+                _ = sleep_until(deadline) => return,
+                changed = idle.changed() => if changed.is_err() { return; },
+            }
+        } else if idle.changed().await.is_err() {
+            return;
+        }
+    }
 }
 
 struct WriteDeadline<I> {
