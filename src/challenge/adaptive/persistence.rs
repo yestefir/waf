@@ -95,10 +95,7 @@ impl History {
                 }
                 _ = flush.tick() => self.flush(&controller, Some(&cancel)).await,
                 _ = sync.tick() => {
-                    let result = tokio::select! {
-                        () = cancel.cancelled() => break,
-                        result = self.refresh(&controller, &mut cursor, &mut continuation, &mut initial) => result,
-                    };
+                    let result = self.refresh(&controller, &mut cursor, &mut continuation, &mut initial).await;
                     match result {
                         Ok(true) => sync.reset_after(Duration::from_millis(250)),
                         Ok(false) => sync.reset(),
