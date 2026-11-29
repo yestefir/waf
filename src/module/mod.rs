@@ -123,20 +123,39 @@ where
         .transpose()
 }
 
-#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct Manifest {
+    #[serde(deserialize_with = "null_string")]
     pub id: String,
+    #[serde(deserialize_with = "null_string")]
     pub version: String,
+    #[serde(deserialize_with = "null_i64")]
     pub protocol: i64,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        deserialize_with = "null_string",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub description: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        deserialize_with = "nullable_strings",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub capabilities: Vec<String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        deserialize_with = "nullable_map",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
     pub requires: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        deserialize_with = "nullable_map",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
     pub optional: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        deserialize_with = "nullable_strings",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub subscriptions: Vec<String>,
     #[serde(
         default,
@@ -276,10 +295,14 @@ pub fn compatible(actual: &str, requirement: &str) -> bool {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Peer {
+    #[serde(deserialize_with = "null_default")]
     pub manifest: Manifest,
+    #[serde(deserialize_with = "null_string")]
     pub address: String,
+    #[serde(deserialize_with = "null_string")]
     pub token: String,
 }
 
@@ -289,22 +312,35 @@ pub struct Configuration {
     pub peers: BTreeMap<String, Peer>,
 }
 
-fn nullable_map<'de, D: serde::Deserializer<'de>>(
-    source: D,
-) -> Result<BTreeMap<String, Peer>, D::Error> {
-    Ok(Option::<BTreeMap<String, Peer>>::deserialize(source)?.unwrap_or_default())
+fn nullable_map<'de, D, T>(source: D) -> Result<BTreeMap<String, T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<BTreeMap<String, Option<T>>>::deserialize(source)?
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(key, value)| (key, value.unwrap_or_default()))
+        .collect())
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Bootstrap {
+    #[serde(deserialize_with = "null_string")]
     pub id: String,
+    #[serde(deserialize_with = "null_i64")]
     pub protocol: i64,
+    #[serde(deserialize_with = "null_string")]
     pub address: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ModuleStatus {
+    #[serde(deserialize_with = "null_default")]
     pub manifest: Manifest,
+    #[serde(deserialize_with = "null_bool")]
     pub ready: bool,
 }
 
@@ -394,6 +430,21 @@ where
     D: Deserializer<'de>,
 {
     Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn null_i64<'de, D>(deserializer: D) -> Result<i64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<i64>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 fn nullable_strings<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>

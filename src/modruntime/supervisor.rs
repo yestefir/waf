@@ -205,7 +205,9 @@ async fn bootstrap(stdout: &mut BufReader<tokio::process::ChildStdout>) -> Resul
     if line.len() > MAX_BOOTSTRAP_BYTES || line.last() != Some(&b'\n') {
         return Err("expected a single bounded bootstrap line".into());
     }
-    serde_json::from_slice(&line).map_err(|_| "invalid bootstrap JSON".into())
+    let value =
+        serde_json::from_slice::<serde_json::Value>(&line).map_err(|_| "invalid bootstrap JSON")?;
+    serde_json::from_value(value).map_err(|_| "invalid bootstrap JSON".into())
 }
 
 async fn start(process: &Process<'_>, config: &Configuration, deadline: Duration) -> Result<()> {
