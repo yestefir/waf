@@ -381,8 +381,11 @@ async fn dispatch(State(state): State<HttpState>, request: Request<Body>) -> Res
     let principal = &decision.principal;
     let mut forwarded = serde_json::Map::new();
     for name in [header::CONTENT_TYPE, header::ACCEPT] {
-        if let Some(value) = headers.get(&name).and_then(|v| v.to_str().ok()) {
-            forwarded.insert(name.as_str().into(), json!([value]));
+        if let Some(value) = headers.get(&name) {
+            let value = go_lossy_utf8(value.as_bytes());
+            if !value.is_empty() {
+                forwarded.insert(name.as_str().into(), json!([value]));
+            }
         }
     }
     let mut provider_request = json!({
@@ -720,6 +723,26 @@ fn go_json_response(status: StatusCode, value: &impl Serialize) -> Response {
         "application/json".parse().expect("valid JSON content type"),
     );
     response
+}
+
+fn go_lossy_utf8(bytes: &[u8]) -> String {
+    let mut value = String::with_capacity(bytes.len());
+    let mut remaining = bytes;
+    while !remaining.is_empty() {
+        match std::str::from_utf8(remaining) {
+            Ok(valid) => {
+                value.push_str(valid);
+                break;
+            }
+            Err(error) => {
+                let valid = error.valid_up_to();
+                value.push_str(std::str::from_utf8(&remaining[..valid]).expect("valid prefix"));
+                value.push('\u{fffd}');
+                remaining = &remaining[valid + 1..];
+            }
+        }
+    }
+    value
 }
 
 impl Default for Config {
