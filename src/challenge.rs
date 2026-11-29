@@ -1461,9 +1461,10 @@ impl Challenge {
                     .collect::<Vec<_>>(),
             )
             .ok()?;
-        let signature = GO_RAW_URL.decode(signature).ok()?;
-        hmac::verify(&self.key, &body, &signature).ok()?;
-        String::from_utf8(body).ok()
+        let body = String::from_utf8(body).ok()?;
+        let expected = self.sign(&body);
+        use subtle::ConstantTimeEq;
+        bool::from(expected.as_bytes().ct_eq(signature.as_bytes())).then_some(body)
     }
 }
 
