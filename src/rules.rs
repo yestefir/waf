@@ -245,6 +245,8 @@ pub fn go_regex_error(pattern: &str, error: regex::Error) -> String {
         invalid_go_inline_flags(pattern)
             .map(|(offset, expression)| (offset, "invalid or unsupported Perl syntax", expression)),
         invalid_go_escape(pattern).map(|(offset, code, expression)| (offset, code, expression)),
+        invalid_go_class_range(pattern)
+            .map(|(offset, expression)| (offset, "invalid character class range", expression)),
         invalid_go_character_class(pattern),
         invalid_go_parentheses(pattern),
     ]
@@ -659,6 +661,8 @@ fn invalid_go_escape(pattern: &str) -> Option<(usize, &'static str, String)> {
     let mut in_posix_class = false;
     let mut class_first = false;
     let mut previous_unescaped = None;
+    let mut class_previous_simple = false;
+    let mut class_range_pending = false;
     while index < chars.len() {
         if chars[index] == '\\' {
             let Some(&escaped) = chars.get(index + 1) else {
@@ -679,6 +683,37 @@ fn invalid_go_escape(pattern: &str) -> Option<(usize, &'static str, String)> {
                 }
                 previous_unescaped = None;
                 continue;
+            }
+            if in_class
+                && class_range_pending
+                && matches!(escaped, 'd' | 'D' | 's' | 'S' | 'w' | 'W' | 'p' | 'P')
+            {
+                return Some((
+                    index,
+                    "invalid escape sequence",
+                    chars[index..(index + 2).min(chars.len())].iter().collect(),
+                ));
+            }
+            if matches!(escaped, 'p' | 'P') {
+                let end = if chars.get(index + 2) == Some(&'{') {
+                    chars[index + 3..]
+                        .iter()
+                        .position(|&ch| ch == '}')
+                        .map(|offset| index + 4 + offset)
+                } else if chars.get(index + 2).is_some() {
+                    Some(index + 3)
+                } else {
+                    None
+                };
+                if let Some(end) = end {
+                    index = end;
+                    previous_unescaped = None;
+                    if in_class {
+                        class_previous_simple = false;
+                    }
+                    class_range_pending = false;
+                    continue;
+                }
             }
             if escaped == 'x' {
                 if chars.get(index + 2) == Some(&'{') {
@@ -707,6 +742,8 @@ fn invalid_go_escape(pattern: &str) -> Option<(usize, &'static str, String)> {
                     }
                     index = cursor + 1;
                     previous_unescaped = None;
+                    class_previous_simple = in_class;
+                    class_range_pending = false;
                     continue;
                 }
                 if !chars
@@ -725,6 +762,8 @@ fn invalid_go_escape(pattern: &str) -> Option<(usize, &'static str, String)> {
                 }
                 index += 4;
                 previous_unescaped = None;
+                class_previous_simple = in_class;
+                class_range_pending = false;
                 continue;
             }
 
@@ -765,24 +804,46 @@ fn invalid_go_escape(pattern: &str) -> Option<(usize, &'static str, String)> {
             };
             index = end;
             previous_unescaped = None;
+            if in_class {
+                class_previous_simple =
+                    !matches!(escaped, 'd' | 'D' | 's' | 'S' | 'w' | 'W' | 'p' | 'P');
+            }
+            class_range_pending = false;
             continue;
         }
         if chars[index] == '[' {
             if in_class && chars.get(index + 1) == Some(&':') {
                 in_posix_class = true;
+                class_previous_simple = false;
             } else if !in_class {
                 in_class = true;
                 class_first = true;
+                class_previous_simple = false;
             }
         } else if chars[index] == ']' {
             if in_posix_class && previous_unescaped == Some(':') {
                 in_posix_class = false;
                 class_first = false;
+                class_previous_simple = false;
             } else if in_class && class_first {
                 class_first = false;
+                class_previous_simple = true;
             } else if in_class {
                 in_class = false;
                 class_first = false;
+                class_previous_simple = false;
+            }
+        }
+        if in_class && !in_posix_class && chars[index] != '[' && chars[index] != ']' {
+            if chars[index] == '-' {
+                class_range_pending = class_previous_simple;
+                class_previous_simple = !class_previous_simple;
+            } else if class_first && chars[index] == '^' {
+                class_previous_simple = false;
+                class_range_pending = false;
+            } else {
+                class_previous_simple = true;
+                class_range_pending = false;
             }
         }
         if in_class && !(class_first && chars[index] == '^') {
@@ -915,6 +976,140 @@ fn invalid_go_character_class(pattern: &str) -> Option<(usize, &'static str, Str
             chars[start..].iter().collect(),
         )
     })
+}
+
+fn invalid_go_class_range(pattern: &str) -> Option<(usize, String)> {
+    let chars = pattern.chars().collect::<Vec<_>>();
+    let mut index = 0;
+    let mut in_class = false;
+    let mut class_first = false;
+    while index < chars.len() {
+        if !in_class {
+            if chars[index] == '\\' {
+                if chars.get(index + 1) == Some(&'Q') {
+                    index += 2;
+                    while index < chars.len() {
+                        if chars[index] == '\\' && chars.get(index + 1) == Some(&'E') {
+                            index += 2;
+                            break;
+                        }
+                        index += 1;
+                    }
+                } else {
+                    index += 2;
+                }
+                continue;
+            }
+            if chars[index] == '[' {
+                in_class = true;
+                class_first = true;
+            }
+            index += 1;
+            continue;
+        }
+        if chars[index] == '[' && chars.get(index + 1) == Some(&':') {
+            if let Some(relative_end) = chars[index + 2..]
+                .windows(2)
+                .position(|pair| pair == [':', ']'])
+            {
+                index += 2 + relative_end + 2;
+                class_first = false;
+                continue;
+            }
+        }
+        if chars[index] == ']' && !class_first {
+            in_class = false;
+            index += 1;
+            continue;
+        }
+        if class_first && chars[index] == '^' {
+            index += 1;
+            continue;
+        }
+        class_first = false;
+        if chars[index] == '\\'
+            && matches!(
+                chars.get(index + 1),
+                Some('d' | 'D' | 's' | 'S' | 'w' | 'W' | 'p' | 'P')
+            )
+        {
+            index += 2;
+            if matches!(chars[index - 1], 'p' | 'P') && chars.get(index) == Some(&'{') {
+                index += 1;
+                while index < chars.len() && chars[index] != '}' {
+                    index += 1;
+                }
+                if index < chars.len() {
+                    index += 1;
+                }
+            }
+            continue;
+        }
+        if let Some((low, low_end)) = go_regex_class_scalar(&chars, index) {
+            if chars.get(low_end) == Some(&'-') && chars.get(low_end + 1) != Some(&']') {
+                if let Some((high, high_end)) = go_regex_class_scalar(&chars, low_end + 1) {
+                    if high < low {
+                        return Some((index, chars[index..high_end].iter().collect()));
+                    }
+                    index = high_end;
+                    continue;
+                }
+            }
+            index = low_end;
+            continue;
+        }
+        index += 1;
+    }
+    None
+}
+
+fn go_regex_class_scalar(chars: &[char], index: usize) -> Option<(u32, usize)> {
+    let ch = *chars.get(index)?;
+    if ch != '\\' {
+        return Some((ch as u32, index + 1));
+    }
+    let escaped = *chars.get(index + 1)?;
+    match escaped {
+        'a' => Some(('\u{7}' as u32, index + 2)),
+        'f' => Some(('\u{c}' as u32, index + 2)),
+        'n' => Some(('\n' as u32, index + 2)),
+        'r' => Some(('\r' as u32, index + 2)),
+        't' => Some(('\t' as u32, index + 2)),
+        'v' => Some(('\u{b}' as u32, index + 2)),
+        '0'..='7' => {
+            if escaped != '0'
+                && !chars
+                    .get(index + 2)
+                    .is_some_and(|ch| matches!(ch, '0'..='7'))
+            {
+                return None;
+            }
+            let mut value = escaped.to_digit(8)?;
+            let mut end = index + 2;
+            while end < (index + 4).min(chars.len()) && matches!(chars[end], '0'..='7') {
+                value = value * 8 + chars[end].to_digit(8)?;
+                end += 1;
+            }
+            Some((value, end))
+        }
+        'x' => {
+            if chars.get(index + 2) == Some(&'{') {
+                let mut end = index + 3;
+                let mut value = 0_u32;
+                while let Some(digit) = chars.get(end).and_then(|ch| ch.to_digit(16)) {
+                    value = value.checked_mul(16)?.checked_add(digit)?;
+                    end += 1;
+                }
+                (chars.get(end) == Some(&'}')).then_some((value, end + 1))
+            } else {
+                let high = chars.get(index + 2)?.to_digit(16)?;
+                let low = chars.get(index + 3)?.to_digit(16)?;
+                Some((high * 16 + low, index + 4))
+            }
+        }
+        ch if ch.is_ascii() && !ch.is_ascii_alphanumeric() => Some((ch as u32, index + 2)),
+        _ => None,
+    }
 }
 
 fn go_invalid_repeat_size(pattern: &str) -> Option<(usize, String)> {
