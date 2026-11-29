@@ -119,7 +119,8 @@ impl Filter {
                     .map(|regex| (pattern.clone(), regex))
                     .map_err(|error| {
                         format!(
-                            "blocked_user_agents {pattern:?}: {}",
+                            "blocked_user_agents {}: {}",
+                            go_quote(pattern),
                             go_regex_error(pattern, error)
                         )
                     })
@@ -194,6 +195,41 @@ impl Filter {
             .find(|(_, pattern)| pattern.is_match(user_agent))
             .map(|(pattern, _)| pattern.as_str())
     }
+}
+
+fn go_quote(value: &str) -> String {
+    let mut quoted = String::with_capacity(value.len() + 2);
+    quoted.push('"');
+    for character in value.chars() {
+        match character {
+            '\u{7}' => quoted.push_str("\\a"),
+            '\u{8}' => quoted.push_str("\\b"),
+            '\u{c}' => quoted.push_str("\\f"),
+            '\n' => quoted.push_str("\\n"),
+            '\r' => quoted.push_str("\\r"),
+            '\t' => quoted.push_str("\\t"),
+            '\u{b}' => quoted.push_str("\\v"),
+            '\\' => quoted.push_str("\\\\"),
+            '"' => quoted.push_str("\\\""),
+            character
+                if character.is_ascii() && !character.is_ascii_graphic() && character != ' ' =>
+            {
+                use std::fmt::Write;
+                write!(quoted, "\\x{:02x}", character as u32).unwrap();
+            }
+            character if character.is_control() => {
+                use std::fmt::Write;
+                if character as u32 <= 0xffff {
+                    write!(quoted, "\\u{:04x}", character as u32).unwrap();
+                } else {
+                    write!(quoted, "\\U{:08x}", character as u32).unwrap();
+                }
+            }
+            character => quoted.push(character),
+        }
+    }
+    quoted.push('"');
+    quoted
 }
 
 #[derive(Default, Serialize)]
