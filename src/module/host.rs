@@ -55,21 +55,35 @@ pub struct Hooks {
 pub struct HostBuilder {
     manifest: Manifest,
     directory: PathBuf,
+    context: CancellationToken,
     services: BTreeMap<String, Service>,
 }
 
 impl HostBuilder {
     pub fn new(manifest: Manifest, directory: PathBuf) -> Result<Self, String> {
+        Self::with_context(manifest, directory, CancellationToken::new())
+    }
+
+    pub fn with_context(
+        manifest: Manifest,
+        directory: PathBuf,
+        context: CancellationToken,
+    ) -> Result<Self, String> {
         manifest.validate()?;
         Ok(Self {
             manifest,
             directory,
+            context,
             services: BTreeMap::new(),
         })
     }
 
     pub fn directory(&self) -> &Path {
         &self.directory
+    }
+
+    pub fn context(&self) -> CancellationToken {
+        self.context.clone()
     }
 
     pub fn handle<F, Fut, R>(&mut self, method: &str, handler: F) -> Result<(), String>
@@ -167,7 +181,7 @@ impl HostBuilder {
             manifest: self.manifest,
             services: self.services,
             hooks,
-            context: CancellationToken::new(),
+            context: self.context,
             failure: CancellationToken::new(),
             failure_reason: Mutex::new(None),
             state: Mutex::default(),
@@ -694,23 +708,26 @@ pub async fn run_with_args(
         .filter(|dir| dir.is_absolute())
         .ok_or("module must be launched by the core")?;
     bearer(&token)?;
-    let mut builder = HostBuilder::new(manifest, directory)?;
-    let hooks = setup(&mut builder)?;
-    let host = builder.build(hooks);
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    host.set_self_peer(listener.local_addr()?.to_string(), token.clone());
-    write_line(&Bootstrap {
-        id: host.manifest().id.clone(),
-        protocol: PROTOCOL_VERSION,
-        address: listener.local_addr()?.to_string(),
-    })?;
     let shutdown = CancellationToken::new();
     let signal = shutdown.clone();
     let watcher = tokio::spawn(async move {
         wait_for_signal().await;
         signal.cancel();
     });
-    let result = host.serve(listener, &token, shutdown).await;
+    let result = async {
+        let mut builder = HostBuilder::with_context(manifest, directory, shutdown.clone())?;
+        let hooks = setup(&mut builder)?;
+        let host = builder.build(hooks);
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        host.set_self_peer(listener.local_addr()?.to_string(), token.clone());
+        write_line(&Bootstrap {
+            id: host.manifest().id.clone(),
+            protocol: PROTOCOL_VERSION,
+            address: listener.local_addr()?.to_string(),
+        })?;
+        host.serve(listener, &token, shutdown).await
+    }
+    .await;
     watcher.abort();
     result
 }
