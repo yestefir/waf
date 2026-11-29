@@ -210,10 +210,11 @@ impl RedisPoolLease {
                             "Redis connection deadline exceeded",
                         )));
                     }
-                    let result = match dial_timeout {
-                        Some(timeout) => self.client.get_connection_with_timeout(timeout),
-                        None => self.client.get_connection(),
-                    };
+                    let result = self.client.get_connection_with_timeouts(
+                        dial_timeout,
+                        self.read_timeout,
+                        self.write_timeout,
+                    );
                     match result {
                         Ok(candidate) => {
                             candidate.set_read_timeout(self.read_timeout)?;
