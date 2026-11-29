@@ -794,29 +794,10 @@ async fn dispatch(
             .flatten()
             .unwrap_or(json!({}));
             let mut body = format!(
-                "# TYPE waf_requests_total counter\nwaf_requests_total {}\n# TYPE waf_events_total counter\nwaf_events_total {}\n# TYPE waf_rule_snapshot_version gauge\nwaf_rule_snapshot_version {}\n# TYPE waf_rule_persistent_version gauge\nwaf_rule_persistent_version {}\n# TYPE waf_rule_request_count gauge\nwaf_rule_request_count {}\n# TYPE waf_rule_response_count gauge\nwaf_rule_response_count {}\n# TYPE waf_rule_reload_attempts_total counter\nwaf_rule_reload_attempts_total {}\n# TYPE waf_rule_reload_successes_total counter\nwaf_rule_reload_successes_total {}\n# TYPE waf_rule_reload_failures_total counter\nwaf_rule_reload_failures_total {}\n# TYPE waf_runtime_applied_version gauge\nwaf_runtime_applied_version {}\n# TYPE waf_rate_limit_enabled gauge\nwaf_rate_limit_enabled {}\n# TYPE waf_rate_limit_configurable gauge\nwaf_rate_limit_configurable {}\n# TYPE waf_rate_limit_fallback gauge\nwaf_rate_limit_fallback {}\n# TYPE waf_rate_limit_redis_errors counter\nwaf_rate_limit_redis_errors {}\n",
+                "# TYPE waf_requests_total counter\nwaf_requests_total {}\n# TYPE waf_events_total counter\nwaf_events_total {}\n",
                 counter_value(&requests),
-                counter_value(&events["total_events"]),
-                rules["version"].as_u64().unwrap_or(0),
-                rules["persistent_version"].as_u64().unwrap_or(0),
-                rules["request_rules"].as_u64().unwrap_or(0),
-                rules["response_rules"].as_u64().unwrap_or(0),
-                rules["reload_attempts"].as_u64().unwrap_or(0),
-                rules["reload_successes"].as_u64().unwrap_or(0),
-                rules["reload_failures"].as_u64().unwrap_or(0),
-                runtime["applied_version"].as_u64().unwrap_or(0),
-                i32::from(rate["enabled"].as_bool().unwrap_or(false)),
-                i32::from(rate["configurable"].as_bool().unwrap_or(false)),
-                i32::from(rate["fallback"].as_bool().unwrap_or(false)),
-                rate["redis_errors"].as_u64().unwrap_or(0)
+                counter_value(&events["total_events"])
             );
-            body.push_str("# TYPE waf_events_by_category counter\n");
-            for (category, count) in category_totals(&events["by_category"]) {
-                body.push_str(&format!(
-                    "waf_events_by_category{{category={category:?}}} {}\n",
-                    count
-                ));
-            }
             if let Some(challenge) = optional_call(
                 &context,
                 services.challenge.as_ref(),
@@ -849,6 +830,21 @@ async fn dispatch(
                 }
                 body.push_str(&format!("waf_challenge_solve_duration_seconds_bucket{{le=\"+Inf\"}} {}\nwaf_challenge_solve_duration_seconds_sum {}\nwaf_challenge_solve_duration_seconds_count {}\n",challenge["solve_duration_count"].as_u64().unwrap_or(0),challenge["solve_duration_sum_seconds"].as_f64().unwrap_or(0.0),challenge["solve_duration_count"].as_u64().unwrap_or(0)));
             }
+            body.push_str(&format!(
+                "# TYPE waf_rule_reload_attempts_total counter\nwaf_rule_reload_attempts_total {}\n# TYPE waf_rule_reload_successes_total counter\nwaf_rule_reload_successes_total {}\n# TYPE waf_rule_reload_failures_total counter\nwaf_rule_reload_failures_total {}\n# TYPE waf_rule_snapshot_version gauge\nwaf_rule_snapshot_version {}\n# TYPE waf_rule_persistent_version gauge\nwaf_rule_persistent_version {}\n# TYPE waf_rule_request_count gauge\nwaf_rule_request_count {}\n# TYPE waf_rule_response_count gauge\nwaf_rule_response_count {}\n# TYPE waf_runtime_applied_version gauge\nwaf_runtime_applied_version {}\n# TYPE waf_rate_limit_enabled gauge\nwaf_rate_limit_enabled {}\n# TYPE waf_rate_limit_configurable gauge\nwaf_rate_limit_configurable {}\n# TYPE waf_rate_limit_fallback gauge\nwaf_rate_limit_fallback {}\n# TYPE waf_rate_limit_redis_errors counter\nwaf_rate_limit_redis_errors {}\n",
+                rules["reload_attempts"].as_u64().unwrap_or(0),
+                rules["reload_successes"].as_u64().unwrap_or(0),
+                rules["reload_failures"].as_u64().unwrap_or(0),
+                rules["version"].as_u64().unwrap_or(0),
+                rules["persistent_version"].as_u64().unwrap_or(0),
+                rules["request_rules"].as_u64().unwrap_or(0),
+                rules["response_rules"].as_u64().unwrap_or(0),
+                runtime["applied_version"].as_u64().unwrap_or(0),
+                i32::from(rate["enabled"].as_bool().unwrap_or(false)),
+                i32::from(rate["configurable"].as_bool().unwrap_or(false)),
+                i32::from(rate["fallback"].as_bool().unwrap_or(false)),
+                rate["redis_errors"].as_u64().unwrap_or(0)
+            ));
             if let Some(gear) = optional_call(
                 &context,
                 services.gear.as_ref(),
@@ -878,6 +874,13 @@ async fn dispatch(
                         ));
                     }
                 }
+            }
+            body.push_str("# TYPE waf_events_by_category counter\n");
+            for (category, count) in category_totals(&events["by_category"]) {
+                body.push_str(&format!(
+                    "waf_events_by_category{{category={category:?}}} {}\n",
+                    count
+                ));
             }
             return make_text_response(200, body);
         }
