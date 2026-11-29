@@ -18,7 +18,7 @@ use waf::module::Client;
 
 use super::{Lists, Policy, reputation};
 use crate::ip_share::push::{
-    Entry, Kind, ReportResult, ReportState, SequenceGap, Status, ban_reason, classify,
+    Entry, ReportResult, ReportState, SequenceGap, Status, ban_reason, classify,
     decode_service_struct,
 };
 
@@ -487,9 +487,9 @@ impl Reporter {
                     .ban_marks
                     .insert(ip.to_string(), Stamp(ban.created_at));
                 entries.push(Entry {
-                    ip,
-                    kind: Kind::Attack,
-                    weight: self.policy.ban_weight,
+                    ip: ip.to_string(),
+                    kind: "attack".into(),
+                    weight: self.policy.ban_weight as isize,
                     reason: ban_reason(&ban.reason),
                     observed_at: ban.created_at,
                 });
@@ -534,9 +534,9 @@ impl Reporter {
             {
                 state.offender_marks.insert(ip.to_string(), Stamp(now));
                 entries.push(Entry {
-                    ip,
-                    kind: Kind::Attack,
-                    weight: self.policy.offender_weight,
+                    ip: ip.to_string(),
+                    kind: "attack".into(),
+                    weight: self.policy.offender_weight as isize,
                     reason: classify(&row.categories).into(),
                     observed_at: now,
                 });
@@ -574,9 +574,9 @@ impl Reporter {
             {
                 state.trust_marks.insert(ip.to_string(), Stamp(now));
                 entries.push(Entry {
-                    ip,
-                    kind: Kind::Trust,
-                    weight: self.policy.trust_weight,
+                    ip: ip.to_string(),
+                    kind: "trust".into(),
+                    weight: self.policy.trust_weight as isize,
                     reason: "waf:known-visitor".into(),
                     observed_at: now,
                 });

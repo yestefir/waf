@@ -9,7 +9,7 @@ use ring::digest::{Context, SHA256};
 use serde::{Deserialize, Deserializer, Serialize, de::MapAccess, de::Visitor};
 use serde_json::value::RawValue;
 use sqlx::{PgConnection, PgPool, types::Json};
-use time::OffsetDateTime;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::watch;
 
 use super::{AtomicU64, Lists, Relaxed};
@@ -102,22 +102,54 @@ impl Status {
     }
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum Kind {
-    Attack,
-    Trust,
-}
-
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Serialize)]
 pub(super) struct Entry {
-    pub ip: IpAddr,
-    pub kind: Kind,
-    pub weight: i32,
+    pub ip: String,
+    pub kind: String,
+    pub weight: isize,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub reason: String,
     #[serde(rename = "observedAt", with = "time::serde::rfc3339")]
     pub observed_at: OffsetDateTime,
+}
+
+impl Default for Entry {
+    fn default() -> Self {
+        Self {
+            ip: String::new(),
+            kind: String::new(),
+            weight: 0,
+            reason: String::new(),
+            observed_at: OffsetDateTime::from_unix_timestamp_nanos(-62_135_596_800_000_000_000)
+                .expect("valid Go zero timestamp"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Entry {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let mut entry = Self::default();
+        for (key, raw) in RawFields::deserialize(deserializer)?.0 {
+            if key.eq_ignore_ascii_case("ip") {
+                decode_scalar::<D::Error, _>(&raw, &mut entry.ip)?;
+            } else if key.eq_ignore_ascii_case("kind") {
+                decode_scalar::<D::Error, _>(&raw, &mut entry.kind)?;
+            } else if key.eq_ignore_ascii_case("weight") {
+                decode_scalar::<D::Error, _>(&raw, &mut entry.weight)?;
+            } else if key.eq_ignore_ascii_case("reason") {
+                decode_scalar::<D::Error, _>(&raw, &mut entry.reason)?;
+            } else if key.eq_ignore_ascii_case("observedAt") && raw.get().trim() != "null" {
+                let value: String =
+                    serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)?;
+                entry.observed_at =
+                    OffsetDateTime::parse(&value, &Rfc3339).map_err(serde::de::Error::custom)?;
+            }
+        }
+        Ok(entry)
+    }
 }
 
 #[derive(Default)]
@@ -444,9 +476,9 @@ impl Lists {
         for (raw, reason, at) in bans {
             if let Ok(ip) = raw.parse::<IpAddr>() {
                 entries.push(Entry {
-                    ip: ip.to_canonical(),
-                    kind: Kind::Attack,
-                    weight: self.push.ban_weight,
+                    ip: ip.to_canonical().to_string(),
+                    kind: "attack".into(),
+                    weight: self.push.ban_weight as isize,
                     reason: ban_reason(&reason),
                     observed_at: at,
                 });
@@ -487,9 +519,9 @@ impl Lists {
             for (raw, categories, at) in offenders {
                 if let Ok(ip) = raw.parse::<IpAddr>() {
                     entries.push(Entry {
-                        ip: ip.to_canonical(),
-                        kind: Kind::Attack,
-                        weight: self.push.offender_weight,
+                        ip: ip.to_canonical().to_string(),
+                        kind: "attack".into(),
+                        weight: self.push.offender_weight as isize,
                         reason: classify(&categories).into(),
                         observed_at: at,
                     });
