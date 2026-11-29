@@ -164,7 +164,10 @@ impl Reporter {
             }
             tokio::select! {
                 biased;
-                () = stop.cancelled() => return,
+                () = stop.cancelled() => {
+                    status.record(Err(io::Error::other("IP share stopping").into()));
+                    return;
+                }
                 result = tokio::time::timeout(Duration::from_secs(120), self.tick()) => {
                     status.record(result.unwrap_or_else(|error| Err(error.into())));
                 }
