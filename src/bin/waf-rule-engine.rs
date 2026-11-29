@@ -180,7 +180,12 @@ impl RuleEngine {
     async fn inspect(&self, phase: Phase, input: &str) -> Result<Decision, Status> {
         let request: Inspection = serde_json::from_str(input)
             .map_err(|_| Status::unknown("invalid rule inspection request"))?;
-        let body = request.body.as_deref().unwrap_or_default();
+        let body = request
+            .body
+            .as_deref()
+            .unwrap_or_default()
+            .replace('\r', "")
+            .replace('\n', "");
         if body.len() > self.max_inspect_bytes.div_ceil(3) * 4 {
             return Err(Status::unknown("inspection sample exceeds limit"));
         }
