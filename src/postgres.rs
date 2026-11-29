@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
@@ -206,12 +207,106 @@ fn parse_pool_duration(value: &str) -> Option<Duration> {
     )
 }
 
+fn parse_keyword_value(input: &str) -> Result<BTreeMap<String, String>, &'static str> {
+    if input.contains('\0') {
+        return Err("postgres.url must be a valid PostgreSQL URL");
+    }
+    let chars: Vec<_> = input.chars().collect();
+    let mut settings = BTreeMap::new();
+    let mut index = 0;
+    while index < chars.len() {
+        while chars.get(index).is_some_and(|ch| ch.is_ascii_whitespace()) {
+            index += 1;
+        }
+        if index == chars.len() {
+            break;
+        }
+        let Some(relative_eq) = chars[index..].iter().position(|ch| *ch == '=') else {
+            return Err("postgres.url must be a valid PostgreSQL URL");
+        };
+        let eq = index + relative_eq;
+        let key = chars[index..eq]
+            .iter()
+            .collect::<String>()
+            .trim_matches(|ch: char| ch.is_ascii_whitespace())
+            .to_owned();
+        if key.is_empty() || key.chars().any(|ch| ch.is_ascii_whitespace()) {
+            return Err("postgres.url must be a valid PostgreSQL URL");
+        }
+        let key = if key == "dbname" {
+            "database".to_owned()
+        } else {
+            key
+        };
+        index = eq + 1;
+        while chars.get(index).is_some_and(|ch| ch.is_ascii_whitespace()) {
+            index += 1;
+        }
+        let mut value = String::new();
+        if chars.get(index) == Some(&'\'') {
+            index += 1;
+            let mut closed = false;
+            while index < chars.len() {
+                let ch = chars[index];
+                index += 1;
+                if ch == '\'' {
+                    closed = true;
+                    break;
+                }
+                if ch == '\\' {
+                    if let Some(escaped) = chars.get(index) {
+                        value.push(*escaped);
+                        index += 1;
+                    } else {
+                        return Err("postgres.url must be a valid PostgreSQL URL");
+                    }
+                } else {
+                    value.push(ch);
+                }
+            }
+            if !closed {
+                return Err("postgres.url must be a valid PostgreSQL URL");
+            }
+        } else {
+            while index < chars.len() && !chars[index].is_ascii_whitespace() {
+                let ch = chars[index];
+                index += 1;
+                if ch == '\\' {
+                    if let Some(escaped) = chars.get(index) {
+                        value.push(*escaped);
+                        index += 1;
+                    }
+                } else {
+                    value.push(ch);
+                }
+            }
+        }
+        if !(key == "user" && value.is_empty()) {
+            settings.insert(key, value);
+        }
+    }
+    Ok(settings)
+}
+
 pub fn options(cfg: &config::Postgres) -> Result<Option<ConnectionOptions>, &'static str> {
     if cfg.url.is_empty() {
         return Ok(None);
     }
     let invalid = "postgres.url must be a valid PostgreSQL URL";
-    let url = url::Url::parse(&cfg.url).map_err(|_| invalid)?;
+    let url = if cfg.url.starts_with("postgres://") || cfg.url.starts_with("postgresql://") {
+        url::Url::parse(&cfg.url).map_err(|_| invalid)?
+    } else {
+        let settings = parse_keyword_value(&cfg.url)?;
+        let mut url = url::Url::parse("postgres:///").map_err(|_| invalid)?;
+        {
+            let mut query = url.query_pairs_mut();
+            for (key, value) in settings {
+                let key = if key == "database" { "dbname" } else { &key };
+                query.append_pair(key, &value);
+            }
+        }
+        url
+    };
     if !matches!(url.scheme(), "postgres" | "postgresql") {
         return Err(invalid);
     }
