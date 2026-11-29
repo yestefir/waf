@@ -189,6 +189,7 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 - PostgreSQL retention gün ve purge aralığı ayarları Go 64 bit `int` genişliğinde; purge süresi `time.Duration` taşma kuralını kullanıyor.
 - PostgreSQL core config’inde nonpositive retention/purge değerleri Go gibi 90 gün/60 dakika varsayılanına dönüyor.
 - `migrations_run=false` Rust ledger’ındaki eksik ve drift eden kayıtları da kontrol ediyor; Go uyumlu migration RPC özetini genişletmiyor.
+- PostgreSQL migration runner’ı Rust ledger’ındaki bilinmeyen kayıtları uyarıp yok sayıyor ve out-of-order uygulama için Go gibi uyarı veriyor.
 - gopkg.in/yaml.v3 boolean resolver yalnız true/True/TRUE ve false/False/FALSE değerlerini tanıyor; reputation ve ip-filter artık YAML 1.1 yes/no/on/off stringlerini bool olarak kabul etmiyor.
 - Proxy Start, Go gibi hazır olmayan dependency için modül kimlikli plain-error Unknown kodunu; module/proxy çakışmaları ve request-limits/rule inspection policy doğrulaması da Go startup error’ları gibi Unknown kodunu kullanıyor.
 - Modular proxy listener bind hataları gerçek hata ayrıntısıyla Start çağrısına dönüyor; yalnız başarıyla başladıktan sonraki Serve hataları Go gibi `Host.fail` çağırıyor.

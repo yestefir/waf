@@ -1168,6 +1168,25 @@ impl Database {
         .await?;
         tx.commit().await?;
 
+        let applied_rust = sqlx::query_as::<_, (i64, Vec<u8>)>(
+            "SELECT version, checksum FROM waf_rust_migrations ORDER BY version",
+        )
+        .fetch_all(&mut *connection)
+        .await?;
+        for (version, _) in &applied_rust {
+            if !MIGRATIONS.iter().any(|migration| migration.0 == *version) {
+                tracing::warn!(
+                    version,
+                    "PostgreSQL Rust migration is recorded but unknown to this build; ignoring"
+                );
+            }
+        }
+        let max_applied_rust = applied_rust
+            .iter()
+            .map(|migration| migration.0)
+            .max()
+            .unwrap_or_default();
+
         let mut tx = connection.begin().await?;
         let applied_go = sqlx::query_as::<_, (i64, String, String)>(AssertSqlSafe(format!(
             "SELECT id, name, checksum FROM {table} ORDER BY id"
@@ -1199,7 +1218,7 @@ impl Database {
         }
         tx.commit().await?;
 
-        for &(version, _, migration) in MIGRATIONS {
+        for &(version, name, migration) in MIGRATIONS {
             let mut tx = connection.begin().await?;
             let checksum = migration_checksum(migration);
             let applied: Option<Vec<u8>> =
@@ -1217,6 +1236,13 @@ impl Database {
                     }
                 }
             } else {
+                if version < max_applied_rust {
+                    tracing::warn!(
+                        version,
+                        name,
+                        "applying PostgreSQL Rust migration out of order"
+                    );
+                }
                 let started = std::time::Instant::now();
                 sqlx::raw_sql(migration).execute(&mut *tx).await?;
                 sqlx::query(
