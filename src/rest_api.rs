@@ -496,10 +496,15 @@ async fn ready(state: &HttpState, context: &CallContext) -> Response {
 }
 
 fn provider_response(result: ProviderResponse) -> Response {
+    let status = StatusCode::from_u16(result.status as u16).unwrap();
     let mut response = Response::builder()
-        .status(StatusCode::from_u16(result.status as u16).unwrap())
+        .status(status)
         .header(header::CACHE_CONTROL, "no-store");
+    let mut has_content_type = false;
     for name in [header::CONTENT_TYPE, header::RETRY_AFTER] {
+        if status == StatusCode::NOT_MODIFIED && name == header::CONTENT_TYPE {
+            continue;
+        }
         if let Some(Some(values)) = result
             .header
             .as_ref()
@@ -507,12 +512,167 @@ fn provider_response(result: ProviderResponse) -> Response {
         {
             for value in values {
                 response = response.header(&name, value);
+                if name == header::CONTENT_TYPE {
+                    has_content_type = true;
+                }
             }
         }
     }
+    let body_allowed = status.as_u16() >= 200
+        && status != StatusCode::NO_CONTENT
+        && status != StatusCode::NOT_MODIFIED;
+    let body = if body_allowed && !has_content_type && !result.body.is_empty() {
+        let content_type = go_detect_content_type(&result.body);
+        response = response.header(header::CONTENT_TYPE, content_type);
+        result.body
+    } else {
+        result.body
+    };
     response
-        .body(Body::from(result.body))
+        .body(Body::from(body))
         .unwrap_or_else(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error"))
+}
+
+fn go_detect_content_type(data: &[u8]) -> &'static str {
+    let data = &data[..data.len().min(512)];
+    let first_non_ws = data
+        .iter()
+        .position(|byte| !matches!(byte, b'\t' | b'\n' | 0x0c | b'\r' | b' '))
+        .unwrap_or(data.len());
+    let trimmed = &data[first_non_ws..];
+    for signature in [
+        b"<!DOCTYPE HTML".as_slice(),
+        b"<HTML",
+        b"<HEAD",
+        b"<SCRIPT",
+        b"<IFRAME",
+        b"<H1",
+        b"<DIV",
+        b"<FONT",
+        b"<TABLE",
+        b"<A",
+        b"<STYLE",
+        b"<TITLE",
+        b"<B",
+        b"<BODY",
+        b"<BR",
+        b"<P",
+        b"<!--",
+    ] {
+        if trimmed.len() > signature.len()
+            && trimmed[..signature.len()].eq_ignore_ascii_case(signature)
+            && matches!(trimmed[signature.len()], b' ' | b'>')
+        {
+            return "text/html; charset=utf-8";
+        }
+    }
+    if trimmed.starts_with(b"<?xml") {
+        return "text/xml; charset=utf-8";
+    }
+    for (signature, content_type) in [
+        (b"%PDF-".as_slice(), "application/pdf"),
+        (b"%!PS-Adobe-", "application/postscript"),
+        (b"\x00\x00\x01\x00", "image/x-icon"),
+        (b"\x00\x00\x02\x00", "image/x-icon"),
+        (b"BM", "image/bmp"),
+        (b"GIF87a", "image/gif"),
+        (b"GIF89a", "image/gif"),
+        (b"\x89PNG\r\n\x1a\n", "image/png"),
+        (b"\xff\xd8\xff", "image/jpeg"),
+        (b"ID3", "audio/mpeg"),
+        (b"OggS\x00", "application/ogg"),
+        (b"MThd\x00\x00\x00\x06", "audio/midi"),
+        (b"\x1a\x45\xdf\xa3", "video/webm"),
+        (b"\x00\x01\x00\x00", "font/ttf"),
+        (b"OTTO", "font/otf"),
+        (b"ttcf", "font/collection"),
+        (b"wOFF", "font/woff"),
+        (b"wOF2", "font/woff2"),
+        (b"\x1f\x8b\x08", "application/x-gzip"),
+        (b"PK\x03\x04", "application/zip"),
+        (b"Rar!\x1a\x07\x00", "application/x-rar-compressed"),
+        (b"Rar!\x1a\x07\x01\x00", "application/x-rar-compressed"),
+        (b"\x00asm", "application/wasm"),
+    ] {
+        if data.starts_with(signature) {
+            return content_type;
+        }
+    }
+    if masked_match(data, b"\xef\xbb\xbf\x00", b"\xff\xff\xff\x00") {
+        return "text/plain; charset=utf-8";
+    }
+    if masked_match(data, b"\xfe\xff\x00\x00", b"\xff\xff\x00\x00") {
+        return "text/plain; charset=utf-16be";
+    }
+    if masked_match(data, b"\xff\xfe\x00\x00", b"\xff\xff\x00\x00") {
+        return "text/plain; charset=utf-16le";
+    }
+    if masked_match(
+        data,
+        b"RIFF\x00\x00\x00\x00WEBPVP",
+        b"\xff\xff\xff\xff\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff",
+    ) {
+        return "image/webp";
+    }
+    if masked_match(
+        data,
+        b"FORM\x00\x00\x00\x00AIFF",
+        b"\xff\xff\xff\xff\x00\x00\x00\x00\xff\xff\xff\xff",
+    ) {
+        return "audio/aiff";
+    }
+    if masked_match(
+        data,
+        b"RIFF\x00\x00\x00\x00AVI ",
+        b"\xff\xff\xff\xff\x00\x00\x00\x00\xff\xff\xff\xff",
+    ) {
+        return "video/avi";
+    }
+    if masked_match(
+        data,
+        b"RIFF\x00\x00\x00\x00WAVE",
+        b"\xff\xff\xff\xff\x00\x00\x00\x00\xff\xff\xff\xff",
+    ) {
+        return "audio/wave";
+    }
+    let mut ms_font = [0_u8; 36];
+    ms_font[34..].copy_from_slice(b"LP");
+    let mut ms_font_mask = [0_u8; 36];
+    ms_font_mask[34..].fill(0xff);
+    if masked_match(data, &ms_font, &ms_font_mask) {
+        return "application/vnd.ms-fontobject";
+    }
+    if data.len() >= 12 {
+        let box_size = u32::from_be_bytes(data[..4].try_into().unwrap()) as usize;
+        if box_size >= 12
+            && box_size <= data.len()
+            && box_size % 4 == 0
+            && &data[4..8] == b"ftyp"
+            && (8..box_size)
+                .step_by(4)
+                .any(|offset| offset != 12 && &data[offset..offset + 3] == b"mp4")
+        {
+            return "video/mp4";
+        }
+    }
+    if trimmed
+        .iter()
+        .all(|byte| !matches!(*byte, 0x00..=0x08 | 0x0b | 0x0e..=0x1a | 0x1c..=0x1f))
+    {
+        "text/plain; charset=utf-8"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+fn masked_match(data: &[u8], pattern: &[u8], mask: &[u8]) -> bool {
+    data.len() >= pattern.len()
+        && pattern.len() == mask.len()
+        && pattern
+            .iter()
+            .zip(mask)
+            .zip(data)
+            .all(|((&expected, &mask), &actual)| actual & mask == expected)
 }
 
 fn api_error(status: StatusCode, message: &str) -> Response {

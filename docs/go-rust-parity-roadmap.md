@@ -160,3 +160,4 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 - Reputation startup ban preflight’i ve worker başlatma aralığı Host cancellation’ında Go gibi `Canceled` döndürüyor.
 - Reputation otomatik taramasında tekil ban yazım hatası Go gibi IP bazlı uyarıyla kaydediliyor ve sonraki adaylar işlenmeye devam ediyor.
 - Reputation refresh ve aday sorgusu hataları Go gibi warning seviyesinde, hata detayıyla loglanıyor.
+- REST API provider yanıtlarında boş olmayan gövde için Go `net/http.DetectContentType` (ilk 512 byte) sonucu uygulanıyor; 304 yanıtında `Content-Type` bastırılıyor.
