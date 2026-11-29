@@ -181,9 +181,9 @@ impl Expiry<[u8; 32], Arc<Access>> for Expiration {
 
 pub(super) struct Authorizer {
     client: Client,
-    endpoint: Url,
-    token: HeaderValue,
-    proxy_token: HeaderValue,
+    endpoint: String,
+    token: String,
+    proxy_token: String,
     proxy_token_header: HeaderName,
     origin: Option<HeaderValue>,
     cookie: String,
@@ -201,46 +201,19 @@ impl Authorizer {
         let Some(url) = config.auth_url.as_deref() else {
             return Ok(None);
         };
-        let endpoint = Url::parse(url).map_err(|_| "invalid maintenance.auth_url")?;
-        if endpoint.host().is_none()
-            || !endpoint.username().is_empty()
-            || endpoint.password().is_some()
-            || endpoint.fragment().is_some()
-            || !matches!(endpoint.scheme(), "http" | "https")
-        {
-            return Err("invalid maintenance.auth_url".into());
-        }
-        if config.access_cookie.is_empty()
-            || !config
-                .access_cookie
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
-        {
-            return Err("invalid maintenance.access_cookie".into());
-        }
         let proxy_token_header = if config.proxy_token_header.is_empty() {
             HeaderName::from_static("x-waf-proxy-token")
         } else {
             HeaderName::from_bytes(config.proxy_token_header.as_bytes())
                 .map_err(|_| "invalid maintenance.proxy_token_header")?
         };
-        let secret = |name: &str,
-                      secret: &str|
-         -> Result<HeaderValue, Box<dyn std::error::Error>> {
-            if secret.trim().is_empty() {
-                return Err(format!("maintenance.auth_url requires {name}").into());
-            }
-            let mut value = HeaderValue::from_str(secret).map_err(|_| format!("invalid {name}"))?;
-            value.set_sensitive(true);
-            Ok(value)
-        };
         Ok(Some(Self {
             client: Client::builder()
                 .timeout(Duration::from_millis(800))
                 .build()?,
-            endpoint,
-            token: secret("WAF_MAINTENANCE_AUTH_TOKEN", auth_token)?,
-            proxy_token: secret("WAF_MAINTENANCE_PROXY_TOKEN", proxy_token)?,
+            endpoint: url.to_owned(),
+            token: auth_token.to_owned(),
+            proxy_token: proxy_token.to_owned(),
             proxy_token_header,
             origin: config
                 .auth_origin
@@ -328,15 +301,20 @@ impl Authorizer {
     }
 
     async fn fetch(&self, token: &str) -> Option<Access> {
+        let endpoint = Url::parse(&self.endpoint).ok()?;
         let mut authorization = HeaderValue::from_str(&format!("Bearer {token}")).ok()?;
         authorization.set_sensitive(true);
         let mut cookie = HeaderValue::from_str(&format!("{}={token}", self.cookie)).ok()?;
         cookie.set_sensitive(true);
+        let mut introspection_token = HeaderValue::from_str(&self.token).ok()?;
+        introspection_token.set_sensitive(true);
+        let mut proxy_token = HeaderValue::from_str(&self.proxy_token).ok()?;
+        proxy_token.set_sensitive(true);
         let mut request = self
             .client
-            .get(self.endpoint.clone())
-            .header("X-WAF-Introspection-Token", self.token.clone())
-            .header(self.proxy_token_header.clone(), self.proxy_token.clone())
+            .get(endpoint)
+            .header("X-WAF-Introspection-Token", introspection_token)
+            .header(self.proxy_token_header.clone(), proxy_token)
             .header(header::AUTHORIZATION, authorization)
             .header(header::COOKIE, cookie)
             .header(header::USER_AGENT, "Go-http-client/1.1");

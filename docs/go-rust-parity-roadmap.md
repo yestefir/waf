@@ -69,6 +69,7 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 - Challenge-agear status yanıtında Go JSON gibi sonlu olmayan `rps`/`baseline_rps` değerleri varsa `Internal: response serialization failed` dönüyor.
 - `challenge.observe` geçersiz `type` hata metni Go `fmt %q` string quoting’ini kullanıyor.
 - `challenge-agear` RPC/event request alanları Go `encoding/json` gibi case-insensitive Unicode SimpleFold eşlemesi kullanıyor (`ſ`/`s` dahil).
+- Maintenance module config’i artık Go’nun strict alan kümesini kullanıyor; hatalı auth URL/header ayarları Go gibi başlangıçta değil, yetkilendirme isteğinde reddediliyor.
 - SDK `run_with_args`, Go `Run` gibi kısa tokenı `module must be launched by the core` hatasına eşliyor.
 - SDK `Service` ve `OptionalService` bağımlılık erişim hataları Go’daki dependency kimlikli hata metinleri ve plain error’dan türeyen `Unknown` koduyla dönüyor.
 - SDK config defaults yüklemesi `config.yml` dosyasını Go gibi doğrudan exclusive create ile kuruyor.

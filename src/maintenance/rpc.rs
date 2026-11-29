@@ -96,10 +96,7 @@ impl Settings {
             .take()
             .filter(|value| !value.is_empty())
             .unwrap_or(defaults.version_key);
-        config.auth_url = self
-            .auth_url
-            .take()
-            .filter(|value| !value.trim().is_empty());
+        config.auth_url = self.auth_url.take().filter(|value| !value.is_empty());
         config.access_cookie = self
             .access_cookie
             .take()
