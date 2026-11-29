@@ -1,7 +1,10 @@
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex as StdMutex, RwLock},
+    sync::{
+        Arc, Mutex as StdMutex, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -86,13 +89,14 @@ pub enum SetError {
 }
 
 struct RedisState {
-    connections: Vec<Arc<RedisPoolSlot>>,
+    connections: Arc<Vec<Arc<RedisPoolSlot>>>,
     permits: Arc<Semaphore>,
     available: Arc<Notify>,
     pool_timeout: Duration,
     pool_fifo: bool,
     idle_timeout: Option<Duration>,
     max_lifetime: Option<Duration>,
+    max_idle_conns: Option<usize>,
     client: redis::Client,
     connection_options: ConnectionManagerConfig,
     script: redis::Script,
@@ -105,6 +109,7 @@ struct RedisPoolSlot {
     permit: Arc<Semaphore>,
     created_at: StdMutex<Instant>,
     last_used: StdMutex<Instant>,
+    connected: AtomicBool,
 }
 
 struct RedisPoolLease {
@@ -113,6 +118,10 @@ struct RedisPoolLease {
     slot_permit: Option<OwnedSemaphorePermit>,
     pool_permit: Option<OwnedSemaphorePermit>,
     available: Arc<Notify>,
+    connections: Arc<Vec<Arc<RedisPoolSlot>>>,
+    client: redis::Client,
+    connection_options: ConnectionManagerConfig,
+    max_idle_conns: Option<usize>,
 }
 
 impl Drop for RedisPoolLease {
@@ -121,6 +130,49 @@ impl Drop for RedisPoolLease {
         self.slot_permit.take();
         self.pool_permit.take();
         self.available.notify_one();
+        let Some(max_idle) = self.max_idle_conns.filter(|limit| *limit > 0) else {
+            return;
+        };
+        let mut idle = self
+            .connections
+            .iter()
+            .filter(|slot| slot.connected.load(Ordering::Relaxed))
+            .filter(|slot| slot.permit.available_permits() > 0)
+            .cloned()
+            .collect::<Vec<_>>();
+        if idle.len() <= max_idle {
+            return;
+        }
+        idle.sort_by_key(|slot| *slot.last_used.lock().expect("Redis slot timestamp"));
+        for slot in idle.into_iter().take_while(|_| {
+            self.connections
+                .iter()
+                .filter(|slot| slot.connected.load(Ordering::Relaxed))
+                .filter(|slot| slot.permit.available_permits() > 0)
+                .count()
+                > max_idle
+        }) {
+            let Ok(_permit) = slot.permit.clone().try_acquire_owned() else {
+                continue;
+            };
+            let Ok(mut manager) = slot.connection.try_lock() else {
+                continue;
+            };
+            if let Ok(connection) = ConnectionManager::new_lazy_with_config(
+                self.client.clone(),
+                self.connection_options.clone(),
+            ) {
+                *manager = connection;
+                slot.connected.store(false, Ordering::Relaxed);
+                *slot.created_at.lock().expect("Redis slot timestamp") = Instant::now();
+            }
+        }
+    }
+}
+
+impl RedisPoolLease {
+    fn mark_connected(&self) {
+        self.slot.connected.store(true, Ordering::Relaxed);
     }
 }
 
@@ -185,6 +237,10 @@ impl RedisState {
                     slot_permit: Some(slot_permit),
                     pool_permit: Some(pool_permit),
                     available: self.available.clone(),
+                    connections: self.connections.clone(),
+                    client: self.client.clone(),
+                    connection_options: self.connection_options.clone(),
+                    max_idle_conns: self.max_idle_conns,
                 });
             }
             if timeout_at(deadline, notified).await.is_err() {
@@ -356,6 +412,10 @@ impl Maintenance {
                 option("conn_max_lifetime").or_else(|| option("max_conn_age")),
                 None,
             )?;
+            let max_idle_conns = option("max_idle_conns")
+                .and_then(|value| value.parse::<i32>().ok())
+                .filter(|value| *value > 0)
+                .map(|value| value as usize);
             let retries = match option("max_retries") {
                 None | Some("") | Some("0") => 3,
                 Some("-1") => 0,
@@ -401,13 +461,14 @@ impl Maintenance {
                 })
                 .collect::<Result<Vec<_>, redis::RedisError>>()?;
             Some(RedisState {
-                connections,
+                connections: Arc::new(connections),
                 permits: Arc::new(Semaphore::new(connection_count)),
                 available: Arc::new(Notify::new()),
                 pool_timeout,
                 pool_fifo,
                 idle_timeout,
                 max_lifetime,
+                max_idle_conns,
                 client,
                 connection_options: options,
                 script: redis::Script::new(SET_STATE),
@@ -464,12 +525,14 @@ impl Maintenance {
         let read = async {
             let lease = redis.acquire().await?;
             let mut connection = lease.connection.clone();
-            let (enabled, version): (Option<String>, Option<String>) = redis::cmd("MGET")
+            let values: (Option<String>, Option<String>) = redis::cmd("MGET")
                 .arg(&redis.state_key)
                 .arg(&redis.version_key)
                 .query_async(&mut connection)
                 .await
                 .ok()?;
+            lease.mark_connected();
+            let (enabled, version) = values;
             let enabled = match enabled.as_deref() {
                 None | Some("false" | "False" | "FALSE" | "0" | "f" | "F") => false,
                 Some("true" | "True" | "TRUE" | "1" | "t" | "T") => true,
@@ -516,10 +579,14 @@ impl Maintenance {
                 .key(&redis.version_key)
                 .arg(next.enabled.to_string())
                 .arg(next.version.to_string());
-            let answer: bool = command
+            let answer = command
                 .invoke_async(&mut connection)
                 .await
-                .map_err(|_| SetError::Unavailable)?;
+                .map_err(|_| SetError::Unavailable);
+            if answer.is_ok() {
+                lease.mark_connected();
+            }
+            let answer = answer?;
             if !answer {
                 return Err(SetError::Stale);
             }
