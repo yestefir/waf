@@ -333,21 +333,21 @@ impl Host {
 
     pub fn emit(&self, name: &str, data: impl Serialize) -> Result<(), Status> {
         if name.is_empty() {
-            return Err(Status::invalid_argument("empty event name"));
+            return Err(Status::unknown("event name is empty"));
         }
         if self.0.context.is_cancelled() {
-            return Err(Status::unavailable("module is stopping"));
+            return Err(Status::cancelled("context canceled"));
         }
         let event = Event {
             name: name.into(),
             source: self.manifest().id.clone(),
             data: serde_json::value::to_raw_value(&data)
-                .map_err(|_| Status::internal("module event serialization failed"))?,
+                .map_err(|error| Status::unknown(error.to_string()))?,
         };
-        self.0
-            .events
-            .try_send(event)
-            .map_err(|_| Status::resource_exhausted("event queue unavailable"))
+        self.0.events.try_send(event).map_err(|error| match error {
+            mpsc::error::TrySendError::Full(_) => Status::unknown("event notification queue full"),
+            mpsc::error::TrySendError::Closed(_) => Status::cancelled("context canceled"),
+        })
     }
 
     async fn publish(self, mut inbox: mpsc::Receiver<Event>) {
