@@ -1368,6 +1368,27 @@ impl Client {
         }
     }
 
+    pub async fn call_with_caller_context<T: Serialize, R: DeserializeOwned>(
+        &self,
+        context: &CallContext,
+        method: &str,
+        payload: T,
+    ) -> Result<R, Status> {
+        let deadline = context
+            .deadline
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        tokio::select! {
+            biased;
+            () = self.closed.cancelled() => Err(Status::unavailable("module client connection is closed")),
+            () = context.cancelled() => Err(if context.deadline.is_some_and(|deadline| deadline <= Instant::now()) {
+                Status::deadline_exceeded("context deadline exceeded")
+            } else {
+                Status::cancelled("context canceled")
+            }),
+            result = self.send_with_deadline(method, payload, deadline) => result,
+        }
+    }
+
     pub async fn call_with_timeout<T: Serialize, R: DeserializeOwned>(
         &self,
         method: &str,
@@ -1389,6 +1410,16 @@ impl Client {
         payload: T,
         deadline: Duration,
     ) -> Result<R, Status> {
+        self.send_with_deadline(method, payload, Some(deadline))
+            .await
+    }
+
+    async fn send_with_deadline<T: Serialize, R: DeserializeOwned>(
+        &self,
+        method: &str,
+        payload: T,
+        deadline: Option<Duration>,
+    ) -> Result<R, Status> {
         let message = Envelope {
             method: method.into(),
             payload: serde_json::value::to_raw_value(&payload)
@@ -1401,7 +1432,9 @@ impl Client {
         request
             .metadata_mut()
             .insert("authorization", self.authorization.clone());
-        request.set_timeout(deadline);
+        if let Some(deadline) = deadline {
+            request.set_timeout(deadline);
+        }
         let result = self.inner.clone().call(request).await?.into_inner();
         serde_json::from_slice(&result).map_err(|error| Status::unknown(error.to_string()))
     }

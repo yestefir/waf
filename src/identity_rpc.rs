@@ -26,7 +26,6 @@ struct Config {
     callback_env: String,
     max_skew: String,
     dependency_errors: String,
-    call_timeout_seconds: u64,
 }
 
 impl Default for Config {
@@ -36,7 +35,6 @@ impl Default for Config {
             callback_env: "WAF_CALLBACK_TOKEN".into(),
             max_skew: "1m".into(),
             dependency_errors: "fail".into(),
-            call_timeout_seconds: 5,
         }
     }
 }
@@ -164,7 +162,6 @@ struct Service {
     backends: Arc<RwLock<Backends>>,
     max_skew: Duration,
     dependency_errors_omit: bool,
-    timeout: Duration,
     last_warning: AtomicI64,
 }
 
@@ -190,9 +187,6 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
         if max_skew.is_zero() || max_skew > Duration::from_secs(300) {
             return Err("max_skew must be within 0..5m".into());
         }
-        if config.call_timeout_seconds == 0 || config.call_timeout_seconds > 60 {
-            return Err("call_timeout_seconds must be 1..60".into());
-        }
         let omit = match config.dependency_errors.as_str() {
             "fail" => false,
             "omit" => true,
@@ -205,14 +199,13 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
         } else {
             Signer::new(&explicit)?
         };
-        let timeout = Duration::from_secs(config.call_timeout_seconds);
+        let timeout = Duration::from_secs(5);
         let backends = Arc::new(RwLock::new(Backends::default()));
         let service = Arc::new(Service {
             signer,
             backends: backends.clone(),
             max_skew,
             dependency_errors_omit: omit,
-            timeout,
             last_warning: AtomicI64::new(0),
         });
         let asserting = service.clone();
@@ -246,7 +239,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                                 .call_with_timeout("runtime.status", json!({}), timeout)
                                 .await?;
                             if status["ready"].as_bool() != Some(true) {
-                                return Err(Status::failed_precondition(format!("{id} not ready")));
+                                return Err(Status::unknown(format!("{id} not ready")));
                             }
                         }
                     }
@@ -285,12 +278,7 @@ async fn assertion(
     };
     if let Some(geoip) = geoip {
         let result = geoip
-            .call_with_context_timeout::<_, Value>(
-                context,
-                "geo.lookup",
-                json!({"ip":claims.ip}),
-                service.timeout,
-            )
+            .call_with_caller_context::<_, Value>(context, "geo.lookup", json!({"ip":claims.ip}))
             .await
             .and_then(|value| {
                 serde_json::from_value::<GeoLookup>(value)
@@ -314,11 +302,10 @@ async fn assertion(
     }
     if let Some(postgres) = postgres {
         let result = postgres
-            .call_with_context_timeout::<_, Value>(
+            .call_with_caller_context::<_, Value>(
                 context,
                 "postgres.visitors.touch",
                 json!({"ip":claims.ip}),
-                service.timeout,
             )
             .await
             .and_then(|value| {
