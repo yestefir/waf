@@ -233,9 +233,16 @@ async fn main() -> std::process::ExitCode {
         let preflight_store = store.clone();
         let stop_store = store.clone();
         Ok(Hooks {
-            preflight: Some(std::sync::Arc::new(move |_| {
+            preflight: Some(std::sync::Arc::new(move |host| {
                 let store = preflight_store.clone();
-                Box::pin(async move { store.ping().await.map_err(status) })
+                let context = host.context();
+                Box::pin(async move {
+                    tokio::select! {
+                        biased;
+                        () = context.cancelled() => Err(Status::cancelled("context canceled")),
+                        result = store.ping() => result.map_err(status),
+                    }
+                })
             })),
             stop: Some(std::sync::Arc::new(move |_| {
                 let store = stop_store.clone();
