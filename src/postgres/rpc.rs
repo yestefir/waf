@@ -220,6 +220,9 @@ fn normalize_object(raw: &RawValue, fields: &[&str]) -> Result<Value, Status> {
             .find(|field| key.eq_ignore_ascii_case(field))
             .copied()
             .unwrap_or(&key);
+        if value.get().trim() == "null" && null_preserves(fields, canonical) {
+            continue;
+        }
         let value = match canonical {
             "event" => normalize_object(&value, EVENT_FIELDS)?,
             "records" => normalize_array(&value, VISITOR_FIELDS)?,
@@ -230,6 +233,18 @@ fn normalize_object(raw: &RawValue, fields: &[&str]) -> Result<Value, Status> {
         normalized.insert(canonical.to_owned(), value);
     }
     Ok(Value::Object(normalized))
+}
+
+fn null_preserves(fields: &[&str], field: &str) -> bool {
+    if fields == REQUEST_FIELDS {
+        !matches!(field, "expires_at" | "records")
+    } else if fields == SET_FIELDS {
+        field == "Digest"
+    } else if fields == PATTERN_FIELDS {
+        field != "Targets"
+    } else {
+        fields == EVENT_FIELDS || fields == VISITOR_FIELDS
+    }
 }
 
 fn normalize_set(raw: &RawValue) -> Result<Value, Status> {
@@ -246,6 +261,9 @@ fn normalize_set(raw: &RawValue) -> Result<Value, Status> {
             .find(|field| key.eq_ignore_ascii_case(field))
             .copied()
             .unwrap_or(&key);
+        if value.get().trim() == "null" && canonical == "Digest" {
+            continue;
+        }
         let value = if ["Requests", "Responses", "UserAgents"]
             .iter()
             .any(|field| canonical.eq_ignore_ascii_case(field))
