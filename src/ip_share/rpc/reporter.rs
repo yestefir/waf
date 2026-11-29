@@ -24,7 +24,7 @@ use crate::ip_share::push::{
 type Error = Box<dyn std::error::Error + Send + Sync>;
 type Marks = BTreeMap<IpAddr, Stamp>;
 const MAX_STATE: u64 = 16 * 1024 * 1024;
-const RPC_TIMEOUT: Duration = Duration::from_secs(2);
+const RPC_TIMEOUT: Duration = Duration::from_secs(120);
 const VISITOR_PAGE: usize = 1000;
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
