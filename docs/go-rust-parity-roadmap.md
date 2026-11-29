@@ -61,6 +61,7 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 - SDK lifecycle denetiminde `Host::serve` için Go `Serve` ile aynı loopback + en az 32 bayt token sınırı ve hata metni eklendi; `Fail(err)` artık modül context’ini Go `Stop` aşamasına kadar açık tutuyor; runtime configure/start/stop ve handler akışının tam denetimi sürüyor.
 - SDK RPC hata sözleşmesinde `event.deliver` decode ve response serialization hata metinleri Go ile hizalandı.
 - SDK `run_with_args`, Go `Run` gibi kısa tokenı `module must be launched by the core` hatasına eşliyor.
+- SDK `Service` ve `OptionalService` bağımlılık erişim hataları Go’daki dependency kimlikli hata metinlerini kullanıyor; yapılandırma öncesi zorunlu bağımlılık erişimi unavailable davranışına hizalandı.
 - Go `Run`'ın hatalı argüman ve çekirdek dışı başlatma için döndürdüğü exit code 2, Rust standalone modüllerine ve `waf --module` girişine taşınıyor.
 - `client-ip.resolve`, Go `http.Header.Get` gibi yalnız canonical `X-Forwarded-For` ve `Cf-Connecting-Ip` map anahtarlarını kullanıyor; ham forwarding değerleri HeaderValue kısıtlaması olmadan işleniyor.
 - `request-limits.check` Go gibi raw JSON alanlarını case-insensitive ve kaynak sırasındaki son değer/null korumasıyla çözüyor; handler cancellation ve Unknown hata kodları eşitlendi.

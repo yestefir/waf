@@ -271,27 +271,31 @@ impl Host {
     pub fn service(&self, id: &str) -> Result<Client, Status> {
         if !self.manifest().requires.contains_key(id) && !self.manifest().optional.contains_key(id)
         {
-            return Err(Status::failed_precondition("undeclared module dependency"));
+            return Err(Status::failed_precondition(format!(
+                "undeclared dependency {id:?}"
+            )));
         }
         self.connection(id)?
-            .ok_or_else(|| Status::unavailable("module dependency unavailable"))
+            .ok_or_else(|| Status::unavailable(format!("dependency {id:?} is unavailable")))
     }
 
     pub fn optional_service(&self, id: &str) -> Result<Option<Client>, Status> {
         if !self.manifest().optional.contains_key(id) {
-            return Err(Status::failed_precondition(
-                "undeclared optional module dependency",
-            ));
+            return Err(Status::failed_precondition(format!(
+                "undeclared optional dependency {id:?}"
+            )));
+        }
+        if self.0.state.lock().expect("module state").peers.is_none() {
+            return Err(Status::failed_precondition("module is not configured"));
         }
         self.connection(id)
     }
 
     fn connection(&self, id: &str) -> Result<Option<Client>, Status> {
         let mut state = self.0.state.lock().expect("module state");
-        let peers = state
-            .peers
-            .as_ref()
-            .ok_or_else(|| Status::failed_precondition("module is not configured"))?;
+        let Some(peers) = state.peers.as_ref() else {
+            return Ok(None);
+        };
         if let Some(client) = state.clients.get(id) {
             return Ok(Some(client.clone()));
         }
