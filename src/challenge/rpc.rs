@@ -399,7 +399,7 @@ impl Service {
         if matches!(operation, "challenge.page" | "challenge.clearance")
             && input.body.len() > 64 * 1024
         {
-            return Err(Status::unknown("request body exceeds 64 KiB"));
+            return Err(Status::unknown("verification body exceeds 64 KiB"));
         }
         if gateway && !self.challenge.enabled_for(&input.site).await {
             return Ok(json!({"allowed": true}));
