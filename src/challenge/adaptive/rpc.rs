@@ -14,7 +14,7 @@ use tokio::sync::Mutex;
 use tonic::Status;
 use waf::module::{self, Hooks, Manifest};
 
-use super::{Config, Controller, LABELS, Observation, now_ms, persistence::History};
+use super::{Config, Controller, LABELS, Observation, now_ns, persistence::History};
 
 const METHODS: [&str; 3] = ["challenge.gear", "challenge.observe", "challenge.status"];
 
@@ -221,7 +221,7 @@ impl Service {
         let ip = request.ip()?;
         let monitor = self.monitor(&request.site)?;
         let (gear, decision) = {
-            monitor.evaluate(now_ms(), &self.controller.config);
+            monitor.evaluate(now_ns(), &self.controller.config);
             let monitor = monitor.state.lock().expect("adaptive site");
             let decision = self
                 .controller

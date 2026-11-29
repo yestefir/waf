@@ -8,6 +8,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 
 use super::now_ms;
 use crate::visitors::{KnownPolicy, SLOT_MS};
@@ -15,11 +16,15 @@ use crate::visitors::{KnownPolicy, SLOT_MS};
 mod persistence;
 pub(crate) mod rpc;
 
-const BUCKET_MS: i64 = 5_000;
+const BUCKET_NS: i64 = 5_000_000_000;
 const MAX_OFFENDERS: usize = 1_024;
 const DIRTY_DELTA: u32 = 64;
 const WARMUP: u64 = 12;
 const LABELS: [&str; 4] = ["normal", "elevated", "attack", "severe"];
+
+pub(super) fn now_ns() -> i64 {
+    OffsetDateTime::now_utc().unix_timestamp_nanos() as i64
+}
 
 #[derive(Clone, Deserialize)]
 #[serde(default)]
@@ -235,7 +240,7 @@ impl Controller {
         let mut monitors = self.monitors.write().expect("adaptive sites");
         monitors
             .entry(site.to_owned())
-            .or_insert_with(|| Arc::new(Monitor::new(now_ms(), &self.config)))
+            .or_insert_with(|| Arc::new(Monitor::new(now_ns(), &self.config)))
             .clone()
     }
 
@@ -260,7 +265,7 @@ impl Controller {
     }
 
     fn observe_on(&self, monitor: &Monitor, ip: Option<String>, kind: Observation) {
-        let monitor_now = now_ms();
+        let monitor_now = now_ns();
         let blocked = matches!(kind, Observation::Blocked);
         monitor.record(monitor_now, blocked, ip.as_deref(), &self.config);
         if matches!(kind, Observation::Challenged) {
@@ -338,7 +343,7 @@ impl Controller {
     }
 
     pub fn decide(&self, site: &str, always: bool, base: u32) -> Decision {
-        let now = now_ms();
+        let now = now_ns();
         let monitor = self.monitor(site);
         monitor.evaluate(now, &self.config);
         self.decision_for(&monitor.state.lock().expect("adaptive site"), always, base)
@@ -352,7 +357,7 @@ impl Controller {
             floor: if always || gear > 0 { floor } else { 0 },
             risk_base: if !always && gear > 0 { floor } else { base },
             may_exempt: self.config.exempt_known && (gear > 0 || self.config.exempt_known_static),
-            attack_start: monitor.attack_start,
+            attack_start: monitor.attack_start / 1_000_000,
             strike_ttl_ms: self.config.strike_ttl_seconds * 1_000,
         }
     }
@@ -395,7 +400,7 @@ impl Controller {
     }
 
     pub fn status(&self, store_errors: Option<u64>) -> serde_json::Value {
-        let now = now_ms();
+        let now = now_ns();
         let mut monitors: Vec<_> = self
             .monitors
             .read()
@@ -429,7 +434,7 @@ impl Controller {
                     window_offenders: monitor.window.offenders,
                     rps: monitor.window.rps,
                     baseline_rps: baseline,
-                    attack_since_unix: monitor.attack_start / 1_000,
+                    attack_since_unix: monitor.attack_start / 1_000_000_000,
                     escalations_total: monitor.escalations,
                     last_reason: monitor.reason.clone(),
                 }
@@ -518,7 +523,7 @@ impl Monitor {
     }
 
     fn record(&self, now: i64, blocked: bool, offender: Option<&str>, config: &Config) {
-        let epoch = now.div_euclid(BUCKET_MS);
+        let epoch = now.div_euclid(BUCKET_NS);
         let index = epoch.rem_euclid(self.buckets.len() as i64) as usize;
         let bucket = &self.buckets[index];
         if bucket.epoch.load(Ordering::SeqCst) != epoch {
@@ -555,7 +560,7 @@ impl Monitor {
             return;
         }
         self.next_eval
-            .store(now + config.eval_interval_ms, Ordering::SeqCst);
+            .store(now + config.eval_interval_ms * 1_000_000, Ordering::SeqCst);
         state.evaluate(now, &self.buckets, config);
     }
 }
@@ -564,7 +569,7 @@ impl MonitorState {
     fn evaluate(&mut self, now: i64, buckets: &[Bucket], config: &Config) {
         let mut window = Window::default();
         let mut offenders = HashSet::new();
-        let current_epoch = now.div_euclid(BUCKET_MS);
+        let current_epoch = now.div_euclid(BUCKET_NS);
         let oldest = current_epoch - config.window_seconds / 5 + 1;
         for (index, bucket) in buckets.iter().enumerate() {
             let epoch = bucket.epoch.load(Ordering::SeqCst);
@@ -576,8 +581,9 @@ impl MonitorState {
             offenders.extend(self.offenders[index].iter().cloned());
         }
         window.offenders = offenders.len();
-        let elapsed = (now - self.started).clamp(1_000, config.window_seconds * 1_000);
-        window.rps = window.total as f64 * 1_000.0 / elapsed as f64;
+        let elapsed =
+            (now - self.started).clamp(1_000_000_000, config.window_seconds * 1_000_000_000);
+        window.rps = window.total as f64 * 1_000_000_000.0 / elapsed as f64;
         let ratio = window.blocked as f64 / window.total.max(1) as f64;
         let mut raw = 0;
         let mut reason = String::new();
@@ -621,7 +627,8 @@ impl MonitorState {
                 reason = candidate;
             }
         }
-        if raw == 0 && self.gear == 0 && now - self.started >= config.window_seconds * 1_000 {
+        if raw == 0 && self.gear == 0 && now - self.started >= config.window_seconds * 1_000_000_000
+        {
             self.baseline = if self.evals == 0 {
                 window.rps
             } else {
@@ -640,7 +647,8 @@ impl MonitorState {
             self.reason = reason;
         } else if raw == self.gear && raw > 0 {
             self.last_high = now;
-        } else if raw < self.gear && now - self.last_high >= config.cooldown_seconds * 1_000 {
+        } else if raw < self.gear && now - self.last_high >= config.cooldown_seconds * 1_000_000_000
+        {
             self.gear -= 1;
             self.last_high = now;
             if self.gear == 0 {
@@ -698,14 +706,14 @@ mod tests {
             ..Config::default()
         };
         let monitor = Monitor::new(0, &config);
-        for now in (0..7_000).step_by(config.eval_interval_ms as usize) {
+        for now in (0..7_000_000_000).step_by(config.eval_interval_ms as usize * 1_000_000) {
             monitor.evaluate(now, &config);
         }
         assert!(monitor.state.lock().expect("adaptive site").evals >= WARMUP);
         for _ in 0..120 {
-            monitor.record(7_000, false, None, &config);
+            monitor.record(7_000_000_000, false, None, &config);
         }
-        monitor.evaluate(7_100, &config);
+        monitor.evaluate(7_100_000_000, &config);
         let state = monitor.state.lock().expect("adaptive site");
         assert_eq!(state.gear, 3);
         assert_eq!(state.window.blocked, 0);
