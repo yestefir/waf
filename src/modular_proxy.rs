@@ -358,28 +358,28 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                         .take()
                         .ok_or_else(|| Status::failed_precondition("proxy already started"))?;
                     if clients.maintenance.is_some() && config.maintenance.enabled() {
-                        return Err(Status::failed_precondition(
+                        return Err(Status::unknown(
                             "configure maintenance in the module or the proxy",
                         ));
                     }
                     if clients.challenge.is_some() && config.challenge.enabled() {
-                        return Err(Status::failed_precondition(
+                        return Err(Status::unknown(
                             "configure challenge in the module or the proxy",
                         ));
                     }
                     config.limits.max_header_bytes = clients.max_header_bytes;
                     if clients.crawler.is_some() && config.crawler.enabled() {
-                        return Err(Status::failed_precondition(
+                        return Err(Status::unknown(
                             "configure crawler in the module or the proxy",
                         ));
                     }
                     if clients.reputation.is_some() && config.reputation.enabled {
-                        return Err(Status::failed_precondition(
+                        return Err(Status::unknown(
                             "configure reputation in the module or the proxy",
                         ));
                     }
                     if clients.ip_share.is_some() && config.ip_share.enabled() {
-                        return Err(Status::failed_precondition(
+                        return Err(Status::unknown(
                             "configure IP share in the module or the proxy",
                         ));
                     }
@@ -406,7 +406,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                     }));
                     started
                         .await
-                        .map_err(|_| Status::unavailable("proxy failed to start"))
+                        .map_err(|_| Status::unknown("proxy failed to start"))
                 })
             })),
             stop_with_context: Some(Arc::new(move |_, context| {
@@ -478,9 +478,82 @@ struct RuleSettings {
     max_inspect_bytes: usize,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
+struct LimitSiteSettings {
+    max_body_bytes: i64,
+    max_action_bytes: i64,
+    max_upload_bytes: i64,
+    max_chunk_bytes: i64,
+    chunk_paths: Option<Vec<String>>,
+    max_concurrent_requests: i64,
+}
+
+impl LimitSiteSettings {
+    fn inherit(&mut self, defaults: &Self) {
+        for (value, fallback) in [
+            (&mut self.max_body_bytes, defaults.max_body_bytes),
+            (&mut self.max_action_bytes, defaults.max_action_bytes),
+            (&mut self.max_upload_bytes, defaults.max_upload_bytes),
+            (&mut self.max_chunk_bytes, defaults.max_chunk_bytes),
+            (
+                &mut self.max_concurrent_requests,
+                defaults.max_concurrent_requests,
+            ),
+        ] {
+            if *value <= 0 {
+                *value = fallback;
+            }
+        }
+        if self.chunk_paths.as_ref().is_none_or(Vec::is_empty) {
+            self.chunk_paths.clone_from(&defaults.chunk_paths);
+        }
+    }
+
+    fn validate(&self) -> bool {
+        self.max_body_bytes >= 1
+            && self.max_action_bytes >= 1
+            && self.max_upload_bytes >= 0
+            && self.max_chunk_bytes >= 0
+            && self.max_concurrent_requests >= 0
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct LimitSettings {
-    max_header_bytes: usize,
+    max_url_bytes: i64,
+    max_header_bytes: i64,
+    #[serde(flatten)]
+    defaults: LimitSiteSettings,
+    sites: Option<BTreeMap<String, LimitSiteSettings>>,
+}
+
+impl LimitSettings {
+    fn validate(&mut self) -> Result<(), Status> {
+        if self.max_url_bytes < 1 || !(1..=256 * 1024).contains(&self.max_header_bytes) {
+            return Err(Status::unknown(
+                "positive URL limit and header limit <=256 KiB required",
+            ));
+        }
+        if !self.defaults.validate() {
+            return Err(Status::unknown("invalid body or concurrency limits"));
+        }
+        if let Some(sites) = &mut self.sites {
+            for (name, settings) in sites {
+                if name.is_empty() {
+                    return Err(Status::unknown("empty site name"));
+                }
+                settings.inherit(&self.defaults);
+                if !settings.validate() {
+                    return Err(Status::unknown(format!(
+                        "site {name}: invalid body or concurrency limits"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize)]
@@ -569,38 +642,44 @@ impl Clients {
         let identity = host.optional_service("identity")?;
         let events = host.optional_service("events")?;
         let postgres = host.optional_service("postgres")?;
-        for client in [&ip, &limits, &rate, &filter, &rules]
+        let required = [
+            ("client-ip", &ip),
+            ("request-limits", &limits),
+            ("rate-limit", &rate),
+            ("ip-filter", &filter),
+            ("rule-engine", &rules),
+        ];
+        for (id, client) in required.into_iter().chain(
+            [
+                ("maintenance", maintenance.as_ref()),
+                ("challenge", challenge.as_ref()),
+                ("crawler", crawler.as_ref()),
+                ("reputation", reputation.as_ref()),
+                ("ip-share", ip_share.as_ref()),
+                ("identity", identity.as_ref()),
+                ("events", events.as_ref()),
+                ("postgres", postgres.as_ref()),
+            ]
             .into_iter()
-            .chain(maintenance.as_ref())
-            .chain(challenge.as_ref())
-            .chain(crawler.as_ref())
-            .chain(reputation.as_ref())
-            .chain(ip_share.as_ref())
-            .chain(identity.as_ref())
-            .chain(events.as_ref())
-            .chain(postgres.as_ref())
-        {
+            .filter_map(|(id, client)| client.map(|client| (id, client))),
+        ) {
             let status: ModuleStatus = client
                 .call_with_timeout("runtime.status", (), timeout)
                 .await?;
             if !status.ready {
-                return Err(Status::unavailable("required proxy module is not ready"));
+                return Err(Status::unknown(format!("{id} not ready")));
             }
         }
         let settings: RuleSettings = rules
             .call_with_timeout("rules.settings", (), timeout)
             .await?;
         if !(1..=256 * 1024).contains(&settings.max_inspect_bytes) {
-            return Err(Status::failed_precondition(
-                "invalid module inspection limit",
-            ));
+            return Err(Status::unknown("invalid rule inspection limit"));
         }
-        let limit: LimitSettings = limits
+        let mut limit: LimitSettings = limits
             .call_with_timeout("request-limits.settings", (), timeout)
             .await?;
-        if !(1..=256 * 1024).contains(&limit.max_header_bytes) {
-            return Err(Status::failed_precondition("invalid module header limit"));
-        }
+        limit.validate()?;
         Ok(Self {
             host: host.clone(),
             ip,
@@ -621,7 +700,7 @@ impl Clients {
             bots,
             timeout,
             sample_bytes: settings.max_inspect_bytes,
-            max_header_bytes: limit.max_header_bytes,
+            max_header_bytes: limit.max_header_bytes as usize,
         })
     }
 
