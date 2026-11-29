@@ -1332,19 +1332,30 @@ impl RuleSet {
         media: &str,
         scope: &Scope<'_>,
     ) -> Option<&Rule> {
+        self.request_sample_parts(uri.path(), uri.query(), headers, body, media, scope)
+    }
+
+    pub fn request_sample_parts(
+        &self,
+        raw_path: &str,
+        query: Option<&str>,
+        headers: &HeaderMap,
+        body: &[u8],
+        media: &str,
+        scope: &Scope<'_>,
+    ) -> Option<&Rule> {
         let body = (!body.is_empty()).then(|| inspectable_text(body, media));
         if self.requests.is_empty() {
             return body
                 .as_deref()
                 .and_then(|body| self.stored_leak(body, scope));
         }
-        let raw_path = uri.path();
         let decoded_path = percent_decode_str(raw_path).decode_utf8_lossy();
         let mut inputs = vec![
             (Target::Path, decode(raw_path)),
             (Target::Path, decode(&decoded_path)),
         ];
-        if let Some(query) = uri.query() {
+        if let Some(query) = query {
             inputs.push((Target::Query, decode(query)));
         }
         let mut names = headers.keys().collect::<Vec<_>>();

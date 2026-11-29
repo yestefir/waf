@@ -67,6 +67,39 @@ fn go_request_uri_has_valid_escapes(uri: &str, phase: Phase) -> bool {
     has_valid_percent_escapes(path_and_authority)
 }
 
+fn go_uri_scheme_end(uri: &str) -> Option<usize> {
+    let colon = uri.find(':')?;
+    let scheme = &uri[..colon];
+    let mut bytes = scheme.bytes();
+    if !bytes.next().is_some_and(|byte| byte.is_ascii_alphabetic())
+        || !bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'.' | b'-'))
+    {
+        return None;
+    }
+    Some(colon)
+}
+
+fn go_uri_has_authority(uri: &str, phase: Phase) -> bool {
+    if let Some(scheme_end) = go_uri_scheme_end(uri) {
+        return uri[scheme_end + 1..].starts_with("//");
+    }
+    matches!(phase, Phase::Request) && uri.starts_with("//") && !uri.starts_with("///")
+}
+
+fn go_uri_is_valid_without_authority(uri: &str, phase: Phase) -> bool {
+    if uri.bytes().any(|byte| byte <= 0x1f || byte == 0x7f) {
+        return false;
+    }
+    if matches!(phase, Phase::Body) {
+        return uri == "*" || uri.starts_with('/') || go_uri_scheme_end(uri).is_some();
+    }
+    if go_uri_scheme_end(uri).is_some() || uri.is_empty() || uri.starts_with('/') {
+        return true;
+    }
+    let first_segment = uri.split(['/', '?', '#']).next().unwrap_or_default();
+    !first_segment.contains(':')
+}
+
 fn go_decode_uri_path(path: &str) -> String {
     let bytes = percent_decode_str(path).collect::<Vec<_>>();
     let mut decoded = String::with_capacity(bytes.len());
@@ -92,7 +125,7 @@ fn go_decode_uri_path(path: &str) -> String {
     decoded
 }
 
-fn go_uri_path(raw_uri: &str, uri: &Uri, phase: Phase) -> String {
+fn go_uri_raw_path(raw_uri: &str, phase: Phase) -> String {
     if raw_uri == "*" {
         return "*".to_owned();
     }
@@ -106,31 +139,80 @@ fn go_uri_path(raw_uri: &str, uri: &Uri, phase: Phase) -> String {
     let path_and_authority = raw_uri
         .split_once('?')
         .map_or(raw_uri, |(before_query, _)| before_query);
-    if uri.scheme().is_some()
-        && let Some(scheme_end) = path_and_authority.find(':')
-    {
+    if let Some(scheme_end) = go_uri_scheme_end(path_and_authority) {
         let rest = &path_and_authority[scheme_end + 1..];
         if let Some(authority_and_path) = rest.strip_prefix("//") {
-            return go_decode_uri_path(
-                authority_and_path
-                    .find('/')
-                    .map_or("", |slash| &authority_and_path[slash..]),
-            );
+            return authority_and_path
+                .find('/')
+                .map_or_else(String::new, |slash| authority_and_path[slash..].to_owned());
         }
-        return go_decode_uri_path(if rest.starts_with('/') { rest } else { "" });
+        return if rest.starts_with('/') {
+            rest.to_owned()
+        } else {
+            String::new()
+        };
     }
     if matches!(phase, Phase::Request)
         && path_and_authority.starts_with("//")
         && !path_and_authority.starts_with("///")
     {
         let authority_and_path = &path_and_authority[2..];
-        return go_decode_uri_path(
-            authority_and_path
-                .find('/')
-                .map_or("", |slash| &authority_and_path[slash..]),
-        );
+        return authority_and_path
+            .find('/')
+            .map_or_else(String::new, |slash| authority_and_path[slash..].to_owned());
     }
-    go_decode_uri_path(path_and_authority)
+    path_and_authority.to_owned()
+}
+
+fn go_uri_query(raw_uri: &str, phase: Phase) -> Option<String> {
+    if !matches!(phase, Phase::Request) {
+        return None;
+    }
+    let raw_uri = raw_uri
+        .split_once('#')
+        .map_or(raw_uri, |(before_fragment, _)| before_fragment);
+    raw_uri.split_once('?').map(|(_, query)| query.to_owned())
+}
+
+fn uri_projection_component(value: &str, query: bool) -> String {
+    let mut result = String::with_capacity(value.len());
+    for character in value.chars() {
+        if !character.is_ascii() {
+            result.push(character);
+            continue;
+        }
+        let byte = character as u8;
+        let valid = if query {
+            matches!(byte, 0x21 | 0x24..=0x3b | 0x3d | 0x3f..=0x7e)
+        } else {
+            matches!(byte, 0x21 | 0x24..=0x3b | 0x3d | 0x40..=0x5f | 0x61..=0x7a | 0x7c | 0x7e)
+                || matches!(byte, b'{' | b'}')
+        };
+        if valid {
+            result.push(character);
+        } else {
+            result.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    result
+}
+
+fn go_uri_projection(raw_path: &str, query: Option<&str>) -> Result<Uri, Status> {
+    let path = if raw_path.is_empty() {
+        "/".to_owned()
+    } else if raw_path == "*" || raw_path.starts_with('/') {
+        uri_projection_component(raw_path, false)
+    } else {
+        format!("/{}", uri_projection_component(raw_path, false))
+    };
+    let mut projected = path;
+    if let Some(query) = query {
+        projected.push('?');
+        projected.push_str(&uri_projection_component(query, true));
+    }
+    projected
+        .parse()
+        .map_err(|_| Status::unknown("invalid request URI"))
 }
 
 #[derive(Deserialize)]
@@ -323,18 +405,25 @@ impl RuleEngine {
         if !go_request_uri_has_valid_escapes(&request.uri, phase) {
             return Err(Status::unknown("invalid request URI"));
         }
-        let uri: Uri = request
-            .uri
-            .parse()
-            .map_err(|_| Status::unknown("invalid request URI"))?;
-        if matches!(phase, Phase::Body)
-            && request.uri != "*"
-            && !request.uri.starts_with('/')
-            && uri.scheme().is_none()
+        let uri_is_invalid = request.uri.parse::<Uri>().is_err();
+        if !go_request_uri_has_valid_escapes(&request.uri, phase)
+            || uri_is_invalid
+                && (go_uri_has_authority(&request.uri, phase)
+                    || !go_uri_is_valid_without_authority(&request.uri, phase))
         {
             return Err(Status::unknown("invalid request URI"));
         }
-        let path = go_uri_path(&request.uri, &uri, phase);
+        if matches!(phase, Phase::Body)
+            && request.uri != "*"
+            && !request.uri.starts_with('/')
+            && go_uri_scheme_end(&request.uri).is_none()
+        {
+            return Err(Status::unknown("invalid request URI"));
+        }
+        let raw_path = go_uri_raw_path(&request.uri, phase);
+        let query = go_uri_query(&request.uri, phase);
+        let path = go_decode_uri_path(&raw_path);
+        let uri = go_uri_projection(&raw_path, query.as_deref())?;
         if matches!(phase, Phase::Body) {
             let method = request.method.as_str();
             let scope = Scope::decoded(&current.categories, &self.exclusions, method, &path);
@@ -393,11 +482,14 @@ impl RuleEngine {
         let media = content_type.to_ascii_lowercase();
         if !body.is_empty() && media.contains("multipart/form-data") {
             let Some(boundary) = body_inspect::multipart_boundary(content_type) else {
-                return Ok(Decision::from_rule(
-                    current
-                        .rules
-                        .request_sample(&uri, &headers, &body, &media, &scope),
-                ));
+                return Ok(Decision::from_rule(current.rules.request_sample_parts(
+                    &raw_path,
+                    query.as_deref(),
+                    &headers,
+                    &body,
+                    &media,
+                    &scope,
+                )));
             };
             let mut text = Vec::new();
             let length = body.len() as u64;
@@ -418,11 +510,14 @@ impl RuleEngine {
             if scan.is_err() && text.is_empty() {
                 text = body;
             }
-            return Ok(Decision::from_rule(
-                current
-                    .rules
-                    .request_sample(&uri, &headers, &text, "", &scope),
-            ));
+            return Ok(Decision::from_rule(current.rules.request_sample_parts(
+                &raw_path,
+                query.as_deref(),
+                &headers,
+                &text,
+                "",
+                &scope,
+            )));
         }
         let body = if [
             "application/x-www-form-urlencoded",
@@ -437,11 +532,14 @@ impl RuleEngine {
         } else {
             &[][..]
         };
-        Ok(Decision::from_rule(
-            current
-                .rules
-                .request_sample(&uri, &headers, body, &media, &scope),
-        ))
+        Ok(Decision::from_rule(current.rules.request_sample_parts(
+            &raw_path,
+            query.as_deref(),
+            &headers,
+            body,
+            &media,
+            &scope,
+        )))
     }
 }
 
