@@ -185,11 +185,7 @@ pub fn options(cfg: &config::Postgres) -> Result<Option<PgConnectOptions>, &'sta
         return Err(invalid);
     }
     let parsed = PgConnectOptions::from_url(&url).map_err(|_| invalid)?;
-    Ok(Some(
-        parsed
-            .application_name("waf")
-            .options([("statement_timeout", "5000")]),
-    ))
+    Ok(Some(parsed.application_name("waf")))
 }
 
 impl Database {
