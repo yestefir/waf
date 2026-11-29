@@ -2,7 +2,7 @@ use std::{env, error::Error, ffi::OsString, sync::Arc, time::Duration};
 
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
 use tonic::Status;
 use waf::module::{self, Hooks, Manifest};
 
@@ -180,10 +180,17 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
         let (database, writer) =
             Database::start(options.application_name("waf-postgres-module"), &pg_config);
         let visitors = Arc::new(crate::visitors::History::new(database.clone()));
+        let lifecycle = Arc::new(RwLock::new(false));
         let db = database.clone();
+        let lifecycle_status = lifecycle.clone();
         host.handle("postgres.status", move |value| {
             let db = db.clone();
+            let lifecycle = lifecycle_status.clone();
             async move {
+                let stopped = lifecycle.read().await;
+                if *stopped {
+                    return Err(Status::unavailable("PostgreSQL module stopped"));
+                }
                 decode_request(value)?;
                 Ok(json!({"ready":db.ping().await}))
             }
@@ -217,11 +224,19 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
         ] {
             let db = database.clone();
             let visitor_store = visitors.clone();
+            let lifecycle = lifecycle.clone();
             host.handle(op, move |value| {
                 let db = db.clone();
                 let visitor_store = visitor_store.clone();
+                let lifecycle = lifecycle.clone();
                 let op = op.to_owned();
-                async move { call(&db, &visitor_store, &op, value).await }
+                async move {
+                    let stopped = lifecycle.read().await;
+                    if *stopped {
+                        return Err(Status::unavailable("PostgreSQL module stopped"));
+                    }
+                    call(&db, &visitor_store, &op, value).await
+                }
             })?;
         }
         let writer = Arc::new(Mutex::new(Some(writer)));
@@ -241,7 +256,10 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
             })),
             stop: Some(Arc::new(move |_| {
                 let writer = writer.clone();
+                let lifecycle = lifecycle.clone();
                 Box::pin(async move {
+                    let mut stopped = lifecycle.write().await;
+                    *stopped = true;
                     if let Some(writer) = writer.lock().await.take() {
                         writer.close().await;
                     }
