@@ -413,6 +413,7 @@ async fn ready(state: &HttpState, context: &CallContext) -> Response {
         }
         let _ = key;
     }
+    let mut management_response = None;
     for id in providers {
         let client = state
             .providers
@@ -423,17 +424,43 @@ async fn ready(state: &HttpState, context: &CallContext) -> Response {
             return api_error(StatusCode::SERVICE_UNAVAILABLE, "provider unavailable");
         };
         let management = id == state.default_provider;
-        let ready = if management {
-            client
-                .call_with_context::<_, Value>(
+        if management {
+            let ready_endpoint = state
+                .providers
+                .read()
+                .ok()
+                .and_then(|providers| {
+                    providers
+                        .providers
+                        .get(&id)
+                        .map(|provider| provider.endpoints.contains("GET /readyz"))
+                })
+                .unwrap_or(false);
+            if !ready_endpoint {
+                return api_error(StatusCode::SERVICE_UNAVAILABLE, "provider unavailable");
+            }
+            let response = client
+                .call_with_context::<_, ProviderResponse>(
                     context,
                     "rest-api.handle",
                     json!({"method":"GET","uri":"/readyz"}),
                 )
-                .await
-                .map(|response| response["status"].as_u64() == Some(200))
-                .unwrap_or(false)
-        } else {
+                .await;
+            let Ok(response) = response else {
+                return api_error(StatusCode::SERVICE_UNAVAILABLE, "provider unavailable");
+            };
+            if !(200..=599).contains(&response.status) || response.body.len() > MAX_BODY {
+                return api_error(StatusCode::SERVICE_UNAVAILABLE, "provider unavailable");
+            }
+            let status = response.status;
+            let forwarded = provider_response(response);
+            if status != 200 {
+                return forwarded;
+            }
+            management_response = Some(forwarded);
+            continue;
+        }
+        let ready = {
             client
                 .call_with_context::<_, waf::module::ModuleStatus>(context, "runtime.status", ())
                 .await
@@ -444,7 +471,28 @@ async fn ready(state: &HttpState, context: &CallContext) -> Response {
             return api_error(StatusCode::SERVICE_UNAVAILABLE, "provider unavailable");
         }
     }
-    Json(json!({"status":"ready", "ready":true})).into_response()
+    management_response
+        .unwrap_or_else(|| Json(json!({"status":"ready", "ready":true})).into_response())
+}
+
+fn provider_response(result: ProviderResponse) -> Response {
+    let mut response = Response::builder()
+        .status(StatusCode::from_u16(result.status as u16).unwrap())
+        .header(header::CACHE_CONTROL, "no-store");
+    for name in [header::CONTENT_TYPE, header::RETRY_AFTER] {
+        if let Some(Some(values)) = result
+            .header
+            .as_ref()
+            .and_then(|headers| headers.get(name.as_str()))
+        {
+            for value in values {
+                response = response.header(&name, value);
+            }
+        }
+    }
+    response
+        .body(Body::from(result.body))
+        .unwrap_or_else(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error"))
 }
 
 fn api_error(status: StatusCode, message: &str) -> Response {
@@ -1083,7 +1131,16 @@ where
         rt::{TokioExecutor, TokioIo, TokioTimer},
         service::TowerToHyperService,
     };
-    let service = TowerToHyperService::new(app);
+    use tower::ServiceExt;
+    let write_deadline = Arc::new(std::sync::Mutex::new(None));
+    let request_write_deadline = write_deadline.clone();
+    let service = tower::service_fn(move |request: Request<hyper::body::Incoming>| {
+        if let Ok(mut deadline) = request_write_deadline.lock() {
+            *deadline = Some(tokio::time::Instant::now() + Duration::from_secs(65));
+        }
+        app.clone().oneshot(request)
+    });
+    let service = TowerToHyperService::new(service);
     let mut builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
     builder
         .http1()
@@ -1091,11 +1148,7 @@ where
         .header_read_timeout(Duration::from_secs(5))
         .max_buf_size(16 * 1024);
     let mut connection = Box::pin(builder.serve_connection_with_upgrades(
-        TokioIo::new(TimeoutIo::new(
-            io,
-            Duration::from_secs(30),
-            Duration::from_secs(65),
-        )),
+        TokioIo::new(TimeoutIo::new(io, Duration::from_secs(30), write_deadline)),
         service,
     ));
     tokio::select! {
@@ -1110,20 +1163,39 @@ where
 struct TimeoutIo<T> {
     inner: T,
     read_timeout: Duration,
-    write_timeout: Duration,
+    write_deadline_state: Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
+    applied_write_deadline: Option<tokio::time::Instant>,
     read_deadline: Pin<Box<tokio::time::Sleep>>,
-    write_deadline: Pin<Box<tokio::time::Sleep>>,
+    write_deadline: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 
 impl<T> TimeoutIo<T> {
-    fn new(inner: T, read_timeout: Duration, write_timeout: Duration) -> Self {
+    fn new(
+        inner: T,
+        read_timeout: Duration,
+        write_deadline_state: Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
+    ) -> Self {
         let now = tokio::time::Instant::now();
         Self {
             inner,
             read_timeout,
-            write_timeout,
+            write_deadline_state,
+            applied_write_deadline: None,
             read_deadline: Box::pin(tokio::time::sleep_until(now + read_timeout)),
-            write_deadline: Box::pin(tokio::time::sleep_until(now + write_timeout)),
+            write_deadline: None,
+        }
+    }
+
+    fn refresh_write_deadline(&mut self) {
+        let deadline = self
+            .write_deadline_state
+            .lock()
+            .ok()
+            .and_then(|deadline| *deadline);
+        if deadline != self.applied_write_deadline {
+            self.applied_write_deadline = deadline;
+            self.write_deadline =
+                deadline.map(|deadline| Box::pin(tokio::time::sleep_until(deadline)));
         }
     }
 }
@@ -1156,22 +1228,27 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for TimeoutIo<T> {
         context: &mut Context<'_>,
         buffer: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if self.write_deadline.as_mut().poll(context).is_ready() {
+        self.refresh_write_deadline();
+        if self
+            .write_deadline
+            .as_mut()
+            .is_some_and(|deadline| deadline.as_mut().poll(context).is_ready())
+        {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "REST API write timeout",
             )));
         }
-        let result = Pin::new(&mut self.inner).poll_write(context, buffer);
-        if matches!(&result, Poll::Ready(Ok(written)) if *written > 0) {
-            let deadline = tokio::time::Instant::now() + self.write_timeout;
-            self.write_deadline.as_mut().reset(deadline);
-        }
-        result
+        Pin::new(&mut self.inner).poll_write(context, buffer)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.write_deadline.as_mut().poll(context).is_ready() {
+        self.refresh_write_deadline();
+        if self
+            .write_deadline
+            .as_mut()
+            .is_some_and(|deadline| deadline.as_mut().poll(context).is_ready())
+        {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "REST API write timeout",
@@ -1181,7 +1258,12 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for TimeoutIo<T> {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.write_deadline.as_mut().poll(context).is_ready() {
+        self.refresh_write_deadline();
+        if self
+            .write_deadline
+            .as_mut()
+            .is_some_and(|deadline| deadline.as_mut().poll(context).is_ready())
+        {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "REST API write timeout",
