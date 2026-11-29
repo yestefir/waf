@@ -4,7 +4,8 @@ use redis::{
     Cmd, FromRedisValue, Script, ScriptInvocation,
     aio::{ConnectionManager, ConnectionManagerConfig},
 };
-use tokio::{sync::Semaphore, time::timeout};
+use ring::rand::{SecureRandom, SystemRandom};
+use tokio::sync::Semaphore;
 
 const MAX_PENDING: usize = 256;
 const MIN_TTL: Duration = Duration::from_millis(1);
@@ -67,6 +68,9 @@ struct State {
     namespace: String,
     deadline: Duration,
     pending: Semaphore,
+    max_retries: usize,
+    min_retry_delay: Duration,
+    max_retry_delay: Duration,
     increment: Script,
     compare_set: Script,
     rate_limit: Script,
@@ -87,7 +91,11 @@ impl Store {
                 "redis.url must be a redis:// or rediss:// TCP endpoint",
             ));
         }
-        let path_parts = url.path().split('/').filter(|part| !part.is_empty()).collect::<Vec<_>>();
+        let path_parts = url
+            .path()
+            .split('/')
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>();
         if path_parts.len() > 1
             || path_parts
                 .first()
@@ -97,11 +105,17 @@ impl Store {
         }
         let mut db = None;
         let mut protocol = None;
+        let mut max_retries = None;
+        let mut min_retry_backoff = None;
+        let mut max_retry_backoff = None;
         if let Some(query) = url.query() {
             for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
                 match key.as_ref() {
                     "db" => db = Some(value.into_owned()),
                     "protocol" => protocol = Some(value.into_owned()),
+                    "max_retries" => max_retries = Some(value.into_owned()),
+                    "min_retry_backoff" => min_retry_backoff = Some(value.into_owned()),
+                    "max_retry_backoff" => max_retry_backoff = Some(value.into_owned()),
                     _ => return Err(Error::Invalid("unsupported redis.url option")),
                 }
             }
@@ -126,6 +140,17 @@ impl Store {
             }
             _ => return Err(Error::Invalid("invalid redis.url protocol")),
         }
+        let max_retries = match max_retries.as_deref() {
+            None | Some("") | Some("0") => 3,
+            Some(value) => value
+                .parse::<i64>()
+                .map_err(|_| Error::Invalid("invalid redis.url max_retries"))?
+                .max(0) as usize,
+        };
+        let min_retry_delay =
+            redis_retry_duration(min_retry_backoff.as_deref(), Duration::from_millis(8))?;
+        let max_retry_delay =
+            redis_retry_duration(max_retry_backoff.as_deref(), Duration::from_millis(512))?;
         url.set_fragment(None);
         let client = redis::Client::open(url).map_err(|_| Error::Invalid("invalid redis.url"))?;
         let options = ConnectionManagerConfig::new()
@@ -140,6 +165,9 @@ impl Store {
                 namespace: namespace.to_owned(),
                 deadline,
                 pending: Semaphore::new(MAX_PENDING),
+                max_retries,
+                min_retry_delay,
+                max_retry_delay,
                 increment: Script::new(INCREMENT),
                 compare_set: Script::new(COMPARE_SET),
                 rate_limit: Script::new(include_str!("rate_limit.lua")),
@@ -231,23 +259,103 @@ impl Store {
 
     async fn query<T: FromRedisValue>(&self, cmd: &Cmd) -> Result<T, Error> {
         let _permit = self.state.pending.try_acquire().map_err(|_| Error::Busy)?;
-        let mut connection = self.state.connection.clone();
-        Ok(
-            timeout(self.state.deadline, cmd.query_async(&mut connection))
-                .await
-                .map_err(|_| Error::Timeout)??,
-        )
+        let deadline = tokio::time::Instant::now() + self.state.deadline;
+        for attempt in 0..=self.state.max_retries {
+            let mut connection = self.state.connection.clone();
+            match tokio::time::timeout_at(deadline, cmd.query_async(&mut connection)).await {
+                Ok(Ok(value)) => return Ok(value),
+                Ok(Err(error))
+                    if attempt < self.state.max_retries && redis_command_should_retry(&error) =>
+                {
+                    self.wait_retry(deadline, attempt).await?;
+                }
+                Ok(Err(error)) => return Err(error.into()),
+                Err(_) => return Err(Error::Timeout),
+            }
+        }
+        Err(Error::Timeout)
     }
 
     async fn invoke<T: FromRedisValue>(&self, call: &ScriptInvocation<'_>) -> Result<T, Error> {
         let _permit = self.state.pending.try_acquire().map_err(|_| Error::Busy)?;
-        let mut connection = self.state.connection.clone();
-        Ok(
-            timeout(self.state.deadline, call.invoke_async(&mut connection))
-                .await
-                .map_err(|_| Error::Timeout)??,
-        )
+        let deadline = tokio::time::Instant::now() + self.state.deadline;
+        for attempt in 0..=self.state.max_retries {
+            let mut connection = self.state.connection.clone();
+            match tokio::time::timeout_at(deadline, call.invoke_async(&mut connection)).await {
+                Ok(Ok(value)) => return Ok(value),
+                Ok(Err(error))
+                    if attempt < self.state.max_retries && redis_command_should_retry(&error) =>
+                {
+                    self.wait_retry(deadline, attempt).await?;
+                }
+                Ok(Err(error)) => return Err(error.into()),
+                Err(_) => return Err(Error::Timeout),
+            }
+        }
+        Err(Error::Timeout)
     }
+
+    async fn wait_retry(
+        &self,
+        deadline: tokio::time::Instant,
+        attempt: usize,
+    ) -> Result<(), Error> {
+        let delay = redis_retry_delay(
+            attempt + 1,
+            self.state.min_retry_delay,
+            self.state.max_retry_delay,
+        );
+        tokio::time::timeout_at(deadline, tokio::time::sleep(delay))
+            .await
+            .map_err(|_| Error::Timeout)
+    }
+}
+
+fn redis_retry_duration(value: Option<&str>, default: Duration) -> Result<Duration, Error> {
+    let Some(value) = value.filter(|value| !value.is_empty()) else {
+        return Ok(default);
+    };
+    if let Ok(seconds) = value.parse::<i64>() {
+        if seconds <= 0 {
+            return Ok(Duration::ZERO);
+        }
+        return Ok(Duration::from_secs(seconds as u64));
+    }
+    crate::modruntime::parse_duration(value)
+        .map(|duration| duration.max(Duration::ZERO))
+        .ok_or(Error::Invalid("invalid redis.url retry backoff"))
+}
+
+fn redis_command_should_retry(error: &redis::RedisError) -> bool {
+    matches!(
+        error.retry_method(),
+        redis::RetryMethod::Reconnect
+            | redis::RetryMethod::RetryImmediately
+            | redis::RetryMethod::WaitAndRetry
+            | redis::RetryMethod::RefreshSlotsAndRetry
+    ) || matches!(error.code(), Some("READONLY" | "NOREPLICAS"))
+        || error
+            .to_string()
+            .starts_with("ERR max number of clients reached")
+}
+
+fn redis_retry_delay(attempt: usize, min: Duration, max: Duration) -> Duration {
+    if min.is_zero() {
+        return Duration::ZERO;
+    }
+    let min_ns = min.as_nanos();
+    let max_ns = max.as_nanos();
+    let width = min_ns
+        .checked_shl(attempt.min(127) as u32)
+        .unwrap_or(u128::MAX)
+        .max(1);
+    let mut bytes = [0; 8];
+    let jitter = if SystemRandom::new().fill(&mut bytes).is_ok() {
+        u64::from_ne_bytes(bytes) as u128 % width
+    } else {
+        0
+    };
+    Duration::from_nanos(min_ns.saturating_add(jitter).min(max_ns) as u64)
 }
 
 fn ttl_ms(ttl: Duration) -> Result<u64, Error> {
