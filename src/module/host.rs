@@ -1,5 +1,6 @@
 use std::{
     collections::BTreeMap,
+    fmt::Display,
     future::Future,
     io::{self, Write},
     panic::AssertUnwindSafe,
@@ -94,6 +95,7 @@ impl HostBuilder {
             hooks,
             context: CancellationToken::new(),
             failure: CancellationToken::new(),
+            failure_reason: Mutex::new(None),
             state: Mutex::default(),
             self_peer: Mutex::new(None),
             events,
@@ -113,6 +115,7 @@ struct Inner {
     hooks: Hooks,
     context: CancellationToken,
     failure: CancellationToken,
+    failure_reason: Mutex<Option<String>>,
     state: Mutex<State>,
     self_peer: Mutex<Option<super::Peer>>,
     events: mpsc::Sender<Event>,
@@ -155,7 +158,13 @@ impl Host {
         });
     }
 
-    pub fn fail(&self) {
+    pub fn fail(&self, error: impl Display) {
+        let mut reason = self.0.failure_reason.lock().expect("module failure");
+        if reason.is_some() {
+            return;
+        }
+        *reason = Some(error.to_string());
+        drop(reason);
         {
             let mut state = self.0.state.lock().expect("module state");
             state.ready = false;
@@ -477,7 +486,14 @@ impl Host {
         let stop = self.stop().await;
         result?;
         if self.0.failure.is_cancelled() {
-            return Err("module reported a runtime failure".into());
+            let message = self
+                .0
+                .failure_reason
+                .lock()
+                .expect("module failure")
+                .clone()
+                .unwrap_or_else(|| "module reported a runtime failure".into());
+            return Err(io::Error::other(message).into());
         }
         stop?;
         Ok(())

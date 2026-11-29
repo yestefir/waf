@@ -6,7 +6,7 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 
 | Sıra | Go modülü | Rust karşılığı | Durum |
 | ---: | --- | --- | --- |
-| 1 | `sdk` | `src/module/` | Manifest, event/envelope varsayılanları ve config boyut farkları kapatıldı; lifecycle ve wire denetimi sürüyor |
+| 1 | `sdk` | `src/module/` | Manifest, event/envelope varsayılanları, config boyutları ve Go `Fail(err)` ilk hata aktarımı eşitlendi; lifecycle ve wire denetimi sürüyor |
 | 2 | `client-ip` | `src/bin/waf-client-ip.rs`, `src/client_ip.rs` | İlk farklar kapatıldı; tam denetim sürüyor |
 | 3 | `request-limits` | `src/bin/waf-request-limits.rs` | İlk farklar kapatıldı; tam denetim sürüyor |
 | 4 | `ip-filter` | `src/bin/waf-ip-filter.rs` | İlk karşılaştırma yapıldı; regex ve tüm sınır durumları bekliyor |

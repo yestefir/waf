@@ -330,7 +330,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                     *task.lock().await = Some(tokio::spawn(async move {
                         if let Err(error) = crate::serve(config, None, Some(serving)).await {
                             tracing::error!(%error, "proxy failed");
-                            host.fail();
+                            host.fail(error);
                         }
                     }));
                     started
