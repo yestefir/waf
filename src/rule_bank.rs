@@ -334,7 +334,6 @@ impl RuleBank {
                                 .expect("rule source lock poisoned")
                                 .clear();
                         }
-                        self.reload_failures.fetch_add(1, Ordering::Relaxed);
                         let error = match failure {
                             Ok(Err(err)) => err.to_string(),
                             Err(err) => err.to_string(),
