@@ -232,24 +232,29 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
             }
         })?;
         let service = store.clone();
-        host.handle("maintenance.authorize", move |value| {
+        host.handle_with_context("maintenance.authorize", move |context, value| {
             let store = service.clone();
             async move {
                 let request =
                     input::<Option<Authorize>>(value)?.unwrap_or(Authorize { access_token: None });
-                let result = match &store.authorizer {
-                    Some(authorizer) => {
-                        authorizer
-                            .authorize_token(request.access_token.as_deref().unwrap_or_default())
-                            .await
-                    }
-                    None => Arc::default(),
-                };
-                serde_json::to_value(Access {
-                    allowed: result.allowed,
-                    user: result.user.as_ref(),
+                with_call_context(context, async move {
+                    let result = match &store.authorizer {
+                        Some(authorizer) => {
+                            authorizer
+                                .authorize_token(
+                                    request.access_token.as_deref().unwrap_or_default(),
+                                )
+                                .await
+                        }
+                        None => Arc::default(),
+                    };
+                    serde_json::to_value(Access {
+                        allowed: result.allowed,
+                        user: result.user.as_ref(),
+                    })
+                    .map_err(|_| Status::internal("invalid maintenance authorization"))
                 })
-                .map_err(|_| Status::internal("invalid maintenance authorization"))
+                .await
             }
         })?;
         Ok(Hooks {
