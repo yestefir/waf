@@ -145,11 +145,10 @@ impl Maintenance {
             {
                 return Err("invalid maintenance Redis endpoint or keys".into());
             }
-            let deadline = Duration::from_millis(300);
             let options = ConnectionManagerConfig::new()
-                .set_response_timeout(Some(deadline))
-                .set_connection_timeout(Some(deadline))
-                .set_number_of_retries(0);
+                .set_response_timeout(Some(Duration::from_secs(3)))
+                .set_connection_timeout(Some(Duration::from_secs(5)))
+                .set_number_of_retries(3);
             let client = redis::Client::open(url).map_err(|_| "invalid maintenance.redis_url")?;
             let connection = ConnectionManager::new_lazy_with_config(client, options)?;
             Some((
@@ -254,13 +253,10 @@ impl Maintenance {
                 .key(version)
                 .arg(next.enabled.to_string())
                 .arg(next.version.to_string());
-            let answer: bool = timeout(
-                Duration::from_millis(300),
-                command.invoke_async(&mut connection),
-            )
-            .await
-            .map_err(|_| SetError::Unavailable)?
-            .map_err(|_| SetError::Unavailable)?;
+            let answer: bool = command
+                .invoke_async(&mut connection)
+                .await
+                .map_err(|_| SetError::Unavailable)?;
             if !answer {
                 return Err(SetError::Stale);
             }
