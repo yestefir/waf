@@ -1095,14 +1095,14 @@ impl RuleSet {
     pub fn extend(
         &mut self,
         files: &[(PathBuf, Vec<u8>)],
-        seen: &mut HashSet<String>,
+        seen: &mut HashMap<String, String>,
         overlay: bool,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let mut disabled = HashSet::new();
+        let mut disabled = HashMap::new();
         for (path, data) in files {
-            let doc: RuleFile = serde_yaml::from_slice(data).map_err(|err| {
-                format!("parse rule file {:?}: {err}", path.display().to_string())
-            })?;
+            let source_path = path.display().to_string();
+            let doc: RuleFile = serde_yaml::from_slice(data)
+                .map_err(|err| format!("parse rule file {source_path:?}: {err}"))?;
             if doc.version != 1 {
                 return Err(format!(
                     "rule file {:?}: unsupported version {}",
@@ -1135,13 +1135,14 @@ impl RuleSet {
                     format!("rule file {:?}: patterns cannot be empty", path.display()).into(),
                 );
             }
-            disabled.extend(doc.disable);
-            let source = format!("rule file {:?}", path.display().to_string());
-            self.add_patterns(kind, doc.patterns, seen, &source)?;
+            for name in doc.disable {
+                disabled.insert(name, source_path.clone());
+            }
+            self.add_patterns(kind, doc.patterns, seen, Some(&source_path))?;
         }
-        if let Some(name) = disabled.iter().find(|name| !seen.contains(*name)) {
+        if let Some((name, path)) = disabled.iter().find(|(name, _)| !seen.contains_key(*name)) {
             return Err(
-                format!("invalid overlay: disable references unknown rule {name:?}").into(),
+                format!("rule file {path:?}: disable references unknown rule {name:?}").into(),
             );
         }
         for list in [
@@ -1149,7 +1150,7 @@ impl RuleSet {
             &mut self.responses,
             &mut self.user_agents,
         ] {
-            list.retain(|rule| !disabled.contains(&rule.name));
+            list.retain(|rule| !disabled.contains_key(&rule.name));
         }
         Ok(())
     }
@@ -1158,11 +1159,14 @@ impl RuleSet {
         &mut self,
         kind: Kind,
         patterns: impl IntoIterator<Item = Pattern>,
-        seen: &mut HashSet<String>,
-        source: &str,
+        seen: &mut HashMap<String, String>,
+        source_path: Option<&str>,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         for (index, pattern) in patterns.into_iter().enumerate() {
-            let error = |message: String| format!("{source} pattern {index}: {message}");
+            let error = |message: String| match source_path {
+                Some(path) => format!("rule file {path:?} pattern {index}: {message}"),
+                None => format!("stored rules pattern {index}: {message}"),
+            };
             if pattern.name.trim().is_empty() {
                 return Err(error("name is required".into()).into());
             }
@@ -1209,9 +1213,20 @@ impl RuleSet {
                         .ok_or_else(|| error(format!("unsupported target {value:?}")))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            if !seen.insert(pattern.name.clone()) {
+            if let Some(previous) = seen.get(&pattern.name) {
+                if let Some(path) = source_path {
+                    return Err(format!(
+                        "duplicate rule name {:?} in {:?} and {:?}",
+                        pattern.name, previous, path
+                    )
+                    .into());
+                }
                 return Err(error(format!("duplicate rule name {:?}", pattern.name)).into());
             }
+            seen.insert(
+                pattern.name.clone(),
+                source_path.unwrap_or("stored rules").to_owned(),
+            );
             let rule = Rule {
                 name: pattern.name,
                 category: pattern.category,
@@ -1251,18 +1266,13 @@ impl RuleSet {
             user_agent_patterns_present: user_agents_present,
             ..Self::default()
         };
-        let mut seen = HashSet::new();
+        let mut seen = HashMap::new();
         for (kind, entries) in [
             (Kind::Request, patterns.requests),
             (Kind::Response, patterns.responses),
             (Kind::UserAgents, patterns.user_agents),
         ] {
-            set.add_patterns(
-                kind,
-                entries.into_iter().flatten(),
-                &mut seen,
-                "stored rules",
-            )?;
+            set.add_patterns(kind, entries.into_iter().flatten(), &mut seen, None)?;
         }
         Ok(set)
     }
@@ -1572,7 +1582,7 @@ patterns:
             ),
         ];
         let mut rules = RuleSet::default();
-        rules.extend(&files, &mut HashSet::new(), false).unwrap();
+        rules.extend(&files, &mut HashMap::new(), false).unwrap();
         let exclusions: Vec<Exclusion> = serde_yaml::from_str(
             "- {path: '^/form$', methods: [post], targets: [body], rules: [fixture]}",
         )

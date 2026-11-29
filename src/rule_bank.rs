@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     error::Error,
     io,
     path::{Path, PathBuf},
@@ -223,7 +223,10 @@ impl RuleBank {
                 .map(|(site, rules)| Ok((site, RuleSet::from_patterns(rules)?)))
                 .collect::<Result<_, RuleError>>()?,
             None => {
-                let seen: HashSet<_> = core.names().map(str::to_owned).collect();
+                let seen: HashMap<_, _> = core
+                    .names()
+                    .map(|name| (name.to_owned(), "stored core rules".to_owned()))
+                    .collect();
                 let mut sites = BTreeMap::new();
                 for (site, dir) in &self.overlays {
                     let mut rules = core.clone();
@@ -405,7 +408,7 @@ impl RuleSources {
         overlays: &BTreeMap<String, PathBuf>,
     ) -> Result<RuleSnapshot, RuleError> {
         let mut rules = RuleSet::default();
-        let mut seen = HashSet::new();
+        let mut seen = HashMap::new();
         if let Some(dir) = core {
             rules.extend(&self.dirs[dir], &mut seen, false)?;
         }

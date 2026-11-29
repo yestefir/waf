@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     error::Error,
     net::IpAddr,
     path::{Path, PathBuf},
@@ -59,7 +59,7 @@ impl Snapshot {
     ) -> Result<Self, RuleError> {
         let files = read_files(directory, false)?;
         let mut rules = RuleSet::default();
-        rules.extend(&files, &mut HashSet::new(), false)?;
+        rules.extend(&files, &mut HashMap::new(), false)?;
         let categories = rules
             .categories()
             .chain(["nextjs", "ai_bots", "fake_crawler", "path_shield"])
