@@ -351,34 +351,40 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                     if cancel.is_cancelled() {
                         return Err(Status::unavailable("IP share stopping"));
                     }
-                    if let Some(policy) = policy {
+                    let pusher = if let Some(policy) = policy {
                         let reputation = host.optional_service("reputation")?.map(|client| {
                             reputation::rpc::Peer::new(client, Duration::from_secs(2))
                         });
                         let postgres = host.optional_service("postgres")?;
-                        if reputation.is_some() || postgres.is_some() || path.is_file() {
-                            let pusher = reporter::Reporter::new(
+                        Some(
+                            reporter::Reporter::new(
                                 path,
                                 lists.clone(),
                                 policy,
                                 reputation,
                                 postgres,
                             )
-                            .map_err(|error| Status::failed_precondition(error.to_string()))?;
-                            let worker = service.clone();
-                            let stop = cancel.clone();
-                            tasks.push(tokio::spawn(async move {
-                                pusher.run(&worker.push, stop).await
-                            }));
-                        }
-                    }
+                            .map_err(|error| Status::failed_precondition(error.to_string()))?,
+                        )
+                    } else {
+                        None
+                    };
+                    let initial_pull = pull.clone();
+                    let initial_stop = cancel.clone();
                     tasks.push(tokio::spawn(async move {
                         let (_send, stop) = watch::channel(false);
                         tokio::select! {
-                            () = cancel.cancelled() => {}
-                            () = pull.run(stop) => {}
+                            () = initial_stop.cancelled() => {}
+                            () = initial_pull.run(stop) => {}
                         }
                     }));
+                    if let Some(pusher) = pusher {
+                        let worker = service.clone();
+                        let stop = cancel.clone();
+                        tasks.push(tokio::spawn(
+                            async move { pusher.run(&worker.push, stop).await },
+                        ));
+                    }
                     Ok(())
                 })
             })),
