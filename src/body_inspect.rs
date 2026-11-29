@@ -12,7 +12,9 @@ const STEP: usize = 32 * 1024;
 const HEADER_LIMIT: usize = 64 * 1024;
 const MAX_PART_HEADERS: usize = 10_000;
 const WINDOW: usize = 256 * 1024;
-const OVERLAP: usize = MAX_RULE_PATTERN_BYTES;
+pub const REQUEST_BODY_DECODE_EXPANSION: usize = 5;
+pub const MAX_REQUEST_BODY_OVERLAP: usize = MAX_RULE_PATTERN_BYTES * REQUEST_BODY_DECODE_EXPANSION;
+const OVERLAP: usize = MAX_REQUEST_BODY_OVERLAP;
 
 #[derive(Debug)]
 pub enum Failure<E> {

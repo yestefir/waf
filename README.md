@@ -63,15 +63,17 @@ devam eder. Bir istek ve yanıtı aynı kural sürümüyle değerlendirilir.
   uygulanmaz. JSON, XML ve URL kodlu formlar `request_inspection_bytes`
   bütçesi içinde tamamen denetlenir. Bütçeyi aşan yapılandırılmış gövdeler
   413, denetlenebilir sıkıştırılmış gövdeler 415 alır.
-- Küçük multipart gövdeleri upstream’e iletilmeden önce denetlenir. Büyük
-  multipart yüklemelerinde alan adları, dosya adları ve metin alanları örtüşen
-  pencerelerle taranır. Dosya baytları değişmeden akar. Büyük düz metin
+- İncelenen multipart gövdeleri upstream’e iletilmeden önce tamamen
+  tamponlanır; alan adları, dosya adları ve metin alanları bu gövde sınırı
+  içinde taranır. Bütçeyi aşan multipart gövdeleri 413 alır. Dosya baytları
+  upstream’e değişmeden aktarılır. Büyük düz metin
   gövdeleri de pencerelerle taranır. Upstream erken yanıt verirse WAF, denetim
   bitene kadar yanıtı istemciye iletmez. Büyük bir yükleme sonradan reddedilirse
   upstream yüklemenin bir kısmını almış olabilir. Uzun veya sınırsız eşleşme
   genişliği olan kurallar tam gövde taraması gerektirir; gövde inceleme bütçesini
   aşarsa WAF 413 döndürür. Modüler rule-engine span bilgisi yoksa da aynı sınır
-  uygulanır.
+  uygulanır. Düz gövde pencereleri, iki aşamalı yüzde çözümlemesinin en fazla
+  beş katlık genişlemesini kapsar; daha geniş eşleşmeler tam tarama ister.
 - Next.js denetimi iç middleware başlıklarını, geliştirme uçlarını,
   GET/HEAD gövdelerini, action boyutunu ve görsel uçlarındaki özel ağ
   hedeflerini kontrol eder. Görsel hedef denetimi URL’deki ana makineye
@@ -89,6 +91,8 @@ devam eder. Bir istek ve yanıtı aynı kural sürümüyle değerlendirilir.
   Varsayılan yollar `/_next/static/` ve `/_next/image` önekleridir.
   WAF upstream'den sıkıştırılmamış yanıt ister. Modüler rule-engine yanıt örneği
   sınırı aşılır ve eşleşme genişliği bilinmiyorsa/uzunsa yanıt `502` ile reddedilir.
+  Birden fazla `Content-Type` başlığı olan yanıt block kipinde `502` ile
+  reddedilir; monitor kipinde olay kaydedilir ve belirsiz tür nedeniyle gövde taranmaz.
 
 ## Giriş TLS’i
 

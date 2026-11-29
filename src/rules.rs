@@ -2409,13 +2409,22 @@ impl RuleSet {
             let source_pattern = pattern.pattern.clone();
             let translated_pattern = go_regex_pattern(&source_pattern);
             let mut parser = ParserBuilder::new();
-            let maximum_match_bytes = parser
+            let parsed_hir = parser
                 .octal(true)
                 .nest_limit(GO_REGEX_NEST_LIMIT)
                 .build()
                 .parse(&translated_pattern)
-                .ok()
+                .ok();
+            let maximum_match_bytes = parsed_hir
+                .as_ref()
                 .and_then(|hir| hir.properties().maximum_len());
+            if parsed_hir
+                .as_ref()
+                .and_then(|hir| hir.properties().minimum_len())
+                == Some(0)
+            {
+                return Err(error("pattern must match at least one byte".into()).into());
+            }
             let regex = RegexBuilder::new(&translated_pattern)
                 .octal(true)
                 .nest_limit(GO_REGEX_NEST_LIMIT)

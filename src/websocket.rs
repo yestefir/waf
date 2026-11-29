@@ -113,7 +113,7 @@ impl Inspector {
             .map_or(MAX_MESSAGE_SIZE, |modules| modules.sample_bytes)
     }
 
-    async fn inspect(&self, message: &[u8], response: bool) -> Option<bool> {
+    async fn inspect(&self, message: &[u8], response: bool, record_event: bool) -> Option<bool> {
         if let Some(modules) = &self.modules {
             return match modules
                 .inspect_websocket(
@@ -133,11 +133,15 @@ impl Inspector {
                         .as_deref()
                         .and_then(|reason| reason.split_once(':'))
                         .unwrap_or(("rule-engine", "websocket-rule"));
-                    self.record_match(category, rule, "medium");
+                    if record_event {
+                        self.record_match(category, rule, "medium");
+                    }
                     Some(self.mode == Mode::Block)
                 }
                 Err(_) => {
-                    self.record_match("rule-engine", "inspection-unavailable", "high");
+                    if record_event {
+                        self.record_match("rule-engine", "inspection-unavailable", "high");
+                    }
                     Some(true)
                 }
             };
@@ -149,7 +153,9 @@ impl Inspector {
             self.rules.request_body(message, "text/plain", &scope)
         };
         if let Some(rule) = rule {
-            self.record_match(&rule.category, &rule.name, &rule.severity);
+            if record_event {
+                self.record_match(&rule.category, &rule.name, &rule.severity);
+            }
             Some(self.mode == Mode::Block)
         } else {
             None
@@ -279,12 +285,13 @@ async fn inspect_message(
     let Some(inspector) = inspector else {
         return false;
     };
-    if *recorded {
-        return false;
-    }
     let matched = match message {
-        Message::Text(text) => inspector.inspect(text.as_bytes(), response).await,
-        Message::Binary(bytes) => inspector.inspect(bytes, response).await,
+        Message::Text(text) => {
+            inspector
+                .inspect(text.as_bytes(), response, !*recorded)
+                .await
+        }
+        Message::Binary(bytes) => inspector.inspect(bytes, response, !*recorded).await,
         _ => None,
     };
     if let Some(block) = matched {

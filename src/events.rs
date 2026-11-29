@@ -33,6 +33,8 @@ const RING_SIZE: usize = 1000;
 const LOG_QUEUE: usize = 8192;
 const FIELD_BYTES: usize = 512;
 const MAX_QUERY_PARAMS: usize = 10_000;
+const MAX_EVENT_CATEGORIES: usize = 256;
+const EVENT_CATEGORY_OVERFLOW: &str = "__other__";
 
 #[derive(Clone, Default, Serialize)]
 pub struct Event {
@@ -368,10 +370,29 @@ impl Store {
     }
 
     fn add(&self, mut event: Event) {
+        event.time = truncate(&event.time);
+        event.site = truncate(&event.site);
+        event.ip = truncate(&event.ip);
+        event.method = truncate(&event.method);
+        event.path = truncate(&event.path);
+        event.category = truncate(&event.category);
+        event.rule = truncate(&event.rule);
+        event.severity = truncate(&event.severity);
+        event.action = truncate(&event.action);
+        event.user_agent = truncate(&event.user_agent);
+        event.detail = truncate(&event.detail);
+
         let mut state = self.state.lock().expect("event store mutex poisoned");
         state.sequence += 1;
         event.id = state.sequence;
-        *state.by_category.entry(event.category.clone()).or_default() += 1;
+        let category = if state.by_category.contains_key(&event.category)
+            || state.by_category.len() < MAX_EVENT_CATEGORIES - 1
+        {
+            event.category.as_str()
+        } else {
+            EVENT_CATEGORY_OVERFLOW
+        };
+        *state.by_category.entry(category.to_owned()).or_default() += 1;
         let event = Arc::new(event);
         if state.ring.len() == RING_SIZE {
             state.ring.pop_front();
@@ -604,10 +625,11 @@ fn truncate(field: &str) -> String {
     if field.len() <= FIELD_BYTES {
         return field.to_owned();
     }
-    format!(
-        "{}...",
-        String::from_utf8_lossy(&field.as_bytes()[..FIELD_BYTES])
-    )
+    let mut boundary = FIELD_BYTES - 3;
+    while !field.is_char_boundary(boundary) {
+        boundary -= 1;
+    }
+    format!("{}...", &field[..boundary])
 }
 
 pub struct LogWriter {

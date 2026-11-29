@@ -1217,17 +1217,28 @@ pub async fn handle(
             let stream_threshold = limit.min(clients.sample_bytes) as u64;
             if content_length.is_none_or(|length| length > stream_threshold) {
                 let (width, _, version) = module_rule_settings.unwrap_or_default();
-                let overlap = crate::rules::MAX_RULE_PATTERN_BYTES.min(clients.sample_bytes / 2);
-                version.is_none() || width.is_none_or(|width| width > overlap.saturating_add(1))
+                let overlap =
+                    crate::body_inspect::MAX_REQUEST_BODY_OVERLAP.min(clients.sample_bytes / 2);
+                version.is_none()
+                    || width.is_none_or(|width| {
+                        width.saturating_mul(crate::body_inspect::REQUEST_BODY_DECODE_EXPANSION)
+                            > overlap
+                    })
             } else {
                 false
             }
         } else {
+            let overlap = crate::body_inspect::MAX_REQUEST_BODY_OVERLAP.min(128 * 1024);
             rules.request_body_requires_full_buffer(&scope)
+                || rules.max_request_body_match_bytes().is_none_or(|width| {
+                    width.saturating_mul(crate::body_inspect::REQUEST_BODY_DECODE_EXPANSION)
+                        > overlap
+                })
         }
     } else {
         false
     };
+    let requires_full_body_scan = requires_full_body_scan || (inspect_body && boundary.is_some());
     let body_scan_limit = if requires_full_body_scan {
         modules.map_or(limit, |clients| limit.min(clients.sample_bytes))
     } else {
@@ -1715,7 +1726,29 @@ pub async fn handle(
         && (modules.is_some() || rules.has_response_rules(status.as_u16(), &scope));
     let response_has_body = response.content_length() != Some(0);
     let encoded_response = response_has_content_encoding(&headers);
-    let response_type_inspectable = response_content_type_inspectable(&headers);
+    let ambiguous_response_content_type = headers.get_all(header::CONTENT_TYPE).iter().count() > 1;
+    if response_inspection_enabled && response_has_body && ambiguous_response_content_type {
+        if state.mode == Mode::Block {
+            return blocked(
+                &audit,
+                "rule-engine",
+                "ambiguous-response-content-type",
+                error(
+                    StatusCode::BAD_GATEWAY,
+                    "upstream response has ambiguous content type",
+                ),
+            );
+        }
+        audit.record(
+            "rule-engine",
+            "ambiguous-response-content-type",
+            "high",
+            "monitored",
+            "upstream response has ambiguous content type",
+        );
+    }
+    let response_type_inspectable =
+        !ambiguous_response_content_type && response_content_type_inspectable(&headers);
     if response_inspection_enabled
         && response_has_body
         && response_type_inspectable

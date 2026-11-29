@@ -978,7 +978,7 @@ impl Clients {
         let (window_size, overlap) = match phase {
             SamplePhase::Body => (
                 self.sample_bytes,
-                crate::rules::MAX_RULE_PATTERN_BYTES.min(self.sample_bytes / 2),
+                crate::body_inspect::MAX_REQUEST_BODY_OVERLAP.min(self.sample_bytes / 2),
             ),
             SamplePhase::Response(_, _) => {
                 let window = self.sample_bytes.max(4097);

@@ -225,6 +225,7 @@
 - Admin query parsing Go `url.ParseQuery` gibi semicolon içeren pair’leri atlıyor, 10.000 parametre üstünde boş values döndürüyor, `+`/percent decode hatalarını yok sayıyor ve yinelenen değerlerin ilkini kullanıyor.
 - Admin identity-link IP kontrolü IPv4-mapped adresleri unmap ediyor ve IANA registry’sinde global erişilebilir olmayan özel amaçlı IPv4/IPv6 aralıklarını reddediyor.
 - Response inspection artık yanıttan yalnızca sınırlı bir prefix geçirip kalanını atlamıyor; `Content-Length` olmayan yanıtlarda da sınırın hemen sonrasını okuyup gövde yapılandırılmış sınırı aşarsa upstream içeriğini istemciye vermeden `502` ile kesiyor.
+- Saklanan event alanları 512 UTF-8 baytla, kategori istatistikleri 256 anahtarla sınırlandırıldı; ek kategoriler `__other__` kovasına sayılıyor.
 - IP çözümlemesi tekrarlı X-Forwarded-For alanlarını sırayla birleştiriyor; çoklu `CF-Connecting-IP` belirsiz sayılıyor ve bu başlık yalnızca yapılandırılmış Cloudflare peer'inden güveniliyor. XFF zincirinde güvenilmeyen hop bulunmazsa istemci IP'si doğrudan peer kabul ediliyor.
 - Crawler doğrulamasında cache 100.000 kayıt, eşzamanlı miss 256 istek, sistem reverse-DNS işi 64 çağrı ve cache TTL 24 saat ile sınırlandırıldı.
 - Shielded yollarda Origin ve Referer ayrı ayrı doğrulanıyor; yinelenen/geçersiz başlıklar reddediliyor. Modüler proxy block/monitor modunu rate-limit, IP-filter ve rule-engine kararlarına uyguluyor; koruma RPC kesintileri her iki modda da kapalı kalıyor.
@@ -234,7 +235,8 @@
 - Maintenance auth introspection yanıtı 64 KiB ile sınırlı ve tek seferde parse ediliyor; Content-Length ön kontrolü büyük yanıtı okumadan reddediyor.
 - Shielded Origin/Referer karşılaştırması artık scheme, effective port ve host/domain politikasını birlikte denetliyor.
 - Monitor kipinde ön tespit gövde taramasını atlamıyor; yinelenen Content-Type/Content-Encoding başlıkları belirsiz istek içeriği oluşturmadan reddediliyor.
-- Yerel ve modüler gövde taramasında pencere örtüşmesi, kabul edilen 16 KiB kural kaynak boyutuyla hizalandı.
+- Yanıt denetimi etkinken yinelenen upstream `Content-Type` değerleri block kipinde `502` ile reddediliyor; monitor kipinde olay kaydı düşülüp belirsiz içerik türü nedeniyle tarama atlanıyor.
+- Düz istek gövdesi pencereleri iki aşamalı yüzde çözümlemesinin en fazla beş katlık genişlemesini kapsıyor; bu örtüşmeyi aşan eşleşmeler tam gövde taraması istiyor. Multipart metin alanları quoted-printable soft-line-break çözümlemesi nedeniyle sınırsız genişleyebildiğinden incelenen multipart gövdeleri bütçe içinde tamamen tamponlanıyor, bütçeyi aşanlar reddediliyor.
 - Upstream'e yeniden çerçevelemeden önce yinelenen Content-Length ve Content-Length/Transfer-Encoding çakışmaları reddediliyor.
 - Response kuralı etkin ve upstream yanıtı kodlanmışsa block kipinde içerik incelemeden geçirilmez; monitor kipinde atlanan tarama kaydedilir.
 - CONNECT tüneli, TRACE/TRACK yöntemleri ve origin’in WAF denetlediği hedefi değiştirebilecek method/path override başlıkları varsayılan olarak engellenir; monitor kipinde olay kaydedilir.
