@@ -60,7 +60,7 @@ _rt-tokio = [
 ]
 _tls-native-tls = ["native-tls"]
 _tls-none = []
-_tls-rustls = ["rustls"]
+_tls-rustls = ["rustls", "aes", "cbc", "des", "md-5"]
 _tls-rustls-aws-lc-rs = [
     "_tls-rustls",
     "rustls/aws-lc-rs",
@@ -131,6 +131,18 @@ optional = true
 version = "0.22.1"
 features = ["alloc"]
 default-features = false
+
+[dependencies.aes]
+version = "0.8"
+optional = true
+
+[dependencies.cbc]
+version = "0.1"
+optional = true
+
+[dependencies.des]
+version = "0.8"
+optional = true
 
 [dependencies.bigdecimal]
 version = "0.4.0"
@@ -213,6 +225,10 @@ optional = true
 [dependencies.log]
 version = "0.4.18"
 default-features = false
+
+[dependencies.md-5]
+version = "0.10"
+optional = true
 
 [dependencies.rand]
 version = "0.10"

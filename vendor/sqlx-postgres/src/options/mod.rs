@@ -86,6 +86,7 @@ pub(crate) struct SslOptions {
     pub(crate) ssl_root_cert_system: bool,
     pub(crate) ssl_client_cert: Option<CertificateInput>,
     pub(crate) ssl_client_key: Option<CertificateInput>,
+    pub(crate) ssl_password: Option<String>,
     pub(crate) cached_connector: Arc<OnceLock<TlsConnector>>,
 }
 
@@ -200,6 +201,7 @@ impl PgConnectOptions {
                 ssl_client_key: env_nonempty("PGSSLKEY")
                     .map(CertificateInput::from)
                     .or_else(|| default_ssl_client_key.map(CertificateInput::File)),
+                ssl_password: env_nonempty("PGSSLPASSWORD"),
                 ssl_mode: ssl_mode.unwrap_or_default(),
                 enable_sni,
                 cached_connector: Arc::new(OnceLock::new()),

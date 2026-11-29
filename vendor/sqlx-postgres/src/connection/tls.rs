@@ -66,6 +66,7 @@ async fn maybe_upgrade<S: Socket>(
             root_cert_path: options.ssl_options.ssl_root_cert.as_ref(),
             client_cert_path: options.ssl_options.ssl_client_cert.as_ref(),
             client_key_path: options.ssl_options.ssl_client_key.as_ref(),
+            client_key_password: options.ssl_options.ssl_password.as_deref(),
         };
         let connector = tls::connector(config).await?;
         options

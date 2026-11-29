@@ -36,6 +36,7 @@ if a parameter is not passed in via URL, it is populated by reading
 | `sslrootcert`      | `PGSSLROOTCERT`      | Platform default file if present; see [Note: SSL](#note-ssl). |
 | `sslcert`          | `PGSSLCERT`          | Platform default file if certificate and key both exist.   |
 | `sslkey`           | `PGSSLKEY`           | Platform default file if certificate and key both exist.   |
+| `sslpassword`      | `PGSSLPASSWORD`      | Decrypts legacy encrypted RSA PKCS#1 client key PEM files. |
 | `options`          | `PGOPTIONS`          | Unset.                                                      |
 | `application_name` | `PGAPPNAME`          | Unset.                                                      |
 | `timezone`         | `PGTZ`               | Unset.                                                      |

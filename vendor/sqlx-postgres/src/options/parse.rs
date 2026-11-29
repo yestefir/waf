@@ -78,6 +78,8 @@ impl PgConnectOptions {
 
                 "sslkey" | "ssl-key" => options = options.ssl_client_key(&*value),
 
+                "sslpassword" => options.ssl_options.ssl_password = Some(value.into_owned()),
+
                 "statement-cache-capacity" => {
                     options =
                         options.statement_cache_capacity(value.parse().map_err(Error::config)?);
@@ -349,6 +351,10 @@ impl PgConnectOptions {
 
         if let Some(ssl_client_key) = &self.ssl_options.ssl_client_key {
             url_query.append_pair("sslkey", &ssl_client_key.to_string());
+        }
+
+        if let Some(ssl_password) = &self.ssl_options.ssl_password {
+            url_query.append_pair("sslpassword", ssl_password);
         }
 
         url_query.append_pair(
