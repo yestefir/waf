@@ -91,5 +91,5 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 - PostgreSQL `options` parametresinde URL/service-file değeri `PGOPTIONS` env varsayılanını gölgeler; tekrarlanan URL değerlerinde son değer kullanılır.
 - PostgreSQL `sslmode=allow`, Go pgx gibi önce TLS'siz bağlantıyı dener; bağlantı başarısızsa TLS ile tekrar dener ve kimlik doğrulama, bulunmayan veritabanı ve yetki SQLSTATE'lerinde fallback yapmaz.
 - PostgreSQL `sslmode=prefer`, TLS bağlantısı kurulamazsa Go pgx gibi yeni bir TLS'siz bağlantı dener; kimlik doğrulama, bulunmayan veritabanı ve yetki SQLSTATE'lerinde fallback yapmaz.
-- PostgreSQL `connect_timeout` URL/env/service-file önceliğiyle ayrıştırılıyor ve pool ediniminden ayrı olarak her host adayı bağlantı/target doğrulama girişimini sınırlıyor; başlangıç toplamı Go modülündeki 10 saniye. DNS'in tek aday içinde birden fazla IP denemesinde pgx’in adres bazlı timeout sınırı hâlâ doğrulanmalı.
+- PostgreSQL `connect_timeout` URL/env/service-file önceliğiyle ayrıştırılıyor; DNS sonuçları sıralı ayrı adaylara açılıyor ve timeout her IP bağlantısı ile target doğrulamasına ayrı uygulanıyor. Havuz kuyruğu sınırından ayrıdır, başlangıç toplamı Go modülündeki 10 saniyedir.
 - Derleme ve Clippy yerel statik kanıt sağlar; davranış eşitliği için yeterli değildir.

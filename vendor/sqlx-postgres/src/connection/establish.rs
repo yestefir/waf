@@ -11,6 +11,7 @@ use crate::{PgConnectOptions, PgConnection};
 use crate::options::TargetSessionAttrs;
 use sqlx_core::executor::Executor;
 use sqlx_core::row::Row;
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
@@ -36,7 +37,7 @@ impl PgConnection {
                 ),
             ))
         })?;
-        let candidates = if options.host_candidates.is_empty() {
+        let host_candidates = if options.host_candidates.is_empty() {
             vec![options.clone()]
         } else {
             options
@@ -58,6 +59,59 @@ impl PgConnection {
                 })
                 .collect()
         };
+        let mut candidates = Vec::new();
+        let mut resolution_error = None;
+        for candidate in host_candidates {
+            let host = candidate.host.stripped();
+            if candidate.socket.is_some()
+                || candidate.hostaddr.is_some()
+                || host.parse::<std::net::IpAddr>().is_ok()
+            {
+                candidates.push(candidate);
+                continue;
+            }
+
+            let host_name = host.to_owned();
+            let port = candidate.port;
+            let addresses = crate::rt::spawn_blocking(move || {
+                (host_name.as_str(), port)
+                    .to_socket_addrs()
+                    .map(|addresses| addresses.collect::<Vec<_>>())
+            })
+            .await;
+            match addresses {
+                Ok(addresses) if !addresses.is_empty() => {
+                    let mut has_scoped_address = false;
+                    for address in addresses {
+                        if matches!(address, SocketAddr::V6(address) if address.scope_id() != 0) {
+                            has_scoped_address = true;
+                            continue;
+                        }
+                        let mut resolved = candidate.clone();
+                        resolved.hostaddr = Some(address.ip());
+                        candidates.push(resolved);
+                    }
+                    if has_scoped_address {
+                        candidates.push(candidate);
+                    }
+                }
+                Ok(_) => {
+                    resolution_error = Some(Error::Io(std::io::Error::new(
+                        std::io::ErrorKind::AddrNotAvailable,
+                        "hostname did not resolve to any addresses",
+                    )));
+                }
+                Err(error) => resolution_error = Some(Error::Io(error)),
+            }
+        }
+        if candidates.is_empty() {
+            return Err(resolution_error.unwrap_or_else(|| {
+                Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::AddrNotAvailable,
+                    "no PostgreSQL connection addresses",
+                ))
+            }));
+        }
         let mut last_error = None;
         let mut not_preferred = None;
         for candidate in candidates {
