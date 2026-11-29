@@ -67,52 +67,87 @@ mod wire {
 pub const PROTOCOL_VERSION: i64 = 1;
 pub const MAX_MESSAGE: usize = 1 << 20;
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct ModuleRequirement {
-    #[serde(default, deserialize_with = "null_string")]
     pub module: String,
-    #[serde(
-        default,
-        deserialize_with = "null_string",
-        skip_serializing_if = "String::is_empty"
-    )]
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub name: String,
-    #[serde(
-        default,
-        deserialize_with = "null_string",
-        skip_serializing_if = "String::is_empty"
-    )]
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub description: String,
-    #[serde(
-        default,
-        deserialize_with = "nullable_strings",
-        skip_serializing_if = "Vec::is_empty"
-    )]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub provides: Vec<String>,
-    #[serde(
-        default,
-        deserialize_with = "nullable_dependencies",
-        skip_serializing_if = "Vec::is_empty"
-    )]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub dependencies: Vec<DependencyRequirement>,
-    #[serde(
-        default,
-        deserialize_with = "nullable_strings",
-        skip_serializing_if = "Vec::is_empty"
-    )]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub subscribes: Vec<String>,
-    #[serde(
-        default,
-        deserialize_with = "nullable_strings",
-        skip_serializing_if = "Vec::is_empty"
-    )]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub emits: Vec<String>,
-    #[serde(
-        default,
-        deserialize_with = "nullable_strings",
-        skip_serializing_if = "Vec::is_empty"
-    )]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub consumers: Vec<String>,
+}
+
+impl<'de> Deserialize<'de> for ModuleRequirement {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct RequirementVisitor;
+
+        impl<'de> Visitor<'de> for RequirementVisitor {
+            type Value = ModuleRequirement;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a module requirement object")
+            }
+
+            fn visit_unit<E>(self) -> Result<ModuleRequirement, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(ModuleRequirement::default())
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<ModuleRequirement, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut requirement = ModuleRequirement::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    if key.eq_ignore_ascii_case("module") {
+                        decode_string_field(
+                            map.next_value::<Box<RawValue>>()?.as_ref(),
+                            &mut requirement.module,
+                        )?;
+                    } else if key.eq_ignore_ascii_case("name") {
+                        decode_string_field(
+                            map.next_value::<Box<RawValue>>()?.as_ref(),
+                            &mut requirement.name,
+                        )?;
+                    } else if key.eq_ignore_ascii_case("description") {
+                        decode_string_field(
+                            map.next_value::<Box<RawValue>>()?.as_ref(),
+                            &mut requirement.description,
+                        )?;
+                    } else if key.eq_ignore_ascii_case("provides") {
+                        requirement.provides = decode_string_list(map.next_value()?)?;
+                    } else if key.eq_ignore_ascii_case("dependencies") {
+                        requirement.dependencies = decode_dependencies(map.next_value()?)?;
+                    } else if key.eq_ignore_ascii_case("subscribes") {
+                        requirement.subscribes = decode_string_list(map.next_value()?)?;
+                    } else if key.eq_ignore_ascii_case("emits") {
+                        requirement.emits = decode_string_list(map.next_value()?)?;
+                    } else if key.eq_ignore_ascii_case("consumers") {
+                        requirement.consumers = decode_string_list(map.next_value()?)?;
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(requirement)
+            }
+        }
+
+        deserializer.deserialize_any(RequirementVisitor)
+    }
 }
 
 impl ModuleRequirement {
@@ -134,38 +169,90 @@ impl ModuleRequirement {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct DependencyRequirement {
-    #[serde(default, deserialize_with = "null_string")]
     pub module: String,
-    #[serde(default, deserialize_with = "null_bool")]
     pub required: bool,
-    #[serde(
-        default,
-        deserialize_with = "null_string",
-        skip_serializing_if = "String::is_empty"
-    )]
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub version: String,
-    #[serde(default, deserialize_with = "null_bool")]
     pub active_when_missing: bool,
-    #[serde(
-        default,
-        deserialize_with = "null_string",
-        skip_serializing_if = "String::is_empty"
-    )]
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub fallback_behavior: String,
-    #[serde(
-        default,
-        deserialize_with = "nullable_strings",
-        skip_serializing_if = "Vec::is_empty"
-    )]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub capabilities_used: Vec<String>,
-    #[serde(
-        default,
-        deserialize_with = "null_string",
-        skip_serializing_if = "String::is_empty"
-    )]
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub description: String,
+}
+
+impl<'de> Deserialize<'de> for DependencyRequirement {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct DependencyVisitor;
+
+        impl<'de> Visitor<'de> for DependencyVisitor {
+            type Value = DependencyRequirement;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a dependency requirement object")
+            }
+
+            fn visit_unit<E>(self) -> Result<DependencyRequirement, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(DependencyRequirement::default())
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<DependencyRequirement, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut dependency = DependencyRequirement::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    if key.eq_ignore_ascii_case("module") {
+                        decode_string_field(
+                            map.next_value::<Box<RawValue>>()?.as_ref(),
+                            &mut dependency.module,
+                        )?;
+                    } else if key.eq_ignore_ascii_case("required") {
+                        decode_bool_field(
+                            map.next_value::<Box<RawValue>>()?.as_ref(),
+                            &mut dependency.required,
+                        )?;
+                    } else if key.eq_ignore_ascii_case("version") {
+                        decode_string_field(
+                            map.next_value::<Box<RawValue>>()?.as_ref(),
+                            &mut dependency.version,
+                        )?;
+                    } else if key.eq_ignore_ascii_case("active_when_missing") {
+                        decode_bool_field(
+                            map.next_value::<Box<RawValue>>()?.as_ref(),
+                            &mut dependency.active_when_missing,
+                        )?;
+                    } else if key.eq_ignore_ascii_case("fallback_behavior") {
+                        decode_string_field(
+                            map.next_value::<Box<RawValue>>()?.as_ref(),
+                            &mut dependency.fallback_behavior,
+                        )?;
+                    } else if key.eq_ignore_ascii_case("capabilities_used") {
+                        dependency.capabilities_used = decode_string_list(map.next_value()?)?;
+                    } else if key.eq_ignore_ascii_case("description") {
+                        decode_string_field(
+                            map.next_value::<Box<RawValue>>()?.as_ref(),
+                            &mut dependency.description,
+                        )?;
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(dependency)
+            }
+        }
+
+        deserializer.deserialize_any(DependencyVisitor)
+    }
 }
 
 pub fn parse_requirement(data: &str) -> Result<ModuleRequirement, String> {
@@ -187,7 +274,11 @@ pub fn parse_requirement(data: &str) -> Result<ModuleRequirement, String> {
             "consumers",
         ],
     )?;
-    if let Some(dependencies) = object.get("dependencies").and_then(Value::as_array) {
+    if let Some(dependencies) = object
+        .iter()
+        .find(|(field, _)| field.eq_ignore_ascii_case("dependencies"))
+        .and_then(|(_, dependencies)| dependencies.as_array())
+    {
         for dependency in dependencies
             .iter()
             .filter(|dependency| !dependency.is_null())
@@ -209,7 +300,7 @@ pub fn parse_requirement(data: &str) -> Result<ModuleRequirement, String> {
             )?;
         }
     }
-    let requirement = serde_json::from_value::<ModuleRequirement>(value)
+    let requirement = serde_json::from_str::<ModuleRequirement>(data)
         .map_err(|error| format!("invalid embedded module requirement: {error}"))?;
     if !valid_id(&requirement.module) {
         return Err("embedded module requirement has invalid module id".into());
@@ -227,7 +318,7 @@ fn reject_unknown_fields(
 ) -> Result<(), String> {
     if let Some(field) = fields
         .keys()
-        .find(|field| !allowed.contains(&field.as_str()))
+        .find(|field| !allowed.iter().any(|name| field.eq_ignore_ascii_case(name)))
     {
         return Err(format!("unknown requirement field {field}"));
     }
@@ -311,12 +402,9 @@ impl<'de> Deserialize<'de> for Manifest {
                         manifest.subscriptions = decode_string_list(map.next_value()?)?;
                     } else if key.eq_ignore_ascii_case("requirements") {
                         let raw = map.next_value::<Box<RawValue>>()?;
-                        let value = serde_json::from_str::<Option<Value>>(raw.get())
+                        let value = serde_json::from_str::<Option<ModuleRequirement>>(raw.get())
                             .map_err(serde::de::Error::custom)?;
                         manifest.requirements = value
-                            .map(serde_json::from_value::<ModuleRequirement>)
-                            .transpose()
-                            .map_err(serde::de::Error::custom)?
                             .map(serde_json::to_value)
                             .transpose()
                             .map_err(serde::de::Error::custom)?;
@@ -657,6 +745,30 @@ where
     Ok(())
 }
 
+fn decode_bool_field<E>(raw: &RawValue, value: &mut bool) -> Result<(), E>
+where
+    E: serde::de::Error,
+{
+    if raw.get().trim() != "null" {
+        *value = serde_json::from_str(raw.get()).map_err(E::custom)?;
+    }
+    Ok(())
+}
+
+fn decode_dependencies<E>(raw: Box<RawValue>) -> Result<Vec<DependencyRequirement>, E>
+where
+    E: serde::de::Error,
+{
+    Ok(
+        serde_json::from_str::<Option<Vec<Option<DependencyRequirement>>>>(raw.get())
+            .map_err(E::custom)?
+            .unwrap_or_default()
+            .into_iter()
+            .map(Option::unwrap_or_default)
+            .collect(),
+    )
+}
+
 fn null_string<'de, D>(deserializer: D) -> Result<String, D::Error>
 where
     D: Deserializer<'de>,
@@ -684,30 +796,6 @@ where
     T: Deserialize<'de> + Default,
 {
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
-}
-
-fn nullable_strings<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    Ok(Option::<Vec<Option<String>>>::deserialize(deserializer)?
-        .unwrap_or_default()
-        .into_iter()
-        .map(Option::unwrap_or_default)
-        .collect())
-}
-
-fn nullable_dependencies<'de, D>(deserializer: D) -> Result<Vec<DependencyRequirement>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    Ok(
-        Option::<Vec<Option<DependencyRequirement>>>::deserialize(deserializer)?
-            .unwrap_or_default()
-            .into_iter()
-            .map(Option::unwrap_or_default)
-            .collect(),
-    )
 }
 
 #[derive(Serialize)]
