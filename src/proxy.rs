@@ -1065,37 +1065,35 @@ pub async fn handle(
         && (modules.is_some() || rules.has_request_body_rules(&scope))
         && !binary;
     let mut boundary = None;
-    if inspect_body {
-        if parts
-            .headers
-            .get_all(header::CONTENT_ENCODING)
-            .iter()
-            .any(|value| !value.as_bytes().eq_ignore_ascii_case(b"identity"))
-        {
-            return blocked(
-                &audit,
-                "limit",
-                "unsupported-body-encoding",
-                error(
-                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                    "encoded request body cannot be inspected",
-                ),
-            );
-        }
-        if let Some(content_type) = parts.headers.get(header::CONTENT_TYPE) {
-            let Some(content_type) = content_type
+    if inspect_requests && length > 0 {
+        let content_type = if let Some(value) = parts.headers.get(header::CONTENT_TYPE) {
+            let Some(value) = value
                 .to_str()
                 .ok()
                 .filter(|value| value.parse::<mime::Mime>().is_ok())
             else {
-                return error(StatusCode::BAD_REQUEST, "invalid request content type");
+                return error(StatusCode::BAD_REQUEST, "invalid content type");
             };
-            if media == "multipart/form-data" {
-                let Some(value) = body_inspect::multipart_boundary(content_type) else {
-                    return error(StatusCode::BAD_REQUEST, "invalid multipart boundary");
-                };
-                boundary = Some(value);
-            }
+            Some(value)
+        } else {
+            None
+        };
+        let encoding = parts
+            .headers
+            .get(header::CONTENT_ENCODING)
+            .map(|value| String::from_utf8_lossy(value.as_bytes()).trim().to_owned())
+            .unwrap_or_default();
+        if !encoding.is_empty() && !encoding.eq_ignore_ascii_case("identity") {
+            return error(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "encoded request bodies are not supported",
+            );
+        }
+        if media == "multipart/form-data" {
+            let Some(value) = content_type.and_then(body_inspect::multipart_boundary) else {
+                return error(StatusCode::BAD_REQUEST, "multipart boundary required");
+            };
+            boundary = Some(value);
         }
     }
     let limit = state.limits.request_inspection_bytes;
@@ -1146,12 +1144,8 @@ pub async fn handle(
         let deadline = read_deadline.map_or(inspection_deadline, |at| at.min(inspection_deadline));
         let bytes = match tokio::time::timeout_at(deadline, to_bytes(incoming_body, limit)).await {
             Ok(Ok(bytes)) => bytes,
-            Ok(Err(_)) => return error(StatusCode::BAD_REQUEST, "request body could not be read"),
-            Err(_) => {
-                return error(
-                    StatusCode::REQUEST_TIMEOUT,
-                    "request body inspection timed out",
-                );
+            Ok(Err(_)) | Err(_) => {
+                return error(StatusCode::BAD_REQUEST, "could not read request body");
             }
         };
         if boundary.is_some() {
@@ -1499,7 +1493,7 @@ pub async fn handle(
 fn inspection_failure(failure: body_inspect::Failure<Box<Response<Body>>>) -> Response<Body> {
     match failure {
         body_inspect::Failure::Blocked(response) => *response,
-        body_inspect::Failure::Invalid => error(StatusCode::BAD_REQUEST, "malformed request body"),
+        body_inspect::Failure::Invalid => error(StatusCode::BAD_REQUEST, "invalid request body"),
     }
 }
 
