@@ -324,8 +324,18 @@ impl AppState {
                 .ok()
         });
         let host = authority.as_ref().map_or("", |authority| authority.host());
-        self.paths
-            .shield(target, method, headers, scheme, host, &self.trusted_domains)
+        let port = authority
+            .as_ref()
+            .and_then(|authority| authority.port_u16());
+        self.paths.shield(
+            target,
+            method,
+            headers,
+            scheme,
+            host,
+            port,
+            &self.trusted_domains,
+        )
     }
 
     fn site(&self, request: &Request<Body>) -> Option<&SiteRuntime> {

@@ -19,6 +19,7 @@ use waf::module::CallContext;
 use super::Config;
 
 const MAX_CACHE_ENTRIES: u64 = 4096;
+const MAX_AUTH_RESPONSE_BYTES: usize = 64 * 1024;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -378,21 +379,23 @@ impl Authorizer {
         if response.status() != StatusCode::OK {
             return None;
         }
+        if response
+            .content_length()
+            .is_some_and(|length| length > MAX_AUTH_RESPONSE_BYTES as u64)
+        {
+            return None;
+        }
         let mut body = Vec::new();
-        let data: WireResponse = loop {
-            let parsed = {
-                let normalized = waf::module::go_json_lossy_bytes(&body);
-                let mut deserializer = serde_json::Deserializer::from_slice(&normalized);
-                WireResponse::deserialize(&mut deserializer)
-            };
-            match parsed {
-                Ok(data) => break data,
-                Err(error) if error.is_eof() => {
-                    body.extend_from_slice(&response.chunk().await.ok()??);
-                }
-                Err(_) => return None,
+        while let Some(chunk) = response.chunk().await.ok()? {
+            if body.len().saturating_add(chunk.len()) > MAX_AUTH_RESPONSE_BYTES {
+                return None;
             }
-        };
+            body.extend_from_slice(&chunk);
+        }
+        let normalized = waf::module::go_json_lossy_bytes(&body);
+        let mut deserializer = serde_json::Deserializer::from_slice(&normalized);
+        let data = WireResponse::deserialize(&mut deserializer).ok()?;
+        deserializer.end().ok()?;
         let mut access = data.response.unwrap_or(data.direct);
         access.cache_ttl = Some(Duration::from_secs(5));
         Some(access)

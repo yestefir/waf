@@ -231,3 +231,5 @@
 - Data API tokenları en az 32 bayt ve farklı olmalı; loopback dışındaki yönetim dinleyicisi yapılandırılmış TLS olmadan başlatılmıyor.
 - WebSocket handshake ve tünel kotası denetleniyor; uygulama frame'leri şu an opak aktarılıyor ve HTTP body kurallarına tabi değil.
 - REST `/readyz` sonucu bir saniyelik cache ile modül RPC yükünü azaltıyor; eşzamanlı kontrol isteği bekletilmeden 503 alıyor ve her HTTP dinleyicisi 2.048 bağlantıyla sınırlandırılıyor.
+- Maintenance auth introspection yanıtı 64 KiB ile sınırlı ve tek seferde parse ediliyor; Content-Length ön kontrolü büyük yanıtı okumadan reddediyor.
+- Shielded Origin/Referer karşılaştırması artık scheme, effective port ve host/domain politikasını birlikte denetliyor.

@@ -61,6 +61,7 @@ impl InspectionPaths {
         headers: &HeaderMap,
         scheme: &str,
         host: &str,
+        port: Option<u16>,
         trusted: &[String],
     ) -> Option<ShieldViolation> {
         if !self.shielded.matches_decoded(uri.path()) {
@@ -97,7 +98,9 @@ impl InspectionPaths {
             {
                 return Some(ShieldViolation::InvalidOrigin);
             }
-            if !same_site(origin_host, host, trusted) {
+            if origin.port_or_known_default() != effective_port(scheme, port)
+                || !same_site(origin_host, host, trusted)
+            {
                 return Some(ShieldViolation::ForeignOrigin);
             }
         }
@@ -128,7 +131,9 @@ impl InspectionPaths {
             {
                 return Some(ShieldViolation::InvalidReferer);
             }
-            if !same_site(referer_host, host, trusted) {
+            if referer.port_or_known_default() != effective_port(scheme, port)
+                || !same_site(referer_host, host, trusted)
+            {
                 return Some(ShieldViolation::ForeignReferer);
             }
         } else if method == Method::POST
@@ -140,6 +145,14 @@ impl InspectionPaths {
         }
         None
     }
+}
+
+fn effective_port(scheme: &str, port: Option<u16>) -> Option<u16> {
+    port.or(match scheme {
+        "http" => Some(80),
+        "https" => Some(443),
+        _ => None,
+    })
 }
 
 pub enum ShieldViolation {
@@ -348,6 +361,7 @@ mod tests {
                 &headers,
                 "https",
                 "api.example.org",
+                None,
                 &domains
             ),
             Some(ShieldViolation::MissingOrigin)
@@ -360,10 +374,28 @@ mod tests {
                     &headers,
                     "https",
                     "api.example.org",
+                    None,
                     &domains
                 )
                 .is_none()
         );
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://api.example.org:8443"),
+        );
+        assert!(matches!(
+            policy.shield(
+                &protected,
+                &Method::POST,
+                &headers,
+                "https",
+                "api.example.org",
+                None,
+                &domains
+            ),
+            Some(ShieldViolation::ForeignOrigin)
+        ));
+        headers.remove(header::ORIGIN);
         headers.insert(
             header::REFERER,
             HeaderValue::from_static("https://other-example.org/read"),
@@ -375,6 +407,7 @@ mod tests {
                 &headers,
                 "https",
                 "api.example.org",
+                None,
                 &domains
             ),
             Some(ShieldViolation::ForeignReferer)
@@ -391,6 +424,7 @@ mod tests {
                     &headers,
                     "https",
                     "api.example.org",
+                    None,
                     &domains
                 )
                 .is_none()
@@ -403,6 +437,7 @@ mod tests {
                 &headers,
                 "https",
                 "api.example.org",
+                None,
                 &domains
             ),
             Some(ShieldViolation::CrossSite)
