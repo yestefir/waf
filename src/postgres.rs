@@ -518,7 +518,7 @@ impl Database {
         threshold: i64,
     ) -> Result<Vec<BanCandidate>, sqlx::Error> {
         let pool = self.migrated_pool()?;
-        time::timeout(QUERY_TIMEOUT, sqlx::query_as::<_, (String, i64, Vec<String>, i64, i64)>(
+        time::timeout(Duration::from_secs(10), sqlx::query_as::<_, (String, i64, Vec<String>, i64, i64)>(
             "SELECT e.ip, count(*) AS count, COALESCE(array_agg(DISTINCT e.category), ARRAY[]::text[]),
              count(DISTINCT NULLIF(e.rule, '')), count(DISTINCT e.category)
              FROM waf_events e WHERE e.ts > now() - make_interval(hours => $1) AND e.action = 'blocked'
