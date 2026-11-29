@@ -25,7 +25,7 @@ pub fn load_config<T: DeserializeOwned>(directory: &Path) -> Result<T, Box<dyn s
                 )
             })?;
             decode_config::<T>(&defaults_path, &defaults)?;
-            install_default(&config, &defaults)?;
+            install_config(&config, &defaults)?;
             decode_config(&config, &read(&config)?)
         }
         Err(error) => Err(error.into()),
@@ -44,16 +44,20 @@ pub fn load_config_with_defaults<T: DeserializeOwned>(
 ) -> Result<T, Box<dyn std::error::Error>> {
     create_directory(directory)?;
     let config = directory.join("config.yml");
+    install_config(&config, defaults.as_bytes())?;
+    decode_config(&config, &read(&config)?)
+}
+
+fn install_config(config: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    match options.open(&config) {
-        Ok(mut file) => file.write_all(defaults.as_bytes())?,
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error.into()),
+    match options.open(config) {
+        Ok(mut file) => file.write_all(bytes),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error),
     }
-    decode_config(&config, &read(&config)?)
 }
 
 fn decode_config<T: DeserializeOwned>(
