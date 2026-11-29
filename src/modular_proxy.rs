@@ -644,6 +644,26 @@ impl<'a> Inspection<'a> {
     pub fn set_rules_version(&mut self, version: Option<u64>) {
         self.rules_version = version;
     }
+
+    pub fn response(
+        site: &'a str,
+        ip: IpAddr,
+        method: &str,
+        uri: &Uri,
+        version: Option<u64>,
+    ) -> Inspection<'a> {
+        Inspection {
+            site,
+            client_ip: ip,
+            method: method.to_owned(),
+            uri: uri
+                .path_and_query()
+                .map_or("/", |uri| uri.as_str())
+                .to_owned(),
+            header: Headers::default(),
+            rules_version: version,
+        }
+    }
 }
 
 impl Clients {

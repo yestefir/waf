@@ -12,6 +12,7 @@ use axum::{
     http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, Version, header},
     response::{IntoResponse, Response},
 };
+use bytes::BytesMut;
 use futures_util::{Stream, StreamExt, stream};
 use ipnet::IpNet;
 use reqwest::Url;
@@ -36,7 +37,7 @@ use crate::{
     rate_limit::{Limit, RateDecision, RateLimiter, client_key},
     reputation,
     rule_bank::RuleBank,
-    rules::{Exclusion, Rule, Scope},
+    rules::{Exclusion, Rule, RuleSet, Scope},
     upstream::{self, SendError, Upstreams, duration},
     visitors,
     websocket::{self, Handshake},
@@ -1666,6 +1667,7 @@ pub async fn handle(
     }
 
     let is_head = parts.method == Method::HEAD;
+    let request_user_agent = user_agent(&parts.headers).to_owned();
     let mut request = state
         .upstreams
         .client
@@ -1888,10 +1890,12 @@ pub async fn handle(
     }
     let response_type_inspectable =
         !ambiguous_response_content_type && response_content_type_inspectable(&headers);
+    let stream_kind = response_record_kind(&headers);
     if response_inspection_enabled
         && response_has_body
         && !ambiguous_response_content_type
         && response_streaming_content_type(&headers)
+        && (stream_kind.is_none() || encoded_response)
     {
         if state.mode == Mode::Block {
             return blocked(
@@ -1940,6 +1944,50 @@ pub async fn handle(
         && response_has_body
         && !encoded_response
         && response_inspectable(&headers);
+    let inspect_stream_response = response_inspection_enabled
+        && response_has_body
+        && !ambiguous_response_content_type
+        && !encoded_response
+        && stream_kind.is_some();
+    let response_carry_bytes = if inspect_stream_response {
+        let (width, unknown_version) = if modules.is_some() {
+            let (_, width, version) = module_rule_settings.unwrap_or_default();
+            (width, version.is_none())
+        } else {
+            (
+                rules.max_response_body_match_bytes_for(status.as_u16(), &scope),
+                false,
+            )
+        };
+        let unsupported_width = unknown_version
+            || width.is_none_or(|width| width > crate::rules::MAX_RULE_PATTERN_BYTES);
+        if unsupported_width {
+            if state.mode == Mode::Block {
+                return blocked(
+                    &audit,
+                    "rule-engine",
+                    "stream-response-rule-width-unknown",
+                    error(
+                        StatusCode::BAD_GATEWAY,
+                        "response stream rules cannot be inspected safely",
+                    ),
+                );
+            }
+            audit.record(
+                "rule-engine",
+                "stream-response-rule-width-unknown",
+                "high",
+                "monitored",
+                "response stream rule width is unknown; bounded overlap used",
+            );
+        }
+        width
+            .unwrap_or(crate::rules::MAX_RULE_PATTERN_BYTES)
+            .saturating_sub(1)
+            .min(crate::rules::MAX_RULE_PATTERN_BYTES.saturating_sub(1))
+    } else {
+        0
+    };
     let response_inspection_limit = state.limits.response_inspection_bytes;
     if inspect_response
         && response
@@ -1956,7 +2004,7 @@ pub async fn handle(
             ),
         );
     }
-    if !inspect_response {
+    if !inspect_response && !inspect_stream_response {
         drop(permits.3.take());
     }
     let mut upstream_stream = response.bytes_stream();
@@ -2041,49 +2089,86 @@ pub async fn handle(
         (Bytes::new(), Bytes::new())
     };
 
-    let response_stream = stream::iter(
-        [prefix, remainder]
-            .into_iter()
-            .filter(|bytes| !bytes.is_empty())
-            .map(Ok),
-    )
-    .chain(upstream_stream)
-    .map(move |chunk| {
-        let _permits = &permits;
-        chunk
-    });
     let response_stream: Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send + '_>> =
-        if let Some(deadline) = upload_deadline {
-            let input = Box::pin(response_stream.map(|item| item.map_err(std::io::Error::other)));
-            Box::pin(stream::unfold(
-                (input, deadline, false),
-                |(mut input, deadline, stopped)| async move {
-                    if stopped {
-                        return None;
-                    }
-                    let (item, stopped) = tokio::select! {
-                        biased;
-                        () = tokio::time::sleep_until(deadline) => (
-                            Some(Err(std::io::Error::new(
-                                std::io::ErrorKind::TimedOut,
-                                "upload timed out",
-                            ))),
-                            true,
-                        ),
-                        item = input.next() => (item, false),
-                    };
-                    item.map(|item| (item, (input, deadline, stopped)))
-                },
-            ))
+        if inspect_stream_response {
+            let scanner = ResponseRecordScanner {
+                input: Box::pin(stream::empty::<reqwest::Result<Bytes>>()),
+                kind: stream_kind.expect("stream response kind"),
+                chunk: Bytes::new(),
+                pending: BytesMut::new(),
+                carry: BytesMut::new(),
+                max_record_bytes: response_inspection_limit,
+                carry_bytes: response_carry_bytes,
+                finished: false,
+                matched: false,
+                rules: rules.clone(),
+                categories: state.categories.clone(),
+                exclusions: state.exclusions.clone(),
+                method: method.clone(),
+                uri: target_uri.clone(),
+                status,
+                site: site.site.name.clone(),
+                client_ip,
+                user_agent: request_user_agent,
+                mode: state.mode,
+                events: state.events.clone(),
+                challenge: state.challenge.clone(),
+                database: state.events.database.clone(),
+                modules: state.modules.clone(),
+                rules_version: module_rule_settings.and_then(|(_, _, version)| version),
+            };
+            let scanned = inspect_response_records(Box::pin(upstream_stream), scanner);
+            Box::pin(scanned.map(move |chunk| {
+                let _permits = &permits;
+                chunk
+            }))
         } else {
-            Box::pin(response_stream.map(|item| item.map_err(std::io::Error::other)))
+            let forwarded = stream::iter(
+                [prefix, remainder]
+                    .into_iter()
+                    .filter(|bytes| !bytes.is_empty())
+                    .map(Ok),
+            )
+            .chain(upstream_stream)
+            .map(move |chunk| {
+                let _permits = &permits;
+                chunk
+            });
+            Box::pin(forwarded.map(|item| item.map_err(std::io::Error::other)))
         };
+    let response_stream = if let Some(deadline) = upload_deadline {
+        let input = Box::pin(response_stream.map(|item| item.map_err(std::io::Error::other)));
+        Box::pin(stream::unfold(
+            (input, deadline, false),
+            |(mut input, deadline, stopped)| async move {
+                if stopped {
+                    return None;
+                }
+                let (item, stopped) = tokio::select! {
+                    biased;
+                    () = tokio::time::sleep_until(deadline) => (
+                        Some(Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "upload timed out",
+                        ))),
+                        true,
+                    ),
+                    item = input.next() => (item, false),
+                };
+                item.map(|item| (item, (input, deadline, stopped)))
+            },
+        )) as Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>>
+    } else {
+        response_stream
+    };
     let mut out = Response::new(Body::from_stream(response_stream));
     *out.status_mut() = status;
     strip_hop_headers(&mut headers);
     headers.insert("x-waf-site", site_header(site));
     *out.headers_mut() = headers;
-    audit.observe(challenge::Observation::Clean);
+    if !inspect_stream_response {
+        audit.observe(challenge::Observation::Clean);
+    }
     out
 }
 
@@ -2411,6 +2496,299 @@ fn response_has_content_encoding(headers: &HeaderMap) -> bool {
         return false;
     };
     !first.as_bytes().is_empty() || values.next().is_some()
+}
+
+#[derive(Clone, Copy)]
+enum ResponseRecordKind {
+    Sse,
+    Ndjson,
+    JsonSeq,
+}
+
+fn response_record_kind(headers: &HeaderMap) -> Option<ResponseRecordKind> {
+    match media_type(headers).as_str() {
+        "text/event-stream" => Some(ResponseRecordKind::Sse),
+        "application/x-ndjson" | "application/ndjson" => Some(ResponseRecordKind::Ndjson),
+        "application/json-seq" => Some(ResponseRecordKind::JsonSeq),
+        _ => None,
+    }
+}
+
+struct ResponseRecordScanner {
+    input: Pin<Box<dyn Stream<Item = reqwest::Result<Bytes>> + Send>>,
+    kind: ResponseRecordKind,
+    chunk: Bytes,
+    pending: BytesMut,
+    carry: BytesMut,
+    max_record_bytes: usize,
+    carry_bytes: usize,
+    finished: bool,
+    matched: bool,
+    rules: RuleSet,
+    categories: HashMap<String, bool>,
+    exclusions: Vec<Exclusion>,
+    method: Method,
+    uri: http::Uri,
+    status: StatusCode,
+    site: String,
+    client_ip: IpAddr,
+    user_agent: String,
+    mode: Mode,
+    events: Arc<Store>,
+    challenge: Option<Arc<challenge::Challenge>>,
+    database: Option<Arc<crate::postgres::Database>>,
+    modules: Option<Arc<Clients>>,
+    rules_version: Option<u64>,
+}
+
+impl ResponseRecordScanner {
+    fn event(&mut self, category: &str, rule: &str, severity: &str, action: &str) {
+        self.events.record_response_stream_rule(
+            &self.site,
+            self.client_ip,
+            self.method.as_str(),
+            self.uri.path(),
+            category,
+            rule,
+            severity,
+            action,
+            &self.user_agent,
+        );
+        if action == "blocked"
+            && let Some(challenge) = &self.challenge
+        {
+            challenge.observe(
+                &self.site,
+                self.client_ip,
+                challenge::Observation::Blocked,
+                self.database.as_deref(),
+            );
+        }
+        self.matched = true;
+    }
+
+    async fn inspect_record(&mut self, record: &Bytes) -> Result<(), std::io::Error> {
+        let mut sample = BytesMut::with_capacity(self.carry.len() + record.len());
+        sample.extend_from_slice(&self.carry);
+        sample.extend_from_slice(record);
+        let sample = sample.freeze();
+        let local_match = {
+            let scope = Scope::new(
+                &self.categories,
+                &self.exclusions,
+                &self.method,
+                self.uri.path(),
+            );
+            self.rules
+                .response_body(i64::from(self.status.as_u16()), record, &scope)
+                .or_else(|| {
+                    (!self.carry.is_empty())
+                        .then(|| {
+                            self.rules.response_body(
+                                i64::from(self.status.as_u16()),
+                                &sample,
+                                &scope,
+                            )
+                        })
+                        .flatten()
+                })
+                .map(|rule| {
+                    (
+                        rule.name.clone(),
+                        rule.category.clone(),
+                        rule.severity.clone(),
+                    )
+                })
+        };
+        if let Some((name, category, severity)) = local_match {
+            let action = if self.mode == Mode::Block {
+                "blocked"
+            } else {
+                "monitored"
+            };
+            self.event(&category, &name, &severity, action);
+            if self.mode == Mode::Block {
+                return Err(std::io::Error::other("response stream rule matched"));
+            }
+        }
+        if let Some(clients) = self.modules.clone() {
+            let inspection = Inspection::response(
+                &self.site,
+                self.client_ip,
+                self.method.as_str(),
+                &self.uri,
+                self.rules_version,
+            );
+            let result = clients
+                .windows(
+                    &inspection,
+                    SamplePhase::Response(self.status, &self.uri),
+                    record,
+                )
+                .await;
+            let result =
+                if matches!(&result, Ok(decision) if decision.allowed) && !self.carry.is_empty() {
+                    clients
+                        .windows(
+                            &inspection,
+                            SamplePhase::Response(self.status, &self.uri),
+                            &sample,
+                        )
+                        .await
+                } else {
+                    result
+                };
+            match result {
+                Ok(decision) if decision.allowed => {}
+                Ok(decision) => {
+                    let reason = decision
+                        .reason
+                        .as_deref()
+                        .unwrap_or("response-rule-matched");
+                    let (category, rule) =
+                        reason.split_once(':').unwrap_or(("rule-engine", reason));
+                    let action = if self.mode == Mode::Block {
+                        "blocked"
+                    } else {
+                        "monitored"
+                    };
+                    self.event(category, rule, "high", action);
+                    if self.mode == Mode::Block {
+                        return Err(std::io::Error::other("response stream rule matched"));
+                    }
+                }
+                Err(status) => {
+                    let action = if self.mode == Mode::Block {
+                        "blocked"
+                    } else {
+                        "monitored"
+                    };
+                    self.event(
+                        "rule-engine",
+                        "stream-inspection-unavailable",
+                        "high",
+                        action,
+                    );
+                    if self.mode == Mode::Block {
+                        return Err(std::io::Error::other(status));
+                    }
+                }
+            }
+        }
+        let keep = self.carry_bytes.min(sample.len());
+        self.carry.clear();
+        self.carry
+            .extend_from_slice(&sample[sample.len().saturating_sub(keep)..]);
+        Ok(())
+    }
+}
+
+fn response_record_end(kind: ResponseRecordKind, bytes: &[u8]) -> Option<usize> {
+    match kind {
+        ResponseRecordKind::Ndjson | ResponseRecordKind::JsonSeq => {
+            memchr::memchr(b'\n', bytes).map(|index| index + 1)
+        }
+        ResponseRecordKind::Sse => {
+            let mut start = 0;
+            while start < bytes.len() {
+                let offset = bytes[start..]
+                    .iter()
+                    .position(|byte| matches!(byte, b'\r' | b'\n'))?;
+                let end = start + offset;
+                let delimiter_end = if bytes[end] == b'\r' && bytes.get(end + 1) == Some(&b'\n') {
+                    end + 2
+                } else {
+                    end + 1
+                };
+                if start == end {
+                    return Some(delimiter_end);
+                }
+                start = delimiter_end;
+            }
+            None
+        }
+    }
+}
+
+fn inspect_response_records(
+    input: Pin<Box<dyn Stream<Item = reqwest::Result<Bytes>> + Send>>,
+    mut scanner: ResponseRecordScanner,
+) -> Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>> {
+    scanner.input = input;
+    Box::pin(stream::unfold(scanner, |mut scanner| async move {
+        if scanner.finished {
+            return None;
+        }
+        loop {
+            if let Some(end) = response_record_end(scanner.kind, &scanner.pending) {
+                if end > scanner.max_record_bytes {
+                    scanner.event("limit", "response-record-too-large", "high", "blocked");
+                    scanner.finished = true;
+                    return Some((
+                        Err(std::io::Error::other(
+                            "response stream record exceeds inspection limit",
+                        )),
+                        scanner,
+                    ));
+                }
+                let record = scanner.pending.split_to(end).freeze();
+                if let Err(error) = scanner.inspect_record(&record).await {
+                    scanner.finished = true;
+                    return Some((Err(error), scanner));
+                }
+                return Some((Ok(record), scanner));
+            }
+            if scanner.pending.len() > scanner.max_record_bytes {
+                scanner.event("limit", "response-record-too-large", "high", "blocked");
+                scanner.finished = true;
+                return Some((
+                    Err(std::io::Error::other(
+                        "response stream record exceeds inspection limit",
+                    )),
+                    scanner,
+                ));
+            }
+            if !scanner.chunk.is_empty() {
+                let room = scanner
+                    .max_record_bytes
+                    .saturating_add(1)
+                    .saturating_sub(scanner.pending.len());
+                let count = scanner.chunk.len().min(room);
+                scanner.pending.extend_from_slice(&scanner.chunk[..count]);
+                scanner.chunk = scanner.chunk.slice(count..);
+                continue;
+            }
+            match scanner.input.next().await {
+                Some(Ok(chunk)) => scanner.chunk = chunk,
+                Some(Err(error)) => {
+                    scanner.finished = true;
+                    return Some((Err(std::io::Error::other(error)), scanner));
+                }
+                None if !scanner.pending.is_empty() => {
+                    let record = scanner.pending.split().freeze();
+                    scanner.finished = true;
+                    if let Err(error) = scanner.inspect_record(&record).await {
+                        return Some((Err(error), scanner));
+                    }
+                    return Some((Ok(record), scanner));
+                }
+                None => {
+                    scanner.finished = true;
+                    if !scanner.matched
+                        && let Some(challenge) = &scanner.challenge
+                    {
+                        challenge.observe(
+                            &scanner.site,
+                            scanner.client_ip,
+                            challenge::Observation::Clean,
+                            scanner.database.as_deref(),
+                        );
+                    }
+                    return None;
+                }
+            }
+        }
+    }))
 }
 
 fn header_contains_ascii(headers: &HeaderMap, name: &HeaderName, needle: &str) -> bool {

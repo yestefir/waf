@@ -91,9 +91,15 @@ devam eder. Bir istek ve yanıtı aynı kural sürümüyle değerlendirilir.
   içinde kalıyorsa istemciye gönderilmeden önce taranır. Sınırı aşan yanıtlar
   `502` ile reddedilir. Eşleşme, upstream gövde ve başlıkları
   yerine genel bir 500 yanıtı üretir. `min_status` her kural için korunur.
-  SSE, NDJSON, JSON-seq ve multipart mixed akışları kayıt bazında taranmaz;
-  block kipinde 502 ile reddedilir, monitor kipinde uyarı kaydedilip aktarılır.
-  `paths.no_inspect` ile açıkça istisna verilebilir. İncelenebilir türdeki
+  SSE ve NDJSON akışları kayıt başına sınır içinde kural motorundan geçirilir.
+  Eşleşen kayıt block kipinde istemciye gönderilmeden akış kesilir; monitor
+  kipinde olay kaydedilip kayıt aktarılır. `response_inspection_bytes` kayıt
+  sınırıdır. Kural eşleşme genişliği bilinmiyorsa block kipinde akış başlamaz;
+  monitor kipinde sınırlı örtüşmeyle taranır. Aşırı büyük kayıt akışı keser.
+  JSON-seq akışları da kayıt bazında taranır. Multipart mixed akışları block
+  kipinde 502 alır; monitor kipinde uyarı kaydedilip aktarılır.
+  `paths.no_inspect` ile açıkça istisna verilebilir.
+  İncelenebilir türdeki
   yanıtlarda desteklenmeyen kodlama block kipinde 502 alır; monitor kipinde
   olay kaydedilip aktarılır. İkili yanıtlar içerik türünden dolayı taranmaz.
   Varsayılan olarak yanıt taraması yol ile atlanmaz. Reqwest gzip yanıtlarını
@@ -538,7 +544,7 @@ kapsar. Bilinçli davranış farkları ilgili aşamada belgelenir.
 | --- | --- | --- |
 | 1 | **İstemci IP’si.** Güvenilir proxy ve Cloudflare önceliği, birden çok forwarding alanı, hatalı zincir, IPv6 ve eşin güven sınırı. IP filtresi, kota ve upstream aynı adresi kullanır. | Tamamlandı |
 | 2 | **Proxy uyumluluğu.** Siteye özel `allowed_paths`, WebSocket route/upstream ve prefix davranışı, giriş TLS’i, bağlantı havuzu, okuma/yazma ve yükleme zaman aşımı. Kabulde SSE/WebSocket ve yükleme akışlarıyla eşzamanlılık sınırı korunur. | Uygulandı. Havuz, HTTP/1.1 boşta bekleme ve yazma davranışı farkları yukarıda belgeli. |
-| 3 | **Rota, kural ve gövde politikaları.** Private/shielded/static/no-inspect sınıfları, monitor/block, kategori ve hedef istisnaları, Next.js, site kural ekleri, geçersiz değişiklikte önceki seti koruyan canlı yenileme, JSON ve multipart akış denetimi. Kabulde erken upstream yanıtı, gövde sınırında bölünen metin ve büyük dosya belleği sınanır. | Monitor/block, istisnalar, no-inspect, site kural ekleri, canlı yenileme, Next.js, shield başlık denetimi, gövde, multipart ve doğrudan yüklenen ZIP taraması, JS/CSS/RSC yanıt taraması uygulandı. Clearance sürekli challenge politikasında shield erişimine bağlandı. Private/static sınıflarının kalan kullanım yerleri incelenecek. |
+| 3 | **Rota, kural ve gövde politikaları.** Private/shielded/static/no-inspect sınıfları, monitor/block, kategori ve hedef istisnaları, Next.js, site kural ekleri, geçersiz değişiklikte önceki seti koruyan canlı yenileme, JSON ve multipart akış denetimi. Kabulde erken upstream yanıtı, gövde sınırında bölünen metin ve büyük dosya belleği sınanır. | Monitor/block, istisnalar, no-inspect, site kural ekleri, canlı yenileme, Next.js, shield başlık denetimi, gövde, multipart ve doğrudan yüklenen ZIP taraması, JS/CSS/RSC yanıt taraması, SSE/NDJSON/JSON-seq kayıt taraması uygulandı. Clearance sürekli challenge politikasında shield erişimine bağlandı. Private/static sınıflarının kalan kullanım yerleri incelenecek. |
 | 4 | **Hız sınırı uyumluluğu.** Path/metot/başlık profilleri, statik okuma kotası, kademeli ban ve ban görünümü. Redis ve bellek kotaları ile belgelenen kesinti politikası iki replikada doğrulanır. | Profiller, statik kota, ban artışı, isteğe bağlı yerel fallback ve yetkili aktif ban görünümü uygulandı. |
 | 5 | **Olaylar ve kalıcı durum.** Olay/audit şeması, PostgreSQL migrasyonları, saklama ve geçmiş sorguları, Redis durum sözleşmeleri, readiness ve Prometheus. Kabulde gerçek veritabanı, yeniden başlatma ve iki replika üzerinde olay görünürlüğü doğrulanır. | Olaylar, JSONL, PostgreSQL geçmişi ve saklama, paylaşılan sayaçlar, kalıcı kural sürümü, Redis durum deposu, bağımlılık readiness’i ve Prometheus uygulandı. |
 | 6 | **Güven ve ziyaretçi kimliği.** IP itibarı ve otomatik/manuel ban, paylaşılan IP listeleri, doğrulanmış crawler, GeoIP, imzalı istemci beyanı ve doğrulama callback’i. Kabulde sahte kimlik reddi ve kesinti sonrası tutarlılık doğrulanır. | PostgreSQL banları, paylaşılan listeler, yerel ban/olay geçmişi kanıtı, crawler doğrulaması, GeoIP, imzalı başlık, ilk görülme kaydı, kimlik callback’i ve kimlik veya temiz ziyaretçi geçmişine dayanan challenge muafiyeti eklendi. |

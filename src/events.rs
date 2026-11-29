@@ -369,6 +369,36 @@ impl Store {
         });
     }
 
+    pub fn record_response_stream_rule(
+        &self,
+        site: &str,
+        ip: IpAddr,
+        method: &str,
+        path: &str,
+        category: &str,
+        rule: &str,
+        severity: &str,
+        action: &str,
+        user_agent: &str,
+    ) {
+        self.add(Event {
+            id: 0,
+            time: OffsetDateTime::now_utc()
+                .format(&Rfc3339)
+                .unwrap_or_default(),
+            site: site.into(),
+            ip: ip.to_string(),
+            method: method.into(),
+            path: path.into(),
+            category: category.into(),
+            rule: rule.into(),
+            severity: severity.into(),
+            action: action.into(),
+            user_agent: user_agent.into(),
+            detail: "stage=response-stream".into(),
+        });
+    }
+
     fn add(&self, mut event: Event) {
         event.time = truncate(&event.time);
         event.site = truncate(&event.site);

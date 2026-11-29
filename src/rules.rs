@@ -2689,6 +2689,21 @@ impl RuleSet {
         })
     }
 
+    pub fn max_response_body_match_bytes_for(
+        &self,
+        status: u16,
+        scope: &Scope<'_>,
+    ) -> Option<usize> {
+        self.responses
+            .iter()
+            .filter(|rule| status >= rule.min_status && scope.permits(rule, None))
+            .fold(Some(0), |maximum, rule| {
+                maximum
+                    .zip(rule.maximum_match_bytes)
+                    .map(|(left, right)| left.max(right))
+            })
+    }
+
     pub fn request_body(&self, body: &[u8], media: &str, scope: &Scope<'_>) -> Option<&Rule> {
         let text = inspectable_text(body, media);
         let decoded = decode(&text);
