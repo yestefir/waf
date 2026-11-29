@@ -158,3 +158,4 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 - Reputation modülünün admin ban ekleme/silme peer çağrıları eski Go admin’in varsayılan 5 saniye backend timeout’uyla hizalandı; proxy skor timeout’u değişmedi.
 - Reputation list/ban/remove backend işlemlerinde Go’daki dahili 5 saniyelik sınır, uzun caller deadline’larıyla da korunuyor.
 - Reputation startup ban preflight’i ve worker başlatma aralığı Host cancellation’ında Go gibi `Canceled` döndürüyor.
+- Reputation otomatik taramasında tekil ban yazım hatası Go gibi IP bazlı uyarıyla kaydediliyor ve sonraki adaylar işlenmeye devam ediyor.

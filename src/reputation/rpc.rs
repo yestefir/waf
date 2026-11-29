@@ -515,10 +515,17 @@ impl Service {
                     candidate.unique_rules,
                     &candidate.categories,
                 );
-                let expiry = tokio::select! {
+                let result = tokio::select! {
                     biased;
                     () = cancel.cancelled() => return Ok(()),
-                    result = self.ban(None, &candidate.ip, &reason, "auto", self.policy.ban_hours) => result?,
+                    result = self.ban(None, &candidate.ip, &reason, "auto", self.policy.ban_hours) => result,
+                };
+                let expiry = match result {
+                    Ok(expiry) => expiry,
+                    Err(status) => {
+                        tracing::warn!(ip = %candidate.ip, %status, "automatic reputation ban write failed");
+                        continue;
+                    }
                 };
                 let mut bans = self.bans.lock().await;
                 bans.bans.insert(candidate.ip.clone(), expiry);
