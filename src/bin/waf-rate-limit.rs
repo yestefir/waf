@@ -9,22 +9,25 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Value, json, value::RawValue};
 use tokio::time::MissedTickBehavior;
 use tonic::Status;
-use waf::module::{self, Client, Hooks, Manifest};
+use waf::module::{self, CallContext, Client, Hooks, Manifest, Request};
 
 const SHARDS: usize = 64;
 const BUCKETS_PER_SHARD: usize = 250_000_usize.div_ceil(SHARDS);
 const REDIS_MAX_TTL_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 struct Config {
+    #[serde(deserialize_with = "null_f64_default")]
     requests_per_second: f64,
+    #[serde(deserialize_with = "null_f64_default")]
     burst: f64,
-    ban_seconds: u64,
+    #[serde(deserialize_with = "null_i64_default")]
+    ban_seconds: i64,
 }
 
 impl Config {
@@ -39,6 +42,20 @@ impl Config {
         }
         Ok(())
     }
+}
+
+fn null_f64_default<'de, D>(deserializer: D) -> Result<f64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<f64>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn null_i64_default<'de, D>(deserializer: D) -> Result<i64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<i64>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 struct Bucket {
@@ -64,6 +81,7 @@ struct Limiter {
     redis: OnceLock<Client>,
     redis_errors: AtomicU64,
     last_warning: Mutex<Option<Instant>>,
+    janitor: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl Limiter {
@@ -71,11 +89,12 @@ impl Limiter {
         Self {
             hash: RandomState::new(),
             shards: std::array::from_fn(|_| Mutex::default()),
-            ban: Duration::from_secs(config.ban_seconds),
+            ban: Duration::from_secs(config.ban_seconds as u64),
             shared: SharedWindow::new(&config),
             redis: OnceLock::new(),
             redis_errors: AtomicU64::new(0),
             last_warning: Mutex::new(None),
+            janitor: Mutex::new(None),
             config,
         }
     }
@@ -108,7 +127,7 @@ impl Limiter {
             return None;
         }
         bucket.last_ban = Some(now);
-        Some(self.config.ban_seconds)
+        Some(self.config.ban_seconds as u64)
     }
 
     fn evict(&self, buckets: &mut HashMap<String, Bucket>, now: Instant) {
@@ -143,24 +162,41 @@ impl Limiter {
         }
     }
 
-    async fn inspect(&self, input: Value) -> Result<Decision, Status> {
-        let request: Inspect = serde_json::from_value(input)
-            .map_err(|_| Status::invalid_argument("site and client_ip required"))?;
+    async fn inspect(
+        &self,
+        input: Box<RawValue>,
+        context: CallContext,
+    ) -> Result<Decision, Status> {
+        if context.is_cancelled() {
+            return Err(
+                if context
+                    .deadline()
+                    .is_some_and(|deadline| deadline <= Instant::now())
+                {
+                    Status::deadline_exceeded("context deadline exceeded")
+                } else {
+                    Status::cancelled("context canceled")
+                },
+            );
+        }
+        let request = serde_json::from_str::<Option<Request>>(input.get())
+            .map_err(|error| Status::unknown(error.to_string()))?
+            .unwrap_or_default();
         if request.site.is_empty() || request.client_ip.parse::<IpAddr>().is_err() {
-            return Err(Status::invalid_argument("site and client_ip required"));
+            return Err(Status::unknown("site and client_ip required"));
         }
         let key = format!("{}/{}", request.site, request.client_ip);
         if let Some(retry) = self.local_retry_after(&key, Instant::now()) {
             return Ok(Decision::limited(retry));
         }
         if let Some(redis) = self.redis.get() {
-            match self.shared.exceeded(redis, &key).await {
+            match self.shared.exceeded(redis, &key, &context).await {
                 Ok(true) => {
                     let mut buckets = self.shard(&key).lock().expect("rate limit shard");
                     if let Some(bucket) = buckets.get_mut(&key) {
                         bucket.last_ban = Some(Instant::now());
                     }
-                    return Ok(Decision::limited(self.config.ban_seconds));
+                    return Ok(Decision::limited(self.config.ban_seconds as u64));
                 }
                 Ok(false) => {}
                 Err(error) => self.record_redis_failure(error.code()),
@@ -219,7 +255,12 @@ impl SharedWindow {
         }
     }
 
-    async fn exceeded(&self, redis: &Client, key: &str) -> Result<bool, Status> {
+    async fn exceeded(
+        &self,
+        redis: &Client,
+        key: &str,
+        context: &CallContext,
+    ) -> Result<bool, Status> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| Status::internal("invalid system clock"))?;
@@ -231,7 +272,8 @@ impl SharedWindow {
         }
         let slot = now.as_secs() / self.seconds;
         let reply: Increment = redis
-            .call(
+            .call_with_context(
+                context,
                 "redis.increment",
                 json!({"key": format!("ratelimit/{key}/{slot}"), "delta": 1, "ttl_ms": ttl_ms}),
             )
@@ -245,13 +287,7 @@ struct Increment {
     value: i64,
 }
 
-#[derive(Deserialize)]
-struct Inspect {
-    site: String,
-    client_ip: String,
-}
-
-#[derive(Default, Serialize)]
+#[derive(Deserialize, Default, Serialize)]
 struct Decision {
     allowed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -298,18 +334,20 @@ async fn main() -> std::process::ExitCode {
         config.validate()?;
         let limiter = Arc::new(Limiter::new(config));
         let inspection = limiter.clone();
-        host.handle("request.inspect", move |input| {
+        host.handle_raw_with_context("request.inspect", move |context, input| {
             let inspection = inspection.clone();
-            async move { inspection.inspect(input).await }
+            async move { inspection.inspect(input, context).await }
         })?;
         let status = limiter.clone();
         host.handle("rate-limit.status", move |_| {
             let status = status.clone();
             async move { Ok(status.status()) }
         })?;
+        let start_limiter = limiter.clone();
+        let stop_limiter = limiter.clone();
         Ok(Hooks {
             start: Some(Arc::new(move |host| {
-                let limiter = limiter.clone();
+                let limiter = start_limiter.clone();
                 Box::pin(async move {
                     if let Some(redis) = host.optional_service("redis")? {
                         limiter
@@ -318,7 +356,8 @@ async fn main() -> std::process::ExitCode {
                             .map_err(|_| Status::internal("rate limiter already configured"))?;
                     }
                     let cancel = host.context();
-                    tokio::spawn(async move {
+                    let task_limiter = limiter.clone();
+                    let task = tokio::spawn(async move {
                         let period = Duration::from_secs(30);
                         let mut ticker =
                             tokio::time::interval_at(tokio::time::Instant::now() + period, period);
@@ -326,10 +365,22 @@ async fn main() -> std::process::ExitCode {
                         loop {
                             tokio::select! {
                                 _ = cancel.cancelled() => break,
-                                _ = ticker.tick() => limiter.prune(Instant::now()),
+                                _ = ticker.tick() => task_limiter.prune(Instant::now()),
                             }
                         }
                     });
+                    *limiter.janitor.lock().expect("rate limiter janitor") = Some(task);
+                    Ok(())
+                })
+            })),
+            stop: Some(Arc::new(move |_| {
+                let limiter = stop_limiter.clone();
+                Box::pin(async move {
+                    let task = limiter.janitor.lock().expect("rate limiter janitor").take();
+                    if let Some(task) = task {
+                        task.await
+                            .map_err(|_| Status::internal("rate limiter task failed"))?;
+                    }
                     Ok(())
                 })
             })),
