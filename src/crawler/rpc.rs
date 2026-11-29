@@ -7,7 +7,10 @@ use std::{
 };
 
 use ipnet::IpNet;
-use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{IgnoredAny, MapAccess, Visitor},
+};
 use serde_json::json;
 use tokio::sync::watch;
 use tonic::Status;
@@ -64,21 +67,54 @@ impl Settings {
     }
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default)]
+#[derive(Default)]
 struct Request {
-    #[serde(deserialize_with = "null_default")]
     ip: String,
-    #[serde(deserialize_with = "null_default")]
     user_agent: String,
 }
 
-fn null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
-where
-    D: Deserializer<'de>,
-    T: DeserializeOwned + Default,
-{
-    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+impl<'de> Deserialize<'de> for Request {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct RequestVisitor;
+
+        impl<'de> Visitor<'de> for RequestVisitor {
+            type Value = Request;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a crawler verification request")
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(Request::default())
+            }
+
+            fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+            where
+                M: MapAccess<'de>,
+            {
+                let mut request = Request::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    if key.eq_ignore_ascii_case("ip") {
+                        if let Some(value) = map.next_value::<Option<String>>()? {
+                            request.ip = value;
+                        }
+                    } else if key.eq_ignore_ascii_case("user_agent") {
+                        if let Some(value) = map.next_value::<Option<String>>()? {
+                            request.user_agent = value;
+                        }
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(request)
+            }
+        }
+
+        deserializer.deserialize_any(RequestVisitor)
+    }
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -138,7 +174,7 @@ async fn verify<'a>(
     let ip = request
         .ip
         .parse::<IpAddr>()
-        .map_err(|_| Status::invalid_argument("invalid IP address"))?
+        .map_err(|_| Status::unknown("invalid IP address"))?
         .to_canonical();
     let ai = ai_crawler(ua);
     let scrape = scraper(ua);
@@ -170,11 +206,20 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
         let config = settings.config()?;
         let verifier = Verifier::open(&config, None)?.ok_or("crawler unavailable")?;
         let inspection = verifier.clone();
-        host.handle("crawler.verify", move |value| {
+        host.handle_raw_with_context("crawler.verify", move |context, input| {
             let verifier = inspection.clone();
             async move {
-                let request = serde_json::from_value::<Option<Request>>(value)
-                    .map_err(|_| Status::invalid_argument("invalid crawler verification request"))?
+                if context
+                    .deadline()
+                    .is_some_and(|deadline| deadline <= std::time::Instant::now())
+                {
+                    return Err(Status::deadline_exceeded("context deadline exceeded"));
+                }
+                if context.is_cancelled() {
+                    return Err(Status::cancelled("context canceled"));
+                }
+                let request = serde_json::from_str::<Option<Request>>(input.get())
+                    .map_err(|_| Status::unknown("invalid crawler verification request"))?
                     .unwrap_or_default();
                 serde_json::to_value(verify(&verifier, &request).await?)
                     .map_err(|_| Status::internal("invalid crawler result"))
