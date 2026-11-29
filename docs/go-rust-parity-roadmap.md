@@ -151,3 +151,4 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 - Modular proxy Stop hook’u Go gibi caller cancellation/deadline’ında server task’ini kapatıyor.
 - Modular proxy shutdown sırasında WebSocket tunnel’ları Go gibi Host.Stop cancellation’ında kapatılıyor.
 - Reputation worker Stop beklemesi Go gibi caller cancellation/deadline’ını izliyor.
+- REST API Stop hook’u deadlinesız caller cancellation’ını Go gibi `Canceled`, deadline’ı `DeadlineExceeded` döndürüyor.

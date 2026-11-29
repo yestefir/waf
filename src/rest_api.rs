@@ -980,7 +980,11 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                             () = context.cancelled() => {
                                 task.abort();
                                 let _ = task.await;
-                                Err(Status::deadline_exceeded("context deadline exceeded"))
+                                Err(if context.deadline().is_some_and(|deadline| deadline <= std::time::Instant::now()) {
+                                    Status::deadline_exceeded("context deadline exceeded")
+                                } else {
+                                    Status::cancelled("context canceled")
+                                })
                             }
                         }
                     } else {
