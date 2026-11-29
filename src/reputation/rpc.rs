@@ -542,7 +542,7 @@ impl Service {
             result = self.refresh() => result,
         };
         if let Err(status) = refresh_result {
-            tracing::debug!(code = %status.code(), "reputation background check failed");
+            tracing::warn!(%status, "reputation: aktif banlar yüklenemedi");
         }
         if self.policy.auto_ban {
             let scan_result = tokio::select! {
@@ -551,7 +551,7 @@ impl Service {
                 result = self.scan(&cancel) => result,
             };
             if let Err(status) = scan_result {
-                tracing::debug!(code = %status.code(), "reputation background check failed");
+                tracing::warn!(%status, "reputation: aday taraması başarısız");
             }
         }
         let now = tokio::time::Instant::now();
@@ -560,14 +560,19 @@ impl Service {
         scan.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            let result = tokio::select! {
+            tokio::select! {
                 biased;
                 () = cancel.cancelled() => return,
-                _ = refresh.tick() => self.refresh().await,
-                _ = scan.tick(), if self.policy.auto_ban => self.scan(&cancel).await,
-            };
-            if let Err(status) = result {
-                tracing::debug!(code = %status.code(), "reputation background check failed");
+                _ = refresh.tick() => {
+                    if let Err(status) = self.refresh().await {
+                        tracing::warn!(%status, "reputation: aktif banlar yüklenemedi");
+                    }
+                }
+                _ = scan.tick(), if self.policy.auto_ban => {
+                    if let Err(status) = self.scan(&cancel).await {
+                        tracing::warn!(%status, "reputation: aday taraması başarısız");
+                    }
+                }
             }
         }
     }
