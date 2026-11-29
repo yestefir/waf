@@ -3,7 +3,7 @@ use std::{
     error::Error,
     ffi::OsString,
     net::{IpAddr, SocketAddr},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 use ipnet::IpNet;
@@ -206,6 +206,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
         let config = settings.config()?;
         let verifier = Verifier::open(&config, None)?.ok_or("crawler unavailable")?;
         let inspection = verifier.clone();
+        let refresh_ranges = config.refresh_ranges;
         host.handle_raw_with_context("crawler.verify", move |context, input| {
             let verifier = inspection.clone();
             async move {
@@ -225,18 +226,42 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                     .map_err(|_| Status::internal("invalid crawler result"))
             }
         })?;
+        let refresh_task = Arc::new(Mutex::new(None::<tokio::task::JoinHandle<()>>));
+        let start_task = refresh_task.clone();
+        let stop_task = refresh_task.clone();
         Ok(Hooks {
             start: Some(Arc::new(move |host| {
                 let verifier = verifier.clone();
-                Box::pin(async move {
-                    let cancel = host.context();
+                let task = refresh_ranges.then(|| {
                     tokio::spawn(async move {
+                        let cancel = host.context();
                         let (_sender, stop) = watch::channel(false);
                         tokio::select! {
                             () = cancel.cancelled() => {}
                             () = verifier.published.run(stop) => {}
                         }
-                    });
+                    })
+                });
+                *start_task.lock().expect("crawler refresh task") = task;
+                Box::pin(async move {
+                    Ok(())
+                })
+            })),
+            stop_with_context: Some(Arc::new(move |_host, context| {
+                let task = stop_task.lock().expect("crawler refresh task").take();
+                Box::pin(async move {
+                    if let Some(task) = task {
+                        tokio::select! {
+                            result = task => result.map_err(|_| Status::internal("crawler range refresh failed"))?,
+                            () = context.cancelled() => {
+                                return Err(if context.deadline().is_some_and(|deadline| deadline <= std::time::Instant::now()) {
+                                    Status::deadline_exceeded("context deadline exceeded")
+                                } else {
+                                    Status::cancelled("context canceled")
+                                });
+                            }
+                        }
+                    }
                     Ok(())
                 })
             })),
