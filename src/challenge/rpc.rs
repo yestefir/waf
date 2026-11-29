@@ -497,7 +497,10 @@ impl Service {
                 if requested.len() > 256 {
                     return Err(Status::unknown("too many sites requested"));
                 }
-                let sites = self.challenge.site_states(&requested).await?;
+                let sites = self
+                    .challenge
+                    .site_states_with_context(&requested, Some(context))
+                    .await?;
                 return Ok(json!({"sites": sites}));
             }
             "challenge.site.set" => {
@@ -515,18 +518,20 @@ impl Service {
                 }
                 let updated = if self.gear.is_some() {
                     self.challenge
-                        .update_site(&change.site, change.enabled)
+                        .update_site_with_context(&change.site, change.enabled, Some(context))
                         .await
                         .map(Some)
                 } else {
-                    self.challenge.set_site(&change.site, change.enabled).await
+                    self.challenge
+                        .set_site_with_context(&change.site, change.enabled, Some(context))
+                        .await
                 };
                 if updated?.is_none() {
                     return Err(Status::unknown("challenge site update refused"));
                 }
                 let sites = self
                     .challenge
-                    .site_states(std::slice::from_ref(&change.site))
+                    .site_states_with_context(std::slice::from_ref(&change.site), Some(context))
                     .await?;
                 return Ok(json!({"sites": sites}));
             }
@@ -649,7 +654,12 @@ impl Service {
         {
             return Err(Status::unknown("verification body exceeds 64 KiB"));
         }
-        if gateway && !self.challenge.enabled_for(&input.site).await {
+        if gateway
+            && !self
+                .challenge
+                .enabled_for_with_context(&input.site, Some(context))
+                .await
+        {
             return Ok(json!({"allowed": true}));
         }
         let decision = self

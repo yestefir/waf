@@ -35,7 +35,7 @@ use serde::{
 };
 use time::OffsetDateTime;
 use tokio::sync::Semaphore;
-use waf::redis_state;
+use waf::{module::CallContext, redis_state};
 
 use crate::{page_assets, path_policy::AllowedPaths, postgres::Database};
 
@@ -725,8 +725,16 @@ impl Challenge {
     }
 
     pub async fn enabled_for(&self, site: &str) -> bool {
+        self.enabled_for_with_context(site, None).await
+    }
+
+    pub async fn enabled_for_with_context(
+        &self,
+        site: &str,
+        context: Option<&CallContext>,
+    ) -> bool {
         self.overrides
-            .snapshot()
+            .snapshot(context)
             .await
             .ok()
             .and_then(|values| values.get(site).copied())
@@ -831,7 +839,19 @@ impl Challenge {
         &self,
         requested: &[String],
     ) -> Result<BTreeMap<String, SiteState>, tonic::Status> {
-        let overrides = self.overrides.snapshot().await.map_err(sites::rpc_status)?;
+        self.site_states_with_context(requested, None).await
+    }
+
+    pub async fn site_states_with_context(
+        &self,
+        requested: &[String],
+        context: Option<&CallContext>,
+    ) -> Result<BTreeMap<String, SiteState>, tonic::Status> {
+        let overrides = self
+            .overrides
+            .snapshot(context)
+            .await
+            .map_err(sites::rpc_status)?;
         Ok(self
             .sites
             .keys()
@@ -851,18 +871,30 @@ impl Challenge {
         site: &str,
         enabled: Option<bool>,
     ) -> Result<Option<SiteState>, tonic::Status> {
-        if enabled == Some(true) && self.adaptive.is_none() && !self.always_for(site) {
-            return Ok(None);
-        }
-        self.update_site(site, enabled).await.map(Some)
+        self.set_site_with_context(site, enabled, None).await
     }
 
-    async fn update_site(
+    pub async fn set_site_with_context(
         &self,
         site: &str,
         enabled: Option<bool>,
+        context: Option<&CallContext>,
+    ) -> Result<Option<SiteState>, tonic::Status> {
+        if enabled == Some(true) && self.adaptive.is_none() && !self.always_for(site) {
+            return Ok(None);
+        }
+        self.update_site_with_context(site, enabled, context)
+            .await
+            .map(Some)
+    }
+
+    pub async fn update_site_with_context(
+        &self,
+        site: &str,
+        enabled: Option<bool>,
+        context: Option<&CallContext>,
     ) -> Result<SiteState, tonic::Status> {
-        if let Err(error) = self.overrides.set(site, enabled).await {
+        if let Err(error) = self.overrides.set(context, site, enabled).await {
             tracing::debug!(%error, %site, "challenge site update failed");
             return Err(sites::rpc_status(error));
         }

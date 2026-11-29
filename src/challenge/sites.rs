@@ -12,6 +12,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use tonic::Status;
+use waf::module::CallContext;
 
 use crate::path_policy::AllowedPaths;
 
@@ -86,7 +87,7 @@ impl SiteOverrides {
         })
     }
 
-    pub async fn snapshot(&self) -> Result<Arc<Overrides>, Error> {
+    pub async fn snapshot(&self, context: Option<&CallContext>) -> Result<Arc<Overrides>, Error> {
         let mut cached = self.cached.lock().await;
         if cached.checked.is_none_or(|at| at.elapsed() >= CACHE) {
             match &self.backend {
@@ -97,7 +98,7 @@ impl SiteOverrides {
                     }
                     Err(error) => tracing::debug!(%error, "challenge site overrides unavailable"),
                 },
-                Backend::Redis(redis) => match read_redis(redis).await {
+                Backend::Redis(redis) => match read_redis(redis, context).await {
                     Ok((raw, values)) => {
                         let has_values = !values.is_empty();
                         cached.values = Some(Arc::new(values));
@@ -105,8 +106,7 @@ impl SiteOverrides {
                         if has_values
                             && let Some(raw) = raw
                             && cached.refreshed.is_none_or(|at| at.elapsed() >= REFRESH)
-                            && redis
-                                .compare_and_swap(KEY, Some(&raw), &raw, TTL)
+                            && compare_and_swap(redis, context, Some(&raw), &raw, TTL)
                                 .await
                                 .unwrap_or(false)
                         {
@@ -125,7 +125,12 @@ impl SiteOverrides {
             .ok_or_else(|| "challenge site overrides unavailable".into())
     }
 
-    pub async fn set(&self, site: &str, enabled: Option<bool>) -> Result<(), Error> {
+    pub async fn set(
+        &self,
+        context: Option<&CallContext>,
+        site: &str,
+        enabled: Option<bool>,
+    ) -> Result<(), Error> {
         let mut cached = self.cached.lock().await;
         let values = match &self.backend {
             Backend::File(file) => {
@@ -136,13 +141,10 @@ impl SiteOverrides {
             Backend::Redis(redis) => {
                 let mut saved = None;
                 for _ in 0..8 {
-                    let (old, values) = read_redis(redis).await?;
+                    let (old, values) = read_redis(redis, context).await?;
                     let values = updated(values, site, enabled)?;
                     let next = serde_json::to_string(&values)?;
-                    if redis
-                        .compare_and_swap(KEY, old.as_deref(), &next, TTL)
-                        .await?
-                    {
+                    if compare_and_swap(redis, context, old.as_deref(), &next, TTL).await? {
                         saved = Some(values);
                         break;
                     }
@@ -177,14 +179,37 @@ fn decode(raw: &[u8]) -> Result<Overrides, Error> {
     Ok(serde_json::from_slice(raw)?)
 }
 
-async fn read_redis(redis: &Storage) -> Result<(Option<String>, Overrides), Error> {
-    let raw = redis.get(KEY).await?;
+async fn read_redis(
+    redis: &Storage,
+    context: Option<&CallContext>,
+) -> Result<(Option<String>, Overrides), Error> {
+    let raw = match context {
+        Some(context) => redis.get_with_context(context, KEY).await?,
+        None => redis.get(KEY).await?,
+    };
     let values = raw
         .as_ref()
         .map(|raw| decode(raw.as_bytes()))
         .transpose()?
         .unwrap_or_default();
     Ok((raw, values))
+}
+
+async fn compare_and_swap(
+    redis: &Storage,
+    context: Option<&CallContext>,
+    expected: Option<&str>,
+    value: &str,
+    ttl: Duration,
+) -> Result<bool, Error> {
+    match context {
+        Some(context) => {
+            redis
+                .compare_and_swap_with_context(context, KEY, expected, value, ttl)
+                .await
+        }
+        None => redis.compare_and_swap(KEY, expected, value, ttl).await,
+    }
 }
 
 fn read_file(path: &Path) -> Result<Overrides, Error> {

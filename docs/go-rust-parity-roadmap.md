@@ -129,3 +129,4 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 - SDK event delivery’da Go gibi handler yokluğu abonelik doğrulamasından önce `Unimplemented` döndürüyor.
 - SDK envelope’ında eksik `payload`, açık `null`’dan ayrılıyor; configure ve event delivery Go’nun decode hata sırasını koruyor.
 - Identity dependency çağrıları caller deadline’ını korurken deadline yoksa Go SDK’nın 5 saniyelik varsayılanını kullanıyor.
+- Challenge site override Redis okuma/yazmaları caller cancellation ve deadline’ını taşıyor.
