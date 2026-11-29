@@ -234,59 +234,135 @@ fn reject_unknown_fields(
     Ok(())
 }
 
-fn requirements_value<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    Option::<Value>::deserialize(deserializer)?
-        .map(|value| {
-            serde_json::from_value::<ModuleRequirement>(value)
-                .and_then(serde_json::to_value)
-                .map_err(serde::de::Error::custom)
-        })
-        .transpose()
+#[derive(Clone, Default, Serialize, PartialEq, Eq)]
+pub struct Manifest {
+    pub id: String,
+    pub version: String,
+    pub protocol: i64,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub requires: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub optional: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub subscriptions: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requirements: Option<Value>,
 }
 
-#[derive(Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(default)]
-pub struct Manifest {
-    #[serde(deserialize_with = "null_string")]
-    pub id: String,
-    #[serde(deserialize_with = "null_string")]
-    pub version: String,
-    #[serde(deserialize_with = "null_i64")]
-    pub protocol: i64,
-    #[serde(
-        deserialize_with = "null_string",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub description: String,
-    #[serde(
-        deserialize_with = "nullable_strings",
-        skip_serializing_if = "Vec::is_empty"
-    )]
-    pub capabilities: Vec<String>,
-    #[serde(
-        deserialize_with = "nullable_map",
-        skip_serializing_if = "BTreeMap::is_empty"
-    )]
-    pub requires: BTreeMap<String, String>,
-    #[serde(
-        deserialize_with = "nullable_map",
-        skip_serializing_if = "BTreeMap::is_empty"
-    )]
-    pub optional: BTreeMap<String, String>,
-    #[serde(
-        deserialize_with = "nullable_strings",
-        skip_serializing_if = "Vec::is_empty"
-    )]
-    pub subscriptions: Vec<String>,
-    #[serde(
-        default,
-        deserialize_with = "requirements_value",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub requirements: Option<Value>,
+impl<'de> Deserialize<'de> for Manifest {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct ManifestVisitor;
+
+        impl<'de> Visitor<'de> for ManifestVisitor {
+            type Value = Manifest;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a module manifest object")
+            }
+
+            fn visit_unit<E>(self) -> Result<Manifest, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(Manifest::default())
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Manifest, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut manifest = Manifest::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    if key.eq_ignore_ascii_case("id") {
+                        decode_string_field(
+                            map.next_value::<Box<RawValue>>()?.as_ref(),
+                            &mut manifest.id,
+                        )?;
+                    } else if key.eq_ignore_ascii_case("version") {
+                        decode_string_field(
+                            map.next_value::<Box<RawValue>>()?.as_ref(),
+                            &mut manifest.version,
+                        )?;
+                    } else if key.eq_ignore_ascii_case("protocol") {
+                        let raw = map.next_value::<Box<RawValue>>()?;
+                        if raw.get().trim() != "null" {
+                            manifest.protocol = serde_json::from_str(raw.get())
+                                .map_err(serde::de::Error::custom)?;
+                        }
+                    } else if key.eq_ignore_ascii_case("description") {
+                        decode_string_field(
+                            map.next_value::<Box<RawValue>>()?.as_ref(),
+                            &mut manifest.description,
+                        )?;
+                    } else if key.eq_ignore_ascii_case("capabilities") {
+                        manifest.capabilities = decode_string_list(map.next_value()?)?;
+                    } else if key.eq_ignore_ascii_case("requires") {
+                        decode_string_map_field(map.next_value()?, &mut manifest.requires)?;
+                    } else if key.eq_ignore_ascii_case("optional") {
+                        decode_string_map_field(map.next_value()?, &mut manifest.optional)?;
+                    } else if key.eq_ignore_ascii_case("subscriptions") {
+                        manifest.subscriptions = decode_string_list(map.next_value()?)?;
+                    } else if key.eq_ignore_ascii_case("requirements") {
+                        let raw = map.next_value::<Box<RawValue>>()?;
+                        let value = serde_json::from_str::<Option<Value>>(raw.get())
+                            .map_err(serde::de::Error::custom)?;
+                        manifest.requirements = value
+                            .map(serde_json::from_value::<ModuleRequirement>)
+                            .transpose()
+                            .map_err(serde::de::Error::custom)?
+                            .map(serde_json::to_value)
+                            .transpose()
+                            .map_err(serde::de::Error::custom)?;
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(manifest)
+            }
+        }
+
+        deserializer.deserialize_any(ManifestVisitor)
+    }
+}
+
+fn decode_string_list<E>(raw: Box<RawValue>) -> Result<Vec<String>, E>
+where
+    E: serde::de::Error,
+{
+    Ok(
+        serde_json::from_str::<Option<Vec<Option<String>>>>(raw.get())
+            .map_err(E::custom)?
+            .unwrap_or_default()
+            .into_iter()
+            .map(Option::unwrap_or_default)
+            .collect(),
+    )
+}
+
+fn decode_string_map_field<E>(
+    raw: Box<RawValue>,
+    values: &mut BTreeMap<String, String>,
+) -> Result<(), E>
+where
+    E: serde::de::Error,
+{
+    if raw.get().trim() == "null" {
+        values.clear();
+        return Ok(());
+    }
+    let decoded = serde_json::from_str::<BTreeMap<String, Option<String>>>(raw.get())
+        .map_err(E::custom)?
+        .into_iter()
+        .map(|(key, value)| (key, value.unwrap_or_default()));
+    values.extend(decoded);
+    Ok(())
 }
 
 impl Manifest {
