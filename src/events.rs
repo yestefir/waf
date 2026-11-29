@@ -32,6 +32,7 @@ pub mod rpc;
 const RING_SIZE: usize = 1000;
 const LOG_QUEUE: usize = 8192;
 const FIELD_BYTES: usize = 512;
+const MAX_QUERY_PARAMS: usize = 10_000;
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
@@ -239,7 +240,16 @@ impl Store {
         }
         event.path = match event.path.parse::<Uri>() {
             _ if event.path.is_empty() => String::new(),
-            Ok(uri) => redacted_path(&uri),
+            Ok(uri)
+                if uri.scheme().is_some() || event.path.starts_with('/') || event.path == "*" =>
+            {
+                redacted_path(&uri)
+            }
+            Ok(_) if event.path.contains('?') => truncate(&format!(
+                "{}?[REDACTED]",
+                event.path.split('?').next().unwrap_or_default()
+            )),
+            Ok(_) => truncate(&event.path),
             Err(_) if event.path.contains('?') => truncate(&format!(
                 "{}?[REDACTED]",
                 event.path.split('?').next().unwrap_or_default()
@@ -425,24 +435,72 @@ fn redacted_path(uri: &Uri) -> String {
         return truncate(path);
     };
     if query.contains(';')
-        || query.match_indices('%').any(|(i, _)| {
-            !query
-                .as_bytes()
-                .get(i + 1..i + 3)
-                .is_some_and(|digits| digits.iter().all(u8::is_ascii_hexdigit))
-        })
+        || query.bytes().filter(|byte| *byte == b'&').count() + 1 > MAX_QUERY_PARAMS
     {
         return truncate(&format!("{path}?[REDACTED]"));
     }
-    let mut names: Vec<_> = url::form_urlencoded::parse(query.as_bytes())
-        .map(|(name, _)| name)
-        .collect();
-    names.sort_unstable();
-    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
-    for name in names {
-        serializer.append_pair(&name, "[REDACTED]");
+
+    let mut names = BTreeMap::<Vec<u8>, usize>::new();
+    for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let Some(name) = decode_query_component(name) else {
+            return truncate(&format!("{path}?[REDACTED]"));
+        };
+        if decode_query_component(value).is_none() {
+            return truncate(&format!("{path}?[REDACTED]"));
+        }
+        *names.entry(name).or_default() += 1;
     }
-    truncate(&format!("{path}?{}", serializer.finish()))
+
+    let mut redacted = String::new();
+    for (name, count) in names {
+        for _ in 0..count {
+            if !redacted.is_empty() {
+                redacted.push('&');
+            }
+            redacted.push_str(&escape_query_component(&name));
+            redacted.push_str("=%5BREDACTED%5D");
+        }
+    }
+    truncate(&format!("{path}?{redacted}"))
+}
+
+fn decode_query_component(component: &str) -> Option<Vec<u8>> {
+    let bytes = component.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'+' => decoded.push(b' '),
+            b'%' => {
+                let hex = bytes.get(index + 1..index + 3)?;
+                let high = (hex[0] as char).to_digit(16)? as u8;
+                let low = (hex[1] as char).to_digit(16)? as u8;
+                decoded.push((high << 4) | low);
+                index += 2;
+            }
+            byte => decoded.push(byte),
+        }
+        index += 1;
+    }
+    Some(decoded)
+}
+
+fn escape_query_component(component: &[u8]) -> String {
+    let mut escaped = String::with_capacity(component.len());
+    for byte in component {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                escaped.push(*byte as char);
+            }
+            b' ' => escaped.push('+'),
+            _ => {
+                use std::fmt::Write;
+                let _ = write!(escaped, "%{byte:02X}");
+            }
+        }
+    }
+    escaped
 }
 
 fn truncate(field: &str) -> String {
