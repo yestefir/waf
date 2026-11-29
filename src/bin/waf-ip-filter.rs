@@ -1,14 +1,14 @@
 use std::{net::IpAddr, sync::Arc, time::Instant};
 
 use ipnet::IpNet;
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue};
 use tonic::Status;
 use waf::{
     client_ip::deserialize_networks,
     module::{self, CallContext, Hooks, Manifest, Request},
-    rules::{go_regex_error, go_regex_pattern},
+    rules::{GO_REGEX_NEST_LIMIT, GO_REGEX_SIZE_LIMIT, go_regex_error, go_regex_pattern},
 };
 
 #[derive(Default, Deserialize)]
@@ -72,7 +72,10 @@ impl Filter {
             .unwrap_or_default()
             .iter()
             .map(|pattern| {
-                Regex::new(&go_regex_pattern(pattern))
+                RegexBuilder::new(&go_regex_pattern(pattern))
+                    .size_limit(GO_REGEX_SIZE_LIMIT)
+                    .nest_limit(GO_REGEX_NEST_LIMIT)
+                    .build()
                     .map(|regex| (pattern.clone(), regex))
                     .map_err(|error| {
                         format!(
