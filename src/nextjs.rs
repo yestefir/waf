@@ -100,7 +100,7 @@ fn image_target_denied(query: &str) -> bool {
     }
     match target.host() {
         Some(Host::Domain(host)) => {
-            let host = host.trim_end_matches('.');
+            let host = host.strip_suffix('.').unwrap_or(host);
             host == "localhost"
                 || host.ends_with(".localhost")
                 || host == "metadata.google.internal"
