@@ -18,7 +18,7 @@ use waf::module::{self, Client, Hooks, Manifest, Peer};
 #[serde(default, deny_unknown_fields)]
 struct Config {
     identity_link_ttl_seconds: i64,
-    call_timeout_seconds: u64,
+    call_timeout_seconds: i64,
 }
 
 #[derive(Clone, Serialize)]
@@ -128,10 +128,10 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
         if config.call_timeout_seconds == 0 {
             config.call_timeout_seconds = 5;
         }
-        if config.call_timeout_seconds > 60 {
+        if !(1..=60).contains(&config.call_timeout_seconds) {
             return Err("call_timeout_seconds must be 1..60".into());
         }
-        let timeout = Duration::from_secs(config.call_timeout_seconds);
+        let timeout = Duration::from_secs(config.call_timeout_seconds as u64);
         let identity_ttl = config.identity_link_ttl_seconds;
         let backends = Arc::new(RwLock::new(Backends::default()));
         let handler_backends = backends.clone();
