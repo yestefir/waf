@@ -42,8 +42,9 @@ devam eder. Bir istek ve yanıtı aynı kural sürümüyle değerlendirilir.
   Upstream'e iletilen IP başlıkları bu çözümden üretilir.
 - Siteye `allowed_paths: ['^/apps/', '^/status$']` eklenirse yalnızca bu
   desenlerle eşleşen kanonik yollar upstream'e ulaşır. Diğer yollar 404 alır.
-  Desenler başlangıçta doğrulanır. Sağlık ve hazır olma uçları bu listeden
-  bağımsız çalışır.
+  İç içe yüzde kodlamaları ve normalize edildiğinde traversal/ayraç oluşturan
+  yollar, liste yapılandırılmamış olsa da upstream'e gönderilmez. Desenler
+  başlangıçta doğrulanır. Sağlık ve hazır olma uçları bu listeden bağımsız çalışır.
 - HTTP/1.1 WebSocket tünelleri açık kaldığı sürece site kotasında bir yer
   tutar. `ws_upstream` ayarlanırsa socket rotaları ve normal HTTP polling
   istekleri bu upstream'e gider. `ws_routes` varsayılan `/socket.io` rotasını

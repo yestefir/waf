@@ -500,6 +500,11 @@ pub async fn handle(
         Ok(route) => route,
         Err(message) => return error(StatusCode::BAD_REQUEST, message),
     };
+    if crate::path_policy::canonical_path(request.uri().path()).is_none()
+        || crate::path_policy::canonical_path(target_uri.path()).is_none()
+    {
+        return error(StatusCode::BAD_REQUEST, "non-canonical request path");
+    }
     if !site.site.allowed_paths.permits(target_uri.path()) {
         if modules.is_some() {
             crate::proxy_metrics::block("request-limits");

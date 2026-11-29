@@ -274,7 +274,8 @@ pub fn canonical_path(raw: &str) -> Option<Vec<u8>> {
         return None;
     }
     let path: Vec<_> = percent_decode_str(raw).collect();
-    let canonical = path.starts_with(b"/")
+    let canonical = !path.contains(&b'%')
+        && path.starts_with(b"/")
         && !path.contains(&b'\\')
         && !path.contains(&0)
         && !path.windows(2).any(|pair| pair == b"//")
