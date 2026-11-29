@@ -363,7 +363,6 @@ impl Host {
     async fn publish(self, mut inbox: mpsc::Receiver<Event>) {
         loop {
             let event = tokio::select! {
-                biased;
                 () = self.0.context.cancelled() => return,
                 event = inbox.recv() => match event { Some(event) => event, None => return },
             };
