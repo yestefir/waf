@@ -522,7 +522,7 @@ async fn dispatch(
         ("GET", "/api/migrations") => match services.postgres.as_ref() {
             Some(client) => {
                 let status = client
-                    .call_with_context_timeout::<_, Value>(
+                    .call_with_context_timeout::<_, Box<RawValue>>(
                         &context,
                         "postgres.migrations",
                         json!({}),
@@ -535,7 +535,12 @@ async fn dispatch(
                         return make_response(503, json!({"error":"migration status unavailable"}));
                     }
                 };
-                (200, json!({"enabled":true,"status":status}))
+                let body = format!(r#"{{"enabled":true,"status":{}}}"#, status.get());
+                let body = match RawValue::from_string(body) {
+                    Ok(body) => body,
+                    Err(_) => return Err(Status::internal("invalid migration status response")),
+                };
+                return make_raw_response(200, body);
             }
             None => (200, json!({"enabled":false})),
         },

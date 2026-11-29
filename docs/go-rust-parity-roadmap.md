@@ -134,3 +134,4 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 - Admin provider `/metrics` Content-Type başlığı Go ile aynı `text/plain; version=0.0.4` değerini ve metrik ailelerinin yazım sırasını kullanıyor.
 - Admin `PUT /internal/maintenance` başarılı yanıtı Go gibi backend cevabı yerine gönderilen `{enabled, version}` durumunu döndürüyor.
 - Admin `GET /api/rate-limit` backend JSON’unu Go gibi raw passthrough iletiyor; hata/eksik modül fallback’i korunuyor.
+- Admin `GET /api/migrations` backend JSON’unu Go gibi `status` alanında raw olarak koruyor.
