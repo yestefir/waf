@@ -162,7 +162,10 @@ impl Window {
 struct Multipart {
     buffer: BytesMut,
     boundary: Vec<u8>,
+    lf_boundary: Vec<u8>,
+    newline: Vec<u8>,
     first: Vec<u8>,
+    first_pending: bool,
     state: PartState,
     text: Option<TextPart>,
 }
@@ -240,7 +243,10 @@ impl Multipart {
         Self {
             buffer: BytesMut::new(),
             boundary: format!("\r\n--{boundary}").into_bytes(),
+            lf_boundary: format!("\n--{boundary}").into_bytes(),
+            newline: b"\r\n".to_vec(),
             first: format!("--{boundary}").into_bytes(),
+            first_pending: true,
             state: PartState::Preamble,
             text: None,
         }
@@ -259,42 +265,77 @@ impl Multipart {
         loop {
             match self.state {
                 PartState::Preamble => {
-                    if self.buffer.len() < self.first.len() {
+                    if self.buffer.len() < self.first.len() && self.first.starts_with(&self.buffer)
+                    {
                         break;
                     }
                     if self.buffer.starts_with(&self.first) {
                         self.buffer.advance(self.first.len());
-                    } else if let Some(index) = memchr::memmem::find(&self.buffer, &self.boundary) {
-                        if index > HEADER_LIMIT {
-                            return Err(Failure::Invalid);
+                    } else if let Some((index, length)) =
+                        find_preamble_boundary(&self.buffer, &self.boundary, &self.lf_boundary)
+                    {
+                        let after = index + length;
+                        match suffix(
+                            &self.buffer[after..],
+                            eof,
+                            &self.newline,
+                            self.first_pending,
+                        ) {
+                            Boundary::More => {
+                                self.buffer.advance(index);
+                                break;
+                            }
+                            Boundary::Invalid => {
+                                self.buffer.advance(after);
+                                continue;
+                            }
+                            Boundary::Part(_, _) | Boundary::End => {
+                                self.buffer.advance(after);
+                            }
                         }
-                        self.buffer.advance(index + self.boundary.len());
                     } else {
-                        if self.buffer.len() > HEADER_LIMIT {
-                            return Err(Failure::Invalid);
+                        let keep = self
+                            .boundary
+                            .len()
+                            .max(self.lf_boundary.len())
+                            .saturating_sub(1);
+                        if self.buffer.len() > keep {
+                            self.buffer.advance(self.buffer.len() - keep);
                         }
                         break;
                     }
                     self.state = PartState::Boundary;
                 }
-                PartState::Boundary => match suffix(&self.buffer, eof) {
-                    Boundary::More => break,
-                    Boundary::Invalid => return Err(Failure::Invalid),
-                    Boundary::Part(n) => {
-                        self.buffer.advance(n);
-                        self.state = PartState::Headers;
+                PartState::Boundary => {
+                    match suffix(&self.buffer, eof, &self.newline, self.first_pending) {
+                        Boundary::More => break,
+                        Boundary::Invalid => return Err(Failure::Invalid),
+                        Boundary::Part(n, switch_to_lf) => {
+                            self.buffer.advance(n);
+                            if switch_to_lf {
+                                self.newline = b"\n".to_vec();
+                                self.boundary = self.lf_boundary.clone();
+                            }
+                            self.first_pending = false;
+                            self.state = PartState::Headers;
+                        }
+                        Boundary::End => {
+                            self.buffer.clear();
+                            self.state = PartState::End;
+                            return Ok(());
+                        }
                     }
-                    Boundary::End => {
-                        self.buffer.clear();
-                        self.state = PartState::End;
-                        return Ok(());
-                    }
-                },
+                }
                 PartState::Headers => {
-                    let headers = if self.buffer.starts_with(b"\r\n") {
-                        Some(2)
+                    let (line, separator) = if self.newline == b"\n" {
+                        (b"\n".as_slice(), b"\n\n".as_slice())
                     } else {
-                        memchr::memmem::find(&self.buffer, b"\r\n\r\n").map(|at| at + 4)
+                        (b"\r\n".as_slice(), b"\r\n\r\n".as_slice())
+                    };
+                    let headers = if self.buffer.starts_with(line) {
+                        Some(line.len())
+                    } else {
+                        memchr::memmem::find(&self.buffer, separator).map(|at| at + separator.len())
                     };
                     let Some(size) = headers else {
                         if self.buffer.len() > HEADER_LIMIT {
@@ -306,7 +347,8 @@ impl Multipart {
                         return Err(Failure::Invalid);
                     }
                     let raw = self.buffer.split_to(size);
-                    let (name, filename, quoted) = part_headers(&raw).ok_or(Failure::Invalid)?;
+                    let (name, filename, quoted) =
+                        part_headers(&raw, &self.newline).ok_or(Failure::Invalid)?;
                     if let Some(filename) = filename {
                         let text = format!("{name}= filename={filename}");
                         inspect(text.as_bytes()).map_err(Failure::Blocked)?;
@@ -327,7 +369,7 @@ impl Multipart {
                     let mut consumed = 0;
                     for at in finder.find_iter(&self.buffer) {
                         let after = at + self.boundary.len();
-                        match suffix(&self.buffer[after..], eof) {
+                        match suffix(&self.buffer[after..], eof, &self.newline, false) {
                             Boundary::More => {
                                 consumed = at;
                                 break;
@@ -335,7 +377,7 @@ impl Multipart {
                             Boundary::Invalid => {
                                 consumed = after;
                             }
-                            Boundary::Part(_) | Boundary::End => {
+                            Boundary::Part(_, _) | Boundary::End => {
                                 if let Some(mut text) = self.text.take() {
                                     text.push(&self.buffer[..at], inspect)?;
                                     text.finish(inspect)?;
@@ -352,7 +394,12 @@ impl Multipart {
                     let candidate_incomplete = consumed < self.buffer.len()
                         && self.buffer[consumed..].starts_with(&self.boundary)
                         && matches!(
-                            suffix(&self.buffer[consumed + self.boundary.len()..], eof),
+                            suffix(
+                                &self.buffer[consumed + self.boundary.len()..],
+                                eof,
+                                &self.newline,
+                                false,
+                            ),
                             Boundary::More
                         );
                     let take = if candidate_incomplete {
@@ -376,11 +423,21 @@ impl Multipart {
 enum Boundary {
     More,
     Invalid,
-    Part(usize),
+    Part(usize, bool),
     End,
 }
 
-fn suffix(bytes: &[u8], eof: bool) -> Boundary {
+fn find_preamble_boundary(buffer: &[u8], crlf: &[u8], lf: &[u8]) -> Option<(usize, usize)> {
+    let crlf = memchr::memmem::find(buffer, crlf).map(|index| (index, crlf.len()));
+    let lf = memchr::memmem::find(buffer, lf).map(|index| (index, lf.len()));
+    match (crlf, lf) {
+        (Some(left), Some(right)) => Some(if left.0 <= right.0 { left } else { right }),
+        (Some(found), None) | (None, Some(found)) => Some(found),
+        (None, None) => None,
+    }
+}
+
+fn suffix(bytes: &[u8], eof: bool, newline: &[u8], allow_lf: bool) -> Boundary {
     let closed = bytes.starts_with(b"--");
     let start = if closed { 2 } else { 0 };
     let Some(padding) = bytes[start..]
@@ -396,12 +453,16 @@ fn suffix(bytes: &[u8], eof: bool) -> Boundary {
         };
     };
     let at = start + padding;
-    if bytes[at..].starts_with(b"\r\n") {
+    if bytes[at..].starts_with(newline) {
         if closed {
             Boundary::End
         } else {
-            Boundary::Part(at + 2)
+            Boundary::Part(at + newline.len(), false)
         }
+    } else if allow_lf && !closed && newline == b"\r\n" && bytes[at..].starts_with(b"\n") {
+        Boundary::Part(at + 1, true)
+    } else if !eof && newline.starts_with(&bytes[at..]) {
+        Boundary::More
     } else if !eof && matches!(&bytes[at..], b"-" | b"\r") {
         Boundary::More
     } else {
@@ -409,8 +470,8 @@ fn suffix(bytes: &[u8], eof: bool) -> Boundary {
     }
 }
 
-fn part_headers(raw: &[u8]) -> Option<(String, Option<String>, bool)> {
-    let unfolded = unfold_mime_headers(raw)?;
+fn part_headers(raw: &[u8], newline: &[u8]) -> Option<(String, Option<String>, bool)> {
+    let unfolded = unfold_mime_headers(raw, newline)?;
     let header_count = unfolded
         .split(|byte| *byte == b'\n')
         .filter(|line| !line.is_empty() && *line != b"\r")
@@ -446,12 +507,13 @@ fn part_headers(raw: &[u8]) -> Option<(String, Option<String>, bool)> {
     Some((name, filename, quoted))
 }
 
-fn unfold_mime_headers(raw: &[u8]) -> Option<Vec<u8>> {
+fn unfold_mime_headers(raw: &[u8], newline: &[u8]) -> Option<Vec<u8>> {
     let mut unfolded = Vec::with_capacity(raw.len());
     let mut saw_header = false;
+    let double_newline = [newline, newline].concat();
     let content = raw
-        .strip_suffix(b"\r\n\r\n")
-        .or_else(|| raw.strip_suffix(b"\r\n"))?;
+        .strip_suffix(double_newline.as_slice())
+        .or_else(|| raw.strip_suffix(newline))?;
     if content.is_empty() {
         return Some(b"\r\n".to_vec());
     }
