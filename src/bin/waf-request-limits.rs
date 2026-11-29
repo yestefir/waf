@@ -1,7 +1,10 @@
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, fmt, sync::Arc, time::Instant};
 
-use serde::{Deserialize, Serialize, de::IgnoredAny};
-use serde_json::json;
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{IgnoredAny, MapAccess, Visitor},
+};
+use serde_json::{json, value::RawValue};
 use tonic::Status;
 use waf::module::{self, Hooks, Manifest};
 
@@ -139,46 +142,97 @@ impl Policy {
     }
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default)]
+#[derive(Default)]
 struct Request {
-    #[serde(deserialize_with = "string_or_default")]
     site: String,
-    #[serde(deserialize_with = "string_or_default")]
+    _method: String,
     uri: String,
-    #[serde(deserialize_with = "string_or_default")]
     path: String,
-    #[serde(deserialize_with = "string_or_default")]
     content_type: String,
-    #[serde(deserialize_with = "bool_or_default")]
     next_action: bool,
-    #[serde(deserialize_with = "int_or_default")]
     length: i64,
-    #[serde(deserialize_with = "bool_or_default")]
     has_body: bool,
-    #[serde(deserialize_with = "int_or_default")]
     header_bytes: i64,
 }
 
-fn string_or_default<'de, D>(deserializer: D) -> Result<String, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+impl<'de> Deserialize<'de> for Request {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct RequestVisitor;
+
+        impl<'de> Visitor<'de> for RequestVisitor {
+            type Value = Request;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a request limits object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Request, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut request = Request::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    if key.eq_ignore_ascii_case("site") {
+                        decode_string(map.next_value()?, &mut request.site)?;
+                    } else if key.eq_ignore_ascii_case("method") {
+                        decode_string(map.next_value()?, &mut request._method)?;
+                    } else if key.eq_ignore_ascii_case("uri") {
+                        decode_string(map.next_value()?, &mut request.uri)?;
+                    } else if key.eq_ignore_ascii_case("path") {
+                        decode_string(map.next_value()?, &mut request.path)?;
+                    } else if key.eq_ignore_ascii_case("content_type") {
+                        decode_string(map.next_value()?, &mut request.content_type)?;
+                    } else if key.eq_ignore_ascii_case("next_action") {
+                        decode_bool(map.next_value()?, &mut request.next_action)?;
+                    } else if key.eq_ignore_ascii_case("length") {
+                        decode_i64(map.next_value()?, &mut request.length)?;
+                    } else if key.eq_ignore_ascii_case("has_body") {
+                        decode_bool(map.next_value()?, &mut request.has_body)?;
+                    } else if key.eq_ignore_ascii_case("header_bytes") {
+                        decode_i64(map.next_value()?, &mut request.header_bytes)?;
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(request)
+            }
+        }
+
+        deserializer.deserialize_map(RequestVisitor)
+    }
 }
 
-fn bool_or_default<'de, D>(deserializer: D) -> Result<bool, D::Error>
+fn decode_string<E>(raw: Box<RawValue>, value: &mut String) -> Result<(), E>
 where
-    D: serde::Deserializer<'de>,
+    E: serde::de::Error,
 {
-    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or_default())
+    if raw.get().trim() != "null" {
+        *value = serde_json::from_str(raw.get()).map_err(E::custom)?;
+    }
+    Ok(())
 }
 
-fn int_or_default<'de, D>(deserializer: D) -> Result<i64, D::Error>
+fn decode_bool<E>(raw: Box<RawValue>, value: &mut bool) -> Result<(), E>
 where
-    D: serde::Deserializer<'de>,
+    E: serde::de::Error,
 {
-    Ok(Option::<i64>::deserialize(deserializer)?.unwrap_or_default())
+    if raw.get().trim() != "null" {
+        *value = serde_json::from_str(raw.get()).map_err(E::custom)?;
+    }
+    Ok(())
+}
+
+fn decode_i64<E>(raw: Box<RawValue>, value: &mut i64) -> Result<(), E>
+where
+    E: serde::de::Error,
+{
+    if raw.get().trim() != "null" {
+        *value = serde_json::from_str(raw.get()).map_err(E::custom)?;
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -218,13 +272,26 @@ async fn main() -> std::process::ExitCode {
             let settings = settings.clone();
             async move { Ok(settings) }
         })?;
-        host.handle("request-limits.check", move |input| {
+        host.handle_raw_with_context("request-limits.check", move |context, input| {
             let policy = policy.clone();
             async move {
-                let request: Request = serde_json::from_value(input)
-                    .map_err(|_| Status::invalid_argument("invalid request metadata"))?;
+                if context.is_cancelled() {
+                    return Err(
+                        if context
+                            .deadline()
+                            .is_some_and(|deadline| deadline <= Instant::now())
+                        {
+                            Status::deadline_exceeded("context deadline exceeded")
+                        } else {
+                            Status::cancelled("context canceled")
+                        },
+                    );
+                }
+                let request = serde_json::from_str::<Option<Request>>(input.get())
+                    .map_err(|error| Status::unknown(error.to_string()))?
+                    .unwrap_or_default();
                 if request.site.is_empty() {
-                    return Err(Status::invalid_argument("site required"));
+                    return Err(Status::unknown("site required"));
                 }
                 Ok(policy.check(request))
             }
