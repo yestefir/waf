@@ -619,10 +619,12 @@ impl RuleSet {
             .any(|rule| status >= rule.min_status && scope.permits(rule, None))
     }
 
-    pub fn response_body(&self, status: u16, body: &[u8], scope: &Scope<'_>) -> Option<&Rule> {
+    pub fn response_body(&self, status: i64, body: &[u8], scope: &Scope<'_>) -> Option<&Rule> {
         let text = String::from_utf8_lossy(body);
         self.responses.iter().find(|rule| {
-            status >= rule.min_status && scope.permits(rule, None) && rule.matches(&text)
+            (status <= 0 || status >= i64::from(rule.min_status))
+                && scope.permits(rule, None)
+                && rule.matches(&text)
         })
     }
 }

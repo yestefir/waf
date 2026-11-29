@@ -191,10 +191,7 @@ impl RuleEngine {
         if matches!(phase, Phase::Response) {
             let scope =
                 Scope::decoded(&current.categories, &self.exclusions, &method, &request.uri);
-            let status = request
-                .status
-                .filter(|status| *status > 0)
-                .unwrap_or(u16::MAX);
+            let status = request.status.unwrap_or_default();
             return Ok(Decision::from_rule(
                 current.rules.response_body(status, &body, &scope),
             ));
@@ -308,7 +305,7 @@ struct Inspection {
     uri: String,
     header: Option<HashMap<String, Option<Vec<String>>>>,
     body: Option<String>,
-    status: Option<u16>,
+    status: Option<i64>,
 }
 
 impl Inspection {

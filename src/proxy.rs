@@ -1441,7 +1441,8 @@ pub async fn handle(
                     {
                         return response;
                     }
-                } else if let Some(rule) = rules.response_body(status.as_u16(), &prefix, &scope)
+                } else if let Some(rule) =
+                    rules.response_body(i64::from(status.as_u16()), &prefix, &scope)
                     && let Some(response) = Detection::Rule(rule).apply(&audit, state.mode, true)
                 {
                     return response;
