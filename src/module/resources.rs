@@ -103,41 +103,64 @@ pub fn process_resources() -> Resources {
 
 #[cfg(target_os = "linux")]
 fn sample() -> Sample {
-    use std::sync::LazyLock;
+    use std::{process::Command, sync::LazyLock};
 
-    static SYSTEM: LazyLock<(libc::c_long, libc::c_long)> = LazyLock::new(|| {
-        // sysconf takes a constant and returns the value without touching Rust memory.
-        unsafe {
-            (
-                libc::sysconf(libc::_SC_CLK_TCK),
-                libc::sysconf(libc::_SC_PAGESIZE),
-            )
+    static CLOCK_TICKS: LazyLock<f64> = LazyLock::new(|| {
+        {
+            let output = Command::new("getconf").arg("CLK_TCK").output().ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            std::str::from_utf8(&output.stdout)
+                .ok()?
+                .trim()
+                .parse::<f64>()
+                .ok()
         }
+        .unwrap_or_default()
     });
-    let &(ticks, page) = &*SYSTEM;
-    if ticks <= 0 || page <= 0 {
+    static PAGE_SIZE: LazyLock<libc::c_long> =
+        LazyLock::new(|| unsafe { libc::sysconf(libc::_SC_PAGESIZE) });
+    let ticks = *CLOCK_TICKS;
+    let page = *PAGE_SIZE;
+    if ticks <= 0.0 || page <= 0 {
         return Sample::default();
     }
-    let Some(stat) = std::fs::read_to_string("/proc/self/stat").ok() else {
+    let Some(stat) = std::fs::read("/proc/self/stat").ok() else {
         return Sample::default();
     };
-    let Some(fields) = stat
-        .rsplit_once(')')
-        .map(|(_, fields)| fields.split_whitespace().take(22).collect::<Vec<_>>())
+    let Some(fields) = stat.iter().rposition(|&byte| byte == b')').map(|end| {
+        stat[end + 1..]
+            .split(u8::is_ascii_whitespace)
+            .filter(|field| !field.is_empty())
+            .take(22)
+            .collect::<Vec<_>>()
+    }) else {
+        return Sample::default();
+    };
+    let Some(user) = fields
+        .get(11)
+        .and_then(|field| std::str::from_utf8(field).ok())
+        .and_then(|field| field.parse::<f64>().ok())
     else {
         return Sample::default();
     };
-    let Some(user) = fields.get(11).and_then(|field| field.parse::<u64>().ok()) else {
+    let Some(kernel) = fields
+        .get(12)
+        .and_then(|field| std::str::from_utf8(field).ok())
+        .and_then(|field| field.parse::<f64>().ok())
+    else {
         return Sample::default();
     };
-    let Some(kernel) = fields.get(12).and_then(|field| field.parse::<u64>().ok()) else {
-        return Sample::default();
-    };
-    let Some(rss) = fields.get(21).and_then(|field| field.parse::<u64>().ok()) else {
+    let Some(rss) = fields
+        .get(21)
+        .and_then(|field| std::str::from_utf8(field).ok())
+        .and_then(|field| field.parse::<u64>().ok())
+    else {
         return Sample::default();
     };
     Sample {
-        cpu_seconds: (user as f64 + kernel as f64) / ticks as f64,
+        cpu_seconds: (user + kernel) / ticks,
         resident_bytes: rss.wrapping_mul(page as u64),
         available: true,
     }
