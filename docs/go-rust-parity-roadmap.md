@@ -139,3 +139,4 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 - Admin `/api/stats` rate-limit fallback’i Go’nun disabled status nesnesiyle eşit; rate-limit/rules backend JSON’u nested alanlarda raw korunuyor.
 - Admin identity link audit yazım hatası Go gibi uyarı olarak loglanıyor ve yanıtı değiştirmiyor.
 - `server-auth.authorize` içindeki payload alan/type decode hataları Go handler hataları gibi `Unknown` gRPC koduyla dönüyor.
+- `ip-share` state ve service acknowledgement alanları case-insensitive, kaynak sıralı duplicate ve scalar/null çözümünü Go `encoding/json` gibi uyguluyor.

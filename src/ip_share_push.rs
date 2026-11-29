@@ -6,7 +6,8 @@ use std::{
 
 use reqwest::{Method, StatusCode};
 use ring::digest::{Context, SHA256};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::MapAccess, de::Visitor};
+use serde_json::value::RawValue;
 use sqlx::{PgConnection, PgPool, types::Json};
 use time::OffsetDateTime;
 use tokio::sync::watch;
@@ -119,36 +120,126 @@ pub(super) struct Entry {
     pub observed_at: OffsetDateTime,
 }
 
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Default)]
 pub(super) struct ReportState {
-    #[serde(default)]
     pub last_seq: Option<i64>,
 }
 
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Default)]
 pub(super) struct ReportResult {
-    #[serde(rename = "status", default, deserialize_with = "default_on_null")]
     pub(super) status: String,
-    #[serde(rename = "accepted", default, deserialize_with = "default_on_null")]
     pub(super) accepted: isize,
-    #[serde(rename = "rejected", default, deserialize_with = "default_on_null")]
     pub(super) rejected: isize,
-    #[serde(rename = "lastSeq", default, deserialize_with = "default_on_null")]
     _last_seq: i64,
 }
 
-#[derive(Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[derive(Default)]
 pub(super) struct SequenceGap {
-    #[serde(deserialize_with = "default_on_null")]
     pub expected_seq: i64,
 }
 
-impl Default for SequenceGap {
-    fn default() -> Self {
-        Self { expected_seq: 0 }
+struct RawFields(Vec<(String, Box<RawValue>)>);
+
+impl<'de> Deserialize<'de> for RawFields {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct FieldsVisitor;
+
+        impl<'de> Visitor<'de> for FieldsVisitor {
+            type Value = RawFields;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("an object")
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(RawFields(Vec::new()))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut fields = Vec::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    fields.push((key, map.next_value()?));
+                }
+                Ok(RawFields(fields))
+            }
+        }
+
+        deserializer.deserialize_any(FieldsVisitor)
+    }
+}
+
+fn decode_scalar<E, T>(raw: &RawValue, value: &mut T) -> Result<(), E>
+where
+    E: serde::de::Error,
+    T: for<'a> Deserialize<'a>,
+{
+    if raw.get().trim() != "null" {
+        *value = serde_json::from_str(raw.get()).map_err(E::custom)?;
+    }
+    Ok(())
+}
+
+impl<'de> Deserialize<'de> for ReportState {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let mut state = Self::default();
+        for (key, raw) in RawFields::deserialize(deserializer)?.0 {
+            if key.eq_ignore_ascii_case("lastSeq") {
+                state.last_seq = if raw.get().trim() == "null" {
+                    None
+                } else {
+                    Some(serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)?)
+                };
+            }
+        }
+        Ok(state)
+    }
+}
+
+impl<'de> Deserialize<'de> for ReportResult {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let mut result = Self::default();
+        for (key, raw) in RawFields::deserialize(deserializer)?.0 {
+            if key.eq_ignore_ascii_case("status") {
+                decode_scalar::<D::Error, _>(&raw, &mut result.status)?;
+            } else if key.eq_ignore_ascii_case("accepted") {
+                decode_scalar::<D::Error, _>(&raw, &mut result.accepted)?;
+            } else if key.eq_ignore_ascii_case("rejected") {
+                decode_scalar::<D::Error, _>(&raw, &mut result.rejected)?;
+            } else if key.eq_ignore_ascii_case("lastSeq") {
+                decode_scalar::<D::Error, _>(&raw, &mut result._last_seq)?;
+            }
+        }
+        Ok(result)
+    }
+}
+
+impl<'de> Deserialize<'de> for SequenceGap {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let mut gap = Self::default();
+        for (key, raw) in RawFields::deserialize(deserializer)?.0 {
+            if key.eq_ignore_ascii_case("expectedSeq") {
+                decode_scalar::<D::Error, _>(&raw, &mut gap.expected_seq)?;
+            }
+        }
+        Ok(gap)
     }
 }
 
@@ -162,14 +253,6 @@ where
     } else {
         serde_json::from_str(raw.get())
     }
-}
-
-fn default_on_null<'de, D, T>(deserializer: D) -> Result<T, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de> + Default,
-{
-    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 #[derive(Serialize)]
