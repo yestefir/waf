@@ -167,3 +167,4 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 - SDK client çağrıları Go `Client.Call` gibi cancellation/deadline yarışı başlamadan önce request ve JSON envelope serialization’ını tamamlıyor; timeout başlangıcı serialization öncesi mutlak deadline olarak korunup RPC’ye kalan süre aktarılıyor.
 - SDK `Client.close()` bekleyen RPC’leri iptal edip paylaşılan tonic channel’ını bırakıyor; Go `Client.Close()` kapanış davranışıyla hizalı.
 - SDK Stop hook panic’leri Go `call` recover sınırındaki gibi `Internal: module handler failed` mesajını kullanıyor.
+- SDK `runtime.configure`, `Configuration` değerini ara JSON map’ine dönüştürmeden çözümlüyor; yinelenen/case-insensitive `peers` alanları Go gibi kaynak sırasıyla birleştiriliyor.
