@@ -370,7 +370,8 @@ impl Service {
 
     async fn list_for(&self, context: &CallContext) -> Result<Vec<Ban>, Status> {
         let records: Option<Vec<Ban>> = self
-            .call_for_request(context, "postgres.bans.list", ())
+            .postgres
+            .call_with_context_timeout(context, "postgres.bans.list", (), Duration::from_secs(5))
             .await?;
         Ok(records.unwrap_or_default())
     }
@@ -439,7 +440,13 @@ impl Service {
             "ip": ip, "reason": reason, "source": source, "expires_at": expiry.map(timestamp).transpose()?,
         });
         if let Some(context) = context {
-            self.call_for_request::<_, Value>(context, "postgres.bans.add", request)
+            self.postgres
+                .call_with_context_timeout::<_, Value>(
+                    context,
+                    "postgres.bans.add",
+                    request,
+                    Duration::from_secs(5),
+                )
                 .await?;
         } else {
             self.postgres
@@ -583,12 +590,14 @@ impl Service {
                 bans.validated_at.remove(&ip);
             }
             "reputation.bans.remove" => {
-                self.call_for_request::<_, Value>(
-                    context,
-                    "postgres.bans.remove",
-                    json!({"ip": ip}),
-                )
-                .await?;
+                self.postgres
+                    .call_with_context_timeout::<_, Value>(
+                        context,
+                        "postgres.bans.remove",
+                        json!({"ip": ip}),
+                        Duration::from_secs(5),
+                    )
+                    .await?;
                 let mut bans = self.bans.lock().await;
                 bans.bans.remove(&ip);
                 bans.validated_at.remove(&ip);

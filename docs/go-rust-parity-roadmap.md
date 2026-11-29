@@ -156,3 +156,4 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 - PostgreSQL migration drift, ledger tablo adı, lock bekleme ve toplam timeout ayarları Rust config’i ile eski `database.*` config/environment dönüşümüne taşınıyor; varsayılanlar Go ile eşleşiyor.
 - PostgreSQL RPC `decode_request` kontrolü tüm endpointlerden, `postgres.status` dahil, önce çalışıyor; `hours`/`limit` varsayılanı ve global sınırları Go ile eşleşiyor.
 - Reputation modülünün admin ban ekleme/silme peer çağrıları eski Go admin’in varsayılan 5 saniye backend timeout’uyla hizalandı; proxy skor timeout’u değişmedi.
+- Reputation list/ban/remove backend işlemlerinde Go’daki dahili 5 saniyelik sınır, uzun caller deadline’larıyla da korunuyor.
