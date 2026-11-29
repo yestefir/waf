@@ -55,12 +55,29 @@ pub async fn inspect_stream_async_with_length<E, F: Future<Output = Result<(), E
     body: Body,
     length: Option<u64>,
     boundary: Option<&str>,
+    forward: Option<(mpsc::Sender<Bytes>, CancellationToken)>,
+    inspect: impl FnMut(Bytes) -> F,
+) -> Result<(), Failure<E>> {
+    inspect_stream_async_with_length_and_sample_limit(
+        body, length, boundary, forward, WINDOW, inspect,
+    )
+    .await
+}
+
+pub async fn inspect_stream_async_with_length_and_sample_limit<
+    E,
+    F: Future<Output = Result<(), E>>,
+>(
+    body: Body,
+    length: Option<u64>,
+    boundary: Option<&str>,
     mut forward: Option<(mpsc::Sender<Bytes>, CancellationToken)>,
+    sample_limit: usize,
     mut inspect: impl FnMut(Bytes) -> F,
 ) -> Result<(), Failure<E>> {
     let mut reader = body.into_data_stream();
     let mut scanner = boundary.map_or_else(
-        || Scanner::Text(Window::default()),
+        || Scanner::Text(Window::streaming(sample_limit)),
         |boundary| Scanner::Multipart(Multipart::new(boundary)),
     );
     let mut received = 0;
@@ -145,26 +162,49 @@ impl Scanner {
     }
 }
 
-#[derive(Default)]
 struct Window {
     data: Vec<u8>,
     new_data: bool,
+    limit: usize,
+    overlap: usize,
+}
+
+impl Default for Window {
+    fn default() -> Self {
+        Self {
+            data: Vec::new(),
+            new_data: false,
+            limit: WINDOW,
+            overlap: OVERLAP,
+        }
+    }
 }
 
 impl Window {
+    fn streaming(sample_limit: usize) -> Self {
+        let overlap = (sample_limit / 2).min(OVERLAP);
+        let chunk = (sample_limit / 2 + 1).min(STEP);
+        Self {
+            data: Vec::new(),
+            new_data: false,
+            limit: chunk.saturating_add(overlap).max(1),
+            overlap,
+        }
+    }
+
     fn push<E>(
         &mut self,
         mut bytes: &[u8],
         inspect: &mut impl FnMut(&[u8]) -> Result<(), E>,
     ) -> Result<(), Failure<E>> {
         while !bytes.is_empty() {
-            let take = bytes.len().min(WINDOW - self.data.len());
+            let take = bytes.len().min(self.limit - self.data.len());
             self.data.extend_from_slice(&bytes[..take]);
             self.new_data = true;
             bytes = &bytes[take..];
-            if self.data.len() == WINDOW {
+            if self.data.len() == self.limit {
                 inspect(&self.data).map_err(Failure::Blocked)?;
-                self.data.drain(..WINDOW - OVERLAP);
+                self.data.drain(..self.limit - self.overlap);
                 self.new_data = false;
             }
         }

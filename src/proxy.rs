@@ -1388,11 +1388,13 @@ pub async fn handle(
             Ok(()) => Ok(()),
         };
         let scanning = async {
-            let scan = body_inspect::inspect_stream_async_with_length(
+            let sample_limit = modules.map_or(256 * 1024, |clients| clients.sample_bytes);
+            let scan = body_inspect::inspect_stream_async_with_length_and_sample_limit(
                 body,
                 content_length,
                 boundary.as_deref(),
                 Some((sender, skip.clone())),
+                sample_limit,
                 inspect_window,
             );
             match read_deadline {
