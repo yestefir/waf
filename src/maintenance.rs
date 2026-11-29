@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
     time::Duration,
@@ -13,6 +14,7 @@ use axum::{
 use redis::aio::{ConnectionManager, ConnectionManagerConfig};
 use serde::{Deserialize, Serialize};
 use tokio::{sync::watch, time::timeout};
+use waf::modruntime::parse_duration;
 
 use crate::path_policy::{AllowedPaths, canonical_path};
 
@@ -132,22 +134,102 @@ impl Maintenance {
         let redis = if config.redis_url.is_empty() {
             None
         } else {
-            let url =
+            let mut url =
                 url::Url::parse(&config.redis_url).map_err(|_| "invalid maintenance.redis_url")?;
             if !matches!(url.scheme(), "redis" | "rediss")
                 || url.host().is_none()
-                || url.fragment().is_some()
-                || url.query().is_some()
                 || config.state_key.is_empty()
                 || config.version_key.is_empty()
                 || config.state_key == config.version_key
             {
                 return Err("invalid maintenance Redis endpoint or keys".into());
             }
+            let mut query: Vec<_> = url
+                .query_pairs()
+                .map(|(key, value)| (key.into_owned(), value.into_owned()))
+                .collect();
+            let mut seen = HashSet::new();
+            query.reverse();
+            query.retain(|(key, _)| seen.insert(key.clone()));
+            query.reverse();
+            let supported = [
+                "db",
+                "protocol",
+                "client_name",
+                "max_retries",
+                "min_retry_backoff",
+                "max_retry_backoff",
+                "dial_timeout",
+                "read_timeout",
+                "write_timeout",
+                "pool_fifo",
+                "pool_size",
+                "pool_timeout",
+                "min_idle_conns",
+                "max_idle_conns",
+                "max_active_conns",
+                "max_concurrent_dials",
+                "conn_max_idle_time",
+                "idle_timeout",
+                "conn_max_lifetime",
+                "max_conn_age",
+                "conn_max_lifetime_jitter",
+                "skip_verify",
+            ];
+            if query
+                .iter()
+                .any(|(key, _)| !supported.contains(&key.as_str()))
+            {
+                return Err("invalid maintenance Redis URL option".into());
+            }
+            validate_redis_query(&query)?;
+            let option = |name: &str| {
+                query
+                    .iter()
+                    .rev()
+                    .find_map(|(key, value)| (key == name).then_some(value.as_str()))
+            };
+            let db = option("db")
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned);
+            let protocol = option("protocol")
+                .and_then(|value| value.parse::<i64>().ok())
+                .filter(|protocol| *protocol >= 2)
+                .unwrap_or(3)
+                .to_string();
+            if option("skip_verify").is_some() && url.scheme() != "rediss" {
+                return Err("skip_verify requires a rediss URL".into());
+            }
+            let skip_verify =
+                option("skip_verify").is_some_and(|value| matches!(value, "true" | "1"));
+            let connection_timeout =
+                redis_timeout_option(option("dial_timeout"), Duration::from_secs(5))?;
+            let response_timeout =
+                redis_timeout_option(option("read_timeout"), Duration::from_secs(3))?;
+            let retries = match option("max_retries") {
+                None | Some("") | Some("0") => 3,
+                Some("-1") => 0,
+                Some(value) if value.starts_with('-') => 0,
+                Some(value) => value
+                    .parse::<usize>()
+                    .map_err(|_| "invalid maintenance Redis retry count")?,
+            };
+            if let Some(db) = db {
+                db.parse::<i64>()
+                    .map_err(|_| "invalid maintenance Redis database")?;
+                url.set_path(&format!("/{db}"));
+            }
+            query.retain(|(key, _)| key != "db" && key != "skip_verify" && key != "protocol");
+            query.push(("protocol".into(), protocol));
+            url.set_query(None);
+            if !query.is_empty() {
+                url.query_pairs_mut().extend_pairs(query.iter());
+            }
+            url.set_fragment((url.scheme() == "rediss" && skip_verify).then_some("insecure"));
             let options = ConnectionManagerConfig::new()
-                .set_response_timeout(Some(Duration::from_secs(3)))
-                .set_connection_timeout(Some(Duration::from_secs(5)))
-                .set_number_of_retries(3);
+                .set_response_timeout(response_timeout)
+                .set_connection_timeout(connection_timeout)
+                .set_number_of_retries(retries);
             let client = redis::Client::open(url).map_err(|_| "invalid maintenance.redis_url")?;
             let connection = ConnectionManager::new_lazy_with_config(client, options)?;
             Some((
@@ -329,3 +411,93 @@ end
 redis.call('MSET', KEYS[1], ARGV[1], KEYS[2], ARGV[2])
 return 1
 ";
+
+fn validate_redis_query(query: &[(String, String)]) -> Result<(), Box<dyn std::error::Error>> {
+    const INTEGER_OPTIONS: &[&str] = &[
+        "protocol",
+        "max_retries",
+        "pool_size",
+        "min_idle_conns",
+        "max_idle_conns",
+        "max_active_conns",
+        "max_concurrent_dials",
+    ];
+    const DURATION_OPTIONS: &[&str] = &[
+        "min_retry_backoff",
+        "max_retry_backoff",
+        "dial_timeout",
+        "read_timeout",
+        "write_timeout",
+        "pool_timeout",
+        "conn_max_idle_time",
+        "idle_timeout",
+        "conn_max_lifetime",
+        "max_conn_age",
+        "conn_max_lifetime_jitter",
+    ];
+    for (key, value) in query {
+        match key.as_str() {
+            "db" if !value.is_empty() => {
+                value.parse::<i64>()?;
+            }
+            key if INTEGER_OPTIONS.contains(&key) && !value.is_empty() => {
+                value.parse::<i64>()?;
+            }
+            key if DURATION_OPTIONS.contains(&key) && !valid_redis_duration(value) => {
+                return Err("invalid maintenance Redis duration option".into());
+            }
+            "pool_fifo" | "skip_verify"
+                if !matches!(value.as_str(), "" | "true" | "false" | "1" | "0") =>
+            {
+                return Err("invalid maintenance Redis boolean option".into());
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn valid_redis_duration(value: &str) -> bool {
+    value.is_empty()
+        || value.parse::<i64>().is_ok()
+        || parse_duration(value).is_some()
+        || value
+            .strip_prefix('-')
+            .is_some_and(|positive| positive == "0s" || parse_duration(positive).is_some())
+        || matches!(
+            value,
+            "0s" | "0ms" | "0us" | "0µs" | "0μs" | "0ns" | "0m" | "0h"
+        )
+}
+
+fn redis_timeout_option(
+    value: Option<&str>,
+    default: Duration,
+) -> Result<Option<Duration>, Box<dyn std::error::Error>> {
+    let Some(value) = value.filter(|value| !value.is_empty()) else {
+        return Ok(Some(default));
+    };
+    if let Ok(seconds) = value.parse::<i64>() {
+        return Ok(match seconds.cmp(&0) {
+            std::cmp::Ordering::Less => None,
+            std::cmp::Ordering::Equal => Some(default),
+            std::cmp::Ordering::Greater => Some(Duration::from_secs(seconds as u64)),
+        });
+    }
+    if let Some(positive) = value.strip_prefix('-') {
+        if positive == "0s" || parse_duration(positive).is_some() {
+            return Ok(if positive == "0s" {
+                Some(default)
+            } else {
+                None
+            });
+        }
+    }
+    if let Some(duration) = parse_duration(value) {
+        return Ok(Some(duration));
+    }
+    if valid_redis_duration(value) {
+        return Ok(Some(default));
+    }
+    Err("invalid maintenance Redis timeout option".into())
+}
