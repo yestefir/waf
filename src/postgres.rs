@@ -193,6 +193,15 @@ fn migration_checksum(sql: &str) -> ring::digest::Digest {
     ring::digest::digest(&ring::digest::SHA256, sql.replace("\r\n", "\n").as_bytes())
 }
 
+fn migration_checksum_matches(version: i64, applied: &[u8], expected: &[u8]) -> bool {
+    const PREVIOUS_LOCK_BACKFILL_CHECKSUM: [u8; 32] = [
+        0x53, 0x93, 0x7d, 0x0a, 0x63, 0x95, 0x91, 0xa8, 0x74, 0xd2, 0x9b, 0x5a, 0xf1, 0x51, 0xad,
+        0x45, 0x75, 0x60, 0xab, 0x38, 0x40, 0x28, 0x82, 0xd3, 0xa9, 0x43, 0x85, 0xed, 0x10, 0x87,
+        0x67, 0xde,
+    ];
+    applied == expected || (version == 8 && applied == PREVIOUS_LOCK_BACKFILL_CHECKSUM)
+}
+
 fn go_migration_timestamp(value: ::time::OffsetDateTime) -> String {
     let value = value.to_offset(::time::UtcOffset::UTC);
     format!(
@@ -1127,7 +1136,9 @@ impl Database {
                 applied
                     .iter()
                     .find(|entry| entry.0 == *version)
-                    .is_some_and(|entry| entry.1 != checksum.as_ref())
+                    .is_some_and(|entry| {
+                        !migration_checksum_matches(*version, &entry.1, checksum.as_ref())
+                    })
             })
             .count();
         Ok((pending, drifted))
@@ -1246,7 +1257,7 @@ impl Database {
                     .fetch_optional(&mut *tx)
                     .await?;
             if let Some(applied) = applied {
-                if applied != checksum.as_ref() {
+                if !migration_checksum_matches(version, &applied, checksum.as_ref()) {
                     let detail = format!("migration {version} checksum mismatch");
                     if self.migrations.allow_drift {
                         tracing::warn!(%detail, "PostgreSQL migration drift is allowed");

@@ -192,6 +192,7 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 - `migrations_run=false` Rust ledger’ındaki eksik ve drift eden kayıtları da kontrol ediyor; Go uyumlu migration RPC özetini genişletmiyor.
 - PostgreSQL migration runner’ı Rust ledger’ındaki bilinmeyen kayıtları uyarıp yok sayıyor ve out-of-order uygulama için Go gibi uyarı veriyor.
 - PostgreSQL migration ledger `applied_at` alanı Go gibi transaction zamanını (`now()`) kaydediyor.
+- Aggregate backfill migration’ı Go gibi yalnız ilgili aggregate tablo boşsa event tablosunu kilitliyor; önceden uygulanmış ilk SQL checksum’u drift sayılmadan kabul ediliyor.
 - Eski Go migration ledger’ındaki drift hatası tüm name/checksum farklarını Go’nun `migrate:` hata biçiminde listeliyor; drift izni uyarısı da birleştirilmiş ayrıntı taşıyor.
 - Migration lock, başarılı/başarısız çalışmadan sonra Go gibi bağımsız 5 saniyelik best-effort unlock ile bırakılıyor; unlock/connection-release hataları migration sonucunu değiştirmiyor.
 - gopkg.in/yaml.v3 boolean resolver yalnız true/True/TRUE ve false/False/FALSE değerlerini tanıyor; reputation ve ip-filter artık YAML 1.1 yes/no/on/off stringlerini bool olarak kabul etmiyor.

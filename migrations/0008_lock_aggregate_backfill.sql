@@ -1,6 +1,12 @@
 SELECT pg_advisory_xact_lock(hashtext('waf:event-stats'));
 
-LOCK TABLE waf_events IN SHARE MODE;
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM waf_event_stats) THEN
+        EXECUTE 'LOCK TABLE waf_events IN SHARE MODE';
+    END IF;
+END
+$$;
 
 DO $$
 BEGIN
@@ -15,6 +21,14 @@ END
 $$;
 
 SELECT pg_advisory_xact_lock(hashtext('waf:ip-hour-stats'));
+
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM waf_ip_hour_stats) THEN
+        EXECUTE 'LOCK TABLE waf_events IN SHARE MODE';
+    END IF;
+END
+$$;
 
 DO $$
 BEGIN
