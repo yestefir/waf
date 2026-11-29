@@ -23,14 +23,42 @@ impl Resolver {
     }
 
     pub fn resolve(&self, headers: &HeaderMap, peer: IpAddr) -> IpAddr {
+        self.resolve_bytes(
+            headers.get("x-forwarded-for").map(|value| value.as_bytes()),
+            headers
+                .get("cf-connecting-ip")
+                .map(|value| value.as_bytes()),
+            peer,
+        )
+    }
+
+    pub fn resolve_values(
+        &self,
+        forwarded: Option<&str>,
+        cloudflare: Option<&str>,
+        peer: IpAddr,
+    ) -> IpAddr {
+        self.resolve_bytes(
+            forwarded.map(str::as_bytes),
+            cloudflare.map(str::as_bytes),
+            peer,
+        )
+    }
+
+    fn resolve_bytes(
+        &self,
+        forwarded: Option<&[u8]>,
+        cloudflare: Option<&[u8]>,
+        peer: IpAddr,
+    ) -> IpAddr {
         let peer = peer.to_canonical();
         if !self.trusts(peer) {
             return peer;
         }
 
-        let cf_ip = headers
-            .get("cf-connecting-ip")
-            .and_then(|value| parse_ip(value.as_bytes()));
+        let cf_ip = cloudflare
+            .filter(|value| !value.is_empty())
+            .and_then(parse_ip);
         if contains(&self.cloudflare, peer)
             && let Some(ip) = cf_ip
         {
@@ -38,8 +66,8 @@ impl Resolver {
         }
 
         let mut current = peer;
-        if let Some(forwarded) = headers.get("x-forwarded-for") {
-            for value in forwarded.as_bytes().rsplit(|byte| *byte == b',') {
+        if let Some(forwarded) = forwarded.filter(|value| !value.is_empty()) {
+            for value in forwarded.rsplit(|byte| *byte == b',') {
                 let Some(hop) = parse_ip(value) else {
                     break;
                 };

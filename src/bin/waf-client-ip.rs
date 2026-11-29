@@ -1,6 +1,5 @@
 use std::{collections::BTreeMap, net::IpAddr, sync::Arc};
 
-use http::{HeaderMap, HeaderName, HeaderValue};
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -63,37 +62,25 @@ fn resolve(resolver: &Resolver, value: Value) -> Result<Resolved, Status> {
     if request.remote_addr.len() > 128 {
         return Err(too_large());
     }
-    let mut headers = HeaderMap::new();
-    let mut forwarded_bytes = 0;
-    let mut forwarded_parts = 0;
-    let mut cloudflare_bytes = 0;
-    for (name, values) in request.header.unwrap_or_default() {
-        let name = if name.eq_ignore_ascii_case("x-forwarded-for") {
-            HeaderName::from_static("x-forwarded-for")
-        } else if name.eq_ignore_ascii_case("cf-connecting-ip") {
-            HeaderName::from_static("cf-connecting-ip")
-        } else {
-            continue;
-        };
-        if let Some(value) = values.first() {
-            if name == "x-forwarded-for" {
-                forwarded_bytes += value.len();
-                forwarded_parts += 1 + value.bytes().filter(|byte| *byte == b',').count();
-            } else {
-                cloudflare_bytes += value.len();
-            }
-            if forwarded_bytes > 16384 || forwarded_parts > 64 || cloudflare_bytes > 128 {
-                return Err(too_large());
-            }
-            let value = HeaderValue::from_str(value)
-                .map_err(|_| Status::invalid_argument("invalid forwarding header"))?;
-            headers.append(name, value);
-        }
+    let header = request.header.unwrap_or_default();
+    let forwarded = header
+        .get("X-Forwarded-For")
+        .and_then(|values| values.first())
+        .map(String::as_str);
+    let cloudflare = header
+        .get("Cf-Connecting-Ip")
+        .and_then(|values| values.first())
+        .map(String::as_str);
+    if forwarded.is_some_and(|value| {
+        value.len() > 16384 || value.bytes().filter(|byte| *byte == b',').count() >= 64
+    }) || cloudflare.is_some_and(|value| value.len() > 128)
+    {
+        return Err(too_large());
     }
     let peer =
         peer_ip(&request.remote_addr).ok_or_else(|| Status::invalid_argument("invalid peer IP"))?;
     Ok(Resolved {
-        ip: resolver.resolve(&headers, peer),
+        ip: resolver.resolve_values(forwarded, cloudflare, peer),
         trusted_peer: resolver.trusts(peer),
     })
 }
