@@ -1,4 +1,5 @@
 use std::future::{Future, ready};
+use std::io::{Cursor, Read};
 
 use axum::body::{Body, Bytes};
 use bytes::{Buf, BytesMut};
@@ -16,6 +17,112 @@ const WINDOW: usize = 256 * 1024;
 pub const REQUEST_BODY_DECODE_EXPANSION: usize = 5;
 pub const MAX_REQUEST_BODY_OVERLAP: usize = MAX_RULE_PATTERN_BYTES * REQUEST_BODY_DECODE_EXPANSION;
 const OVERLAP: usize = MAX_REQUEST_BODY_OVERLAP;
+const MAX_ARCHIVE_INPUT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_ARCHIVE_ENTRIES: usize = 128;
+const MAX_ARCHIVE_ENTRY_BYTES: usize = 1024 * 1024;
+const MAX_ARCHIVE_EXPANDED_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ARCHIVE_RATIO: u64 = 100;
+
+fn zip_candidate(data: &[u8]) -> bool {
+    if data.starts_with(b"PK\x03\x04") || data.starts_with(b"PK\x05\x06") {
+        return true;
+    }
+    let start = data.len().saturating_sub(22 + usize::from(u16::MAX));
+    let tail = &data[start..];
+    memchr::memmem::Finder::new(b"PK\x05\x06")
+        .find_iter(tail)
+        .any(|at| {
+            tail.len().saturating_sub(at) >= 22
+                && usize::from(u16::from_le_bytes([tail[at + 20], tail[at + 21]]))
+                    == tail.len() - at - 22
+        })
+}
+
+#[derive(Debug)]
+pub enum ArchiveError {
+    Invalid,
+    Unsupported,
+    Limit,
+}
+
+pub fn zip_members(data: &[u8]) -> Result<Vec<Bytes>, ArchiveError> {
+    if data.len() > MAX_ARCHIVE_INPUT_BYTES {
+        return Err(ArchiveError::Limit);
+    }
+    let mut pending = vec![(Bytes::copy_from_slice(data), 0usize)];
+    let mut members = Vec::new();
+    let mut expanded = 0usize;
+    let mut entries = 0usize;
+    while let Some((archive, depth)) = pending.pop() {
+        if archive.len() > MAX_ARCHIVE_INPUT_BYTES {
+            return Err(ArchiveError::Limit);
+        }
+        let mut zip = zip::ZipArchive::new(Cursor::new(archive.as_ref()))
+            .map_err(|_| ArchiveError::Invalid)?;
+        if zip.len() > MAX_ARCHIVE_ENTRIES.saturating_sub(entries) {
+            return Err(ArchiveError::Limit);
+        }
+        if zip
+            .has_overlapping_entries()
+            .map_err(|_| ArchiveError::Invalid)?
+        {
+            return Err(ArchiveError::Limit);
+        }
+        entries += zip.len();
+        for index in 0..zip.len() {
+            let mut file = zip.by_index(index).map_err(|_| ArchiveError::Invalid)?;
+            if file.is_dir() {
+                continue;
+            }
+            if file.encrypted() {
+                return Err(ArchiveError::Unsupported);
+            }
+            if !matches!(
+                file.compression(),
+                zip::CompressionMethod::Stored | zip::CompressionMethod::Deflated
+            ) {
+                return Err(ArchiveError::Unsupported);
+            }
+            let expected = usize::try_from(file.size()).map_err(|_| ArchiveError::Limit)?;
+            let compressed = file.compressed_size();
+            if expected > MAX_ARCHIVE_ENTRY_BYTES
+                || expected > MAX_ARCHIVE_EXPANDED_BYTES.saturating_sub(expanded)
+                || (compressed == 0 && expected > 0)
+                || (compressed > 0 && file.size() > compressed.saturating_mul(MAX_ARCHIVE_RATIO))
+            {
+                return Err(ArchiveError::Limit);
+            }
+            let mut content = Vec::with_capacity(expected.min(MAX_ARCHIVE_ENTRY_BYTES));
+            let mut buffer = [0u8; 8192];
+            loop {
+                let count = file.read(&mut buffer).map_err(|_| ArchiveError::Invalid)?;
+                if count == 0 {
+                    break;
+                }
+                if count > MAX_ARCHIVE_ENTRY_BYTES.saturating_sub(content.len())
+                    || count > MAX_ARCHIVE_EXPANDED_BYTES.saturating_sub(expanded + content.len())
+                {
+                    return Err(ArchiveError::Limit);
+                }
+                content.extend_from_slice(&buffer[..count]);
+            }
+            if content.len() != expected {
+                return Err(ArchiveError::Invalid);
+            }
+            expanded += content.len();
+            let member = Bytes::from(content);
+            let nested = member.starts_with(b"PK\x03\x04") || member.starts_with(b"PK\x05\x06");
+            if nested {
+                if depth >= 1 {
+                    return Err(ArchiveError::Limit);
+                }
+                pending.push((member.clone(), depth + 1));
+            }
+            members.push(member);
+        }
+    }
+    Ok(members)
+}
 
 #[derive(Debug)]
 pub enum Failure<E> {
@@ -69,10 +176,15 @@ pub async fn inspect_stream_async_with_length<E, F: Future<Output = Result<(), E
     .await
 }
 
-pub async fn inspect_buffered_multipart<E, F: Future<Output = Result<(), E>>>(
+pub async fn inspect_buffered_multipart<
+    E,
+    F: Future<Output = Result<(), E>>,
+    G: Future<Output = Result<(), E>>,
+>(
     body: Bytes,
     boundary: &str,
     mut inspect: impl FnMut(Bytes) -> F,
+    mut inspect_archive: impl FnMut(Bytes) -> G,
 ) -> Result<(), Failure<E>> {
     let mut parser = Multipart::with_full_window(boundary, body.len().saturating_add(1).max(1));
     let mut windows = Vec::new();
@@ -86,6 +198,9 @@ pub async fn inspect_buffered_multipart<E, F: Future<Output = Result<(), E>>>(
         })?;
     for window in windows {
         inspect(window).await.map_err(Failure::Blocked)?;
+    }
+    for archive in parser.archive_candidates.drain(..) {
+        inspect_archive(archive).await.map_err(Failure::Blocked)?;
     }
     Ok(())
 }
@@ -269,6 +384,8 @@ struct Multipart {
     state: PartState,
     text: Option<TextPart>,
     full_window_limit: Option<usize>,
+    file_data: Option<BytesMut>,
+    archive_candidates: Vec<Bytes>,
 }
 
 #[derive(Default)]
@@ -351,6 +468,8 @@ impl Multipart {
             state: PartState::Preamble,
             text: None,
             full_window_limit: None,
+            file_data: None,
+            archive_candidates: Vec::new(),
         }
     }
 
@@ -358,6 +477,12 @@ impl Multipart {
         let mut parser = Self::new(boundary);
         parser.full_window_limit = Some(limit);
         parser
+    }
+
+    fn capture_part_bytes(part_data: &mut Option<BytesMut>, bytes: &[u8]) {
+        if let Some(part) = part_data {
+            part.extend_from_slice(bytes);
+        }
     }
 
     fn push<E>(
@@ -466,6 +591,11 @@ impl Multipart {
                                 .map_or_else(Window::default, Window::complete),
                             quoted: quoted.then(BytesMut::new),
                         });
+                        self.file_data = if self.full_window_limit.is_some() {
+                            Some(BytesMut::new())
+                        } else {
+                            None
+                        };
                     } else {
                         let mut window = self
                             .full_window_limit
@@ -477,6 +607,7 @@ impl Multipart {
                             window,
                             quoted: quoted.then(BytesMut::new),
                         });
+                        self.file_data = self.full_window_limit.map(|_| BytesMut::new());
                     }
                     self.state = PartState::Data;
                 }
@@ -508,9 +639,15 @@ impl Multipart {
                                 consumed = after;
                             }
                             Boundary::Part(_, _) | Boundary::End => {
+                                Self::capture_part_bytes(&mut self.file_data, &self.buffer[..at]);
                                 if let Some(mut text) = self.text.take() {
                                     text.push(&self.buffer[..at], inspect)?;
                                     text.finish(inspect)?;
+                                }
+                                if let Some(part) = self.file_data.take()
+                                    && zip_candidate(&part)
+                                {
+                                    self.archive_candidates.push(part.freeze());
                                 }
                                 self.buffer.advance(after);
                                 self.state = PartState::Boundary;
@@ -540,6 +677,7 @@ impl Multipart {
                     if let Some(text) = &mut self.text {
                         text.push(&self.buffer[..take], inspect)?;
                     }
+                    Self::capture_part_bytes(&mut self.file_data, &self.buffer[..take]);
                     self.buffer.advance(take);
                     break;
                 }

@@ -1382,6 +1382,72 @@ pub async fn handle(
             local
         }
     };
+    let mut archive_count = 0usize;
+    let scope_ref = &scope;
+    let mut inspect_archive = |bytes: Bytes| {
+        archive_count += 1;
+        let archive_limit_exceeded = archive_count > 8;
+        let archive_memory = state.inspection_memory.reserve_buffer(4 * 1024 * 1024).ok();
+        async move {
+            if archive_limit_exceeded {
+                return Err(Box::new(error(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "too many ZIP archives in request",
+                )));
+            }
+            let Some(_archive_memory) = archive_memory else {
+                return Err(Box::new(error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "archive inspection capacity unavailable",
+                )));
+            };
+            let archive_bytes = bytes.clone();
+            let members =
+                tokio::task::spawn_blocking(move || body_inspect::zip_members(&archive_bytes))
+                    .await
+                    .map_err(|_| {
+                        Box::new(error(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "archive inspection worker unavailable",
+                        ))
+                    })?
+                    .map_err(|failure| {
+                        let (status, message) = match failure {
+                            body_inspect::ArchiveError::Invalid => {
+                                (StatusCode::BAD_REQUEST, "invalid ZIP archive")
+                            }
+                            body_inspect::ArchiveError::Unsupported => (
+                                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                                "unsupported ZIP archive feature",
+                            ),
+                            body_inspect::ArchiveError::Limit => (
+                                StatusCode::PAYLOAD_TOO_LARGE,
+                                "ZIP archive inspection limit exceeded",
+                            ),
+                        };
+                        Box::new(error(status, message))
+                    })?;
+            for member in members {
+                if let Some(rule) = rules.request_body(&member, "text/plain", scope_ref)
+                    && let Some(response) = Detection::Rule(rule).apply(audit_ref, mode, false)
+                {
+                    return Err(Box::new(response));
+                }
+                if let (Some(clients), Some(inspection)) = (modules, inspect) {
+                    let result = clients
+                        .windows(inspection, SamplePhase::Body, &member)
+                        .await;
+                    if let Some(response) =
+                        module_gate(clients, audit_ref, "rule-engine", mode, result, false, true)
+                            .await
+                    {
+                        return Err(Box::new(response));
+                    }
+                }
+            }
+            Ok(())
+        }
+    };
     let outgoing_body = if buffer_body {
         let inspection_deadline = tokio::time::Instant::now() + state.inspection_timeout;
         let deadline = read_deadline.map_or(inspection_deadline, |at| at.min(inspection_deadline));
@@ -1413,6 +1479,7 @@ pub async fn handle(
                     bytes.clone(),
                     boundary.as_deref().unwrap_or_default(),
                     &mut inspect_window,
+                    &mut inspect_archive,
                 )
                 .await
             } else {
