@@ -2343,19 +2343,19 @@ fn response_content_type_inspectable(headers: &HeaderMap) -> bool {
     ) {
         return false;
     }
-    if [
-        "text/event-stream",
-        "x-mixed-replace",
-        "text/x-component",
-        "javascript",
-        "text/css",
-    ]
-    .into_iter()
-    .any(|needle| header_contains_ascii(headers, &header::CONTENT_TYPE, needle))
+    if ["text/event-stream", "x-mixed-replace"]
+        .into_iter()
+        .any(|needle| header_contains_ascii(headers, &header::CONTENT_TYPE, needle))
     {
         return false;
     }
-    request_inspectable(&media)
+    matches!(
+        media.as_str(),
+        "application/javascript"
+            | "application/x-javascript"
+            | "application/ecmascript"
+            | "text/ecmascript"
+    ) || request_inspectable(&media)
 }
 
 fn response_has_content_encoding(headers: &HeaderMap) -> bool {

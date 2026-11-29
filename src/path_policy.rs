@@ -21,13 +21,11 @@ pub struct InspectionPaths {
 
 impl Default for InspectionPaths {
     fn default() -> Self {
-        let no_inspect = RegexSet::new([r"^/_next/static/", r"^/_next/image"])
-            .expect("valid default no_inspect patterns");
         Self {
             private: AllowedPaths(Some(
                 RegexSet::new([r"^/api/"]).expect("valid default private path"),
             )),
-            no_inspect: AllowedPaths(Some(no_inspect)),
+            no_inspect: AllowedPaths::default(),
             static_paths: AllowedPaths::patterns([r"^/_next/static/", r"^/favicon\.ico$"]),
             shielded: AllowedPaths::default(),
             trusted_domains: Vec::new(),
