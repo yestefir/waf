@@ -339,7 +339,7 @@ impl Authorizer {
             .header(self.proxy_token_header.clone(), self.proxy_token.clone())
             .header(header::AUTHORIZATION, authorization)
             .header(header::COOKIE, cookie)
-            .header(header::ACCEPT, "application/json");
+            .header(header::USER_AGENT, "Go-http-client/1.1");
         if let Some(origin) = &self.origin {
             request = request.header(header::ORIGIN, origin.clone());
         }
