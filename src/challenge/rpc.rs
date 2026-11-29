@@ -320,12 +320,24 @@ async fn peer_call<T: Serialize, R: DeserializeOwned>(
     }
 }
 
-async fn check_redis(redis: &Client) -> Result<(), Status> {
+async fn startup_call<R: DeserializeOwned>(
+    client: &Client,
+    cancel: &CancellationToken,
+    method: &str,
+) -> Result<R, Status> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(Status::cancelled("context canceled")),
+        result = client.call_with_timeout(method, (), TIMEOUT) => result,
+    }
+}
+
+async fn check_redis(redis: &Client, cancel: &CancellationToken) -> Result<(), Status> {
     #[derive(Deserialize)]
     struct Reply {
         ready: bool,
     }
-    let reply: Reply = redis.call_with_timeout("redis.status", (), TIMEOUT).await?;
+    let reply: Reply = startup_call(redis, cancel, "redis.status").await?;
     if !reply.ready {
         return Err(Status::unknown("Redis service not ready"));
     }
@@ -795,15 +807,15 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
             start: Some(Arc::new(move |host| {
                 let (service, config, secret) = (service.clone(), config.clone(), secret.clone());
                 Box::pin(async move {
+                    let cancel = host.context();
                     let redis = host.optional_service("redis")?;
                     if let Some(redis) = &redis {
-                        check_redis(redis).await?;
+                        check_redis(redis, &cancel).await?;
                     }
                     let gear = host.optional_service("challenge-agear")?;
                     if let Some(gear) = &gear {
-                        let status: ModuleStatus = gear
-                            .call_with_timeout("runtime.status", (), TIMEOUT)
-                            .await?;
+                        let status: ModuleStatus =
+                            startup_call(gear, &cancel, "runtime.status").await?;
                         if !status.ready {
                             return Err(Status::unknown("challenge-agear not ready"));
                         }
