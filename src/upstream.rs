@@ -13,7 +13,7 @@ use futures_util::{StreamExt, stream};
 use reqwest::{Client, RequestBuilder, Response, Url};
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, oneshot},
-    time::{Instant, sleep_until, timeout},
+    time::{Instant, sleep_until},
 };
 
 use crate::config::Config;
@@ -260,10 +260,18 @@ pub async fn send(
             () = deadline => return Err(SendError::ClientTimeout),
         }
     }
-    let result = match header_timeout {
-        Some(limit) => timeout(limit, sending)
+    let now = Instant::now();
+    let header_deadline = header_timeout.map(|limit| now + limit);
+    let (deadline, timeout_error) = match (read_deadline, header_deadline) {
+        (Some(read), Some(header)) if read <= header => (Some(read), SendError::ClientTimeout),
+        (_, Some(header)) => (Some(header), SendError::HeaderTimeout),
+        (Some(read), None) => (Some(read), SendError::ClientTimeout),
+        (None, None) => (None, SendError::HeaderTimeout),
+    };
+    let result = match deadline {
+        Some(deadline) => tokio::time::timeout_at(deadline, sending)
             .await
-            .map_err(|_| SendError::HeaderTimeout)?,
+            .map_err(|_| timeout_error)?,
         None => sending.await,
     };
     result

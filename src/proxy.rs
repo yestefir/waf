@@ -1444,7 +1444,11 @@ pub async fn handle(
             }
         }
     } else {
-        let read_deadline = if buffer_body { None } else { read_deadline };
+        let read_deadline = if buffer_body && !upload {
+            None
+        } else {
+            read_deadline
+        };
         upstream::send(request, complete, read_deadline, header_timeout).await
     };
     let response = match result {
