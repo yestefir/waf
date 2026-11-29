@@ -1,32 +1,86 @@
-use std::time::Duration;
+use std::{
+    fmt,
+    future::Future,
+    time::{Duration, Instant},
+};
 
-use serde::{Deserialize, Deserializer, de::DeserializeOwned};
+use serde::{
+    Deserialize, Deserializer,
+    de::{DeserializeOwned, IgnoredAny, MapAccess, Visitor},
+};
 use serde_json::{Value, json};
 use tonic::Status;
 use waf::{
-    module::{self, Hooks, Manifest},
+    module::{self, CallContext, Hooks, Manifest},
     redis_state::{Error, Store},
 };
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 struct Config {
+    #[serde(deserialize_with = "null_default")]
     url_env: String,
+    #[serde(deserialize_with = "null_default")]
     namespace: String,
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default)]
+#[derive(Default)]
 struct Request {
-    #[serde(deserialize_with = "null_default")]
     key: String,
-    #[serde(deserialize_with = "null_default")]
     value: String,
     expected: Option<String>,
-    #[serde(deserialize_with = "null_default")]
     delta: i64,
-    #[serde(deserialize_with = "null_default")]
-    ttl_ms: u64,
+    ttl_ms: i64,
+}
+
+impl<'de> Deserialize<'de> for Request {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct RequestVisitor;
+
+        impl<'de> Visitor<'de> for RequestVisitor {
+            type Value = Request;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a Redis request object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Request, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut request = Request::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    if key.eq_ignore_ascii_case("key") {
+                        decode_string(map.next_value()?, &mut request.key)?;
+                    } else if key.eq_ignore_ascii_case("value") {
+                        decode_string(map.next_value()?, &mut request.value)?;
+                    } else if key.eq_ignore_ascii_case("expected") {
+                        let raw = map.next_value::<Box<serde_json::value::RawValue>>()?;
+                        request.expected = if raw.get().trim() == "null" {
+                            None
+                        } else {
+                            Some(
+                                serde_json::from_str(raw.get())
+                                    .map_err(serde::de::Error::custom)?,
+                            )
+                        };
+                    } else if key.eq_ignore_ascii_case("delta") {
+                        decode_i64(map.next_value()?, &mut request.delta)?;
+                    } else if key.eq_ignore_ascii_case("ttl_ms") {
+                        decode_i64(map.next_value()?, &mut request.ttl_ms)?;
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(request)
+            }
+        }
+
+        deserializer.deserialize_any(RequestVisitor)
+    }
 }
 
 fn null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
@@ -35,6 +89,26 @@ where
     T: DeserializeOwned + Default,
 {
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn decode_string<E>(raw: Box<serde_json::value::RawValue>, value: &mut String) -> Result<(), E>
+where
+    E: serde::de::Error,
+{
+    if raw.get().trim() != "null" {
+        *value = serde_json::from_str(raw.get()).map_err(E::custom)?;
+    }
+    Ok(())
+}
+
+fn decode_i64<E>(raw: Box<serde_json::value::RawValue>, value: &mut i64) -> Result<(), E>
+where
+    E: serde::de::Error,
+{
+    if raw.get().trim() != "null" {
+        *value = serde_json::from_str(raw.get()).map_err(E::custom)?;
+    }
+    Ok(())
 }
 
 const OPERATIONS: [&str; 6] = [
@@ -48,51 +122,83 @@ const OPERATIONS: [&str; 6] = [
 
 fn status(error: Error) -> Status {
     match error {
-        Error::Invalid(message) => Status::invalid_argument(message),
-        Error::Busy => Status::resource_exhausted(error.to_string()),
-        Error::Timeout => Status::deadline_exceeded(error.to_string()),
-        Error::Redis(_) => Status::unavailable(error.to_string()),
+        Error::Invalid(message) => Status::unknown(match message {
+            "invalid Redis state key" => "invalid storage key",
+            "Redis state TTL must be 1ms..30d" => "TTL must be 1ms..30d",
+            "Redis state value exceeds 256 KiB" => "value too large",
+            "Redis counter delta must be 0..1000000" => "counter delta must be 0..1000000",
+            message => message,
+        }),
+        error => Status::unknown(error.to_string()),
     }
 }
 
-async fn dispatch(store: Store, method: &str, input: Value) -> Result<Value, Status> {
-    let request: Request = serde_json::from_value::<Option<Request>>(input)
-        .map_err(|_| Status::invalid_argument("invalid Redis request"))?
-        .unwrap_or_default();
-    let ttl = Duration::from_millis(request.ttl_ms);
-    if ttl > Duration::from_secs(30 * 24 * 60 * 60) {
-        return Err(Status::invalid_argument("invalid TTL"));
+fn context_error(context: &CallContext) -> Status {
+    if context
+        .deadline()
+        .is_some_and(|deadline| deadline <= Instant::now())
+    {
+        Status::deadline_exceeded("context deadline exceeded")
+    } else {
+        Status::cancelled("context canceled")
     }
+}
+
+async fn in_context<T>(
+    context: &CallContext,
+    operation: impl Future<Output = Result<T, Error>>,
+) -> Result<T, Status> {
+    tokio::select! {
+        biased;
+        () = context.cancelled() => Err(context_error(context)),
+        result = operation => result.map_err(status),
+    }
+}
+
+async fn dispatch(
+    store: Store,
+    method: &str,
+    input: Box<serde_json::value::RawValue>,
+    context: CallContext,
+) -> Result<Value, Status> {
+    if context.is_cancelled() {
+        return Err(context_error(&context));
+    }
+    let request = serde_json::from_str::<Option<Request>>(input.get())
+        .map_err(|error| Status::unknown(error.to_string()))?
+        .unwrap_or_default();
+    if request.ttl_ms < 0 || request.ttl_ms > (30 * 24 * 60 * 60 * 1000) {
+        return Err(Status::unknown("invalid TTL"));
+    }
+    let ttl = Duration::from_millis(request.ttl_ms as u64);
     let key = &request.key;
     match method {
         "redis.get" => {
-            let value = store.get(key).await.map_err(status)?;
+            let value = in_context(&context, store.get(key)).await?;
             Ok(json!({"found": value.is_some(), "value": value.unwrap_or_default()}))
         }
         "redis.set" => {
-            store.set(key, &request.value, ttl).await.map_err(status)?;
+            in_context(&context, store.set(key, &request.value, ttl)).await?;
             Ok(json!({}))
         }
         "redis.delete" => {
-            store.delete(key).await.map_err(status)?;
+            in_context(&context, store.delete(key)).await?;
             Ok(json!({}))
         }
         "redis.increment" => {
-            let value = store
-                .increment(key, request.delta, ttl)
-                .await
-                .map_err(status)?;
+            let value = in_context(&context, store.increment(key, request.delta, ttl)).await?;
             Ok(json!({"value": value}))
         }
         "redis.compare-set" => {
-            let updated = store
-                .compare_and_swap(key, request.expected.as_deref(), &request.value, ttl)
-                .await
-                .map_err(status)?;
+            let updated = in_context(
+                &context,
+                store.compare_and_swap(key, request.expected.as_deref(), &request.value, ttl),
+            )
+            .await?;
             Ok(json!({"updated": updated}))
         }
         "redis.status" => {
-            store.ping().await.map_err(status)?;
+            in_context(&context, store.ping()).await?;
             Ok(json!({"ready": true}))
         }
         _ => Err(Status::unimplemented("unknown Redis operation")),
@@ -120,7 +226,9 @@ async fn main() -> std::process::ExitCode {
         let store = Store::new(&url, &config.namespace, Duration::from_secs(5))?;
         for method in OPERATIONS {
             let store = store.clone();
-            host.handle(method, move |input| dispatch(store.clone(), method, input))?;
+            host.handle_raw_with_context(method, move |context, input| {
+                dispatch(store.clone(), method, input, context)
+            })?;
         }
         Ok(Hooks {
             start: Some(std::sync::Arc::new(move |_| {
