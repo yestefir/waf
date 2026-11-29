@@ -383,9 +383,12 @@ impl Host {
                 .collect();
             for peer in targets {
                 let id = peer.manifest.id.clone();
-                let Ok(client) = Client::dial(&peer) else {
-                    tracing::debug!(peer = %id, "module event delivery failed");
-                    continue;
+                let client = match Client::dial(&peer) {
+                    Ok(client) => client,
+                    Err(error) => {
+                        tracing::info!(event = %event.name, peer = %id, error = %error, "module event delivery failed");
+                        continue;
+                    }
                 };
                 let sending = client.call_with_timeout::<_, Value>(
                     "event.deliver",
@@ -398,8 +401,8 @@ impl Host {
                     result = sending => result,
                 };
                 client.close();
-                if result.is_err() {
-                    tracing::debug!(peer = %id, "module event delivery failed");
+                if let Err(error) = result {
+                    tracing::info!(event = %event.name, peer = %id, error = %error, "module event delivery failed");
                 }
             }
         }

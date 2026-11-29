@@ -64,6 +64,7 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 - SDK `Service` ve `OptionalService` bağımlılık erişim hataları Go’daki dependency kimlikli hata metinleri ve plain error’dan türeyen `Unknown` koduyla dönüyor.
 - SDK config defaults yüklemesi `config.yml` dosyasını Go gibi doğrudan exclusive create ile kuruyor.
 - SDK cancellation-only client çağrıları caller deadline yokken Go `Client.Call` gibi 5 saniyede sınırlandırılıyor.
+- SDK event teslimi başarısızlıkları Go gibi normal log seviyesinde event, hedef modül ve hata ayrıntısıyla yazılıyor.
 - Go `Run`'ın hatalı argüman ve çekirdek dışı başlatma için döndürdüğü exit code 2, Rust standalone modüllerine ve `waf --module` girişine taşınıyor.
 - `client-ip.resolve`, Go `http.Header.Get` gibi yalnız canonical `X-Forwarded-For` ve `Cf-Connecting-Ip` map anahtarlarını kullanıyor; ham forwarding değerleri HeaderValue kısıtlaması olmadan işleniyor.
 - `request-limits.check` Go gibi raw JSON alanlarını case-insensitive ve kaynak sırasındaki son değer/null korumasıyla çözüyor; handler cancellation ve Unknown hata kodları eşitlendi.
