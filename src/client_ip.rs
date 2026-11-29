@@ -150,7 +150,8 @@ fn mapped_v4(address: u32) -> u128 {
 pub fn deserialize_networks<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Vec<IpNet>, D::Error> {
-    Vec::<String>::deserialize(deserializer)?
+    Option::<Vec<String>>::deserialize(deserializer)?
+        .unwrap_or_default()
         .into_iter()
         .map(|value| {
             let network = if let Ok(network) = value.parse::<IpNet>() {
