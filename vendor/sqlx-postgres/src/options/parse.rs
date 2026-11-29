@@ -63,6 +63,8 @@ impl PgConnectOptions {
                     options.ssl_mode_error = None;
                 }
 
+                "sslsni" => options.ssl_options.enable_sni = value == "1",
+
                 "sslrootcert" | "ssl-root-cert" | "ssl-ca" => {
                     options = options.ssl_root_cert(&*value);
                 }
@@ -323,6 +325,10 @@ impl PgConnectOptions {
         };
 
         url_query.append_pair("sslmode", ssl_mode);
+
+        if !self.ssl_options.enable_sni {
+            url_query.append_pair("sslsni", "0");
+        }
 
         if let Some(ssl_root_cert) = &self.ssl_options.ssl_root_cert {
             url_query.append_pair("sslrootcert", &ssl_root_cert.to_string());

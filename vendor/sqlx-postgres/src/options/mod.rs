@@ -81,6 +81,7 @@ impl Default for PgConnectOptions {
 #[derive(Debug, Clone)]
 pub(crate) struct SslOptions {
     pub(crate) ssl_mode: PgSslMode,
+    pub(crate) enable_sni: bool,
     pub(crate) ssl_root_cert: Option<CertificateInput>,
     pub(crate) ssl_client_cert: Option<CertificateInput>,
     pub(crate) ssl_client_key: Option<CertificateInput>,
@@ -152,6 +153,7 @@ impl PgConnectOptions {
             .as_deref()
             .and_then(|value| value.parse().ok());
         let ssl_mode_error = ssl_mode_setting.filter(|_| ssl_mode.is_none());
+        let enable_sni = env_nonempty("PGSSLSNI").is_none_or(|value| value == "1");
         let connect_timeout_setting = env_nonempty("PGCONNECT_TIMEOUT");
         let connect_timeout = connect_timeout_setting
             .as_deref()
@@ -185,6 +187,7 @@ impl PgConnectOptions {
                     .map(CertificateInput::from)
                     .or_else(|| default_ssl_client_key.map(CertificateInput::File)),
                 ssl_mode: ssl_mode.unwrap_or_default(),
+                enable_sni,
                 cached_connector: Arc::new(OnceLock::new()),
             },
             ssl_mode_error,

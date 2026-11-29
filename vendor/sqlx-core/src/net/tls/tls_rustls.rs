@@ -142,7 +142,7 @@ pub async fn connector(tls_config: TlsConfig<'_>) -> Result<RustlsConnector, Err
         }
     };
 
-    let config = if tls_config.accept_invalid_certs {
+    let mut config = if tls_config.accept_invalid_certs {
         if let Some(user_auth) = user_auth {
             config
                 .dangerous()
@@ -198,6 +198,7 @@ pub async fn connector(tls_config: TlsConfig<'_>) -> Result<RustlsConnector, Err
                 .with_no_client_auth()
         }
     };
+    config.enable_sni = tls_config.enable_sni;
 
     Ok(RustlsConnector {
         config: Arc::new(config),
@@ -463,6 +464,7 @@ MC4CAQAwBQYDK2VwBCIEID8jex+k7LAgC5JfhRHaleP+dhL1s4NemFDa1CMKvcuu
         let tls_config = TlsConfig {
             accept_invalid_certs: true,
             accept_invalid_hostnames: true,
+            enable_sni: true,
             root_cert_path: None,
             client_cert_path: None,
             client_key_path: None,
