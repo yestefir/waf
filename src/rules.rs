@@ -632,7 +632,7 @@ pub fn inspectable_text<'a>(body: &'a [u8], media: &str) -> std::borrow::Cow<'a,
         && let Ok(raw) = serde_json::from_slice::<Box<serde_json::value::RawValue>>(body)
         && let Ok(parsed) = json_text(raw.get())
     {
-        return parsed.unwrap_or_default().into();
+        return parsed.into();
     }
     String::from_utf8_lossy(body)
 }
@@ -646,32 +646,53 @@ pub fn decode(input: &str) -> String {
         .into_owned()
 }
 
-#[derive(Default)]
-struct JsonText(String);
-
-impl JsonText {
-    fn append(&mut self, text: &str) {
-        if !self.0.is_empty() {
-            self.0.push('\u{1f}');
+fn json_text(raw: &str) -> Result<String, serde_json::Error> {
+    let events = json_events(raw)?;
+    let mut text = String::new();
+    let mut after_key = false;
+    for event in events {
+        match event {
+            JsonEvent::Key(key) => {
+                if !text.is_empty() && !after_key {
+                    text.push('\u{1f}');
+                }
+                text.push_str(&key);
+                text.push(':');
+                after_key = true;
+            }
+            JsonEvent::Value(value) => {
+                if !text.is_empty() && !after_key {
+                    text.push('\u{1f}');
+                }
+                text.push_str(&value);
+                after_key = false;
+            }
+            JsonEvent::Reset => after_key = false,
         }
-        self.0.push_str(text);
     }
+    Ok(text)
 }
 
-fn json_text(raw: &str) -> Result<Option<String>, serde_json::Error> {
+fn json_events(raw: &str) -> Result<Vec<JsonEvent>, serde_json::Error> {
     let value = raw.trim_start();
     match value.as_bytes().first() {
-        Some(b'"') => serde_json::from_str::<String>(value).map(Some),
-        Some(b'{') => serde_json::from_str::<JsonObject>(value)
-            .map(|value| (!value.0.0.is_empty()).then_some(value.0.0)),
-        Some(b'[') => serde_json::from_str::<JsonArray>(value)
-            .map(|value| (!value.0.0.is_empty()).then_some(value.0.0)),
-        Some(b'-' | b'0'..=b'9') => Ok(Some(value.to_owned())),
-        _ => Ok(None),
+        Some(b'"') => {
+            serde_json::from_str::<String>(value).map(|value| vec![JsonEvent::Value(value)])
+        }
+        Some(b'{') => serde_json::from_str::<JsonObject>(value).map(|value| value.0),
+        Some(b'[') => serde_json::from_str::<JsonArray>(value).map(|value| value.0),
+        Some(b'-' | b'0'..=b'9') => Ok(vec![JsonEvent::Value(value.to_owned())]),
+        _ => Ok(vec![JsonEvent::Reset]),
     }
 }
 
-struct JsonObject(JsonText);
+enum JsonEvent {
+    Key(String),
+    Value(String),
+    Reset,
+}
+
+struct JsonObject(Vec<JsonEvent>);
 
 impl<'de> Deserialize<'de> for JsonObject {
     fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -679,7 +700,7 @@ impl<'de> Deserialize<'de> for JsonObject {
     }
 }
 
-struct JsonArray(JsonText);
+struct JsonArray(Vec<JsonEvent>);
 
 impl<'de> Deserialize<'de> for JsonArray {
     fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -697,17 +718,14 @@ impl<'de> de::Visitor<'de> for JsonObjectVisitor {
     }
 
     fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        let mut text = JsonText::default();
+        let mut events = vec![JsonEvent::Reset];
         while let Some(key) = map.next_key::<String>()? {
             let value = map.next_value::<Box<serde_json::value::RawValue>>()?;
-            let mut key = key;
-            key.push(':');
-            text.append(&key);
-            if let Some(value) = json_text(value.get()).map_err(de::Error::custom)? {
-                text.0.push_str(&value);
-            }
+            events.push(JsonEvent::Key(key));
+            events.extend(json_events(value.get()).map_err(de::Error::custom)?);
         }
-        Ok(JsonObject(text))
+        events.push(JsonEvent::Reset);
+        Ok(JsonObject(events))
     }
 }
 
@@ -721,13 +739,12 @@ impl<'de> de::Visitor<'de> for JsonArrayVisitor {
     }
 
     fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-        let mut text = JsonText::default();
+        let mut events = vec![JsonEvent::Reset];
         while let Some(value) = seq.next_element::<Box<serde_json::value::RawValue>>()? {
-            if let Some(value) = json_text(value.get()).map_err(de::Error::custom)? {
-                text.append(&value);
-            }
+            events.extend(json_events(value.get()).map_err(de::Error::custom)?);
         }
-        Ok(JsonArray(text))
+        events.push(JsonEvent::Reset);
+        Ok(JsonArray(events))
     }
 }
 
