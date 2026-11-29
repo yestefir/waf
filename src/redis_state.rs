@@ -1,13 +1,20 @@
-use std::{error::Error as StdError, fmt, sync::Arc, time::Duration};
+use std::{
+    error::Error as StdError,
+    fmt,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 use redis::{
     Cmd, FromRedisValue, Script, ScriptInvocation,
     aio::{ConnectionManager, ConnectionManagerConfig},
 };
 use ring::rand::{SecureRandom, SystemRandom};
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
-const MAX_PENDING: usize = 256;
 const MIN_TTL: Duration = Duration::from_millis(1);
 const MAX_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const MAX_VALUE_BYTES: usize = 256 * 1024;
@@ -43,7 +50,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Invalid(message) => f.write_str(message),
-            Self::Busy => f.write_str("Redis state request limit reached"),
+            Self::Busy => f.write_str("redis: connection pool timeout"),
             Self::Timeout => f.write_str("Redis state operation timed out"),
             Self::Redis(err) => write!(f, "Redis state operation failed ({:?})", err.kind()),
         }
@@ -64,16 +71,42 @@ pub struct Store {
 }
 
 struct State {
-    connection: ConnectionManager,
+    connections: Arc<Vec<Arc<ConnectionSlot>>>,
+    available: Arc<Notify>,
+    dial_permits: Arc<Semaphore>,
+    pool_timeout: Duration,
+    pool_fifo: bool,
     namespace: String,
     deadline: Duration,
-    pending: Semaphore,
     max_retries: usize,
     min_retry_delay: Duration,
     max_retry_delay: Duration,
     increment: Script,
     compare_set: Script,
     rate_limit: Script,
+}
+
+struct ConnectionSlot {
+    connection: ConnectionManager,
+    permit: Arc<Semaphore>,
+    last_used: Mutex<Instant>,
+    connected: AtomicBool,
+}
+
+struct ConnectionLease {
+    slot: Arc<ConnectionSlot>,
+    permit: Option<OwnedSemaphorePermit>,
+    dial_permit: Option<OwnedSemaphorePermit>,
+    available: Arc<Notify>,
+}
+
+impl Drop for ConnectionLease {
+    fn drop(&mut self) {
+        *self.slot.last_used.lock().expect("Redis slot timestamp") = Instant::now();
+        self.permit.take();
+        self.dial_permit.take();
+        self.available.notify_one();
+    }
 }
 
 impl Store {
@@ -108,6 +141,11 @@ impl Store {
         let mut max_retries = None;
         let mut min_retry_backoff = None;
         let mut max_retry_backoff = None;
+        let mut pool_size = None;
+        let mut max_active_conns = None;
+        let mut max_concurrent_dials = None;
+        let mut pool_timeout = None;
+        let mut pool_fifo = None;
         if let Some(query) = url.query() {
             for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
                 match key.as_ref() {
@@ -116,6 +154,11 @@ impl Store {
                     "max_retries" => max_retries = Some(value.into_owned()),
                     "min_retry_backoff" => min_retry_backoff = Some(value.into_owned()),
                     "max_retry_backoff" => max_retry_backoff = Some(value.into_owned()),
+                    "pool_size" => pool_size = Some(value.into_owned()),
+                    "max_active_conns" => max_active_conns = Some(value.into_owned()),
+                    "max_concurrent_dials" => max_concurrent_dials = Some(value.into_owned()),
+                    "pool_timeout" => pool_timeout = Some(value.into_owned()),
+                    "pool_fifo" => pool_fifo = Some(value.into_owned()),
                     _ => return Err(Error::Invalid("unsupported redis.url option")),
                 }
             }
@@ -151,20 +194,47 @@ impl Store {
             redis_retry_duration(min_retry_backoff.as_deref(), Duration::from_millis(8))?;
         let max_retry_delay =
             redis_retry_duration(max_retry_backoff.as_deref(), Duration::from_millis(512))?;
+        let default_pool_size = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .saturating_mul(10);
+        let pool_size = redis_pool_size(pool_size.as_deref(), default_pool_size)?;
+        let max_active_conns = redis_positive_usize(max_active_conns.as_deref())?;
+        let connection_count = max_active_conns.map_or(pool_size, |limit| limit.min(pool_size));
+        let max_concurrent_dials = redis_positive_usize(max_concurrent_dials.as_deref())?
+            .unwrap_or(connection_count)
+            .min(connection_count);
+        let pool_timeout = redis_retry_duration(pool_timeout.as_deref(), Duration::from_secs(3))?;
+        let pool_fifo = redis_url_bool(pool_fifo.as_deref())?;
         url.set_fragment(None);
         let client = redis::Client::open(url).map_err(|_| Error::Invalid("invalid redis.url"))?;
         let options = ConnectionManagerConfig::new()
             .set_connection_timeout(Some(deadline))
             .set_response_timeout(Some(deadline))
-            .set_concurrency_limit(MAX_PENDING)
+            .set_concurrency_limit(1)
             .set_number_of_retries(0);
-        let connection = ConnectionManager::new_lazy_with_config(client, options)?;
+        let mut connections = Vec::new();
+        connections
+            .try_reserve_exact(connection_count)
+            .map_err(|_| Error::Invalid("invalid Redis pool size"))?;
+        for _ in 0..connection_count {
+            let connection =
+                ConnectionManager::new_lazy_with_config(client.clone(), options.clone())?;
+            connections.push(Arc::new(ConnectionSlot {
+                connection,
+                permit: Arc::new(Semaphore::new(1)),
+                last_used: Mutex::new(Instant::now()),
+                connected: AtomicBool::new(false),
+            }));
+        }
         Ok(Self {
             state: Arc::new(State {
-                connection,
+                connections: Arc::new(connections),
+                available: Arc::new(Notify::new()),
+                dial_permits: Arc::new(Semaphore::new(max_concurrent_dials)),
+                pool_timeout,
+                pool_fifo,
                 namespace: namespace.to_owned(),
                 deadline,
-                pending: Semaphore::new(MAX_PENDING),
                 max_retries,
                 min_retry_delay,
                 max_retry_delay,
@@ -258,41 +328,134 @@ impl Store {
     }
 
     async fn query<T: FromRedisValue>(&self, cmd: &Cmd) -> Result<T, Error> {
-        let _permit = self.state.pending.try_acquire().map_err(|_| Error::Busy)?;
         let deadline = tokio::time::Instant::now() + self.state.deadline;
         for attempt in 0..=self.state.max_retries {
-            let mut connection = self.state.connection.clone();
+            let lease = self.acquire(deadline).await?;
+            let mut connection = lease.slot.connection.clone();
             match tokio::time::timeout_at(deadline, cmd.query_async(&mut connection)).await {
-                Ok(Ok(value)) => return Ok(value),
+                Ok(Ok(value)) => {
+                    lease.slot.connected.store(true, Ordering::Relaxed);
+                    return Ok(value);
+                }
                 Ok(Err(error))
                     if attempt < self.state.max_retries && redis_command_should_retry(&error) =>
                 {
+                    if error.is_io_error() {
+                        lease.slot.connected.store(false, Ordering::Relaxed);
+                    } else {
+                        lease.slot.connected.store(true, Ordering::Relaxed);
+                    }
+                    drop(lease);
                     self.wait_retry(deadline, attempt).await?;
                 }
-                Ok(Err(error)) => return Err(error.into()),
-                Err(_) => return Err(Error::Timeout),
+                Ok(Err(error)) => {
+                    if error.is_io_error() {
+                        lease.slot.connected.store(false, Ordering::Relaxed);
+                    } else {
+                        lease.slot.connected.store(true, Ordering::Relaxed);
+                    }
+                    return Err(error.into());
+                }
+                Err(_) => {
+                    lease.slot.connected.store(false, Ordering::Relaxed);
+                    return Err(Error::Timeout);
+                }
             }
         }
         Err(Error::Timeout)
     }
 
     async fn invoke<T: FromRedisValue>(&self, call: &ScriptInvocation<'_>) -> Result<T, Error> {
-        let _permit = self.state.pending.try_acquire().map_err(|_| Error::Busy)?;
         let deadline = tokio::time::Instant::now() + self.state.deadline;
         for attempt in 0..=self.state.max_retries {
-            let mut connection = self.state.connection.clone();
+            let lease = self.acquire(deadline).await?;
+            let mut connection = lease.slot.connection.clone();
             match tokio::time::timeout_at(deadline, call.invoke_async(&mut connection)).await {
-                Ok(Ok(value)) => return Ok(value),
+                Ok(Ok(value)) => {
+                    lease.slot.connected.store(true, Ordering::Relaxed);
+                    return Ok(value);
+                }
                 Ok(Err(error))
                     if attempt < self.state.max_retries && redis_command_should_retry(&error) =>
                 {
+                    if error.is_io_error() {
+                        lease.slot.connected.store(false, Ordering::Relaxed);
+                    } else {
+                        lease.slot.connected.store(true, Ordering::Relaxed);
+                    }
+                    drop(lease);
                     self.wait_retry(deadline, attempt).await?;
                 }
-                Ok(Err(error)) => return Err(error.into()),
-                Err(_) => return Err(Error::Timeout),
+                Ok(Err(error)) => {
+                    if error.is_io_error() {
+                        lease.slot.connected.store(false, Ordering::Relaxed);
+                    } else {
+                        lease.slot.connected.store(true, Ordering::Relaxed);
+                    }
+                    return Err(error.into());
+                }
+                Err(_) => {
+                    lease.slot.connected.store(false, Ordering::Relaxed);
+                    return Err(Error::Timeout);
+                }
             }
         }
         Err(Error::Timeout)
+    }
+
+    async fn acquire(
+        &self,
+        operation_deadline: tokio::time::Instant,
+    ) -> Result<ConnectionLease, Error> {
+        let pool_deadline =
+            (tokio::time::Instant::now() + self.state.pool_timeout).min(operation_deadline);
+        loop {
+            let notified = self.state.available.notified();
+            let mut order = (0..self.state.connections.len()).collect::<Vec<_>>();
+            order.sort_by(|left, right| {
+                let left = *self.state.connections[*left]
+                    .last_used
+                    .lock()
+                    .expect("Redis slot timestamp");
+                let right = *self.state.connections[*right]
+                    .last_used
+                    .lock()
+                    .expect("Redis slot timestamp");
+                if self.state.pool_fifo {
+                    left.cmp(&right)
+                } else {
+                    right.cmp(&left)
+                }
+            });
+            for index in order {
+                let slot = self.state.connections[index].clone();
+                let Ok(permit) = slot.permit.clone().try_acquire_owned() else {
+                    continue;
+                };
+                let mut lease = ConnectionLease {
+                    slot,
+                    permit: Some(permit),
+                    dial_permit: None,
+                    available: self.state.available.clone(),
+                };
+                if !lease.slot.connected.load(Ordering::Relaxed) {
+                    let permits = self.state.dial_permits.clone();
+                    lease.dial_permit =
+                        Some(if let Ok(permit) = permits.clone().try_acquire_owned() {
+                            permit
+                        } else {
+                            tokio::time::timeout_at(pool_deadline, permits.acquire_owned())
+                                .await
+                                .map_err(|_| Error::Busy)?
+                                .map_err(|_| Error::Busy)?
+                        })
+                }
+                return Ok(lease);
+            }
+            tokio::time::timeout_at(pool_deadline, notified)
+                .await
+                .map_err(|_| Error::Busy)?;
+        }
     }
 
     async fn wait_retry(
@@ -321,9 +484,75 @@ fn redis_retry_duration(value: Option<&str>, default: Duration) -> Result<Durati
         }
         return Ok(Duration::from_secs(seconds as u64));
     }
+    if is_zero_go_duration(value) || value.strip_prefix('-').is_some_and(is_zero_go_duration) {
+        return Ok(default);
+    }
     crate::modruntime::parse_duration(value)
         .map(|duration| duration.max(Duration::ZERO))
         .ok_or(Error::Invalid("invalid redis.url retry backoff"))
+}
+
+fn is_zero_go_duration(value: &str) -> bool {
+    let mut rest = value.strip_prefix('+').unwrap_or(value);
+    if rest.is_empty() {
+        return false;
+    }
+    while !rest.is_empty() {
+        let Some(unit_start) = rest.find(|ch: char| !ch.is_ascii_digit() && ch != '.') else {
+            return false;
+        };
+        let (number, suffix) = rest.split_at(unit_start);
+        if number.is_empty()
+            || number.matches('.').count() > 1
+            || !number.bytes().any(|byte| byte.is_ascii_digit())
+            || number
+                .bytes()
+                .any(|byte| byte.is_ascii_digit() && byte != b'0')
+        {
+            return false;
+        }
+        let unit_end = suffix
+            .find(|ch: char| ch.is_ascii_digit() || ch == '.')
+            .unwrap_or(suffix.len());
+        let (unit, remainder) = suffix.split_at(unit_end);
+        if !matches!(unit, "ns" | "us" | "µs" | "μs" | "ms" | "s" | "m" | "h") {
+            return false;
+        }
+        rest = remainder;
+    }
+    true
+}
+
+fn redis_pool_size(value: Option<&str>, default: usize) -> Result<usize, Error> {
+    match value.filter(|value| !value.is_empty()) {
+        None | Some("0") => Ok(default),
+        Some(value) => value
+            .parse::<i64>()
+            .ok()
+            .and_then(|value| usize::try_from(value).ok())
+            .filter(|value| *value > 0)
+            .ok_or(Error::Invalid("invalid redis.url pool_size")),
+    }
+}
+
+fn redis_positive_usize(value: Option<&str>) -> Result<Option<usize>, Error> {
+    match value.filter(|value| !value.is_empty()) {
+        None | Some("0") => Ok(None),
+        Some(value) => {
+            let value = value
+                .parse::<i64>()
+                .map_err(|_| Error::Invalid("invalid redis.url pool option"))?;
+            Ok(usize::try_from(value).ok().filter(|value| *value > 0))
+        }
+    }
+}
+
+fn redis_url_bool(value: Option<&str>) -> Result<bool, Error> {
+    match value {
+        None | Some("") | Some("false" | "0") => Ok(false),
+        Some("true" | "1") => Ok(true),
+        Some(_) => Err(Error::Invalid("invalid redis.url pool_fifo")),
+    }
 }
 
 fn redis_command_should_retry(error: &redis::RedisError) -> bool {
