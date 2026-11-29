@@ -1,17 +1,17 @@
-use std::collections::BTreeMap;
-
 use axum::{
     body::{Body, to_bytes},
     http::{HeaderMap, HeaderName, HeaderValue, StatusCode},
     response::Response,
 };
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{DeserializeOwned, MapAccess, Visitor},
+};
+use serde_json::value::RawValue;
+use std::{collections::BTreeMap, fmt};
 use tonic::Status;
-
 const PAGE_LIMIT: usize = 256 * 1024;
-
 pub type Headers = BTreeMap<String, Vec<String>>;
-
 pub fn encode_headers(input: &HeaderMap, include: impl Fn(&str) -> bool) -> Headers {
     input
         .keys()
@@ -34,7 +34,6 @@ pub fn encode_headers(input: &HeaderMap, include: impl Fn(&str) -> bool) -> Head
         })
         .collect()
 }
-
 pub fn decode_headers(input: Headers) -> Result<HeaderMap, Status> {
     let mut headers = HeaderMap::new();
     for (name, values) in input {
@@ -50,21 +49,120 @@ pub fn decode_headers(input: Headers) -> Result<HeaderMap, Status> {
     }
     Ok(headers)
 }
-
-#[derive(Deserialize, Serialize)]
+#[derive(Serialize)]
 pub struct Gate {
     pub allowed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub page: Option<Page>,
 }
-
-#[derive(Deserialize, Serialize)]
+impl<'de> Deserialize<'de> for Gate {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct GateVisitor;
+        impl<'de> Visitor<'de> for GateVisitor {
+            type Value = Gate;
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a module gate object")
+            }
+            fn visit_unit<E>(self) -> Result<Gate, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(Gate {
+                    allowed: false,
+                    page: None,
+                })
+            }
+            fn visit_map<A>(self, mut map: A) -> Result<Gate, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut gate = Gate {
+                    allowed: false,
+                    page: None,
+                };
+                while let Some(key) = map.next_key::<String>()? {
+                    if super::go_json_field_eq(&key, "allowed") {
+                        decode_field(
+                            map.next_value::<Box<RawValue>>()?.as_ref(),
+                            &mut gate.allowed,
+                        )?;
+                    } else if super::go_json_field_eq(&key, "page") {
+                        gate.page = serde_json::from_str(map.next_value::<Box<RawValue>>()?.get())
+                            .map_err(serde::de::Error::custom)?;
+                    } else {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(gate)
+            }
+        }
+        deserializer.deserialize_any(GateVisitor)
+    }
+}
+#[derive(Serialize, Default)]
 pub struct Page {
-    pub status: u16,
+    pub status: i64,
     header: Headers,
     body: String,
 }
-
+impl<'de> Deserialize<'de> for Page {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct PageVisitor;
+        impl<'de> Visitor<'de> for PageVisitor {
+            type Value = Page;
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a module page object")
+            }
+            fn visit_unit<E>(self) -> Result<Page, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(Page::default())
+            }
+            fn visit_map<A>(self, mut map: A) -> Result<Page, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut page = Page::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    if super::go_json_field_eq(&key, "status") {
+                        decode_field(
+                            map.next_value::<Box<RawValue>>()?.as_ref(),
+                            &mut page.status,
+                        )?;
+                    } else if super::go_json_field_eq(&key, "header") {
+                        decode_field(
+                            map.next_value::<Box<RawValue>>()?.as_ref(),
+                            &mut page.header,
+                        )?;
+                    } else if super::go_json_field_eq(&key, "body") {
+                        decode_field(map.next_value::<Box<RawValue>>()?.as_ref(), &mut page.body)?;
+                    } else {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(page)
+            }
+        }
+        deserializer.deserialize_any(PageVisitor)
+    }
+}
+fn decode_field<E, T>(raw: &RawValue, value: &mut T) -> Result<(), E>
+where
+    E: serde::de::Error,
+    T: DeserializeOwned,
+{
+    if raw.get().trim() != "null" {
+        *value = serde_json::from_str(raw.get()).map_err(E::custom)?;
+    }
+    Ok(())
+}
 impl Page {
     pub async fn capture(response: Response<Body>) -> Result<Self, Status> {
         let (parts, body) = response.into_parts();
@@ -72,16 +170,16 @@ impl Page {
             .await
             .map_err(|_| Status::resource_exhausted("module page exceeds its limit"))?;
         Ok(Self {
-            status: parts.status.as_u16(),
+            status: i64::from(parts.status.as_u16()),
             header: encode_headers(&parts.headers, page_header),
             body: String::from_utf8(body.to_vec())
                 .map_err(|_| Status::internal("module page must be UTF-8"))?,
         })
     }
-
     pub fn into_response(self) -> Result<Response<Body>, Status> {
-        let status = StatusCode::from_u16(self.status)
+        let status = u16::try_from(self.status)
             .ok()
+            .and_then(|status| StatusCode::from_u16(status).ok())
             .filter(|status| (200..=599).contains(&status.as_u16()))
             .ok_or_else(|| Status::failed_precondition("invalid module page status"))?;
         if self.body.len() > PAGE_LIMIT {
@@ -98,14 +196,10 @@ impl Page {
         Ok(response)
     }
 }
-
 fn page_header(name: &str) -> bool {
     matches!(
         name,
         "content-type"
-            | "allow"
-            | "referrer-policy"
-            | "x-content-type-options"
             | "cache-control"
             | "pragma"
             | "x-robots-tag"
