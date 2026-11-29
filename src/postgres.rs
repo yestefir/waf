@@ -692,7 +692,7 @@ impl Database {
         )
         .await
         .map_err(|_| sqlx::Error::PoolTimedOut)??;
-        Ok(persisted.max(0) as u64 + self.pending_requests.load(Relaxed))
+        Ok((persisted.max(0) as u64).wrapping_add(self.pending_requests.load(Relaxed)))
     }
 
     pub fn enqueue(&self, event: Arc<Event>) {

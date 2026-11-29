@@ -184,6 +184,7 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 - PostgreSQL connection ping ve migration hazırlığı Go setup’ı gibi bootstrap/listener öncesindeki SDK preflight’ında bekleniyor; başlangıç hataları Go plain error gibi `Unknown` dönüyor ve başarısız preflight writer task’ini kapatıyor.
 - PostgreSQL startup ping hatası artık generic “connection failed” yerine SQLx bağlantı/ping hata ayrıntısını taşıyor; status RPC’si Go gibi yalnızca bool readiness sonucu kullanıyor.
 - PostgreSQL request-counter flush retry’ları Go’daki gibi tek 10 saniyelik toplam deadline’ı paylaşıyor.
+- PostgreSQL `requests.stats`, Go `uint64` toplamı gibi bekleyen sayaç eklemesinde taşmayı sarıyor.
 - `postgres.status` ping cancellation/deadline hatasını Go `Ready(ctx)` gibi RPC error yerine `ready:false` sonucuna çeviriyor; istek decode sırası iptalden önce korunuyor.
 - PostgreSQL RPC request, event, visitor ve rule alan adları Go `encoding/json` Unicode SimpleFold case-insensitive eşlemesini kullanıyor.
 - PostgreSQL RPC cancellation/deadline kaynak incelemesi: Go pgx varsayılanı iptalde bağlantı socket deadline’ını ayarlayıp sonrasında temizliyor; Rust handler future’ını bırakıyor ve SQLx havuzdan çıkan bağlantıyı ping’leyip başarısızsa kapatıyor. Sorgu kesilmesi ve bağlantı yeniden kullanımı canlı PostgreSQL’de doğrulanmalı.
