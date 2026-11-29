@@ -6,7 +6,7 @@ use base64::{
     engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig},
 };
 use ring::{hkdf, hmac};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::IgnoredAny};
 use time::OffsetDateTime;
 
 use crate::geoip;
@@ -117,33 +117,18 @@ impl Service {
     }
 }
 
-#[derive(Debug, Default, Deserialize, Serialize)]
-#[serde(default)]
+#[derive(Debug, Default, Serialize)]
 pub struct Claims {
-    #[serde(deserialize_with = "empty_on_null")]
     pub ip: String,
     #[serde(rename = "cc", skip_serializing_if = "option_empty")]
     pub country: Option<String>,
     #[serde(skip_serializing_if = "option_empty")]
     pub city: Option<String>,
-    #[serde(
-        default,
-        deserialize_with = "float_on_null",
-        skip_serializing_if = "zero"
-    )]
+    #[serde(skip_serializing_if = "zero")]
     pub lat: f64,
-    #[serde(
-        default,
-        deserialize_with = "float_on_null",
-        skip_serializing_if = "zero"
-    )]
+    #[serde(skip_serializing_if = "zero")]
     pub lon: f64,
-    #[serde(
-        default,
-        rename = "loc",
-        deserialize_with = "bool_on_null",
-        skip_serializing_if = "std::ops::Not::not"
-    )]
+    #[serde(rename = "loc", skip_serializing_if = "std::ops::Not::not")]
     pub has_location: bool,
     #[serde(skip_serializing_if = "option_zero")]
     pub asn: Option<u64>,
@@ -153,8 +138,82 @@ pub struct Claims {
     pub first_seen: Option<i64>,
     #[serde(skip_serializing_if = "option_zero")]
     pub seen_days: Option<i64>,
-    #[serde(deserialize_with = "int_on_null")]
     pub ts: i64,
+}
+
+impl<'de> Deserialize<'de> for Claims {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct ClaimsVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for ClaimsVisitor {
+            type Value = Claims;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("an identity claims object")
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(Claims::default())
+            }
+
+            fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+            where
+                M: serde::de::MapAccess<'de>,
+            {
+                let mut claims = Claims::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.to_ascii_lowercase().as_str() {
+                        "ip" => assign_string(&mut claims.ip, map.next_value()?),
+                        "cc" | "country" => {
+                            if let Some(value) = map.next_value::<Option<String>>()? {
+                                claims.country = Some(value);
+                            }
+                        }
+                        "city" => {
+                            if let Some(value) = map.next_value::<Option<String>>()? {
+                                claims.city = Some(value);
+                            }
+                        }
+                        "lat" => assign_float(&mut claims.lat, map.next_value()?),
+                        "lon" => assign_float(&mut claims.lon, map.next_value()?),
+                        "loc" | "hasloc" => {
+                            assign_bool(&mut claims.has_location, map.next_value()?)
+                        }
+                        "asn" => {
+                            if let Some(value) = map.next_value::<Option<u64>>()? {
+                                claims.asn = Some(value);
+                            }
+                        }
+                        "net" => {
+                            if let Some(value) = map.next_value::<Option<String>>()? {
+                                claims.network = Some(value);
+                            }
+                        }
+                        "first_seen" | "firstseen" => {
+                            if let Some(value) = map.next_value::<Option<i64>>()? {
+                                claims.first_seen = Some(value);
+                            }
+                        }
+                        "seen_days" | "seendays" => {
+                            if let Some(value) = map.next_value::<Option<i64>>()? {
+                                claims.seen_days = Some(value);
+                            }
+                        }
+                        "ts" => assign_int(&mut claims.ts, map.next_value()?),
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(claims)
+            }
+        }
+
+        deserializer.deserialize_any(ClaimsVisitor)
+    }
 }
 
 impl Claims {
@@ -187,32 +246,28 @@ fn option_zero<T: Default + PartialEq>(value: &Option<T>) -> bool {
     value.as_ref().is_none_or(|value| *value == T::default())
 }
 
-fn empty_on_null<'de, D>(deserializer: D) -> Result<String, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+fn assign_string(target: &mut String, value: Option<String>) {
+    if let Some(value) = value {
+        *target = value;
+    }
 }
 
-fn float_on_null<'de, D>(deserializer: D) -> Result<f64, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Ok(Option::<f64>::deserialize(deserializer)?.unwrap_or_default())
+fn assign_float(target: &mut f64, value: Option<f64>) {
+    if let Some(value) = value {
+        *target = value;
+    }
 }
 
-fn bool_on_null<'de, D>(deserializer: D) -> Result<bool, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or_default())
+fn assign_bool(target: &mut bool, value: Option<bool>) {
+    if let Some(value) = value {
+        *target = value;
+    }
 }
 
-fn int_on_null<'de, D>(deserializer: D) -> Result<i64, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Ok(Option::<i64>::deserialize(deserializer)?.unwrap_or_default())
+fn assign_int(target: &mut i64, value: Option<i64>) {
+    if let Some(value) = value {
+        *target = value;
+    }
 }
 
 pub struct Signer(hmac::Key);
