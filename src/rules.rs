@@ -40,6 +40,9 @@ pub fn go_regex_pattern(pattern: &str) -> String {
                 break;
             };
             if next == 'Q' {
+                if in_class {
+                    invalid_syntax = true;
+                }
                 let mut quoted = String::new();
                 loop {
                     match chars.next() {
