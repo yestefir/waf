@@ -203,9 +203,15 @@ async fn serve(
             );
             app = app.route(
                 "/__waf/modules",
-                get(move |headers| {
-                    modular_proxy::status_response(host.clone(), token.clone(), headers, timeout)
-                }),
+                any(
+                    move |axum::extract::State(state): axum::extract::State<Arc<AppState>>,
+                          request: axum::http::Request<axum::body::Body>| {
+                        let (host, token) = (host.clone(), token.clone());
+                        async move {
+                        proxy::modules_status(&state, request, host, token, timeout).await
+                        }
+                    },
+                ),
             );
         }
         let app = app.with_state(state);

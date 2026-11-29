@@ -349,16 +349,7 @@ impl AppState {
 
 pub async fn health(State(state): State<Arc<AppState>>, request: Request<Body>) -> Response<Body> {
     let Some(site) = state.site(&request) else {
-        let mut response = error(StatusCode::MISDIRECTED_REQUEST, "unknown host");
-        response.headers_mut().insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("text/plain; charset=utf-8"),
-        );
-        response.headers_mut().insert(
-            "x-content-type-options",
-            HeaderValue::from_static("nosniff"),
-        );
-        return response;
+        return unknown_host();
     };
     let body = serde_json::to_string(&serde_json::json!({
         "status": "ok",
@@ -376,6 +367,28 @@ pub async fn health(State(state): State<Arc<AppState>>, request: Request<Body>) 
         HeaderValue::from_static("application/json"),
     );
     response
+}
+
+pub async fn modules_status(
+    state: &AppState,
+    request: Request<Body>,
+    host: waf::module::Host,
+    token: Option<String>,
+    timeout: Duration,
+) -> Response<Body> {
+    let Some(site) = state.site(&request) else {
+        return unknown_host();
+    };
+    if !site.site.allowed_paths.permits(request.uri().path()) {
+        crate::proxy_metrics::block("request-limits");
+        return (
+            StatusCode::NOT_FOUND,
+            [(header::CONTENT_TYPE, "application/json")],
+            r#"{"error":"not found"}"#,
+        )
+            .into_response();
+    }
+    modular_proxy::status_response(host, token, request.headers().clone(), timeout).await
 }
 
 pub async fn ready(State(state): State<Arc<AppState>>) -> (StatusCode, &'static str) {
@@ -416,7 +429,7 @@ pub async fn handle(
         .read_timeout
         .map(|limit| tokio::time::Instant::now() + limit);
     let Some(site) = state.site(&request) else {
-        return error(StatusCode::MISDIRECTED_REQUEST, "unknown host");
+        return unknown_host();
     };
     let modules = state.modules.as_deref();
     let (client_ip, trusted_peer) = match modules {
@@ -511,17 +524,22 @@ pub async fn handle(
         Ok(handshake) => handshake,
         Err(message) => return error(StatusCode::BAD_REQUEST, message),
     };
-    let forwarded_proto = if state.ingress_tls
-        || (trusted_peer
-            && request
-                .headers()
-                .get("x-forwarded-proto")
-                .is_some_and(|proto| proto == "https"))
-    {
-        HeaderValue::from_static("https")
+    let forwarded_proto = if trusted_peer {
+        request
+            .headers()
+            .get("x-forwarded-proto")
+            .filter(|value| !value.is_empty())
+            .cloned()
     } else {
-        HeaderValue::from_static("http")
-    };
+        None
+    }
+    .unwrap_or_else(|| {
+        if state.ingress_tls {
+            HeaderValue::from_static("https")
+        } else {
+            HeaderValue::from_static("http")
+        }
+    });
     let media = media_type(request.headers());
     let content_length = request
         .headers()
@@ -1362,7 +1380,7 @@ pub async fn handle(
         parts.headers.insert(header::HOST, host.clone());
         parts.headers.insert("x-forwarded-host", host);
     }
-    let forwarded_ip = HeaderValue::from_str(&client_ip.to_string()).unwrap();
+    let forwarded_ip = HeaderValue::from_str(&format!("{client_ip}, {}", peer.ip())).unwrap();
     parts
         .headers
         .insert("x-forwarded-for", forwarded_ip.clone());
@@ -2042,5 +2060,18 @@ fn body_too_large() -> Response<Body> {
 fn error(status: StatusCode, message: &'static str) -> Response<Body> {
     let mut response = Response::new(Body::from(format!("{message}\n")));
     *response.status_mut() = status;
+    response
+}
+
+fn unknown_host() -> Response<Body> {
+    let mut response = error(StatusCode::MISDIRECTED_REQUEST, "unknown host");
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    response.headers_mut().insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
     response
 }

@@ -220,3 +220,4 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 - PostgreSQL request içindeki yinelenen `event` ve `set` struct nesneleri, Go `encoding/json` gibi recursive olarak birleştiriliyor; canlı PostgreSQL round-trip doğrulaması açık.
 - Rule-engine config’inde eksik/null `rules_dir` module directory zero-value’suna, eksik/null/negatif `max_inspect_bytes` Go `int64` zero-value üzerinden aynı aralık hatasına düşüyor; unsupported severity hata değeri Unicode lower-case ile yazılıyor.
 - Concurrent rule reload sırasında Rust her inspect için tek immutable snapshot kullanıyor; Go aşamalar arasında farklı snapshot görebiliyor. İstek içi tutarlılığı bozacak Go yarışını kopyalamıyoruz.
+- Proxy `/__waf/modules` tüm method’larda çalışıyor ve site `allowed_paths` filtresinden geçiyor; unknown-host plain-text nosniff header’ları, X-Forwarded-For peer zinciri ve trusted X-Forwarded-Proto değeri Go akışına hizalandı.
