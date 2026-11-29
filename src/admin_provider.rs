@@ -711,7 +711,7 @@ async fn dispatch(
                 if let Some(buckets) = challenge["solve_duration_buckets"].as_array() {
                     for bucket in buckets {
                         body.push_str(&format!(
-                            "waf_challenge_solve_duration_seconds_bucket{{le={:?}}} {}\n",
+                            "waf_challenge_solve_duration_seconds_bucket{{le=\"{}\"}} {}\n",
                             bucket["le"].as_f64().unwrap_or(0.0),
                             bucket["count"].as_u64().unwrap_or(0)
                         ));
