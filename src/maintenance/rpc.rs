@@ -1,5 +1,6 @@
-use std::{error::Error, ffi::OsString, future::Future, sync::Arc};
+use std::{error::Error, ffi::OsString, future::Future, path::PathBuf, sync::Arc};
 
+use crate::path_policy::AllowedPaths;
 use axum::http::{HeaderMap, Uri};
 use serde::{
     Deserialize, Deserializer, Serialize,
@@ -51,57 +52,85 @@ const CAPABILITIES: [&str; 4] = [
     "maintenance.authorize",
 ];
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 struct Settings {
-    #[serde(default)]
-    redis_url_env: String,
-    #[serde(default)]
-    turnstile_site_key_env: String,
-    #[serde(default)]
-    auth_token_env: String,
-    #[serde(default)]
-    proxy_token_env: String,
-    #[serde(default)]
-    auth_token: String,
-    #[serde(default)]
-    proxy_token: String,
-    #[serde(flatten)]
-    maintenance: Config,
+    pages_dir: Option<String>,
+    turnstile_site_key: Option<String>,
+    turnstile_site_key_env: Option<String>,
+    logout_path: Option<String>,
+    redis_url: Option<String>,
+    redis_url_env: Option<String>,
+    state_key: Option<String>,
+    version_key: Option<String>,
+    auth_url: Option<String>,
+    auth_token: Option<String>,
+    proxy_token: Option<String>,
+    auth_token_env: Option<String>,
+    proxy_token_env: Option<String>,
+    access_cookie: Option<String>,
+    login_pages: Option<AllowedPaths>,
+    auth_paths: Option<AllowedPaths>,
+    static_paths: Option<AllowedPaths>,
 }
 
 impl Settings {
     fn build(mut self, directory: &std::path::Path) -> Result<Arc<Maintenance>, Box<dyn Error>> {
-        let config = &mut self.maintenance;
-        config.resolve(directory);
-        config.auth_url = config.auth_url.take().filter(|url| !url.trim().is_empty());
         let defaults = Config::default();
-        for (value, default) in [
-            (&mut config.state_key, defaults.state_key),
-            (&mut config.version_key, defaults.version_key),
-            (&mut config.access_cookie, defaults.access_cookie),
-            (&mut config.logout_path, defaults.logout_path),
-        ] {
-            if value.is_empty() {
-                *value = default;
-            }
-        }
+        let mut config = Config::default();
+        config.pages_dir = Some(PathBuf::from(self.pages_dir.take().unwrap_or_default()));
+        config.turnstile_site_key = self.turnstile_site_key.take().unwrap_or_default();
+        config.logout_path = self
+            .logout_path
+            .take()
+            .filter(|value| !value.is_empty())
+            .unwrap_or(defaults.logout_path);
+        config.redis_url = self.redis_url.take().unwrap_or_default();
+        config.state_key = self
+            .state_key
+            .take()
+            .filter(|value| !value.is_empty())
+            .unwrap_or(defaults.state_key);
+        config.version_key = self
+            .version_key
+            .take()
+            .filter(|value| !value.is_empty())
+            .unwrap_or(defaults.version_key);
+        config.auth_url = self
+            .auth_url
+            .take()
+            .filter(|value| !value.trim().is_empty());
+        config.access_cookie = self
+            .access_cookie
+            .take()
+            .filter(|value| !value.is_empty())
+            .unwrap_or(defaults.access_cookie);
+        config.login_pages = self.login_pages.take().unwrap_or(defaults.login_pages);
+        config.auth_paths = self.auth_paths.take().unwrap_or(defaults.auth_paths);
+        config.static_paths = self.static_paths.take().unwrap_or(defaults.static_paths);
+        config.resolve(directory);
+        let redis_url_env = self.redis_url_env.take().unwrap_or_default();
+        let turnstile_site_key_env = self.turnstile_site_key_env.take().unwrap_or_default();
+        let mut auth_token = self.auth_token.take().unwrap_or_default();
+        let mut proxy_token = self.proxy_token.take().unwrap_or_default();
+        let auth_token_env = self.auth_token_env.take().unwrap_or_default();
+        let proxy_token_env = self.proxy_token_env.take().unwrap_or_default();
         if config.state_key == config.version_key {
             return Err("maintenance state_key and version_key must differ".into());
         }
-        apply_env(&self.redis_url_env, &mut config.redis_url);
-        apply_env(&self.turnstile_site_key_env, &mut config.turnstile_site_key);
-        apply_env(&self.auth_token_env, &mut self.auth_token);
-        apply_env(&self.proxy_token_env, &mut self.proxy_token);
+        apply_env(&redis_url_env, &mut config.redis_url);
+        apply_env(&turnstile_site_key_env, &mut config.turnstile_site_key);
+        apply_env(&auth_token_env, &mut auth_token);
+        apply_env(&proxy_token_env, &mut proxy_token);
         if config.turnstile_site_key.contains("${") {
             config.turnstile_site_key.clear();
         }
-        let authorizer = if self.auth_token.trim().is_empty() || self.proxy_token.trim().is_empty()
-        {
+        let authorizer = if auth_token.trim().is_empty() || proxy_token.trim().is_empty() {
             None
         } else {
-            auth::Authorizer::open(config, &self.auth_token, &self.proxy_token)?
+            auth::Authorizer::open(&config, &auth_token, &proxy_token)?
         };
-        Maintenance::build(config, &config.turnstile_site_key, authorizer)
+        Maintenance::build(&config, &config.turnstile_site_key, authorizer)
     }
 }
 
