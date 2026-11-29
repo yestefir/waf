@@ -338,6 +338,35 @@ impl Store {
         });
     }
 
+    pub fn record_websocket_rule(
+        &self,
+        site: &str,
+        ip: IpAddr,
+        method: &str,
+        path: &str,
+        category: &str,
+        rule: &str,
+        severity: &str,
+        action: &'static str,
+    ) {
+        self.add(Event {
+            id: 0,
+            time: OffsetDateTime::now_utc()
+                .format(&Rfc3339)
+                .unwrap_or_default(),
+            site: site.into(),
+            ip: ip.to_string(),
+            method: method.into(),
+            path: path.into(),
+            category: category.into(),
+            rule: rule.into(),
+            severity: severity.into(),
+            action: action.into(),
+            user_agent: String::new(),
+            detail: "stage=websocket".into(),
+        });
+    }
+
     fn add(&self, mut event: Event) {
         let mut state = self.state.lock().expect("event store mutex poisoned");
         state.sequence += 1;

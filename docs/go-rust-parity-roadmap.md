@@ -229,7 +229,11 @@
 - Crawler doğrulamasında cache 100.000 kayıt, eşzamanlı miss 256 istek, sistem reverse-DNS işi 64 çağrı ve cache TTL 24 saat ile sınırlandırıldı.
 - Shielded yollarda Origin ve Referer ayrı ayrı doğrulanıyor; yinelenen/geçersiz başlıklar reddediliyor. Modüler proxy block/monitor modunu rate-limit, IP-filter ve rule-engine kararlarına uyguluyor; koruma RPC kesintileri her iki modda da kapalı kalıyor.
 - Data API tokenları en az 32 bayt ve farklı olmalı; loopback dışındaki yönetim dinleyicisi yapılandırılmış TLS olmadan başlatılmıyor.
-- WebSocket handshake ve tünel kotası denetleniyor; uygulama frame'leri şu an opak aktarılıyor ve HTTP body kurallarına tabi değil.
+- WebSocket handshake uzantı pazarlığı kapalı; frame/mesaj boyutu sınırları uygulanıyor ve text/binary mesajlar yerel veya modül tabanlı request/response kurallarıyla taranıyor. Modül kipinde tek mesaj inspection sınırını aşarsa bağlantı kapatılıyor. Monitor modunda eşleşme kaydedilip trafik sürüyor, block modunda bağlantı kapatılıyor; modül hatası fail-closed.
 - REST `/readyz` sonucu bir saniyelik cache ile modül RPC yükünü azaltıyor; eşzamanlı kontrol isteği bekletilmeden 503 alıyor ve her HTTP dinleyicisi 2.048 bağlantıyla sınırlandırılıyor.
 - Maintenance auth introspection yanıtı 64 KiB ile sınırlı ve tek seferde parse ediliyor; Content-Length ön kontrolü büyük yanıtı okumadan reddediyor.
 - Shielded Origin/Referer karşılaştırması artık scheme, effective port ve host/domain politikasını birlikte denetliyor.
+- Monitor kipinde ön tespit gövde taramasını atlamıyor; yinelenen Content-Type/Content-Encoding başlıkları belirsiz istek içeriği oluşturmadan reddediliyor.
+- Yerel ve modüler gövde taramasında pencere örtüşmesi, kabul edilen 16 KiB kural kaynak boyutuyla hizalandı.
+- Upstream'e yeniden çerçevelemeden önce yinelenen Content-Length ve Content-Length/Transfer-Encoding çakışmaları reddediliyor.
+- Response kuralı etkin ve upstream yanıtı kodlanmışsa block kipinde içerik incelemeden geçirilmez; monitor kipinde atlanan tarama kaydedilir.

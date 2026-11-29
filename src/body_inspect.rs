@@ -6,11 +6,13 @@ use futures_util::{StreamExt, stream};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::rules::MAX_RULE_PATTERN_BYTES;
+
 const STEP: usize = 32 * 1024;
 const HEADER_LIMIT: usize = 64 * 1024;
 const MAX_PART_HEADERS: usize = 10_000;
 const WINDOW: usize = 256 * 1024;
-const OVERLAP: usize = 4096;
+const OVERLAP: usize = MAX_RULE_PATTERN_BYTES;
 
 #[derive(Debug)]
 pub enum Failure<E> {

@@ -917,6 +917,44 @@ impl Clients {
         .await
     }
 
+    pub async fn inspect_websocket(
+        &self,
+        site: &str,
+        client_ip: IpAddr,
+        method: &str,
+        uri: &Uri,
+        sample: &[u8],
+        response: bool,
+    ) -> Result<Decision, Status> {
+        if sample.len() > self.sample_bytes {
+            return Err(Status::out_of_range(
+                "WebSocket message exceeds the rule inspection limit",
+            ));
+        }
+        let inspect = Inspection {
+            site,
+            client_ip,
+            method: method.into(),
+            uri: uri.to_string(),
+            header: Headers::default(),
+        };
+        let mut input =
+            serde_json::to_value(&inspect).map_err(|_| Status::internal("invalid rule payload"))?;
+        input
+            .as_object_mut()
+            .expect("inspection object")
+            .remove("header");
+        input["body"] = Value::String(STANDARD.encode(sample));
+        let rpc = if response {
+            input["status"] = json!(StatusCode::OK.as_u16());
+            input["uri"] = json!(percent_decode_str(uri.path()).decode_utf8_lossy());
+            "rules.inspect-response"
+        } else {
+            "rules.inspect-body"
+        };
+        timed_call("rule-engine", &self.rules, rpc, &input, self.timeout).await
+    }
+
     pub async fn windows(
         &self,
         inspect: &Inspection<'_>,
@@ -924,8 +962,17 @@ impl Clients {
         mut bytes: &[u8],
     ) -> Result<Decision, Status> {
         let (window_size, overlap) = match phase {
-            SamplePhase::Body => (self.sample_bytes, 4096.min(self.sample_bytes / 2)),
-            SamplePhase::Response(_, _) => (self.sample_bytes.max(4097), 4096),
+            SamplePhase::Body => (
+                self.sample_bytes,
+                crate::rules::MAX_RULE_PATTERN_BYTES.min(self.sample_bytes / 2),
+            ),
+            SamplePhase::Response(_, _) => {
+                let window = self.sample_bytes.max(4097);
+                (
+                    window,
+                    crate::rules::MAX_RULE_PATTERN_BYTES.min(window.saturating_sub(1)),
+                )
+            }
         };
         let mut input =
             serde_json::to_value(inspect).map_err(|_| Status::internal("invalid rule payload"))?;

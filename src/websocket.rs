@@ -1,18 +1,35 @@
-use std::time::Duration;
+use std::{net::IpAddr, sync::Arc, time::Duration};
 
 use axum::{
     body::{Body, HttpBody},
     http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Uri, Version, header},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
+use futures_util::{SinkExt, StreamExt};
 use hyper::upgrade::OnUpgrade;
 use hyper_util::rt::TokioIo;
 use sha1_smol::Sha1;
-use tokio::{io, time::timeout};
+use tokio::time::timeout;
+use tokio_tungstenite::{
+    WebSocketStream,
+    tungstenite::{
+        Message,
+        protocol::{Role, WebSocketConfig},
+    },
+};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use crate::{config::Site, path_policy::canonical_path};
+use crate::{
+    config::{Mode, Site},
+    events::Store,
+    modular_proxy::Clients,
+    path_policy::canonical_path,
+    rules::{Exclusion, RuleSet, Scope},
+};
+
+const MAX_FRAME_SIZE: usize = 256 * 1024;
+const MAX_MESSAGE_SIZE: usize = 1024 * 1024;
 
 const KEY: HeaderName = HeaderName::from_static("sec-websocket-key");
 const VERSION: HeaderName = HeaderName::from_static("sec-websocket-version");
@@ -21,6 +38,141 @@ const ACCEPT: HeaderName = HeaderName::from_static("sec-websocket-accept");
 pub struct Handshake {
     client: OnUpgrade,
     accept: String,
+}
+
+pub struct Inspector {
+    rules: RuleSet,
+    categories: std::collections::HashMap<String, bool>,
+    exclusions: Vec<Exclusion>,
+    method: Method,
+    path: String,
+    site: String,
+    client_ip: IpAddr,
+    mode: Mode,
+    events: Arc<Store>,
+    modules: Option<Arc<Clients>>,
+    uri: Uri,
+}
+
+impl Inspector {
+    pub fn new(
+        rules: RuleSet,
+        categories: std::collections::HashMap<String, bool>,
+        exclusions: Vec<Exclusion>,
+        method: Method,
+        path: String,
+        site: String,
+        client_ip: IpAddr,
+        mode: Mode,
+        events: Arc<Store>,
+    ) -> Self {
+        let uri = path.parse().unwrap_or_else(|_| Uri::from_static("/"));
+        Self {
+            rules,
+            categories,
+            exclusions,
+            method,
+            path,
+            site,
+            client_ip,
+            mode,
+            events,
+            modules: None,
+            uri,
+        }
+    }
+
+    pub fn modular(
+        modules: Arc<Clients>,
+        site: String,
+        client_ip: IpAddr,
+        method: Method,
+        path: String,
+        uri: Uri,
+        mode: Mode,
+        events: Arc<Store>,
+    ) -> Self {
+        Self {
+            rules: RuleSet::default(),
+            categories: Default::default(),
+            exclusions: Vec::new(),
+            method,
+            path,
+            site,
+            client_ip,
+            mode,
+            events,
+            modules: Some(modules),
+            uri,
+        }
+    }
+
+    fn max_message_size(&self) -> usize {
+        self.modules
+            .as_ref()
+            .map_or(MAX_MESSAGE_SIZE, |modules| modules.sample_bytes)
+    }
+
+    async fn inspect(&self, message: &[u8], response: bool) -> Option<bool> {
+        if let Some(modules) = &self.modules {
+            return match modules
+                .inspect_websocket(
+                    &self.site,
+                    self.client_ip,
+                    self.method.as_str(),
+                    &self.uri,
+                    message,
+                    response,
+                )
+                .await
+            {
+                Ok(decision) if decision.allowed => None,
+                Ok(decision) => {
+                    let (category, rule) = decision
+                        .reason
+                        .as_deref()
+                        .and_then(|reason| reason.split_once(':'))
+                        .unwrap_or(("rule-engine", "websocket-rule"));
+                    self.record_match(category, rule, "medium");
+                    Some(self.mode == Mode::Block)
+                }
+                Err(_) => {
+                    self.record_match("rule-engine", "inspection-unavailable", "high");
+                    Some(true)
+                }
+            };
+        }
+        let scope = Scope::new(&self.categories, &self.exclusions, &self.method, &self.path);
+        let rule = if response {
+            self.rules.response_body(200, message, &scope)
+        } else {
+            self.rules.request_body(message, "text/plain", &scope)
+        };
+        if let Some(rule) = rule {
+            self.record_match(&rule.category, &rule.name, &rule.severity);
+            Some(self.mode == Mode::Block)
+        } else {
+            None
+        }
+    }
+
+    fn record_match(&self, category: &str, rule: &str, severity: &str) {
+        let action = if self.mode == Mode::Block {
+            "blocked"
+        } else {
+            "monitored"
+        };
+        self.events.record_websocket_rule(
+            &self.site,
+            self.client_ip,
+            self.method.as_str(),
+            &self.path,
+            category,
+            rule,
+            severity,
+            action,
+        );
+    }
 }
 
 impl Handshake {
@@ -62,16 +214,46 @@ impl Handshake {
         tracker: &TaskTracker,
         deadline: Duration,
         stop: Option<CancellationToken>,
+        inspector: Option<Inspector>,
     ) {
         tracker.spawn(async move {
             let _permits = permits;
             let tunnel = async move {
                 if let Ok(Ok(client)) = timeout(deadline, self.client).await {
-                    let (mut client_read, mut client_write) = io::split(TokioIo::new(client));
-                    let (mut upstream_read, mut upstream_write) = io::split(upstream);
-                    tokio::select! {
-                        _ = io::copy(&mut client_read, &mut upstream_write) => {}
-                        _ = io::copy(&mut upstream_read, &mut client_write) => {}
+                    let max_message_size = inspector
+                        .as_ref()
+                        .map_or(MAX_MESSAGE_SIZE, Inspector::max_message_size);
+                    let config = WebSocketConfig::default()
+                        .max_frame_size(Some(MAX_FRAME_SIZE))
+                        .max_message_size(Some(max_message_size));
+                    let mut client = WebSocketStream::from_raw_socket(
+                        TokioIo::new(client), Role::Server, Some(config.clone()),
+                    ).await;
+                    let mut upstream = WebSocketStream::from_raw_socket(
+                        upstream, Role::Client, Some(config),
+                    ).await;
+                    let mut recorded = false;
+                    loop {
+                        tokio::select! {
+                            message = client.next() => {
+                                let Some(Ok(message)) = message else { break };
+                                if inspect_message(&message, inspector.as_ref(), false, &mut recorded).await {
+                                    let _ = client.close(None).await;
+                                    let _ = upstream.close(None).await;
+                                    break;
+                                }
+                                if upstream.send(message).await.is_err() { break }
+                            }
+                            message = upstream.next() => {
+                                let Some(Ok(message)) = message else { break };
+                                if inspect_message(&message, inspector.as_ref(), true, &mut recorded).await {
+                                    let _ = client.close(None).await;
+                                    let _ = upstream.close(None).await;
+                                    break;
+                                }
+                                if client.send(message).await.is_err() { break }
+                            }
+                        }
                     }
                 }
             };
@@ -85,6 +267,31 @@ impl Handshake {
                 tunnel.await;
             }
         });
+    }
+}
+
+async fn inspect_message(
+    message: &Message,
+    inspector: Option<&Inspector>,
+    response: bool,
+    recorded: &mut bool,
+) -> bool {
+    let Some(inspector) = inspector else {
+        return false;
+    };
+    if *recorded {
+        return false;
+    }
+    let matched = match message {
+        Message::Text(text) => inspector.inspect(text.as_bytes(), response).await,
+        Message::Binary(bytes) => inspector.inspect(bytes, response).await,
+        _ => None,
+    };
+    if let Some(block) = matched {
+        *recorded = true;
+        block
+    } else {
+        false
     }
 }
 

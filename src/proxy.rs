@@ -553,10 +553,10 @@ pub async fn handle(
         }
     });
     let media = media_type(request.headers());
-    let content_length = request
-        .headers()
-        .get(header::CONTENT_LENGTH)
-        .and_then(|value| value.to_str().ok()?.parse::<u64>().ok());
+    let content_length = match request_content_length(request.headers()) {
+        Ok(length) => length,
+        Err(()) => return error(StatusCode::BAD_REQUEST, "invalid request message framing"),
+    };
     let policy = if let Some(clients) = modules {
         let input = match Clients::limit_input(&site.site.name, &request, content_length) {
             Ok(input) => input,
@@ -868,7 +868,8 @@ pub async fn handle(
             .or_else(|| rules.request_head(&target_uri, request.headers(), &scope))
             .map(Detection::Rule)
     };
-    let inspect_requests = !allowed_ip && detection.is_none();
+    let inspect_requests = !allowed_ip && (detection.is_none() || state.mode == Mode::Monitor);
+    let has_detection = detection.is_some();
     if let Some(detection) = detection
         && let Some(response) = detection.apply(&audit, state.mode, false)
     {
@@ -1142,6 +1143,16 @@ pub async fn handle(
         && (modules.is_some() || rules.has_request_body_rules(&scope));
     let mut boundary = None;
     if inspect_requests && body_present {
+        if parts.headers.get_all(header::CONTENT_TYPE).iter().count() > 1
+            || parts
+                .headers
+                .get_all(header::CONTENT_ENCODING)
+                .iter()
+                .count()
+                > 1
+        {
+            return error(StatusCode::BAD_REQUEST, "ambiguous request body metadata");
+        }
         let content_type = if let Some(value) = parts.headers.get(header::CONTENT_TYPE) {
             let Some(value) = value
                 .to_str()
@@ -1412,6 +1423,7 @@ pub async fn handle(
         parts.headers.insert(identity::HEADER, assertion);
     }
     if handshake.is_some() {
+        parts.headers.remove("sec-websocket-extensions");
         websocket::set_upgrade_headers(&mut parts.headers);
     }
 
@@ -1538,6 +1550,7 @@ pub async fn handle(
         };
         strip_hop_headers(&mut headers);
         headers.remove(header::CONTENT_LENGTH);
+        headers.remove("sec-websocket-extensions");
         websocket::set_upgrade_headers(&mut headers);
         if !handshake.accepts(&headers) {
             return error(
@@ -1562,12 +1575,41 @@ pub async fn handle(
         };
         headers.insert("x-waf-site", site_header(site));
         let stop = state.modules.as_ref().map(|modules| modules.stop_token());
+        let inspector = if allowed_ip {
+            None
+        } else if let Some(clients) = &state.modules {
+            Some(websocket::Inspector::modular(
+                clients.clone(),
+                site.site.name.clone(),
+                client_ip,
+                method.clone(),
+                target_uri.path().to_owned(),
+                target_uri.clone(),
+                state.mode,
+                state.events.clone(),
+            ))
+        } else if !has_detection || state.mode == Mode::Monitor {
+            Some(websocket::Inspector::new(
+                rules.clone(),
+                state.categories.clone(),
+                state.exclusions.clone(),
+                method.clone(),
+                target_uri.path().to_owned(),
+                site.site.name.clone(),
+                client_ip,
+                state.mode,
+                state.events.clone(),
+            ))
+        } else {
+            None
+        };
         handshake.tunnel(
             upstream,
             permits,
             &state.tunnels,
             state.upstream_timeout,
             stop,
+            inspector,
         );
         let mut out = Response::new(Body::empty());
         *out.status_mut() = status;
@@ -1575,12 +1617,41 @@ pub async fn handle(
         audit.observe(challenge::Observation::Clean);
         return out;
     }
-    let inspect_response = !is_head
+    let response_inspection_enabled = !is_head
         && state.limits.response_inspection_bytes > 0
         && !state.paths.skip_response(target_uri.path())
-        && (modules.is_some() || rules.has_response_rules(status.as_u16(), &scope))
-        && response_inspectable(&headers)
-        && response.content_length() != Some(0);
+        && (modules.is_some() || rules.has_response_rules(status.as_u16(), &scope));
+    let response_has_body = response.content_length() != Some(0);
+    let encoded_response = response_has_content_encoding(&headers);
+    let response_type_inspectable = response_content_type_inspectable(&headers);
+    if response_inspection_enabled
+        && response_has_body
+        && response_type_inspectable
+        && encoded_response
+    {
+        if state.mode == Mode::Block {
+            return blocked(
+                &audit,
+                "rule-engine",
+                "encoded-response-uninspectable",
+                error(
+                    StatusCode::BAD_GATEWAY,
+                    "upstream response encoding cannot be inspected",
+                ),
+            );
+        }
+        audit.record(
+            "rule-engine",
+            "encoded-response-uninspectable",
+            "high",
+            "monitored",
+            "upstream response encoding cannot be inspected",
+        );
+    }
+    let inspect_response = response_inspection_enabled
+        && response_has_body
+        && !encoded_response
+        && response_inspectable(&headers);
     let response_inspection_limit = state.limits.response_inspection_bytes;
     if inspect_response
         && response
@@ -1867,6 +1938,25 @@ async fn read_prefix(
     Ok((prefix.freeze(), Bytes::new()))
 }
 
+fn request_content_length(headers: &HeaderMap) -> Result<Option<u64>, ()> {
+    let mut values = headers.get_all(header::CONTENT_LENGTH).iter();
+    let value = values.next();
+    if values.next().is_some()
+        || (value.is_some() && headers.contains_key(header::TRANSFER_ENCODING))
+    {
+        return Err(());
+    }
+    value
+        .map(|value| {
+            std::str::from_utf8(value.as_bytes())
+                .map_err(|_| ())?
+                .trim_ascii()
+                .parse::<u64>()
+                .map_err(|_| ())
+        })
+        .transpose()
+}
+
 fn body_limit(
     site: &Site,
     limits: &Limits,
@@ -1937,12 +2027,10 @@ fn request_inspectable(media: &str) -> bool {
 }
 
 fn response_inspectable(headers: &HeaderMap) -> bool {
-    if headers
-        .get(header::CONTENT_ENCODING)
-        .is_some_and(|value| !value.as_bytes().is_empty())
-    {
-        return false;
-    }
+    !response_has_content_encoding(headers) && response_content_type_inspectable(headers)
+}
+
+fn response_content_type_inspectable(headers: &HeaderMap) -> bool {
     let media = media_type(headers);
     if matches!(
         media.as_str(),
@@ -1963,6 +2051,14 @@ fn response_inspectable(headers: &HeaderMap) -> bool {
         return false;
     }
     request_inspectable(&media)
+}
+
+fn response_has_content_encoding(headers: &HeaderMap) -> bool {
+    let mut values = headers.get_all(header::CONTENT_ENCODING).iter();
+    let Some(first) = values.next() else {
+        return false;
+    };
+    !first.as_bytes().is_empty() || values.next().is_some()
 }
 
 fn header_contains_ascii(headers: &HeaderMap, name: &HeaderName, needle: &str) -> bool {
