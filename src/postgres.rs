@@ -1399,12 +1399,6 @@ impl Database {
         .execute(&mut *tx)
         .await?;
         sqlx::query(
-            "DELETE FROM waf_known_visitors WHERE last_seen < now() - make_interval(days => $1)",
-        )
-        .bind(retention_days)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
             "DELETE FROM waf_rust_visitor_batches WHERE written_at < now() - interval '30 days'",
         )
         .execute(&mut *tx)
