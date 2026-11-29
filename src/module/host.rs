@@ -357,7 +357,7 @@ impl Host {
         }
         tokio::spawn(self.clone().finish_start())
             .await
-            .map_err(|_| Status::internal("module start handler failed"))?
+            .map_err(|_| Status::internal("module handler failed"))?
     }
 
     async fn finish_start(self) -> Result<Value, Status> {
