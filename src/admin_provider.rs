@@ -697,16 +697,16 @@ async fn dispatch(
                     .flatten()
                     .map(|site| {
                         let mut mapped = json!({
-                            "site":site["site"],
-                            "level":site["gear"],
-                            "level_num":site["gear_num"],
-                            "difficulty_floor":site["difficulty_floor"],
-                            "window_requests":site["window_requests"],
-                            "window_blocked":site["window_blocked"],
-                            "window_offenders":site["window_offenders"],
-                            "rps":site["rps"],
-                            "baseline_rps":site["baseline_rps"],
-                            "escalations_total":site["escalations_total"]
+                            "site":site["site"].as_str().unwrap_or(""),
+                            "level":site["gear"].as_str().unwrap_or(""),
+                            "level_num":site["gear_num"].as_i64().unwrap_or(0),
+                            "difficulty_floor":site["difficulty_floor"].as_i64().unwrap_or(0),
+                            "window_requests":site["window_requests"].as_u64().unwrap_or(0),
+                            "window_blocked":site["window_blocked"].as_u64().unwrap_or(0),
+                            "window_offenders":site["window_offenders"].as_i64().unwrap_or(0),
+                            "rps":site["rps"].as_f64().unwrap_or(0.0),
+                            "baseline_rps":site["baseline_rps"].as_f64().unwrap_or(0.0),
+                            "escalations_total":site["escalations_total"].as_u64().unwrap_or(0)
                         });
                         if let Some(value) = site["attack_since_unix"].as_i64().filter(|v| *v != 0)
                         {
@@ -721,7 +721,7 @@ async fn dispatch(
                     .collect::<Vec<_>>();
                 (
                     200,
-                    json!({"enabled":true,"known_visitors_tracked":state["known_visitors_tracked"],"store_enabled":state["store_enabled"],"store_errors_total":state["store_errors_total"],"sites":sites}),
+                    json!({"enabled":true,"known_visitors_tracked":state["known_visitors_tracked"].as_i64().unwrap_or(0),"store_enabled":state["store_enabled"].as_bool().unwrap_or(false),"store_errors_total":state["store_errors_total"].as_u64().unwrap_or(0),"sites":sites}),
                 )
             }
             None => (
