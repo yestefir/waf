@@ -393,7 +393,7 @@ impl Host {
                         match tokio::time::timeout(Duration::from_secs(5), work).await {
                             Ok(Ok(result)) => result,
                             Ok(Err(_)) => Err(Status::internal("module stop handler failed")),
-                            Err(_) => Err(Status::deadline_exceeded("module stop timed out")),
+                            Err(_) => Err(Status::deadline_exceeded("context deadline exceeded")),
                         }
                     }
                     None => Ok(()),

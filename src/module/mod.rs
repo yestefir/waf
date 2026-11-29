@@ -242,7 +242,7 @@ impl Client {
     ) -> Result<R, Status> {
         tokio::time::timeout(deadline, self.send(method, payload, deadline))
             .await
-            .map_err(|_| Status::deadline_exceeded("module request timed out"))?
+            .map_err(|_| Status::deadline_exceeded("context deadline exceeded"))?
     }
 
     async fn send<T: Serialize, R: DeserializeOwned>(
