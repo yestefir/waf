@@ -238,6 +238,8 @@ pub fn go_regex_error(pattern: &str, error: regex::Error) -> String {
             .map(|(offset, expression)| (offset, "invalid repeat count", expression)),
         invalid_go_unicode_property(pattern)
             .map(|(offset, expression)| (offset, "invalid character class range", expression)),
+        invalid_go_posix_class(pattern)
+            .map(|(offset, expression)| (offset, "invalid character class range", expression)),
         invalid_go_capture_name(pattern)
             .map(|(offset, expression)| (offset, "invalid named capture", expression)),
         invalid_go_inline_flags(pattern)
@@ -428,6 +430,62 @@ fn invalid_go_unicode_property(pattern: &str) -> Option<(usize, String)> {
             }
         }
         previous_unescaped = Some(chars[index]);
+        index += 1;
+    }
+    None
+}
+
+fn invalid_go_posix_class(pattern: &str) -> Option<(usize, String)> {
+    const POSIX_CLASSES: &[&str] = &[
+        "alnum", "alpha", "ascii", "blank", "cntrl", "digit", "graph", "lower", "print", "punct",
+        "space", "upper", "word", "xdigit", "^alnum", "^alpha", "^ascii", "^blank", "^cntrl",
+        "^digit", "^graph", "^lower", "^print", "^punct", "^space", "^upper", "^word", "^xdigit",
+    ];
+    let chars = pattern.chars().collect::<Vec<_>>();
+    let mut index = 0;
+    let mut in_class = false;
+    let mut class_first = false;
+    while index < chars.len() {
+        if chars[index] == '\\' {
+            if chars.get(index + 1) == Some(&'Q') && !in_class {
+                index += 2;
+                while index < chars.len() {
+                    if chars[index] == '\\' && chars.get(index + 1) == Some(&'E') {
+                        index += 2;
+                        break;
+                    }
+                    index += 1;
+                }
+            } else {
+                index += 2;
+            }
+            continue;
+        }
+        if in_class && chars[index] == '[' && chars.get(index + 1) == Some(&':') {
+            if let Some(relative_end) = chars[index + 2..]
+                .windows(2)
+                .position(|pair| pair == [':', ']'])
+            {
+                let end = index + 2 + relative_end + 2;
+                let name = chars[index + 2..end - 2].iter().collect::<String>();
+                if !POSIX_CLASSES.contains(&name.as_str()) {
+                    return Some((index, chars[index..end].iter().collect()));
+                }
+                index = end;
+                class_first = false;
+                continue;
+            }
+        }
+        match chars[index] {
+            '[' if !in_class => {
+                in_class = true;
+                class_first = true;
+            }
+            ']' if in_class && class_first => class_first = false,
+            ']' if in_class => in_class = false,
+            ch if in_class && !(class_first && ch == '^') => class_first = false,
+            _ => {}
+        }
         index += 1;
     }
     None
