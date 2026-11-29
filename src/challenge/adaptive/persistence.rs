@@ -326,7 +326,7 @@ impl History {
         let now = Instant::now();
         if last.is_none_or(|time| now.saturating_duration_since(time) >= Duration::from_secs(60)) {
             *last = Some(now);
-            tracing::warn!(operation, code = %error.code(), "adaptive visitor history unavailable");
+            tracing::warn!(operation, code = %error.code(), message = %error.message(), "adaptive visitor history unavailable");
         }
     }
 }
