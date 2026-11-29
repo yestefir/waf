@@ -13,8 +13,9 @@ use serde::{Deserialize, Serialize, Serializer, de};
 pub type Files = Vec<(PathBuf, Vec<u8>)>;
 
 pub fn go_regex_pattern(pattern: &str) -> String {
+    let (pattern, invalid_repeat_size) = normalize_go_repeat_syntax(pattern);
     let mut output = String::with_capacity(pattern.len());
-    let invalid_syntax = has_go_repeat_overflow(pattern) || has_rust_only_inline_flags(pattern);
+    let invalid_syntax = invalid_repeat_size || has_rust_only_inline_flags(&pattern);
     let mut chars = pattern.chars().peekable();
     let mut in_class = false;
     let mut in_posix_class = false;
@@ -110,6 +111,73 @@ pub fn go_regex_pattern(pattern: &str) -> String {
     output
 }
 
+fn normalize_go_repeat_syntax(pattern: &str) -> (String, bool) {
+    let chars = pattern.chars().collect::<Vec<_>>();
+    let mut output = String::with_capacity(pattern.len());
+    let mut index = 0;
+    let mut in_class = false;
+    let mut in_posix_class = false;
+    let mut previous_unescaped = None;
+    let mut invalid_repeat_size = false;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch == '\\' {
+            output.push(ch);
+            if let Some(&next) = chars.get(index + 1) {
+                output.push(next);
+                index += 2;
+                if next == 'Q' {
+                    while index < chars.len() {
+                        if chars[index] == '\\' && chars.get(index + 1) == Some(&'E') {
+                            output.push('\\');
+                            output.push('E');
+                            index += 2;
+                            break;
+                        }
+                        output.push(chars[index]);
+                        index += 1;
+                    }
+                }
+            } else {
+                index += 1;
+            }
+            previous_unescaped = None;
+            continue;
+        }
+        if !in_class && ch == '{' {
+            if let Some((end, min, max)) = go_repeat_bounds(&chars, index) {
+                invalid_repeat_size |=
+                    min > 1000 || max.is_some_and(|value| value > 1000 || min > value);
+                output.extend(chars[index..end].iter());
+                index = end;
+                previous_unescaped = None;
+                continue;
+            }
+            output.push_str(r"\x{7B}");
+            index += 1;
+            previous_unescaped = None;
+            continue;
+        }
+        if ch == '[' {
+            if in_class && chars.get(index + 1) == Some(&':') {
+                in_posix_class = true;
+            } else if !in_class {
+                in_class = true;
+            }
+        } else if ch == ']' {
+            if in_posix_class && previous_unescaped == Some(':') {
+                in_posix_class = false;
+            } else if in_class {
+                in_class = false;
+            }
+        }
+        output.push(ch);
+        previous_unescaped = Some(ch);
+        index += 1;
+    }
+    (output, invalid_repeat_size)
+}
+
 fn has_rust_only_inline_flags(pattern: &str) -> bool {
     let chars = pattern.chars().collect::<Vec<_>>();
     let mut index = 0;
@@ -171,71 +239,23 @@ fn has_rust_only_inline_flags(pattern: &str) -> bool {
     false
 }
 
-fn has_go_repeat_overflow(pattern: &str) -> bool {
-    let chars = pattern.chars().collect::<Vec<_>>();
-    let mut index = 0;
-    let mut in_class = false;
-    let mut in_posix_class = false;
-    let mut previous_unescaped = None;
-    while index < chars.len() {
-        let ch = chars[index];
-        if ch == '\\' {
-            if chars.get(index + 1) == Some(&'Q') {
-                index += 2;
-                while index < chars.len() {
-                    if chars[index] == '\\' && chars.get(index + 1) == Some(&'E') {
-                        index += 2;
-                        break;
-                    }
-                    index += 1;
-                }
-                previous_unescaped = None;
-                continue;
-            }
-            index += 2;
-            previous_unescaped = None;
-            continue;
-        }
-        if !in_class && ch == '{' {
-            if let Some((end, min, max)) = go_repeat_bounds(&chars, index) {
-                if min > 1000 || max.is_some_and(|value| value > 1000) {
-                    return true;
-                }
-                index = end;
-                previous_unescaped = None;
-                continue;
-            }
-        }
-        if ch == '[' {
-            if in_class && chars.get(index + 1) == Some(&':') {
-                in_posix_class = true;
-            } else if !in_class {
-                in_class = true;
-            }
-        } else if ch == ']' {
-            if in_posix_class && previous_unescaped == Some(':') {
-                in_posix_class = false;
-            } else if in_class {
-                in_class = false;
-            }
-        }
-        previous_unescaped = Some(ch);
-        index += 1;
-    }
-    false
-}
-
-fn go_repeat_bounds(chars: &[char], start: usize) -> Option<(usize, i64, Option<i64>)> {
+fn go_repeat_bounds(chars: &[char], start: usize) -> Option<(usize, u64, Option<u64>)> {
     let mut index = start + 1;
     let min_start = index;
     while chars.get(index).is_some_and(char::is_ascii_digit) {
         index += 1;
     }
+    if index == min_start || (index - min_start > 1 && chars[min_start] == '0') {
+        return None;
+    }
     let min = chars[min_start..index]
         .iter()
-        .collect::<String>()
-        .parse::<i64>()
-        .ok()?;
+        .fold(0_u64, |value, ch| {
+            value
+                .saturating_mul(10)
+                .saturating_add(ch.to_digit(10).unwrap_or(0) as u64)
+        })
+        .min(1001);
     let max = if chars.get(index) == Some(&',') {
         index += 1;
         let max_start = index;
@@ -245,12 +265,18 @@ fn go_repeat_bounds(chars: &[char], start: usize) -> Option<(usize, i64, Option<
         if index == max_start {
             None
         } else {
+            if index - max_start > 1 && chars[max_start] == '0' {
+                return None;
+            }
             Some(
                 chars[max_start..index]
                     .iter()
-                    .collect::<String>()
-                    .parse::<i64>()
-                    .ok()?,
+                    .fold(0_u64, |value, ch| {
+                        value
+                            .saturating_mul(10)
+                            .saturating_add(ch.to_digit(10).unwrap_or(0) as u64)
+                    })
+                    .min(1001),
             )
         }
     } else {
