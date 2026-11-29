@@ -7,7 +7,7 @@ use axum::{
 };
 
 use super::auth::User;
-use crate::page_assets::{assemble, read, replace};
+use crate::page_assets::{assemble, read};
 
 pub(super) struct Page {
     html: String,
@@ -42,7 +42,6 @@ impl Page {
     }
 
     pub(super) fn render(&self, user: Option<&User>) -> Option<Response<Body>> {
-        const MAX: usize = 1024 * 1024;
         let content = if let Some(user) = user {
             let name = escape(&user.username);
             let initial = user
@@ -58,14 +57,19 @@ impl Page {
             } else {
                 format!(r#"<div class="profile-avatar">{}</div>"#, escape(&initial))
             };
-            let profile = replace(&self.profile, "__AVATAR__", &avatar, MAX)?;
-            let profile = replace(&profile, "__USERNAME__", &name, MAX)?;
-            replace(&profile, "__LOGOUT_PATH__", &self.logout_path, MAX)?
+            replace_many(
+                &self.profile,
+                &[
+                    ("__AVATAR__", &avatar),
+                    ("__USERNAME__", &name),
+                    ("__LOGOUT_PATH__", &self.logout_path),
+                ],
+            )
         } else {
             self.login.clone()
         };
-        let html = replace(&self.html, "__LOGIN_CONTENT__", &content, MAX)?;
-        let mut html = replace(&html, "__TURNSTILE_SITE_KEY__", &self.site_key, MAX)?;
+        let html = self.html.replace("__LOGIN_CONTENT__", &content);
+        let mut html = html.replace("__TURNSTILE_SITE_KEY__", &self.site_key);
         if user.is_some() {
             if let Some(start) = html.find("<script>\n")
                 && let Some(end) = html[start..].find("</script>")
@@ -98,17 +102,49 @@ fn escape(value: &str) -> String {
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
-        .replace('"', "&quot;")
+        .replace('"', "&#34;")
         .replace('\'', "&#39;")
 }
 
+fn replace_many(template: &str, replacements: &[(&str, &str)]) -> String {
+    let mut output = String::with_capacity(template.len());
+    let mut remaining = template;
+    while !remaining.is_empty() {
+        let next = replacements
+            .iter()
+            .enumerate()
+            .filter_map(|(index, (needle, _))| {
+                remaining.find(needle).map(|position| (position, index))
+            })
+            .min_by_key(|(position, index)| (*position, *index));
+        let Some((position, index)) = next else {
+            output.push_str(remaining);
+            break;
+        };
+        let (needle, value) = replacements[index];
+        output.push_str(&remaining[..position]);
+        output.push_str(value);
+        remaining = &remaining[position + needle.len()..];
+    }
+    output
+}
+
 const LOGOUT_SCRIPT: &str = r#"<script>
-const logout = document.getElementById("logoutForm");
-if (logout) logout.addEventListener("submit", event => {
-  event.preventDefault();
-  const button = logout.querySelector("button");
-  if (button) button.disabled = true;
-  fetch(logout.action, {method: "POST", credentials: "same-origin", headers: {"Accept": "application/json"}})
-    .finally(() => window.location.replace("/"));
-});
-</script></body>"#;
+(function () {
+  var form = document.getElementById("logoutForm");
+  if (!form) return;
+  form.addEventListener("submit", function (event) {
+    event.preventDefault();
+    var button = form.querySelector("button");
+    if (button) button.disabled = true;
+    fetch(form.action, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Accept": "application/json" }
+    }).finally(function () {
+      window.location.replace("/");
+    });
+  });
+})();
+</script>
+</body>"#;
