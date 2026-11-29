@@ -16,6 +16,7 @@ use sqlx::{
 use tokio::sync::oneshot;
 use tokio::{sync::mpsc, task::JoinHandle, time};
 use tokio_util::sync::CancellationToken;
+use waf::modruntime::parse_duration_allow_zero;
 
 use crate::{
     config,
@@ -191,6 +192,10 @@ pub struct Writer {
 pub struct ConnectionOptions {
     options: PgConnectOptions,
     connect_timeout: Option<Duration>,
+    max_connections: u32,
+    min_connections: u32,
+    max_lifetime: Option<Duration>,
+    idle_timeout: Option<Duration>,
 }
 
 pub fn options(cfg: &config::Postgres) -> Result<Option<ConnectionOptions>, &'static str> {
@@ -217,9 +222,50 @@ pub fn options(cfg: &config::Postgres) -> Result<Option<ConnectionOptions>, &'st
             Ok(Duration::from_secs(seconds as u64))
         })
         .transpose()?;
+    let pool_option = |name: &str| {
+        url.query_pairs()
+            .filter(|(key, _)| key == name)
+            .map(|(_, value)| value.into_owned())
+            .last()
+    };
+    let pool_integer = |name: &str, default: i32, minimum: i32| {
+        pool_option(name)
+            .map(|value| {
+                value
+                    .parse::<i32>()
+                    .ok()
+                    .filter(|value| *value >= minimum)
+                    .ok_or(invalid)
+            })
+            .unwrap_or(Ok(default))
+    };
+    let max_connections = pool_integer(
+        "pool_max_conns",
+        i32::try_from(
+            std::thread::available_parallelism()
+                .map_or(4, usize::from)
+                .max(4),
+        )
+        .unwrap_or(i32::MAX),
+        1,
+    )? as u32;
+    let min_connections = pool_integer("pool_min_conns", 0, 0)? as u32;
+    let min_idle_connections = pool_integer("pool_min_idle_conns", 0, 0)? as u32;
+    let max_lifetime = pool_option("pool_max_conn_lifetime")
+        .map(|value| parse_duration_allow_zero(&value).ok_or(invalid))
+        .unwrap_or(Ok(Duration::from_secs(60 * 60)))?;
+    let idle_timeout = pool_option("pool_max_conn_idle_time")
+        .map(|value| parse_duration_allow_zero(&value).ok_or(invalid))
+        .unwrap_or(Ok(Duration::from_secs(30 * 60)))?;
     Ok(Some(ConnectionOptions {
         options: parsed,
         connect_timeout,
+        max_connections,
+        min_connections: min_connections
+            .max(min_idle_connections)
+            .min(max_connections),
+        max_lifetime: (!max_lifetime.is_zero()).then_some(max_lifetime),
+        idle_timeout: (!idle_timeout.is_zero()).then_some(idle_timeout),
     }))
 }
 
@@ -230,8 +276,11 @@ impl Database {
             .filter(|timeout| !timeout.is_zero())
             .unwrap_or(Duration::from_secs(10));
         let pool = PgPoolOptions::new()
-            .max_connections(8)
+            .max_connections(options.max_connections)
+            .min_connections(options.min_connections)
             .acquire_timeout(connect_timeout)
+            .max_lifetime(options.max_lifetime)
+            .idle_timeout(options.idle_timeout)
             .connect_lazy_with(options.options);
         let (queue, rx) = mpsc::channel(8192);
         let (startup_tx, startup_rx) = oneshot::channel();
