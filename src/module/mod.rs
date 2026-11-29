@@ -1453,10 +1453,14 @@ impl Client {
         payload: T,
         timeout: Duration,
     ) -> Result<R, Status> {
-        let deadline = context.deadline.map_or(timeout, |deadline| {
-            timeout.min(deadline.saturating_duration_since(Instant::now()))
-        });
-        let request = self.build_request(method, payload, Some(deadline))?;
+        let now = Instant::now();
+        let local_deadline = now.checked_add(timeout);
+        let deadline = match (context.deadline, local_deadline) {
+            (Some(caller), Some(local)) => Some(caller.min(local)),
+            (Some(caller), None) => Some(caller),
+            (None, local) => local,
+        };
+        let request = self.build_request(method, payload, deadline)?;
         tokio::select! {
             biased;
             () = self.closed.cancelled() => Err(Status::unavailable("module client connection is closed")),
@@ -1465,9 +1469,7 @@ impl Client {
             } else {
                 Status::cancelled("context canceled")
             }),
-            result = tokio::time::timeout(deadline, self.send_request(request)) => {
-                result.map_err(|_| Status::deadline_exceeded("context deadline exceeded"))?
-            }
+            result = self.send_until(request, deadline) => result,
         }
     }
 
@@ -1479,7 +1481,7 @@ impl Client {
     ) -> Result<R, Status> {
         let deadline = context
             .deadline
-            .map(|deadline| deadline.saturating_duration_since(Instant::now()));
+            .or_else(|| Instant::now().checked_add(Duration::from_secs(5)));
         let request = self.build_request(method, payload, deadline)?;
         tokio::select! {
             biased;
@@ -1489,7 +1491,7 @@ impl Client {
             } else {
                 Status::cancelled("context canceled")
             }),
-            result = self.send_request(request) => result,
+            result = self.send_until(request, deadline) => result,
         }
     }
 
@@ -1499,15 +1501,13 @@ impl Client {
         method: &str,
         payload: T,
     ) -> Result<R, Status> {
-        let timeout = Duration::from_secs(5);
-        let request = self.build_request(method, payload, Some(timeout))?;
+        let deadline = Instant::now().checked_add(Duration::from_secs(5));
+        let request = self.build_request(method, payload, deadline)?;
         tokio::select! {
             biased;
             () = self.closed.cancelled() => Err(Status::unavailable("module client connection is closed")),
             () = cancellation.cancelled() => Err(Status::cancelled("context canceled")),
-            result = tokio::time::timeout(timeout, self.send_request(request)) => {
-                result.map_err(|_| Status::deadline_exceeded("context deadline exceeded"))?
-            }
+            result = self.send_until(request, deadline) => result,
         }
     }
 
@@ -1517,13 +1517,12 @@ impl Client {
         payload: T,
         deadline: Duration,
     ) -> Result<R, Status> {
-        let request = self.build_request(method, payload, Some(deadline))?;
+        let rpc_deadline = Instant::now().checked_add(deadline);
+        let request = self.build_request(method, payload, rpc_deadline)?;
         tokio::select! {
             biased;
             () = self.closed.cancelled() => Err(Status::unavailable("module client connection is closed")),
-            result = tokio::time::timeout(deadline, self.send_request(request)) => {
-                result.map_err(|_| Status::deadline_exceeded("context deadline exceeded"))?
-            }
+            result = self.send_until(request, rpc_deadline) => result,
         }
     }
 
@@ -1531,7 +1530,7 @@ impl Client {
         &self,
         method: &str,
         payload: T,
-        deadline: Option<Duration>,
+        deadline: Option<Instant>,
     ) -> Result<RpcRequest<Vec<u8>>, Status> {
         let message = Envelope {
             method: method.into(),
@@ -1547,9 +1546,26 @@ impl Client {
             .metadata_mut()
             .insert("authorization", self.authorization.clone());
         if let Some(deadline) = deadline {
-            request.set_timeout(deadline);
+            request.set_timeout(deadline.saturating_duration_since(Instant::now()));
         }
         Ok(request)
+    }
+
+    async fn send_until<R: DeserializeOwned>(
+        &self,
+        request: RpcRequest<Vec<u8>>,
+        deadline: Option<Instant>,
+    ) -> Result<R, Status> {
+        if let Some(deadline) = deadline {
+            tokio::time::timeout_at(
+                tokio::time::Instant::from_std(deadline),
+                self.send_request(request),
+            )
+            .await
+            .map_err(|_| Status::deadline_exceeded("context deadline exceeded"))?
+        } else {
+            self.send_request(request).await
+        }
     }
 
     async fn send_request<R: DeserializeOwned>(

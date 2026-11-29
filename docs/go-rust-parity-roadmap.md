@@ -164,4 +164,4 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 - REST API provider’a aktarılan `Content-Type`/`Accept`, Go `Header.Get` gibi ilk canonical değeri kullanıyor, boş değeri atlıyor ve Go JSON’un geçersiz UTF-8 replacement davranışını koruyor.
 - REST API `Authorization` ve `X-WAF-Token` ilk değerleri de Go `Header.Get` ve JSON replacement davranışını kullanıyor.
 - REST API HTTP/1 `MaxHeaderBytes` hesabı Go `net/http` gibi request-line ve header satırı ayraçlarını içeriyor; HTTP/2 sınırı transport header-list parser’ında uygulanıyor.
-- SDK client çağrıları Go `Client.Call` gibi cancellation/deadline yarışı başlamadan önce request ve JSON envelope serialization’ını tamamlıyor.
+- SDK client çağrıları Go `Client.Call` gibi cancellation/deadline yarışı başlamadan önce request ve JSON envelope serialization’ını tamamlıyor; timeout başlangıcı serialization öncesi mutlak deadline olarak korunup RPC’ye kalan süre aktarılıyor.
