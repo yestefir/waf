@@ -241,7 +241,7 @@ fn normalize_object(raw: &RawValue, fields: &[&str]) -> Result<Value, Status> {
     for (key, value) in raw_fields.0 {
         let canonical = fields
             .iter()
-            .find(|field| key.eq_ignore_ascii_case(field))
+            .find(|field| module::go_json_field_eq(&key, field))
             .copied()
             .unwrap_or(&key);
         if value.get().trim() == "null" && null_preserves(fields, canonical) {
@@ -282,7 +282,7 @@ fn normalize_set(raw: &RawValue) -> Result<Value, Status> {
     for (key, value) in raw_fields.0 {
         let canonical = SET_FIELDS
             .iter()
-            .find(|field| key.eq_ignore_ascii_case(field))
+            .find(|field| module::go_json_field_eq(&key, field))
             .copied()
             .unwrap_or(&key);
         if value.get().trim() == "null" && canonical == "Digest" {
@@ -290,7 +290,7 @@ fn normalize_set(raw: &RawValue) -> Result<Value, Status> {
         }
         let value = if ["Requests", "Responses", "UserAgents"]
             .iter()
-            .any(|field| canonical.eq_ignore_ascii_case(field))
+            .any(|field| module::go_json_field_eq(canonical, field))
         {
             normalize_array(&value, PATTERN_FIELDS)?
         } else {
@@ -550,7 +550,7 @@ async fn call(
         .and_then(|object| {
             object
                 .iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case("event"))
+                .find(|(name, _)| module::go_json_field_eq(name, "event"))
         })
         .map(|(_, event)| event.clone());
     let input = decode_request(value)?;
@@ -562,7 +562,7 @@ async fn call(
                 ["ip", "category"].iter().any(|field| {
                     event
                         .iter()
-                        .find(|(name, _)| name.eq_ignore_ascii_case(field))
+                        .find(|(name, _)| module::go_json_field_eq(name, field))
                         .and_then(|(_, value)| value.as_str())
                         .is_none_or(str::is_empty)
                 })
