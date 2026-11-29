@@ -40,13 +40,13 @@ struct Request {
     #[serde(alias = "EXPIRES_AT", with = "::time::serde::rfc3339::option")]
     expires_at: Option<::time::OffsetDateTime>,
     #[serde(alias = "Hours", deserialize_with = "default_on_null")]
-    hours: i32,
+    hours: i64,
     #[serde(alias = "Threshold", deserialize_with = "default_on_null")]
-    threshold: i32,
+    threshold: i64,
     #[serde(alias = "Days", deserialize_with = "default_on_null")]
-    days: i32,
+    days: i64,
     #[serde(alias = "Limit", deserialize_with = "default_on_null")]
-    limit: i32,
+    limit: i64,
     #[serde(alias = "BEFORE_ID", deserialize_with = "default_on_null")]
     before_id: i64,
     #[serde(alias = "Site", deserialize_with = "default_on_null")]
@@ -320,8 +320,8 @@ async fn call(
     {
         return Err(Status::invalid_argument("event IP and category required"));
     }
-    let hours = input.hours;
-    let limit = input.limit;
+    let hours = input.hours as i32;
+    let limit = input.limit as i32;
     let ip = || canonical_ip(&input.ip).ok_or_else(|| Status::invalid_argument("invalid IP"));
     match op {
         "postgres.events.add" => {

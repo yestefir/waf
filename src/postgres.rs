@@ -509,7 +509,7 @@ impl Database {
     pub async fn ban_candidates(
         &self,
         hours: i32,
-        threshold: i32,
+        threshold: i64,
     ) -> Result<Vec<BanCandidate>, sqlx::Error> {
         let pool = self.migrated_pool()?;
         time::timeout(QUERY_TIMEOUT, sqlx::query_as::<_, (String, i64, Vec<String>, i64, i64)>(
@@ -527,8 +527,8 @@ impl Database {
     pub async fn offenders(
         &self,
         hours: i32,
-        threshold: i32,
-        days: i32,
+        threshold: i64,
+        days: i64,
     ) -> Result<Vec<Offender>, sqlx::Error> {
         let pool = self.migrated_pool()?;
         time::timeout(
