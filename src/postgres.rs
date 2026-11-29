@@ -556,7 +556,6 @@ impl Database {
         let pool = PgPoolOptions::new()
             .max_connections(options.max_connections)
             .min_connections(options.min_connections)
-            .acquire_timeout(connect_timeout)
             .max_lifetime(options.max_lifetime)
             .max_lifetime_negative(max_lifetime_negative)
             .max_lifetime_jitter(max_lifetime_jitter)

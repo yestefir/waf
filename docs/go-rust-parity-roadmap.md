@@ -88,4 +88,5 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 - PostgreSQL pgx gibi boş bağlantı env değerlerini yok sayıyor, PGTZ'yi `timezone` startup parametresine taşıyor ve mevcut platform varsayılan SSL root/certificate/key dosyalarını yüklüyor; client certificate ile key yalnız ikisi de mevcutsa seçiliyor.
 - PostgreSQL bağlantı portları Go pgx gibi 1–65535 aralığında doğrulanıyor; açık boş port öğeleri varsayılan 5432'ye dönüyor.
 - PostgreSQL boş olmayan, geçersiz `PGSSLMODE` env değerini Go pgx gibi reddediyor; URL veya service-file `sslmode` değeri env'i gölgeler.
+- PostgreSQL `connect_timeout`, SQLx havuzunda bekleyen tüm edinimleri kısaltmıyor; pgx'teki bağlantı kurma sınırı ile havuz kuyruğu ayrı kalıyor. Çoklu hostta pgx'in host başına bağlantı timeout'u ve daha sonraki bağlantıların sınırları ayrıca denetlenmeli.
 - Derleme ve Clippy yerel statik kanıt sağlar; davranış eşitliği için yeterli değildir.
