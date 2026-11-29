@@ -325,6 +325,9 @@ impl Signer {
         let invalid = "identity: malformed assertion";
         let (prefix, mac) = token.rsplit_once('.').ok_or(invalid)?;
         let payload = prefix.strip_prefix("v1.").ok_or(invalid)?;
+        if payload.contains('.') {
+            return Err(invalid);
+        }
         let mac = decode_raw_url(mac).map_err(|_| invalid)?;
         hmac::verify(&self.0, prefix.as_bytes(), &mac).map_err(|_| "identity: bad signature")?;
         let payload = decode_raw_url(payload).map_err(|_| invalid)?;
