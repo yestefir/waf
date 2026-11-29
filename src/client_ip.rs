@@ -23,13 +23,17 @@ impl Resolver {
     }
 
     pub fn resolve(&self, headers: &HeaderMap, peer: IpAddr) -> IpAddr {
-        self.resolve_bytes(
-            headers.get("x-forwarded-for").map(|value| value.as_bytes()),
-            headers
-                .get("cf-connecting-ip")
-                .map(|value| value.as_bytes()),
-            peer,
-        )
+        let forwarded = join_values(headers.get_all("x-forwarded-for").iter());
+        let cloudflare = {
+            let mut values = headers.get_all("cf-connecting-ip").iter();
+            let first = values.next();
+            if values.next().is_none() {
+                first.map(|value| value.as_bytes())
+            } else {
+                None
+            }
+        };
+        self.resolve_bytes(forwarded.as_deref(), cloudflare, peer)
     }
 
     pub fn resolve_values(
@@ -65,22 +69,29 @@ impl Resolver {
             return ip;
         }
 
-        let mut current = peer;
         if let Some(forwarded) = forwarded.filter(|value| !value.is_empty()) {
             for value in forwarded.rsplit(|byte| *byte == b',') {
                 let Some(hop) = parse_ip(value) else {
-                    break;
+                    return peer;
                 };
                 if !self.trusts(hop) {
                     return hop;
                 }
-                current = hop;
             }
         }
-        // A trusted forwarder can preserve the Cloudflare identity when the
-        // chain provides no untrusted client address of its own.
-        cf_ip.unwrap_or(current)
+        peer
     }
+}
+
+fn join_values<'a>(values: impl Iterator<Item = &'a http::HeaderValue>) -> Option<Vec<u8>> {
+    let mut joined = Vec::new();
+    for value in values {
+        if !joined.is_empty() {
+            joined.push(b',');
+        }
+        joined.extend_from_slice(value.as_bytes());
+    }
+    (!joined.is_empty()).then_some(joined)
 }
 
 pub fn contains(networks: &[IpNet], ip: IpAddr) -> bool {
@@ -246,7 +257,7 @@ mod tests {
                 "127.0.0.1",
                 "",
                 "203.0.113.5",
-                "203.0.113.5",
+                "127.0.0.1",
                 true,
             ),
             (
@@ -290,10 +301,10 @@ mod tests {
     }
 
     #[test]
-    fn uses_first_repeated_forwarding_field_like_go() {
+    fn combines_forwarding_fields_and_rejects_ambiguous_cloudflare_identity() {
         let resolver = Resolver::new(&[], &["172.64.0.0/13".parse().unwrap()]);
         let mut headers = HeaderMap::new();
-        headers.append("x-forwarded-for", HeaderValue::from_static("203.0.113.2"));
+        headers.append("x-forwarded-for", HeaderValue::from_static("203.0.113.9"));
         headers.append(
             "x-forwarded-for",
             HeaderValue::from_static("198.51.100.7, 172.64.1.2"),
@@ -301,10 +312,10 @@ mod tests {
         headers.append("cf-connecting-ip", HeaderValue::from_static("203.0.113.4"));
         headers.append("cf-connecting-ip", HeaderValue::from_static("203.0.113.5"));
         let ip = resolver.resolve(&headers, "172.64.1.2".parse().unwrap());
-        assert_eq!(ip, "203.0.113.4".parse::<IpAddr>().unwrap());
+        assert_eq!(ip, "198.51.100.7".parse::<IpAddr>().unwrap());
 
         headers.remove("cf-connecting-ip");
         let ip = resolver.resolve(&headers, "172.64.1.2".parse().unwrap());
-        assert_eq!(ip, "203.0.113.2".parse::<IpAddr>().unwrap());
+        assert_eq!(ip, "198.51.100.7".parse::<IpAddr>().unwrap());
     }
 }

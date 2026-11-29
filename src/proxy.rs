@@ -1554,9 +1554,25 @@ pub async fn handle(
         && (modules.is_some() || rules.has_response_rules(status.as_u16(), &scope))
         && response_inspectable(&headers)
         && response.content_length() != Some(0);
+    let response_inspection_limit = state.limits.response_inspection_bytes;
+    if inspect_response
+        && response
+            .content_length()
+            .is_some_and(|length| length > response_inspection_limit as u64)
+    {
+        return blocked(
+            &audit,
+            "limit",
+            "response-inspection-limit",
+            error(
+                StatusCode::BAD_GATEWAY,
+                "upstream response exceeds inspection limit",
+            ),
+        );
+    }
     let mut upstream_stream = response.bytes_stream();
     let (prefix, remainder) = if inspect_response {
-        let prefix_read = read_prefix(&mut upstream_stream, state.limits.response_inspection_bytes);
+        let prefix_read = read_prefix(&mut upstream_stream, response_inspection_limit);
         let prefix_result = if let Some(deadline) = upload_deadline {
             match tokio::time::timeout_at(deadline, prefix_read).await {
                 Ok(result) => result,
@@ -1567,6 +1583,17 @@ pub async fn handle(
         };
         match prefix_result {
             Ok((prefix, remainder)) => {
+                if !remainder.is_empty() {
+                    return blocked(
+                        &audit,
+                        "limit",
+                        "response-inspection-limit",
+                        error(
+                            StatusCode::BAD_GATEWAY,
+                            "upstream response exceeds inspection limit",
+                        ),
+                    );
+                }
                 if let (Some(clients), Some(inspection)) = (modules, inspect) {
                     let result = clients
                         .windows(

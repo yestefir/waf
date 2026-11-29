@@ -22,7 +22,7 @@ use hickory_resolver::{
 use ipnet::IpNet;
 use regex::{Regex, RegexBuilder};
 use serde::Deserialize;
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 
 use crate::rate_limit::{CrawlerBudget, CrawlerKind};
 
@@ -32,6 +32,13 @@ pub mod rpc;
 
 pub const FAKE: &str = "fake_crawler";
 pub const AI: &str = "ai_bots";
+const MAX_CACHE_ENTRIES: usize = 100_000;
+const MAX_IN_FLIGHT: usize = 256;
+const MAX_SYSTEM_DNS_LOOKUPS: usize = 64;
+const MAX_CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+#[cfg(any(unix, windows))]
+static SYSTEM_DNS_LOOKUPS: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(MAX_SYSTEM_DNS_LOOKUPS)));
 
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -191,6 +198,7 @@ impl Verifier {
             return Ok(None);
         }
         if config.cache_ttl.is_zero()
+            || config.cache_ttl > MAX_CACHE_TTL
             || config.dns_timeout.is_zero()
             || config.refresh_interval.is_zero()
         {
@@ -335,6 +343,12 @@ impl Verifier {
             if let Some(sender) = cache.in_flight.get(&key) {
                 (false, sender.subscribe())
             } else {
+                if cache.in_flight.len() >= MAX_IN_FLIGHT {
+                    return Claim::Unverified {
+                        fresh: false,
+                        inconclusive: true,
+                    };
+                }
                 let (sender, receiver) = watch::channel(None);
                 cache.in_flight.insert(key, sender);
                 (true, receiver)
@@ -377,6 +391,11 @@ impl Verifier {
                 expiry: Instant::now() + ttl,
             };
             let mut cache = cache.lock().expect("crawler cache");
+            if cache.entries.len() >= MAX_CACHE_ENTRIES
+                && let Some(victim) = cache.entries.keys().next().copied()
+            {
+                cache.entries.remove(&victim);
+            }
             cache.entries.insert(key, result.clone());
             if let Some(sender) = cache.in_flight.remove(&key) {
                 sender.send_replace(Some(result));
@@ -440,7 +459,12 @@ impl Verifier {
 
 #[cfg(unix)]
 async fn system_reverse_lookup(ip: IpAddr) -> Result<Vec<String>, Outcome> {
+    let permit = SYSTEM_DNS_LOOKUPS
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| Outcome::Unavailable)?;
     tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         use std::ptr;
 
         let mut host = [0 as libc::c_char; 1025];
@@ -507,7 +531,12 @@ async fn system_reverse_lookup(ip: IpAddr) -> Result<Vec<String>, Outcome> {
 
 #[cfg(windows)]
 async fn system_reverse_lookup(ip: IpAddr) -> Result<Vec<String>, Outcome> {
+    let permit = SYSTEM_DNS_LOOKUPS
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| Outcome::Unavailable)?;
     tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         use std::ptr;
         use windows_sys::Win32::NetworkManagement::Dns::{
             DNS_QUERY_STANDARD, DNS_RECORDA, DNS_RECORDW, DNS_TYPE_PTR, DnsFree, DnsFreeRecordList,

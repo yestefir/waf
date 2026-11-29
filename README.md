@@ -74,8 +74,9 @@ devam eder. Bir istek ve yanıtı aynı kural sürümüyle değerlendirilir.
   referer’ı ve Origin veya Referer içermeyen POST’u denetler.
   `trusted_domains`, aynı alanın alt alanları arasında referer kabulüne
   izin verir. Tarayıcı clearance gereksinimi challenge aşamasına bağlıdır.
-- Metin, JSON ve XML yanıtlarının en fazla `response_inspection_bytes` baytı
-  istemciye gönderilmeden önce taranır. Eşleşme, upstream gövde ve başlıkları
+- Metin, JSON ve XML yanıtlarının tamamı `response_inspection_bytes` sınırı
+  içinde kalıyorsa istemciye gönderilmeden önce taranır. Sınırı aşan yanıtlar
+  `502` ile reddedilir. Eşleşme, upstream gövde ve başlıkları
   yerine genel bir 500 yanıtı üretir. `min_status` her kural için korunur.
   SSE, NDJSON, sıkıştırılmış ve ikili yanıtlar akış olarak aktarılır.
   `paths.no_inspect` eşleşen yolların yanıt gövdesi taramasını kapatır.
