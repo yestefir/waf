@@ -370,23 +370,27 @@ impl Host {
                     peer.manifest.id != event.source
                         && peer.manifest.subscriptions.contains(&event.name)
                 })
-                .map(|peer| peer.manifest.id.clone())
+                .cloned()
                 .collect();
-            for id in targets {
-                if let Ok(Some(client)) = self.connection(&id) {
-                    let sending = client.call_with_timeout::<_, Value>(
-                        "event.deliver",
-                        &event,
-                        Duration::from_secs(1),
-                    );
-                    let result = tokio::select! {
-                        biased;
-                        () = self.0.context.cancelled() => return,
-                        result = sending => result,
-                    };
-                    if result.is_err() {
-                        tracing::debug!(peer = %id, "module event delivery failed");
-                    }
+            for peer in targets {
+                let id = peer.manifest.id.clone();
+                let Ok(client) = Client::dial(&peer) else {
+                    tracing::debug!(peer = %id, "module event delivery failed");
+                    continue;
+                };
+                let sending = client.call_with_timeout::<_, Value>(
+                    "event.deliver",
+                    &event,
+                    Duration::from_secs(1),
+                );
+                let result = tokio::select! {
+                    biased;
+                    () = self.0.context.cancelled() => return,
+                    result = sending => result,
+                };
+                client.close();
+                if result.is_err() {
+                    tracing::debug!(peer = %id, "module event delivery failed");
                 }
             }
         }
