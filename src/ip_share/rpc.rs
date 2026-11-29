@@ -108,11 +108,25 @@ impl Settings {
             || !(1..=100).contains(&self.trust_weight)
             || !(0..=100).contains(&self.offender_weight)
             || self.trust_min_clean < 1
-            || self.offender_min_events < 1
-            || self.offender_min_days < 1
         {
             return Err("invalid IP share reporting policy".into());
         }
+        let (offender_window_hours, offender_scan, offender_resend) = if self.offender_weight > 0 {
+            if self.offender_min_events < 1 || self.offender_min_days < 1 {
+                return Err("invalid IP share reporting policy".into());
+            }
+            (
+                duration(&self.offender_window, 3600)?.1.as_secs() / 3600,
+                duration(&self.offender_scan_interval, 60)?.0,
+                duration(&self.offender_resend, 3600)?.0,
+            )
+        } else {
+            (
+                168,
+                time::Duration::seconds(600),
+                time::Duration::seconds(86400),
+            )
+        };
         Ok((
             lists,
             Some(Policy {
@@ -125,11 +139,11 @@ impl Settings {
                 trust_scan: duration(&self.trust_scan_interval, 60)?.0,
                 trust_refresh: duration(&self.trust_refresh, 3600)?.0,
                 offender_weight: self.offender_weight,
-                offender_window_hours: duration(&self.offender_window, 3600)?.1.as_secs() / 3600,
+                offender_window_hours,
                 offender_min_events: self.offender_min_events,
                 offender_min_days: self.offender_min_days,
-                offender_scan: duration(&self.offender_scan_interval, 60)?.0,
-                offender_resend: duration(&self.offender_resend, 3600)?.0,
+                offender_scan,
+                offender_resend,
             }),
         ))
     }
