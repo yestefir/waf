@@ -218,7 +218,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
             let identities = identities.clone();
             async move {
                 let request = serde_json::from_str::<Option<AuthRequest>>(raw.get())
-                    .map_err(|_| Status::invalid_argument("invalid authorization request"))?
+                    .map_err(|error| Status::unknown(error.to_string()))?
                     .unwrap_or_default();
                 Ok(authorize(&identities, request))
             }
