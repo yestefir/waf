@@ -254,7 +254,6 @@ async fn serve(
     }
 
     let (shutdown, _) = watch::channel(false);
-    let maintenance_task = maintenance.map(|store| tokio::spawn(store.run(shutdown.subscribe())));
     let crawler_task = crawler.map(|crawler| {
         let stop = shutdown.subscribe();
         tokio::spawn(async move { crawler.published.run(stop).await })
@@ -335,9 +334,6 @@ async fn serve(
             task.await?;
         }
         if let Some(task) = crawler_task {
-            task.await?;
-        }
-        if let Some(task) = maintenance_task {
             task.await?;
         }
         tokio::join!(

@@ -7,7 +7,7 @@ use serde::{
     de::{IgnoredAny, MapAccess, Visitor},
 };
 use serde_json::{json, value::RawValue};
-use tokio::sync::watch;
+use tokio::sync::{RwLock as AsyncRwLock, RwLockReadGuard};
 use tonic::Status;
 use waf::module::{
     self, CallContext, Hooks, Manifest,
@@ -29,6 +29,15 @@ const CAPABILITIES: [&str; 4] = [
     "maintenance.state",
     "maintenance.authorize",
 ];
+
+async fn enter(lifecycle: &AsyncRwLock<bool>) -> Result<RwLockReadGuard<'_, bool>, Status> {
+    let guard = lifecycle.read().await;
+    if *guard {
+        Err(Status::unknown("maintenance module stopped"))
+    } else {
+        Ok(guard)
+    }
+}
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -391,12 +400,16 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
     module::run_with_args(manifest, args, |host| {
         let config: Settings = module::load_config(host.directory())?;
         let store = config.build(host.directory())?;
+        let lifecycle = Arc::new(AsyncRwLock::new(false));
         let service = store.clone();
+        let running = lifecycle.clone();
         host.handle_raw_with_context_presence(
             "maintenance.check",
             move |context, raw, payload_present| {
                 let store = service.clone();
+                let lifecycle = running.clone();
                 async move {
+                    let _active = enter(&lifecycle).await?;
                     if !payload_present {
                         return Err(Status::unknown("unexpected end of JSON input"));
                     }
@@ -418,16 +431,24 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
             },
         )?;
         let service = store.clone();
+        let running = lifecycle.clone();
         host.handle_raw_with_context("maintenance.state", move |context, _| {
             let store = service.clone();
-            async move { state(&store, &context).await }
+            let lifecycle = running.clone();
+            async move {
+                let _active = enter(&lifecycle).await?;
+                state(&store, &context).await
+            }
         })?;
         let service = store.clone();
+        let running = lifecycle.clone();
         host.handle_raw_with_context_presence(
             "maintenance.set",
             move |context, raw, payload_present| {
                 let store = service.clone();
+                let lifecycle = running.clone();
                 async move {
+                    let _active = enter(&lifecycle).await?;
                     if !payload_present {
                         return Err(Status::unknown("unexpected end of JSON input"));
                     }
@@ -452,9 +473,12 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
             },
         )?;
         let service = store.clone();
+        let running = lifecycle.clone();
         host.handle_raw_with_presence("maintenance.page", move |raw, payload_present| {
             let store = service.clone();
+            let lifecycle = running.clone();
             async move {
+                let _active = enter(&lifecycle).await?;
                 if !payload_present {
                     return Err(Status::unknown("unexpected end of JSON input"));
                 }
@@ -465,11 +489,14 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
             }
         })?;
         let service = store.clone();
+        let running = lifecycle.clone();
         host.handle_raw_with_context_presence(
             "maintenance.authorize",
             move |context, raw, payload_present| {
                 let store = service.clone();
+                let lifecycle = running.clone();
                 async move {
+                    let _active = enter(&lifecycle).await?;
                     if !payload_present {
                         return Err(Status::unknown("unexpected end of JSON input"));
                     }
@@ -493,18 +520,12 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
             },
         )?;
         Ok(Hooks {
-            start: Some(Arc::new(move |host| {
+            stop: Some(Arc::new(move |_| {
+                let lifecycle = lifecycle.clone();
                 let store = store.clone();
                 Box::pin(async move {
-                    store.refresh(None).await;
-                    let cancel = host.context();
-                    tokio::spawn(async move {
-                        let (_send, stop) = watch::channel(false);
-                        tokio::select! {
-                            () = cancel.cancelled() => {}
-                            () = store.run(stop) => {}
-                        }
-                    });
+                    *lifecycle.write().await = true;
+                    store.close().await;
                     Ok(())
                 })
             })),

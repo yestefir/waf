@@ -150,6 +150,15 @@ impl AllowedPaths {
             patterns.is_match(path.as_bytes())
         })
     }
+
+    pub(crate) fn matches_decoded_trimmed(&self, raw: &str) -> bool {
+        self.0.as_ref().is_some_and(|patterns| {
+            let decoded: Vec<_> = percent_decode_str(raw).collect();
+            let path = go_utf8_lossy(&decoded);
+            let path = path.strip_suffix('/').unwrap_or(&path);
+            patterns.is_match(path.as_bytes())
+        })
+    }
 }
 
 impl<'de> Deserialize<'de> for AllowedPaths {

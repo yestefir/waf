@@ -17,7 +17,7 @@ use axum::{
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use tokio::{
-    sync::{Notify, OwnedSemaphorePermit, Semaphore, watch},
+    sync::{Notify, OwnedSemaphorePermit, Semaphore},
     time::timeout_at,
 };
 use waf::{modruntime::parse_duration, module::CallContext};
@@ -281,6 +281,17 @@ impl RedisPoolLease {
 }
 
 impl RedisState {
+    async fn close(&self) {
+        for slot in self.connections.iter() {
+            let Ok(_permit) = slot.permit.clone().acquire_owned().await else {
+                continue;
+            };
+            *slot.connection.lock().expect("Redis slot connection") = None;
+            slot.connected.store(false, Ordering::Relaxed);
+            *slot.expires_at.lock().expect("Redis slot expiration") = None;
+        }
+    }
+
     async fn acquire(&self, operation_deadline: Option<Instant>) -> Option<RedisPoolLease> {
         self.acquire_slot(false, operation_deadline).await
     }
@@ -515,6 +526,12 @@ impl Config {
 }
 
 impl Maintenance {
+    pub async fn close(&self) {
+        if let Some(redis) = &self.redis {
+            redis.close().await;
+        }
+    }
+
     pub fn open(config: &Config) -> Result<Option<Arc<Self>>, Box<dyn std::error::Error>> {
         if !config.enabled {
             return Ok(None);
@@ -838,21 +855,6 @@ impl Maintenance {
         }
     }
 
-    pub async fn run(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
-        if self.redis.is_none() {
-            return;
-        }
-        let mut tick = tokio::time::interval(Duration::from_secs(1));
-        loop {
-            tokio::select! {
-                biased;
-                _ = stop.wait_for(|stop| *stop) => return,
-                _ = tick.tick() => {}
-            }
-            self.refresh(None).await;
-        }
-    }
-
     pub async fn set(
         &self,
         next: State,
@@ -1036,12 +1038,9 @@ impl Maintenance {
     }
 
     pub fn exempt(&self, method: &str, path: &str) -> bool {
-        (method == "GET"
-            && self
-                .login_pages
-                .matches_decoded(path.strip_suffix('/').unwrap_or(path)))
-            || (matches!(method, "GET" | "HEAD") && self.static_paths.matches_decoded(path))
-            || (matches!(method, "POST" | "PUT") && self.auth_paths.matches_decoded(path))
+        (method == "GET" && self.login_pages.matches_decoded_trimmed(path))
+            || (matches!(method, "GET" | "HEAD") && self.static_paths.matches_decoded_trimmed(path))
+            || (matches!(method, "POST" | "PUT") && self.auth_paths.matches_decoded_trimmed(path))
     }
 
     pub async fn gate(

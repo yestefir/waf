@@ -381,7 +381,8 @@ impl Authorizer {
         let mut body = Vec::new();
         let data: WireResponse = loop {
             let parsed = {
-                let mut deserializer = serde_json::Deserializer::from_slice(&body);
+                let normalized = waf::module::go_json_lossy_bytes(&body);
+                let mut deserializer = serde_json::Deserializer::from_slice(&normalized);
                 WireResponse::deserialize(&mut deserializer)
             };
             match parsed {
