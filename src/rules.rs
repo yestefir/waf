@@ -239,6 +239,7 @@ pub fn go_regex_error(pattern: &str, error: regex::Error) -> String {
     let mut rewrite_errors = [
         go_invalid_repeat_size(pattern)
             .map(|(offset, expression)| (offset, "invalid repeat count", expression)),
+        go_repeat_parse_error(pattern),
         invalid_go_nested_repeat_size(pattern)
             .map(|(offset, expression)| (offset, "invalid repeat count", expression)),
         invalid_go_unicode_property(pattern)
@@ -1150,6 +1151,42 @@ fn parse_regex_ast(pattern: &str) -> Option<regex_syntax::ast::Ast> {
     parser.build().parse(pattern).ok()
 }
 
+fn go_repeat_parse_error(pattern: &str) -> Option<(usize, &'static str, String)> {
+    let mut parser = regex_syntax::ast::parse::ParserBuilder::new();
+    parser.octal(true).nest_limit(GO_REGEX_NEST_LIMIT);
+    let Err(error) = parser.build().parse(pattern) else {
+        return None;
+    };
+    if !matches!(
+        error.kind(),
+        regex_syntax::ast::ErrorKind::RepetitionMissing
+    ) {
+        return None;
+    }
+    let span = error.span();
+    let byte_offset = span.start.offset;
+    let offset = pattern
+        .get(..byte_offset)
+        .unwrap_or_default()
+        .chars()
+        .count();
+    if let Some(expression) = previous_go_repeat(pattern, byte_offset) {
+        return Some((
+            offset,
+            "invalid nested repetition operator",
+            expression.to_owned(),
+        ));
+    }
+    Some((
+        offset,
+        "missing argument to repetition operator",
+        pattern
+            .get(byte_offset..span.end.offset)
+            .unwrap_or(pattern)
+            .to_owned(),
+    ))
+}
+
 fn find_invalid_nested_repeat(
     ast: &regex_syntax::ast::Ast,
     repeat_index: &mut usize,
@@ -1262,8 +1299,11 @@ fn go_counted_repeat_spans(pattern: &str) -> Vec<(usize, usize)> {
         }
         if !in_class
             && chars[index] == '{'
-            && let Some((end, _, _)) = go_repeat_bounds(&chars, index)
+            && let Some((mut end, _, _)) = go_repeat_bounds(&chars, index)
         {
+            if chars.get(end) == Some(&'?') {
+                end += 1;
+            }
             spans.push((index, end));
             index = end;
             previous_unescaped = None;
@@ -1340,6 +1380,29 @@ fn previous_go_repeat(pattern: &str, end: usize) -> Option<&str> {
     let prefix = pattern.get(..end)?;
     let chars = prefix.chars().collect::<Vec<_>>();
     let last = *chars.last()?;
+    if last == '?' && chars.len() > 1 {
+        let repeat_end = chars.len() - 1;
+        let previous = chars[repeat_end - 1];
+        if matches!(previous, '*' | '+' | '?') {
+            let backslashes = chars[..repeat_end - 1]
+                .iter()
+                .rev()
+                .take_while(|&&ch| ch == '\\')
+                .count();
+            if backslashes % 2 == 0 {
+                let start_byte = prefix.char_indices().nth(repeat_end - 1)?.0;
+                return pattern.get(start_byte..end);
+            }
+        }
+        if previous == '}' {
+            let start = chars[..repeat_end].iter().rposition(|&ch| ch == '{')?;
+            let (parsed_end, _, _) = go_repeat_bounds(&chars[..repeat_end], start)?;
+            if parsed_end == repeat_end {
+                let start_byte = prefix.char_indices().nth(start)?.0;
+                return pattern.get(start_byte..end);
+            }
+        }
+    }
     if matches!(last, '*' | '+' | '?') {
         let backslashes = chars[..chars.len() - 1]
             .iter()
