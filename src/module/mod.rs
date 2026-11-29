@@ -18,6 +18,18 @@ use tonic::{
     transport::{Channel, Endpoint},
 };
 
+fn go_json_field_eq(name: &str, field: &str) -> bool {
+    name.chars().count() == field.len()
+        && name.chars().zip(field.bytes()).all(|(name, field)| {
+            let name = match name {
+                '\u{212A}' => 'k',
+                '\u{017F}' => 's',
+                name => name,
+            };
+            name.eq_ignore_ascii_case(&(field as char))
+        })
+}
+
 pub use config::{create_config, load_config, load_config_file, load_config_with_defaults};
 pub use host::{
     Hooks, Host, HostBuilder, RunError, run, run_and_exit, run_with_args, wait_for_signal,
@@ -115,30 +127,30 @@ impl<'de> Deserialize<'de> for ModuleRequirement {
             {
                 let mut requirement = ModuleRequirement::default();
                 while let Some(key) = map.next_key::<String>()? {
-                    if key.eq_ignore_ascii_case("module") {
+                    if go_json_field_eq(&key, "module") {
                         decode_string_field(
                             map.next_value::<Box<RawValue>>()?.as_ref(),
                             &mut requirement.module,
                         )?;
-                    } else if key.eq_ignore_ascii_case("name") {
+                    } else if go_json_field_eq(&key, "name") {
                         decode_string_field(
                             map.next_value::<Box<RawValue>>()?.as_ref(),
                             &mut requirement.name,
                         )?;
-                    } else if key.eq_ignore_ascii_case("description") {
+                    } else if go_json_field_eq(&key, "description") {
                         decode_string_field(
                             map.next_value::<Box<RawValue>>()?.as_ref(),
                             &mut requirement.description,
                         )?;
-                    } else if key.eq_ignore_ascii_case("provides") {
+                    } else if go_json_field_eq(&key, "provides") {
                         requirement.provides = decode_string_list(map.next_value()?)?;
-                    } else if key.eq_ignore_ascii_case("dependencies") {
+                    } else if go_json_field_eq(&key, "dependencies") {
                         requirement.dependencies = decode_dependencies(map.next_value()?)?;
-                    } else if key.eq_ignore_ascii_case("subscribes") {
+                    } else if go_json_field_eq(&key, "subscribes") {
                         requirement.subscribes = decode_string_list(map.next_value()?)?;
-                    } else if key.eq_ignore_ascii_case("emits") {
+                    } else if go_json_field_eq(&key, "emits") {
                         requirement.emits = decode_string_list(map.next_value()?)?;
-                    } else if key.eq_ignore_ascii_case("consumers") {
+                    } else if go_json_field_eq(&key, "consumers") {
                         requirement.consumers = decode_string_list(map.next_value()?)?;
                     } else {
                         map.next_value::<IgnoredAny>()?;
@@ -213,34 +225,34 @@ impl<'de> Deserialize<'de> for DependencyRequirement {
             {
                 let mut dependency = DependencyRequirement::default();
                 while let Some(key) = map.next_key::<String>()? {
-                    if key.eq_ignore_ascii_case("module") {
+                    if go_json_field_eq(&key, "module") {
                         decode_string_field(
                             map.next_value::<Box<RawValue>>()?.as_ref(),
                             &mut dependency.module,
                         )?;
-                    } else if key.eq_ignore_ascii_case("required") {
+                    } else if go_json_field_eq(&key, "required") {
                         decode_bool_field(
                             map.next_value::<Box<RawValue>>()?.as_ref(),
                             &mut dependency.required,
                         )?;
-                    } else if key.eq_ignore_ascii_case("version") {
+                    } else if go_json_field_eq(&key, "version") {
                         decode_string_field(
                             map.next_value::<Box<RawValue>>()?.as_ref(),
                             &mut dependency.version,
                         )?;
-                    } else if key.eq_ignore_ascii_case("active_when_missing") {
+                    } else if go_json_field_eq(&key, "active_when_missing") {
                         decode_bool_field(
                             map.next_value::<Box<RawValue>>()?.as_ref(),
                             &mut dependency.active_when_missing,
                         )?;
-                    } else if key.eq_ignore_ascii_case("fallback_behavior") {
+                    } else if go_json_field_eq(&key, "fallback_behavior") {
                         decode_string_field(
                             map.next_value::<Box<RawValue>>()?.as_ref(),
                             &mut dependency.fallback_behavior,
                         )?;
-                    } else if key.eq_ignore_ascii_case("capabilities_used") {
+                    } else if go_json_field_eq(&key, "capabilities_used") {
                         dependency.capabilities_used = decode_string_list(map.next_value()?)?;
-                    } else if key.eq_ignore_ascii_case("description") {
+                    } else if go_json_field_eq(&key, "description") {
                         decode_string_field(
                             map.next_value::<Box<RawValue>>()?.as_ref(),
                             &mut dependency.description,
@@ -310,30 +322,30 @@ impl<'de> Deserialize<'de> for StrictRequirementFields {
             {
                 let mut requirement = ModuleRequirement::default();
                 while let Some(field) = map.next_key::<String>()? {
-                    if field.eq_ignore_ascii_case("module") {
+                    if go_json_field_eq(&field, "module") {
                         decode_string_field(
                             map.next_value::<Box<RawValue>>()?.as_ref(),
                             &mut requirement.module,
                         )?;
-                    } else if field.eq_ignore_ascii_case("name") {
+                    } else if go_json_field_eq(&field, "name") {
                         decode_string_field(
                             map.next_value::<Box<RawValue>>()?.as_ref(),
                             &mut requirement.name,
                         )?;
-                    } else if field.eq_ignore_ascii_case("description") {
+                    } else if go_json_field_eq(&field, "description") {
                         decode_string_field(
                             map.next_value::<Box<RawValue>>()?.as_ref(),
                             &mut requirement.description,
                         )?;
-                    } else if field.eq_ignore_ascii_case("provides") {
+                    } else if go_json_field_eq(&field, "provides") {
                         requirement.provides = decode_string_list(map.next_value()?)?;
-                    } else if field.eq_ignore_ascii_case("dependencies") {
+                    } else if go_json_field_eq(&field, "dependencies") {
                         requirement.dependencies = decode_strict_dependencies(map.next_value()?)?;
-                    } else if field.eq_ignore_ascii_case("subscribes") {
+                    } else if go_json_field_eq(&field, "subscribes") {
                         requirement.subscribes = decode_string_list(map.next_value()?)?;
-                    } else if field.eq_ignore_ascii_case("emits") {
+                    } else if go_json_field_eq(&field, "emits") {
                         requirement.emits = decode_string_list(map.next_value()?)?;
-                    } else if field.eq_ignore_ascii_case("consumers") {
+                    } else if go_json_field_eq(&field, "consumers") {
                         requirement.consumers = decode_string_list(map.next_value()?)?;
                     } else {
                         return Err(serde::de::Error::custom(format!(
@@ -371,34 +383,34 @@ impl<'de> Deserialize<'de> for StrictDependencyFields {
             {
                 let mut dependency = DependencyRequirement::default();
                 while let Some(field) = map.next_key::<String>()? {
-                    if field.eq_ignore_ascii_case("module") {
+                    if go_json_field_eq(&field, "module") {
                         decode_string_field(
                             map.next_value::<Box<RawValue>>()?.as_ref(),
                             &mut dependency.module,
                         )?;
-                    } else if field.eq_ignore_ascii_case("required") {
+                    } else if go_json_field_eq(&field, "required") {
                         decode_bool_field(
                             map.next_value::<Box<RawValue>>()?.as_ref(),
                             &mut dependency.required,
                         )?;
-                    } else if field.eq_ignore_ascii_case("version") {
+                    } else if go_json_field_eq(&field, "version") {
                         decode_string_field(
                             map.next_value::<Box<RawValue>>()?.as_ref(),
                             &mut dependency.version,
                         )?;
-                    } else if field.eq_ignore_ascii_case("active_when_missing") {
+                    } else if go_json_field_eq(&field, "active_when_missing") {
                         decode_bool_field(
                             map.next_value::<Box<RawValue>>()?.as_ref(),
                             &mut dependency.active_when_missing,
                         )?;
-                    } else if field.eq_ignore_ascii_case("fallback_behavior") {
+                    } else if go_json_field_eq(&field, "fallback_behavior") {
                         decode_string_field(
                             map.next_value::<Box<RawValue>>()?.as_ref(),
                             &mut dependency.fallback_behavior,
                         )?;
-                    } else if field.eq_ignore_ascii_case("capabilities_used") {
+                    } else if go_json_field_eq(&field, "capabilities_used") {
                         dependency.capabilities_used = decode_string_list(map.next_value()?)?;
-                    } else if field.eq_ignore_ascii_case("description") {
+                    } else if go_json_field_eq(&field, "description") {
                         decode_string_field(
                             map.next_value::<Box<RawValue>>()?.as_ref(),
                             &mut dependency.description,
@@ -463,36 +475,36 @@ impl<'de> Deserialize<'de> for Manifest {
             {
                 let mut manifest = Manifest::default();
                 while let Some(key) = map.next_key::<String>()? {
-                    if key.eq_ignore_ascii_case("id") {
+                    if go_json_field_eq(&key, "id") {
                         decode_string_field(
                             map.next_value::<Box<RawValue>>()?.as_ref(),
                             &mut manifest.id,
                         )?;
-                    } else if key.eq_ignore_ascii_case("version") {
+                    } else if go_json_field_eq(&key, "version") {
                         decode_string_field(
                             map.next_value::<Box<RawValue>>()?.as_ref(),
                             &mut manifest.version,
                         )?;
-                    } else if key.eq_ignore_ascii_case("protocol") {
+                    } else if go_json_field_eq(&key, "protocol") {
                         let raw = map.next_value::<Box<RawValue>>()?;
                         if raw.get().trim() != "null" {
                             manifest.protocol = serde_json::from_str(raw.get())
                                 .map_err(serde::de::Error::custom)?;
                         }
-                    } else if key.eq_ignore_ascii_case("description") {
+                    } else if go_json_field_eq(&key, "description") {
                         decode_string_field(
                             map.next_value::<Box<RawValue>>()?.as_ref(),
                             &mut manifest.description,
                         )?;
-                    } else if key.eq_ignore_ascii_case("capabilities") {
+                    } else if go_json_field_eq(&key, "capabilities") {
                         manifest.capabilities = decode_string_list(map.next_value()?)?;
-                    } else if key.eq_ignore_ascii_case("requires") {
+                    } else if go_json_field_eq(&key, "requires") {
                         decode_string_map_field(map.next_value()?, &mut manifest.requires)?;
-                    } else if key.eq_ignore_ascii_case("optional") {
+                    } else if go_json_field_eq(&key, "optional") {
                         decode_string_map_field(map.next_value()?, &mut manifest.optional)?;
-                    } else if key.eq_ignore_ascii_case("subscriptions") {
+                    } else if go_json_field_eq(&key, "subscriptions") {
                         manifest.subscriptions = decode_string_list(map.next_value()?)?;
-                    } else if key.eq_ignore_ascii_case("requirements") {
+                    } else if go_json_field_eq(&key, "requirements") {
                         let raw = map.next_value::<Box<RawValue>>()?;
                         let value = serde_json::from_str::<Option<ModuleRequirement>>(raw.get())
                             .map_err(serde::de::Error::custom)?;
@@ -709,18 +721,18 @@ impl<'de> Deserialize<'de> for Peer {
             {
                 let mut peer = Peer::default();
                 while let Some(key) = map.next_key::<String>()? {
-                    if key.eq_ignore_ascii_case("manifest") {
+                    if go_json_field_eq(&key, "manifest") {
                         let raw = map.next_value::<Box<RawValue>>()?;
                         if raw.get().trim() != "null" {
                             peer.manifest = serde_json::from_str(raw.get())
                                 .map_err(serde::de::Error::custom)?;
                         }
-                    } else if key.eq_ignore_ascii_case("address") {
+                    } else if go_json_field_eq(&key, "address") {
                         decode_string_field(
                             map.next_value::<Box<RawValue>>()?.as_ref(),
                             &mut peer.address,
                         )?;
-                    } else if key.eq_ignore_ascii_case("token") {
+                    } else if go_json_field_eq(&key, "token") {
                         decode_string_field(
                             map.next_value::<Box<RawValue>>()?.as_ref(),
                             &mut peer.token,
@@ -770,7 +782,7 @@ impl<'de> Deserialize<'de> for Configuration {
             {
                 let mut config = Configuration::default();
                 while let Some(key) = map.next_key::<String>()? {
-                    if key.eq_ignore_ascii_case("peers") {
+                    if go_json_field_eq(&key, "peers") {
                         decode_peers_field(map.next_value()?, &mut config.peers)?;
                     } else {
                         map.next_value::<IgnoredAny>()?;
@@ -834,17 +846,17 @@ impl<'de> Deserialize<'de> for Bootstrap {
             {
                 let mut bootstrap = Bootstrap::default();
                 while let Some(key) = map.next_key::<String>()? {
-                    if key.eq_ignore_ascii_case("id") {
+                    if go_json_field_eq(&key, "id") {
                         decode_string_field(
                             map.next_value::<Box<RawValue>>()?.as_ref(),
                             &mut bootstrap.id,
                         )?;
-                    } else if key.eq_ignore_ascii_case("protocol") {
+                    } else if go_json_field_eq(&key, "protocol") {
                         decode_i64_field(
                             map.next_value::<Box<RawValue>>()?.as_ref(),
                             &mut bootstrap.protocol,
                         )?;
-                    } else if key.eq_ignore_ascii_case("address") {
+                    } else if go_json_field_eq(&key, "address") {
                         decode_string_field(
                             map.next_value::<Box<RawValue>>()?.as_ref(),
                             &mut bootstrap.address,
@@ -894,13 +906,13 @@ impl<'de> Deserialize<'de> for ModuleStatus {
             {
                 let mut status = ModuleStatus::default();
                 while let Some(key) = map.next_key::<String>()? {
-                    if key.eq_ignore_ascii_case("manifest") {
+                    if go_json_field_eq(&key, "manifest") {
                         let raw = map.next_value::<Box<RawValue>>()?;
                         if raw.get().trim() != "null" {
                             status.manifest = serde_json::from_str(raw.get())
                                 .map_err(serde::de::Error::custom)?;
                         }
-                    } else if key.eq_ignore_ascii_case("ready") {
+                    } else if go_json_field_eq(&key, "ready") {
                         decode_bool_field(
                             map.next_value::<Box<RawValue>>()?.as_ref(),
                             &mut status.ready,
@@ -954,27 +966,27 @@ impl<'de> Deserialize<'de> for Request {
             {
                 let mut request = Request::default();
                 while let Some(key) = map.next_key::<String>()? {
-                    if key.eq_ignore_ascii_case("site") {
+                    if go_json_field_eq(&key, "site") {
                         decode_string_field(
                             map.next_value::<Box<RawValue>>()?.as_ref(),
                             &mut request.site,
                         )?;
-                    } else if key.eq_ignore_ascii_case("client_ip") {
+                    } else if go_json_field_eq(&key, "client_ip") {
                         decode_string_field(
                             map.next_value::<Box<RawValue>>()?.as_ref(),
                             &mut request.client_ip,
                         )?;
-                    } else if key.eq_ignore_ascii_case("method") {
+                    } else if go_json_field_eq(&key, "method") {
                         decode_string_field(
                             map.next_value::<Box<RawValue>>()?.as_ref(),
                             &mut request.method,
                         )?;
-                    } else if key.eq_ignore_ascii_case("uri") {
+                    } else if go_json_field_eq(&key, "uri") {
                         decode_string_field(
                             map.next_value::<Box<RawValue>>()?.as_ref(),
                             &mut request.uri,
                         )?;
-                    } else if key.eq_ignore_ascii_case("header") {
+                    } else if go_json_field_eq(&key, "header") {
                         decode_request_headers(map.next_value()?, &mut request.header)?;
                     } else {
                         map.next_value::<IgnoredAny>()?;
@@ -1026,22 +1038,22 @@ impl<'de> Deserialize<'de> for Decision {
             {
                 let mut decision = Decision::default();
                 while let Some(key) = map.next_key::<String>()? {
-                    if key.eq_ignore_ascii_case("allowed") {
+                    if go_json_field_eq(&key, "allowed") {
                         decode_bool_field(
                             map.next_value::<Box<RawValue>>()?.as_ref(),
                             &mut decision.allowed,
                         )?;
-                    } else if key.eq_ignore_ascii_case("status") {
+                    } else if go_json_field_eq(&key, "status") {
                         decode_i64_field(
                             map.next_value::<Box<RawValue>>()?.as_ref(),
                             &mut decision.status,
                         )?;
-                    } else if key.eq_ignore_ascii_case("reason") {
+                    } else if go_json_field_eq(&key, "reason") {
                         decode_string_field(
                             map.next_value::<Box<RawValue>>()?.as_ref(),
                             &mut decision.reason,
                         )?;
-                    } else if key.eq_ignore_ascii_case("retry_after") {
+                    } else if go_json_field_eq(&key, "retry_after") {
                         decode_i64_field(
                             map.next_value::<Box<RawValue>>()?.as_ref(),
                             &mut decision.retry_after,
@@ -1099,17 +1111,17 @@ impl<'de> Deserialize<'de> for Event {
             {
                 let (mut name, mut source, mut data) = (String::new(), String::new(), None);
                 while let Some(key) = map.next_key::<String>()? {
-                    if key.eq_ignore_ascii_case("name") {
+                    if go_json_field_eq(&key, "name") {
                         decode_string_field(
                             map.next_value::<Box<RawValue>>()?.as_ref(),
                             &mut name,
                         )?;
-                    } else if key.eq_ignore_ascii_case("source") {
+                    } else if go_json_field_eq(&key, "source") {
                         decode_string_field(
                             map.next_value::<Box<RawValue>>()?.as_ref(),
                             &mut source,
                         )?;
-                    } else if key.eq_ignore_ascii_case("data") {
+                    } else if go_json_field_eq(&key, "data") {
                         data = Some(map.next_value()?);
                     } else {
                         map.next_value::<IgnoredAny>()?;
@@ -1246,12 +1258,12 @@ impl<'de> Deserialize<'de> for Envelope {
             {
                 let (mut method, mut payload) = (String::new(), None);
                 while let Some(key) = map.next_key::<String>()? {
-                    if key.eq_ignore_ascii_case("method") {
+                    if go_json_field_eq(&key, "method") {
                         decode_string_field(
                             map.next_value::<Box<RawValue>>()?.as_ref(),
                             &mut method,
                         )?;
-                    } else if key.eq_ignore_ascii_case("payload") {
+                    } else if go_json_field_eq(&key, "payload") {
                         payload = Some(map.next_value()?);
                     } else {
                         map.next_value::<IgnoredAny>()?;

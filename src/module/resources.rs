@@ -41,22 +41,22 @@ impl<'de> Deserialize<'de> for Resources {
             {
                 let mut resources = Resources::default();
                 while let Some(key) = map.next_key::<String>()? {
-                    if key.eq_ignore_ascii_case("process_id") {
+                    if super::go_json_field_eq(&key, "process_id") {
                         decode_field(
                             map.next_value::<Box<RawValue>>()?.as_ref(),
                             &mut resources.process_id,
                         )?;
-                    } else if key.eq_ignore_ascii_case("cpu_seconds") {
+                    } else if super::go_json_field_eq(&key, "cpu_seconds") {
                         decode_field(
                             map.next_value::<Box<RawValue>>()?.as_ref(),
                             &mut resources.cpu_seconds,
                         )?;
-                    } else if key.eq_ignore_ascii_case("resident_bytes") {
+                    } else if super::go_json_field_eq(&key, "resident_bytes") {
                         decode_field(
                             map.next_value::<Box<RawValue>>()?.as_ref(),
                             &mut resources.resident_bytes,
                         )?;
-                    } else if key.eq_ignore_ascii_case("available") {
+                    } else if super::go_json_field_eq(&key, "available") {
                         decode_field(
                             map.next_value::<Box<RawValue>>()?.as_ref(),
                             &mut resources.available,
