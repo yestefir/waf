@@ -411,7 +411,7 @@ pub async fn handle(
     ConnectInfo(Peer(peer)): ConnectInfo<Peer>,
     mut request: Request<Body>,
 ) -> Response<Body> {
-    let read_deadline = state
+    let mut read_deadline = state
         .read_timeout
         .map(|limit| tokio::time::Instant::now() + limit);
     let Some(site) = state.site(&request) else {
@@ -563,6 +563,10 @@ pub async fn handle(
         ),
     };
     let upload = upload_body || is_upload_operation(request.method(), target_uri.path());
+    if upload && let Some(limit) = state.upstreams.header_timeout(true) {
+        let deadline = tokio::time::Instant::now() + limit;
+        read_deadline = Some(read_deadline.map_or(deadline, |current| current.min(deadline)));
+    }
     if content_length.is_some_and(|length| length > body_limit) {
         return blocked(&audit, "limit", "body-too-large", body_too_large());
     }
@@ -1403,6 +1407,9 @@ pub async fn handle(
             match read_deadline {
                 Some(deadline) => match tokio::time::timeout_at(deadline, scan).await {
                     Ok(result) => complete_scan(result),
+                    Err(_) if upload => {
+                        Err(error(StatusCode::GATEWAY_TIMEOUT, "upstream timed out"))
+                    }
                     Err(_) => Err(error(
                         StatusCode::REQUEST_TIMEOUT,
                         "request body read timed out",
@@ -1457,6 +1464,9 @@ pub async fn handle(
         }
         Err(SendError::HeaderTimeout) => {
             return error(StatusCode::GATEWAY_TIMEOUT, "upstream timeout");
+        }
+        Err(SendError::ClientTimeout) if upload => {
+            return error(StatusCode::GATEWAY_TIMEOUT, "upstream timed out");
         }
         Err(SendError::ClientTimeout) => {
             return error(StatusCode::REQUEST_TIMEOUT, "request body read timed out");
