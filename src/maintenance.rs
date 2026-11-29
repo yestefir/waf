@@ -209,6 +209,10 @@ impl Maintenance {
                 redis_timeout_option(option("dial_timeout"), Duration::from_secs(5))?;
             let response_timeout =
                 redis_timeout_option(option("read_timeout"), Duration::from_secs(3))?;
+            let min_retry_delay =
+                redis_backoff_option(option("min_retry_backoff"), Duration::from_millis(8))?;
+            let max_retry_delay =
+                redis_backoff_option(option("max_retry_backoff"), Duration::from_millis(512))?;
             let retries = match option("max_retries") {
                 None | Some("") | Some("0") => 3,
                 Some("-1") => 0,
@@ -232,6 +236,9 @@ impl Maintenance {
             }
             url.set_fragment((url.scheme() == "rediss" && skip_verify).then_some("insecure"));
             let options = ConnectionManagerConfig::new()
+                .set_min_delay(min_retry_delay)
+                .set_max_delay(max_retry_delay)
+                .set_exponent_base(2.0)
                 .set_response_timeout(response_timeout)
                 .set_connection_timeout(connection_timeout)
                 .set_number_of_retries(retries);
@@ -466,13 +473,41 @@ fn valid_redis_duration(value: &str) -> bool {
     value.is_empty()
         || value.parse::<i64>().is_ok()
         || parse_duration(value).is_some()
-        || value
-            .strip_prefix('-')
-            .is_some_and(|positive| positive == "0s" || parse_duration(positive).is_some())
-        || matches!(
-            value,
-            "0s" | "0ms" | "0us" | "0µs" | "0μs" | "0ns" | "0m" | "0h"
-        )
+        || value.strip_prefix('-').is_some_and(|positive| {
+            is_zero_go_duration(positive) || parse_duration(positive).is_some()
+        })
+        || is_zero_go_duration(value)
+}
+
+fn is_zero_go_duration(value: &str) -> bool {
+    let mut rest = value.strip_prefix('+').unwrap_or(value);
+    if rest.is_empty() {
+        return false;
+    }
+    while !rest.is_empty() {
+        let Some(unit_start) = rest.find(|ch: char| !ch.is_ascii_digit() && ch != '.') else {
+            return false;
+        };
+        let (number, suffix) = rest.split_at(unit_start);
+        if number.is_empty()
+            || number.matches('.').count() > 1
+            || !number.bytes().any(|byte| byte.is_ascii_digit())
+            || number
+                .bytes()
+                .any(|byte| byte.is_ascii_digit() && byte != b'0')
+        {
+            return false;
+        }
+        let unit_end = suffix
+            .find(|ch: char| ch.is_ascii_digit() || ch == '.')
+            .unwrap_or(suffix.len());
+        let (unit, remainder) = suffix.split_at(unit_end);
+        if !matches!(unit, "ns" | "us" | "µs" | "μs" | "ms" | "s" | "m" | "h") {
+            return false;
+        }
+        rest = remainder;
+    }
+    true
 }
 
 fn redis_timeout_option(
@@ -483,15 +518,11 @@ fn redis_timeout_option(
         return Ok(Some(default));
     };
     if let Ok(seconds) = value.parse::<i64>() {
-        return Ok(match seconds.cmp(&0) {
-            std::cmp::Ordering::Less => None,
-            std::cmp::Ordering::Equal => Some(default),
-            std::cmp::Ordering::Greater => Some(Duration::from_secs(seconds as u64)),
-        });
+        return Ok((seconds > 0).then(|| Duration::from_secs(seconds as u64)));
     }
     if let Some(positive) = value.strip_prefix('-') {
-        if positive == "0s" || parse_duration(positive).is_some() {
-            return Ok(if positive == "0s" {
+        if is_zero_go_duration(positive) || parse_duration(positive).is_some() {
+            return Ok(if is_zero_go_duration(positive) {
                 Some(default)
             } else {
                 None
@@ -501,8 +532,39 @@ fn redis_timeout_option(
     if let Some(duration) = parse_duration(value) {
         return Ok(Some(duration));
     }
-    if valid_redis_duration(value) {
+    if is_zero_go_duration(value) {
         return Ok(Some(default));
     }
     Err("invalid maintenance Redis timeout option".into())
+}
+
+fn redis_backoff_option(
+    value: Option<&str>,
+    default: Duration,
+) -> Result<Duration, Box<dyn std::error::Error>> {
+    let Some(value) = value.filter(|value| !value.is_empty()) else {
+        return Ok(default);
+    };
+    if let Ok(seconds) = value.parse::<i64>() {
+        return Ok(if seconds <= 0 {
+            Duration::ZERO
+        } else {
+            Duration::from_secs(seconds as u64)
+        });
+    }
+    if let Some(positive) = value.strip_prefix('-') {
+        if is_zero_go_duration(positive) {
+            return Ok(default);
+        }
+        if parse_duration(positive).is_some() {
+            return Ok(Duration::ZERO);
+        }
+    }
+    if let Some(duration) = parse_duration(value) {
+        return Ok(duration);
+    }
+    if is_zero_go_duration(value) {
+        return Ok(default);
+    }
+    Err("invalid maintenance Redis backoff option".into())
 }
