@@ -227,6 +227,25 @@ async fn dispatch(
                     }
                 },
             }
+            if let Some(client) = services.maintenance.as_ref() {
+                if client
+                    .call_with_context_timeout::<_, Value>(
+                        &context,
+                        "maintenance.state",
+                        json!({}),
+                        timeout,
+                    )
+                    .await
+                    .is_ok()
+                {
+                    checks.insert("maintenance".into(), json!("ok"));
+                } else {
+                    checks.insert("maintenance".into(), json!("unavailable"));
+                    ready = false;
+                }
+            } else {
+                checks.insert("maintenance".into(), json!("disabled"));
+            }
             match services.postgres.as_ref() {
                 None => {
                     checks.insert("database".into(), json!("disabled"));
@@ -279,25 +298,6 @@ async fn dispatch(
                     healthy
                 }
             };
-            if let Some(client) = services.maintenance.as_ref() {
-                if client
-                    .call_with_context_timeout::<_, Value>(
-                        &context,
-                        "maintenance.state",
-                        json!({}),
-                        timeout,
-                    )
-                    .await
-                    .is_ok()
-                {
-                    checks.insert("maintenance".into(), json!("ok"));
-                } else {
-                    checks.insert("maintenance".into(), json!("unavailable"));
-                    ready = false;
-                }
-            } else {
-                checks.insert("maintenance".into(), json!("disabled"));
-            }
             (
                 if ready { 200 } else { 503 },
                 json!({"status":if ready{"ready"}else{"not_ready"},"ready":ready,"checks":checks,"rules":rules}),
