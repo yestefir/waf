@@ -272,9 +272,9 @@ impl Controller {
         let mut visitors = self.visitors(&ip);
         let visitor = self.entry(&mut visitors, &ip, now);
         let is_new = visitor.clean == 0 && visitor.slots == 0;
-        visitor.last = visitor.last.max(now);
+        visitor.last = now;
         if blocked {
-            visitor.strike = visitor.strike.max(now);
+            visitor.strike = now;
             visitor.dirty |= self.persistence;
         } else {
             visitor.clean = visitor.clean.saturating_add(1).min(1 << 31);
