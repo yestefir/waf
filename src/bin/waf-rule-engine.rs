@@ -33,6 +33,28 @@ use waf::{
 const HISTORY_LIMIT: usize = 5;
 type RuleError = Box<dyn Error + Send + Sync>;
 
+fn go_request_uri_has_valid_escapes(uri: &str) -> bool {
+    let path_and_authority = uri
+        .split_once('?')
+        .map_or(uri, |(before_query, _)| before_query);
+    let bytes = path_and_authority.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if index + 2 >= bytes.len()
+                || !bytes[index + 1].is_ascii_hexdigit()
+                || !bytes[index + 2].is_ascii_hexdigit()
+            {
+                return false;
+            }
+            index += 3;
+        } else {
+            index += 1;
+        }
+    }
+    true
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
@@ -220,6 +242,9 @@ impl RuleEngine {
         } else {
             None
         };
+        if !go_request_uri_has_valid_escapes(&request.uri) {
+            return Err(Status::unknown("invalid request URI"));
+        }
         let uri: Uri = request
             .uri
             .parse()
