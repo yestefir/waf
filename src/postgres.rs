@@ -13,6 +13,7 @@ use sqlx::{
     postgres::{PgConnectOptions, PgPoolOptions},
     types::Json,
 };
+use tokio::sync::oneshot;
 use tokio::{sync::mpsc, task::JoinHandle, time};
 use tokio_util::sync::CancellationToken;
 
@@ -183,6 +184,7 @@ pub struct Offender {
 pub struct Writer {
     stop: CancellationToken,
     task: JoinHandle<()>,
+    startup: Option<oneshot::Receiver<Result<(), String>>>,
 }
 
 pub fn options(cfg: &config::Postgres) -> Result<Option<PgConnectOptions>, &'static str> {
@@ -202,9 +204,10 @@ impl Database {
     pub fn start(options: PgConnectOptions, cfg: &config::Postgres) -> (Arc<Self>, Writer) {
         let pool = PgPoolOptions::new()
             .max_connections(8)
-            .acquire_timeout(QUERY_TIMEOUT)
+            .acquire_timeout(Duration::from_secs(10))
             .connect_lazy_with(options);
         let (queue, rx) = mpsc::channel(8192);
+        let (startup_tx, startup_rx) = oneshot::channel();
         let db = Arc::new(Self {
             pool,
             queue,
@@ -220,8 +223,16 @@ impl Database {
             cfg.retention_days,
             Duration::from_secs(u64::from(cfg.purge_interval_minutes) * 60),
             cfg.migrations_run,
+            startup_tx,
         ));
-        (db, Writer { stop, task })
+        (
+            db,
+            Writer {
+                stop,
+                task,
+                startup: Some(startup_rx),
+            },
+        )
     }
 
     pub fn count_request(&self) {
@@ -767,22 +778,42 @@ impl Database {
         retention_days: i32,
         purge_interval: Duration,
         migrations_run: bool,
+        startup: oneshot::Sender<Result<(), String>>,
     ) {
-        loop {
-            tokio::select! {
-                () = stop.cancelled() => return,
-                result = time::timeout(MIGRATION_TIMEOUT, self.prepare_schema(migrations_run)) => match result {
-                    Ok(Ok(())) => break,
-                    Ok(Err(err)) => tracing::warn!(%err, "PostgreSQL migration unavailable"),
-                    Err(_) => tracing::warn!("PostgreSQL migration timed out"),
-                }
+        let startup_result = tokio::select! {
+            biased;
+            () = stop.cancelled() => {
+                let _ = startup.send(Err("PostgreSQL startup cancelled".to_owned()));
+                return;
             }
-            tokio::select! {
-                () = stop.cancelled() => return,
-                () = time::sleep(Duration::from_secs(2)) => {}
+            result = time::timeout(Duration::from_secs(10), self.ping()) => match result {
+                Ok(true) => Ok(()),
+                Ok(false) => Err("PostgreSQL connection failed".to_owned()),
+                Err(_) => Err("PostgreSQL connection timed out".to_owned()),
             }
+        };
+        if let Err(error) = startup_result {
+            let _ = startup.send(Err(error));
+            return;
+        }
+        let startup_result = tokio::select! {
+            biased;
+            () = stop.cancelled() => {
+                let _ = startup.send(Err("PostgreSQL startup cancelled".to_owned()));
+                return;
+            }
+            result = time::timeout(MIGRATION_TIMEOUT, self.prepare_schema(migrations_run)) => match result {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(error)) => Err(error.to_string()),
+                Err(_) => Err("PostgreSQL migration timed out".to_owned()),
+            }
+        };
+        if let Err(error) = startup_result {
+            let _ = startup.send(Err(error));
+            return;
         }
         self.migrated.store(true, Relaxed);
+        let _ = startup.send(Ok(()));
 
         let mut batch = Vec::with_capacity(BATCH_SIZE);
         let mut visitors = None;

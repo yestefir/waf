@@ -1,4 +1,4 @@
-use std::{env, error::Error, ffi::OsString, future::Future, sync::Arc, time::Duration};
+use std::{env, error::Error, ffi::OsString, future::Future, sync::Arc};
 
 use serde::{
     Deserialize, Deserializer, Serialize,
@@ -467,18 +467,28 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
             })?;
         }
         let writer = Arc::new(Mutex::new(Some(writer)));
+        let startup_writer = writer.clone();
         Ok(Hooks {
-            start: Some(Arc::new(move |_| {
-                let db = database.clone();
+            start: Some(Arc::new(move |host| {
+                let writer = startup_writer.clone();
                 Box::pin(async move {
-                    tokio::time::timeout(Duration::from_secs(10), async {
-                        while !db.ready().await {
-                            tokio::time::sleep(Duration::from_millis(100)).await;
+                    let context = host.context();
+                    let startup = {
+                        let mut writer = writer.lock().await;
+                        writer
+                            .as_mut()
+                            .and_then(|writer| writer.startup.take())
+                            .ok_or_else(|| Status::unavailable("PostgreSQL startup unavailable"))?
+                    };
+                    tokio::select! {
+                        biased;
+                        () = context.cancelled() => Err(Status::cancelled("context canceled")),
+                        result = startup => match result {
+                            Ok(Ok(())) => Ok(()),
+                            Ok(Err(error)) => Err(Status::unavailable(error)),
+                            Err(_) => Err(Status::unavailable("PostgreSQL startup worker stopped")),
                         }
-                    })
-                    .await
-                    .map_err(|_| Status::unavailable("PostgreSQL initialization timed out"))?;
-                    Ok(())
+                    }
                 })
             })),
             stop: Some(Arc::new(move |_| {
