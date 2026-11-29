@@ -113,8 +113,7 @@ fn apply_env(name: &str, fallback: &mut String) {
     }
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default)]
+#[derive(Default)]
 struct Check {
     method: String,
     uri: String,
@@ -316,10 +315,22 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
         let config: Settings = module::load_config(host.directory())?;
         let store = config.build(host.directory())?;
         let service = store.clone();
-        host.handle_with_context("maintenance.check", move |context, value| {
+        host.handle_raw_with_context("maintenance.check", move |context, raw| {
             let store = service.clone();
             async move {
-                let request = input::<Option<Check>>(value)?.unwrap_or_default();
+                let request = serde_json::from_str::<module::Request>(raw.get())
+                    .map_err(|_| Status::invalid_argument("invalid maintenance request"))?;
+                let request = Check {
+                    method: request.method,
+                    uri: request.uri,
+                    header: Some(
+                        request
+                            .header
+                            .into_iter()
+                            .filter_map(|(name, values)| values.map(|values| (name, values)))
+                            .collect(),
+                    ),
+                };
                 let deadline = context.deadline();
                 with_call_context(context, check(&store, request, deadline)).await
             }
