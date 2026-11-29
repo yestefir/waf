@@ -52,6 +52,7 @@ const FRESH_MS: i64 = 300_000;
 const SKEW_MS: i64 = 60_000;
 const REPLAY_TTL: Duration = Duration::from_secs(360);
 const MAX_LOCAL_RISK: usize = 10_000;
+const MAX_PAGE_BYTES: usize = 256 * 1024;
 const BUCKETS: [u64; 9] = [100, 500, 1000, 2000, 5000, 10_000, 30_000, 60_000, 300_000];
 const GO_RAW_URL: GeneralPurpose = GeneralPurpose::new(
     &alphabet::URL_SAFE,
@@ -620,6 +621,26 @@ impl Challenge {
             &config.pages_dir,
             &["src/runtime.js", "src/pow.js", "src/app.js"],
         )?;
+        let page_budget = [
+            ("__WAF_TOKEN__", 512),
+            ("__WAF_DIFFICULTY__", 2),
+            ("__WAF_TARGET__", 32),
+            ("__WAF_MODE__", 11),
+            ("__WAF_RAY__", 16),
+            ("__WAF_RISK__", 10),
+        ]
+        .into_iter()
+        .try_fold(template.len(), |budget, (marker, size)| {
+            budget.checked_add(
+                template
+                    .matches(marker)
+                    .count()
+                    .checked_mul(size.saturating_sub(marker.len()))?,
+            )
+        });
+        if page_budget.is_none_or(|budget| budget > MAX_PAGE_BYTES) {
+            return Err("challenge page including token expansion exceeds 256 KiB".into());
+        }
         for marker in [
             "__WAF_TOKEN__",
             "__WAF_DIFFICULTY__",
@@ -870,7 +891,7 @@ impl Challenge {
             ("__WAF_RAY__", ray),
             ("__WAF_RISK__", level),
         ] {
-            let Some(next) = page_assets::replace(&html, marker, value, 512 * 1024) else {
+            let Some(next) = page_assets::replace(&html, marker, value, MAX_PAGE_BYTES) else {
                 return reject(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "page",
