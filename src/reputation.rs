@@ -66,6 +66,7 @@ pub struct Store {
     database: Arc<Database>,
     policy: Reputation,
     cached: ArcSwap<HashMap<IpAddr, Option<OffsetDateTime>>>,
+    validated_at: Mutex<HashMap<IpAddr, tokio::time::Instant>>,
     writes: Mutex<()>,
 }
 
@@ -75,15 +76,58 @@ impl Store {
             database,
             policy,
             cached: ArcSwap::from_pointee(HashMap::new()),
+            validated_at: Mutex::default(),
             writes: Mutex::new(()),
         }
     }
 
-    pub fn is_banned(&self, ip: IpAddr) -> bool {
-        self.cached
-            .load()
+    pub async fn is_banned(&self, ip: IpAddr) -> bool {
+        let now = OffsetDateTime::now_utc();
+        let Some(expiry) = self.cached.load().get(&ip).copied() else {
+            return false;
+        };
+        if expiry.is_some_and(|expiry| expiry < now) {
+            self.cached.rcu(|old| {
+                let mut next = (**old).clone();
+                next.remove(&ip);
+                next
+            });
+            self.validated_at.lock().await.remove(&ip);
+            return false;
+        }
+        if self
+            .validated_at
+            .lock()
+            .await
             .get(&ip)
-            .is_some_and(|expiry| expiry.is_none_or(|expiry| expiry > OffsetDateTime::now_utc()))
+            .is_some_and(|validated| validated.elapsed() < Duration::from_secs(5))
+        {
+            return true;
+        }
+        match tokio::time::timeout(
+            Duration::from_secs(1),
+            self.database.is_banned(&ip.to_string()),
+        )
+        .await
+        {
+            Ok(Ok(true)) => {
+                self.validated_at
+                    .lock()
+                    .await
+                    .insert(ip, tokio::time::Instant::now());
+                true
+            }
+            Ok(Ok(false)) => {
+                self.cached.rcu(|old| {
+                    let mut next = (**old).clone();
+                    next.remove(&ip);
+                    next
+                });
+                self.validated_at.lock().await.remove(&ip);
+                false
+            }
+            _ => true,
+        }
     }
 
     pub async fn list(&self) -> Result<Vec<Ban>, sqlx::Error> {
@@ -92,7 +136,7 @@ impl Store {
             sqlx::query_as::<_, BanRow>(
                 "SELECT ip, COALESCE(reason, ''), COALESCE(source, ''), created_at, expires_at
              FROM waf_ip_bans WHERE expires_at IS NULL OR expires_at > now()
-             ORDER BY created_at DESC, ip",
+             ORDER BY created_at DESC",
             )
             .fetch_all(pool),
         )
@@ -124,6 +168,7 @@ impl Store {
             next.insert(ip, expires);
             next
         });
+        self.validated_at.lock().await.remove(&ip);
         Ok(())
     }
 
@@ -141,6 +186,7 @@ impl Store {
             next.remove(&ip);
             next
         });
+        self.validated_at.lock().await.remove(&ip);
         Ok(())
     }
 
@@ -155,6 +201,16 @@ impl Store {
             .filter_map(|(ip, expires)| Some((ip.parse::<IpAddr>().ok()?, expires)))
             .collect();
         self.cached.store(Arc::new(bans));
+        let current = self
+            .cached
+            .load()
+            .keys()
+            .copied()
+            .collect::<std::collections::HashSet<_>>();
+        self.validated_at
+            .lock()
+            .await
+            .retain(|ip, _| current.contains(ip));
         Ok(())
     }
 
@@ -204,7 +260,6 @@ impl Store {
              ORDER BY candidate.ip
              ON CONFLICT (ip) DO UPDATE SET reason = EXCLUDED.reason, source = EXCLUDED.source,
                  expires_at = EXCLUDED.expires_at, created_at = now()
-             WHERE waf_ip_bans.expires_at <= now()
              RETURNING ip, reason, expires_at",
             )
             .bind(ips)
@@ -218,6 +273,7 @@ impl Store {
             if let Ok(ip) = ip.parse::<IpAddr>() {
                 next.insert(ip, expires);
                 events.record_auto_ban(ip, &reason);
+                tracing::info!("reputation: oto-ban {} ({})", ip, reason);
             }
         }
         self.cached.store(Arc::new(next));

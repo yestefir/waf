@@ -722,11 +722,12 @@ pub async fn handle(
         if modules.is_none() && contains(&state.block, client_ip) {
             break 'checks Some(Detection::Ip);
         }
-        if state
-            .reputation
-            .as_ref()
-            .is_some_and(|store| store.is_banned(client_ip))
-        {
+        let reputation_banned = if let Some(store) = &state.reputation {
+            store.is_banned(client_ip).await
+        } else {
+            false
+        };
+        if reputation_banned {
             break 'checks Some(Detection::Reputation);
         }
         let ua = request
