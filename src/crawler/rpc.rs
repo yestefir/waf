@@ -12,7 +12,6 @@ use serde_json::json;
 use tokio::sync::watch;
 use tonic::Status;
 use waf::{
-    client_ip::deserialize_networks,
     modruntime::parse_duration,
     module::{self, Hooks, Manifest},
 };
@@ -33,7 +32,7 @@ struct Settings {
     #[serde(default = "enabled")]
     verify_dns: bool,
     crawlers: Option<Vec<Rule>>,
-    #[serde(default, deserialize_with = "deserialize_networks")]
+    #[serde(default, deserialize_with = "super::deserialize_verified_ranges")]
     verified_ranges: Vec<IpNet>,
     published: Option<Vec<ranges::Spec>>,
 }

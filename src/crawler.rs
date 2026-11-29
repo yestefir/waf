@@ -71,12 +71,24 @@ impl Config {
 }
 
 #[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 struct Rule {
+    #[serde(deserialize_with = "null_default")]
     name: String,
-    #[serde(deserialize_with = "regex_from_str")]
+    #[serde(deserialize_with = "regex_or_empty")]
     ua: Regex,
+    #[serde(deserialize_with = "null_default")]
     domains: Vec<String>,
+}
+
+impl Default for Rule {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            ua: Regex::new("").expect("valid empty crawler pattern"),
+            domains: Vec::new(),
+        }
+    }
 }
 
 fn deserialize_verified_ranges<'de, D>(deserializer: D) -> Result<Vec<IpNet>, D::Error>
@@ -98,6 +110,22 @@ where
             Ok(network)
         })
         .collect()
+}
+
+fn null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn regex_or_empty<'de, D>(deserializer: D) -> Result<Regex, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let pattern = Option::<String>::deserialize(deserializer)?.unwrap_or_default();
+    Regex::new(&pattern).map_err(serde::de::Error::custom)
 }
 
 pub struct Verifier {
@@ -181,16 +209,7 @@ impl Verifier {
         };
         for rule in &mut rules {
             for domain in &mut rule.domains {
-                *domain = domain.trim_matches('.').to_ascii_lowercase();
-            }
-            if rule.name.is_empty()
-                || rule.domains.is_empty()
-                || rule
-                    .domains
-                    .iter()
-                    .any(|domain| !domain.contains('.') || Name::from_ascii(domain).is_err())
-            {
-                return Err("invalid crawler verification rule".into());
+                *domain = domain.to_lowercase();
             }
         }
         let timeout = config.dns_timeout;
@@ -431,13 +450,10 @@ fn dns_failure(error: &NetError) -> Outcome {
 }
 
 fn domain_matches(host: &str, domains: &[String]) -> bool {
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
-    domains.iter().any(|domain| {
-        host == *domain
-            || host
-                .strip_suffix(domain)
-                .is_some_and(|prefix| prefix.ends_with('.'))
-    })
+    let host = host.strip_suffix('.').unwrap_or(host).to_lowercase();
+    domains
+        .iter()
+        .any(|domain| host.ends_with(domain) || host == domain.strip_prefix('.').unwrap_or(domain))
 }
 
 pub fn ai_crawler(ua: &str) -> Option<&str> {
@@ -474,17 +490,17 @@ fn regex_from_str<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Regex,
 
 fn default_rules() -> Vec<Rule> {
     [
-        ("Googlebot", r"(?i)googlebot|google-inspectiontool|storebot-google|googleother|apis-google|mediapartners-google|feedfetcher-google", &["googlebot.com", "google.com"][..]),
-        ("Bingbot", r"(?i)bingbot|adidxbot|msnbot|bingpreview", &["search.msn.com"]),
-        ("DuckDuckBot", r"(?i)duckduckbot|duckduckgo-favicons-bot", &["duckduckgo.com"]),
-        ("YandexBot", r"(?i)yandex(bot|images|video|media|blogs|webmaster)", &["yandex.com", "yandex.net", "yandex.ru"]),
-        ("Applebot", r"(?i)applebot", &["applebot.apple.com", "apple.com"]),
-        ("Baiduspider", r"(?i)baiduspider", &["baidu.com", "baidu.jp"]),
-        ("SeznamBot", r"(?i)seznambot|seznam-?ssp", &["seznam.cz"]),
-        ("PetalBot", r"(?i)petalbot", &["aspiegel.com", "petalbot.com"]),
-        ("Pinterestbot", r"(?i)pinterestbot|pinterest/[\d.]+\s*\(\+https?://", &["pinterest.com"]),
-        ("Qwantify", r"(?i)qwantify", &["qwant.com"]),
-        ("YahooSlurp", r"(?i)slurp", &["crawl.yahoo.net", "search.msn.com"]),
+        ("Googlebot", r"(?i)googlebot|google-inspectiontool|storebot-google|googleother|apis-google|mediapartners-google|feedfetcher-google", &[".googlebot.com", ".google.com"][..]),
+        ("Bingbot", r"(?i)bingbot|adidxbot|msnbot|bingpreview", &[".search.msn.com"]),
+        ("DuckDuckBot", r"(?i)duckduckbot|duckduckgo-favicons-bot", &[".duckduckgo.com"]),
+        ("YandexBot", r"(?i)yandex(bot|images|video|media|blogs|webmaster)", &[".yandex.com", ".yandex.net", ".yandex.ru"]),
+        ("Applebot", r"(?i)applebot", &[".applebot.apple.com", ".apple.com"]),
+        ("Baiduspider", r"(?i)baiduspider", &[".baidu.com", ".baidu.jp"]),
+        ("SeznamBot", r"(?i)seznambot|seznam-?ssp", &[".seznam.cz"]),
+        ("PetalBot", r"(?i)petalbot", &[".aspiegel.com", ".petalbot.com"]),
+        ("Pinterestbot", r"(?i)pinterestbot|pinterest/[\d.]+\s*\(\+https?://", &[".pinterest.com"]),
+        ("Qwantify", r"(?i)qwantify", &[".qwant.com"]),
+        ("YahooSlurp", r"(?i)slurp", &[".crawl.yahoo.net", ".search.msn.com"]),
     ].into_iter().map(|(name, ua, domains)| Rule {
         name: name.into(), ua: Regex::new(ua).expect("valid crawler pattern"),
         domains: domains.iter().map(|domain| (*domain).to_owned()).collect(),
