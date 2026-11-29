@@ -497,15 +497,11 @@ async fn call(
                 core,
                 sites: None,
             };
-            db.activate_rules_rpc(digest, &rules)
+            let (version, updated_at) = db
+                .activate_rules_rpc(digest, &rules)
                 .await
                 .map_err(internal)?;
-            let state = db
-                .rule_state()
-                .await
-                .map_err(internal)?
-                .ok_or_else(|| Status::unavailable("rule state unavailable"))?;
-            Ok(json!({"Digest":state.digest,"Version":state.version,"UpdatedAt":state.updated_at}))
+            Ok(json!({"Digest":digest,"Version":version,"UpdatedAt":updated_at}))
         }
         "postgres.migrations" => Ok(serde_json::to_value(
             db.migration_summary().await.map_err(internal)?,

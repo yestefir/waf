@@ -92,14 +92,19 @@ impl Database {
     ) -> Result<(), sqlx::Error> {
         self.activate_rules_inner(digest, rules, Some(expected_version))
             .await
+            .map(|_| ())
     }
 
     pub async fn activate_rules_rpc(
         &self,
         digest: &str,
         rules: &StoredRules,
-    ) -> Result<(), sqlx::Error> {
-        self.activate_rules_inner(digest, rules, None).await
+    ) -> Result<(i64, ::time::OffsetDateTime), sqlx::Error> {
+        let version = self
+            .activate_rules_inner(digest, rules, None)
+            .await?
+            .expect("unconditional rule activation returns a version");
+        Ok((version, ::time::OffsetDateTime::now_utc()))
     }
 
     async fn activate_rules_inner(
@@ -107,7 +112,7 @@ impl Database {
         digest: &str,
         rules: &StoredRules,
         expected_version: Option<i64>,
-    ) -> Result<(), sqlx::Error> {
+    ) -> Result<Option<i64>, sqlx::Error> {
         let pool = self.migrated_pool()?;
         timeout(TIMEOUT, async {
             let mut tx = pool.begin().await?;
@@ -121,7 +126,7 @@ impl Database {
                 .fetch_optional(&mut *tx)
                 .await?;
                 if current.unwrap_or(0) != expected_version {
-                    return Ok(());
+                    return Ok(None);
                 }
             }
             sqlx::query(
@@ -153,30 +158,32 @@ impl Database {
                     .execute(&mut *tx)
                     .await?;
             }
-            let changed = if let Some(expected_version) = expected_version {
-                sqlx::query(
+            let version = if let Some(expected_version) = expected_version {
+                sqlx::query_scalar::<_, i64>(
                     "INSERT INTO waf_rule_state (id, digest) VALUES (TRUE, $1)
                      ON CONFLICT (id) DO UPDATE SET digest = EXCLUDED.digest,
                          version = waf_rule_state.version + 1, updated_at = now()
-                     WHERE waf_rule_state.version = $2",
+                     WHERE waf_rule_state.version = $2
+                     RETURNING version",
                 )
                 .bind(digest)
                 .bind(expected_version)
-                .execute(&mut *tx)
+                .fetch_optional(&mut *tx)
                 .await?
             } else {
-                sqlx::query(
+                Some(sqlx::query_scalar::<_, i64>(
                     "INSERT INTO waf_rule_state (id, digest) VALUES (TRUE, $1)
                      ON CONFLICT (id) DO UPDATE SET digest = EXCLUDED.digest,
-                         version = waf_rule_state.version + 1, updated_at = now()",
+                         version = waf_rule_state.version + 1, updated_at = now()
+                     RETURNING version",
                 )
                 .bind(digest)
-                .execute(&mut *tx)
-                .await?
+                .fetch_one(&mut *tx)
+                .await?)
             };
-            if expected_version.is_some() && changed.rows_affected() == 0 {
-                return Ok(());
-            }
+            let Some(version) = version else {
+                return Ok(None);
+            };
             sqlx::query(
                 "DELETE FROM waf_rule_snapshots WHERE digest <> $1 AND id NOT IN (
                     SELECT id FROM waf_rule_snapshots WHERE digest <> $1
@@ -186,7 +193,8 @@ impl Database {
             .bind(digest)
             .execute(&mut *tx)
             .await?;
-            tx.commit().await
+            tx.commit().await?;
+            Ok(Some(version))
         })
         .await
         .map_err(|_| sqlx::Error::PoolTimedOut)?
