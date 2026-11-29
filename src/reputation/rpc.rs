@@ -7,8 +7,12 @@ use std::{
     time::Duration,
 };
 
-use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
-use serde_json::{Value, json};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::DeserializeOwned,
+    de::{MapAccess, Visitor},
+};
+use serde_json::{Value, json, value::RawValue};
 use time::OffsetDateTime;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -154,29 +158,80 @@ struct Score {
     banned: bool,
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default)]
+#[derive(Default)]
 struct Request {
-    #[serde(deserialize_with = "null_default")]
     ip: String,
-    #[serde(deserialize_with = "null_default")]
     reason: String,
-    #[serde(deserialize_with = "null_default")]
     hours: i32,
-    #[serde(deserialize_with = "null_default")]
     site: String,
-    #[serde(deserialize_with = "null_default")]
     rule: String,
-    #[serde(deserialize_with = "null_default")]
     category: String,
 }
 
-fn null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
-where
-    D: Deserializer<'de>,
-    T: DeserializeOwned + Default,
-{
-    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+#[derive(Default)]
+struct RawFields(Vec<(String, Box<RawValue>)>);
+
+impl<'de> Deserialize<'de> for RawFields {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct FieldsVisitor;
+
+        impl<'de> Visitor<'de> for FieldsVisitor {
+            type Value = RawFields;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut fields = Vec::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    fields.push((key, map.next_value()?));
+                }
+                Ok(RawFields(fields))
+            }
+        }
+
+        deserializer.deserialize_map(FieldsVisitor)
+    }
+}
+
+fn set_request_field<T: DeserializeOwned>(raw: &RawValue, field: &mut T) -> Result<(), Status> {
+    if raw.get().trim() != "null" {
+        *field = serde_json::from_str(raw.get())
+            .map_err(|_| Status::unknown("invalid reputation request"))?;
+    }
+    Ok(())
+}
+
+fn decode_request(raw: &RawValue) -> Result<Request, Status> {
+    if raw.get().trim() == "null" {
+        return Ok(Request::default());
+    }
+    let fields: RawFields = serde_json::from_str(raw.get())
+        .map_err(|_| Status::unknown("invalid reputation request"))?;
+    let mut request = Request::default();
+    for (key, value) in fields.0 {
+        if key.eq_ignore_ascii_case("ip") {
+            set_request_field(&value, &mut request.ip)?;
+        } else if key.eq_ignore_ascii_case("reason") {
+            set_request_field(&value, &mut request.reason)?;
+        } else if key.eq_ignore_ascii_case("hours") {
+            set_request_field(&value, &mut request.hours)?;
+        } else if key.eq_ignore_ascii_case("site") {
+            set_request_field(&value, &mut request.site)?;
+        } else if key.eq_ignore_ascii_case("rule") {
+            set_request_field(&value, &mut request.rule)?;
+        } else if key.eq_ignore_ascii_case("category") {
+            set_request_field(&value, &mut request.category)?;
+        }
+    }
+    Ok(request)
 }
 
 #[derive(Deserialize)]
@@ -354,23 +409,21 @@ impl Service {
         }
     }
 
-    async fn dispatch(&self, method: &str, input: Value) -> Result<Value, Status> {
+    async fn dispatch(&self, method: &str, input: Box<RawValue>) -> Result<Value, Status> {
         if method == "reputation.bans.list" {
             return Ok(json!(self.list().await?));
         }
-        let request = serde_json::from_value::<Option<Request>>(input)
-            .map_err(|_| Status::invalid_argument("invalid reputation request"))?
-            .unwrap_or_default();
+        let request = decode_request(&input)?;
         let ip = request
             .ip
             .parse::<IpAddr>()
-            .map_err(|_| Status::invalid_argument("invalid IP"))?
+            .map_err(|_| Status::unknown("invalid IP"))?
             .to_canonical();
         match method {
             "reputation.score" => return Ok(json!(self.score(ip).await?)),
             "reputation.bans.add" => {
                 if !(0..=8760).contains(&request.hours) {
-                    return Err(Status::invalid_argument("invalid ban duration"));
+                    return Err(Status::unknown("invalid ban duration"));
                 }
                 let mut bans = self.bans.lock().await;
                 let expiry = self
@@ -393,7 +446,7 @@ impl Service {
             }
             "reputation.strike" => {
                 if request.rule.is_empty() || request.category.is_empty() {
-                    return Err(Status::invalid_argument("rule and category required"));
+                    return Err(Status::unknown("rule and category required"));
                 }
                 self.postgres.call_with_timeout::<_, Value>("postgres.events.add", json!({"event": {
                     "ip": ip, "site": request.site, "category": request.category, "rule": request.rule,
@@ -430,7 +483,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
         let service = Arc::new(OnceLock::<Arc<Service>>::new());
         for method in METHODS {
             let service = service.clone();
-            host.handle(method, move |value| {
+            host.handle_raw(method, move |value| {
                 let service = service.clone();
                 async move {
                     service
