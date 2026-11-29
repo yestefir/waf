@@ -8,7 +8,7 @@ use std::{
 
 use hickory_resolver::{
     TokioResolver,
-    config::{NameServerConfig, ResolveHosts, ResolverConfig},
+    config::{NameServerConfig, ResolverConfig},
     net::{DnsError, NetError, runtime::TokioRuntimeProvider},
     proto::{
         op::ResponseCode,
@@ -38,6 +38,7 @@ pub struct Config {
     dns_timeout: Duration,
     dns_server: Option<SocketAddr>,
     crawlers: Vec<Rule>,
+    #[serde(deserialize_with = "deserialize_verified_ranges")]
     verified_ranges: Vec<IpNet>,
     pub allow_ai_crawlers: bool,
     refresh_ranges: bool,
@@ -76,6 +77,27 @@ struct Rule {
     #[serde(deserialize_with = "regex_from_str")]
     ua: Regex,
     domains: Vec<String>,
+}
+
+fn deserialize_verified_ranges<'de, D>(deserializer: D) -> Result<Vec<IpNet>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Vec::<String>::deserialize(deserializer)?
+        .into_iter()
+        .map(|value| {
+            let network = value.parse::<IpNet>().map_err(serde::de::Error::custom)?;
+            if let IpNet::V6(v6) = network
+                && v6.prefix_len() >= 96
+                && let Some(ip) = v6.addr().to_ipv4_mapped()
+            {
+                return ipnet::Ipv4Net::new(ip, v6.prefix_len() - 96)
+                    .map(IpNet::V4)
+                    .map_err(serde::de::Error::custom);
+            }
+            Ok(network)
+        })
+        .collect()
 }
 
 pub struct Verifier {
@@ -188,7 +210,6 @@ impl Verifier {
             };
             let options = builder.options_mut();
             options.timeout = timeout;
-            options.use_hosts_file = ResolveHosts::Never;
             options.cache_size = 0;
             Some(builder.build()?)
         } else {
@@ -244,6 +265,7 @@ impl Verifier {
     }
 
     pub async fn check(&self, ua: &str, ip: IpAddr) -> Claim<'_> {
+        let ip = ip.to_canonical();
         if crate::client_ip::contains(&self.ranges, ip) {
             return Claim::Verified {
                 name: "verified-range",
@@ -399,7 +421,12 @@ fn dns_failure(error: &NetError) -> Outcome {
         {
             Outcome::Mismatch
         }
-        _ => Outcome::Unavailable,
+        NetError::Dns(DnsError::ResponseCode(ResponseCode::ServFail))
+        | NetError::Timeout
+        | NetError::Io(_)
+        | NetError::NoConnections
+        | NetError::Busy => Outcome::Unavailable,
+        _ => Outcome::Mismatch,
     }
 }
 

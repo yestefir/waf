@@ -9,7 +9,10 @@ use futures_util::{StreamExt, stream};
 use ipnet::IpNet;
 use regex::Regex;
 use reqwest::{Client, Url};
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize, Serialize,
+    de::{IgnoredAny, MapAccess, Visitor},
+};
 use tokio::sync::watch;
 
 use super::Config;
@@ -93,6 +96,7 @@ impl Registry {
         if ua.is_empty() {
             return Report::default();
         }
+        let ip = ip.to_canonical();
         let Some(provider) = self
             .providers
             .iter()
@@ -184,9 +188,6 @@ impl Registry {
                 return;
             };
             prefixes.append(&mut fetched);
-            if prefixes.len() > MAX_PREFIXES {
-                return;
-            }
         }
         provider.network.store(std::sync::Arc::new(Network {
             prefixes,
@@ -231,35 +232,104 @@ fn valid_url(url: &Url) -> bool {
 }
 
 fn parse_source(data: &[u8], format: Format) -> Result<Vec<IpNet>, &'static str> {
-    #[derive(Deserialize)]
+    #[derive(Default)]
     struct PrefixList {
-        prefixes: Vec<Prefix>,
+        prefixes: Option<Vec<Prefix>>,
     }
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
+    #[derive(Default)]
     struct Prefix {
         ipv4_prefix: Option<String>,
         ipv6_prefix: Option<String>,
     }
-    #[derive(Deserialize)]
+    #[derive(Default)]
     struct Ripe {
-        status: String,
-        data: RipeData,
+        status: Option<String>,
+        data: Option<RipeData>,
     }
-    #[derive(Deserialize)]
+    #[derive(Default)]
     struct RipeData {
-        prefixes: Vec<RipePrefix>,
+        prefixes: Option<Vec<RipePrefix>>,
     }
-    #[derive(Deserialize)]
+    #[derive(Default)]
     struct RipePrefix {
-        prefix: String,
+        prefix: Option<String>,
     }
+
+    macro_rules! go_null_field {
+        (keep, $field:expr) => {};
+        (clear, $field:expr) => {
+            $field = None;
+        };
+    }
+
+    macro_rules! go_json_fields {
+        ($type:ty { $($field:ident: $value:ty => $json_name:literal => $null:ident),+ $(,)? }) => {
+            impl<'de> Deserialize<'de> for $type {
+                fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+                where
+                    D: serde::Deserializer<'de>,
+                {
+                    struct FieldsVisitor;
+
+                    impl<'de> Visitor<'de> for FieldsVisitor {
+                        type Value = $type;
+
+                        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                            formatter.write_str("an object")
+                        }
+
+                        fn visit_unit<E>(self) -> Result<Self::Value, E>
+                        where
+                            E: serde::de::Error,
+                        {
+                            Ok(<$type>::default())
+                        }
+
+                        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+                        where
+                            A: MapAccess<'de>,
+                        {
+                            let mut value = <$type>::default();
+                            while let Some(key) = map.next_key::<String>()? {
+                                match key.to_ascii_lowercase().as_str() {
+                                    $($json_name => {
+                                        if let Some(field) = map.next_value::<Option<$value>>()? {
+                                            value.$field = Some(field);
+                                        } else {
+                                            go_null_field!($null, value.$field);
+                                        }
+                                    },)+
+                                    _ => { map.next_value::<IgnoredAny>()?; }
+                                }
+                            }
+                            Ok(value)
+                        }
+                    }
+
+                    deserializer.deserialize_any(FieldsVisitor)
+                }
+            }
+        };
+    }
+
+    go_json_fields!(PrefixList { prefixes: Vec<Prefix> => "prefixes" => clear });
+    go_json_fields!(Prefix {
+        ipv4_prefix: String => "ipv4prefix" => keep,
+        ipv6_prefix: String => "ipv6prefix" => keep
+    });
+    go_json_fields!(Ripe {
+        status: String => "status" => keep,
+        data: RipeData => "data" => keep
+    });
+    go_json_fields!(RipeData { prefixes: Vec<RipePrefix> => "prefixes" => clear });
+    go_json_fields!(RipePrefix { prefix: String => "prefix" => keep });
 
     let invalid = "invalid crawler range document";
     let cidrs: Vec<String> = match format {
         Format::Prefixes => serde_json::from_slice::<PrefixList>(data)
             .map_err(|_| invalid)?
             .prefixes
+            .unwrap_or_default()
             .into_iter()
             .flat_map(|entry| [entry.ipv4_prefix, entry.ipv6_prefix])
             .flatten()
@@ -274,14 +344,15 @@ fn parse_source(data: &[u8], format: Format) -> Result<Vec<IpNet>, &'static str>
             .collect(),
         Format::Ripestat => {
             let response: Ripe = serde_json::from_slice(data).map_err(|_| invalid)?;
-            if response.status != "ok" {
+            if response.status.as_deref().unwrap_or_default() != "ok" {
                 return Err(invalid);
             }
             response
                 .data
-                .prefixes
+                .and_then(|data| data.prefixes)
+                .unwrap_or_default()
                 .into_iter()
-                .map(|entry| entry.prefix)
+                .map(|entry| entry.prefix.unwrap_or_default())
                 .collect()
         }
     };
