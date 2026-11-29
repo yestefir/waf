@@ -1935,12 +1935,12 @@ async fn read_prefix(
     limit: usize,
 ) -> reqwest::Result<(Bytes, Bytes)> {
     let mut prefix = bytes::BytesMut::new();
-    while prefix.len() < limit {
+    loop {
         let Some(chunk) = stream.next().await else {
             break;
         };
         let mut chunk = chunk?;
-        let take = chunk.len().min(limit - prefix.len());
+        let take = chunk.len().min(limit.saturating_sub(prefix.len()));
         prefix.extend_from_slice(&chunk.split_to(take));
         if !chunk.is_empty() {
             return Ok((prefix.freeze(), chunk));
