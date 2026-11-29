@@ -251,7 +251,10 @@ impl History {
     }
 
     pub async fn touch(&self, ip: IpAddr) -> Result<OffsetDateTime, &'static str> {
-        let ip = ip.to_canonical();
+        self.touch_ip(&ip.to_canonical().to_string()).await
+    }
+
+    pub async fn touch_ip(&self, ip: &str) -> Result<OffsetDateTime, &'static str> {
         let pool = self
             .database
             .migrated_pool()
@@ -265,7 +268,7 @@ impl History {
                      last_seen = GREATEST(v.last_seen, EXCLUDED.last_seen), updated_at = clock_timestamp()
                  RETURNING first_seen",
             )
-            .bind(ip.to_string())
+            .bind(ip)
             .fetch_one(pool),
         )
         .await

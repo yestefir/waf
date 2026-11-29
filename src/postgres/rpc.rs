@@ -116,6 +116,21 @@ fn empty_list_as_null<T: Serialize>(items: Vec<T>) -> Value {
     }
 }
 
+fn canonical_ip(input: &str) -> Option<String> {
+    if let Ok(ip) = input.parse::<std::net::IpAddr>() {
+        return Some(ip.to_canonical().to_string());
+    }
+    let (address, zone) = input.split_once('%')?;
+    if zone.is_empty() {
+        return None;
+    }
+    let ip = address.parse::<std::net::Ipv6Addr>().ok()?;
+    Some(match ip.to_ipv4_mapped() {
+        Some(ip) => ip.to_string(),
+        None => format!("{ip}%{zone}"),
+    })
+}
+
 pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
     let mut manifest = Manifest::new("postgres", "1.1.0");
     manifest.description = "PostgreSQL persistence and query services".into();
@@ -307,13 +322,7 @@ async fn call(
     }
     let hours = input.hours;
     let limit = input.limit;
-    let ip = || {
-        input
-            .ip
-            .parse::<std::net::IpAddr>()
-            .map(|ip| ip.to_canonical().to_string())
-            .map_err(|_| Status::invalid_argument("invalid IP"))
-    };
+    let ip = || canonical_ip(&input.ip).ok_or_else(|| Status::invalid_argument("invalid IP"));
     match op {
         "postgres.events.add" => {
             let mut event = input
@@ -398,13 +407,9 @@ async fn call(
             Ok(json!(offenders))
         }
         "postgres.visitors.touch" => {
-            let ip = input
-                .ip
-                .parse::<std::net::IpAddr>()
-                .map_err(|_| Status::invalid_argument("invalid IP"))?
-                .to_canonical();
+            let ip = ip()?;
             let first_seen = visitors
-                .touch(ip)
+                .touch_ip(&ip)
                 .await
                 .map_err(|_| Status::unavailable("visitor history unavailable"))?;
             Ok(
