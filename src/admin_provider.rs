@@ -404,20 +404,29 @@ async fn dispatch(
             }
         }
         ("GET", "/api/runtime/status") => {
-            let runtime = match services.rules.as_ref() {
-                None => json!({"mode":"block","categories":{},"applied_version":0}),
-                Some(client) => match client
-                    .call_with_context_timeout::<_, Value>(
-                        &context,
-                        "rules.runtime",
-                        json!({}),
-                        timeout,
+            let (mode, categories, applied_version) = match services.rules.as_ref() {
+                None => ("block".to_owned(), json!({}), 0),
+                Some(client) => {
+                    let runtime = match client
+                        .call_with_context_timeout::<_, Value>(
+                            &context,
+                            "rules.runtime",
+                            json!({}),
+                            timeout,
+                        )
+                        .await
+                    {
+                        Ok(value) => value,
+                        Err(_) => {
+                            return make_response(503, json!({"error":"waf data unavailable"}));
+                        }
+                    };
+                    (
+                        runtime["mode"].as_str().unwrap_or("").to_owned(),
+                        runtime.get("categories").cloned().unwrap_or(Value::Null),
+                        runtime["applied_version"].as_u64().unwrap_or(0),
                     )
-                    .await
-                {
-                    Ok(value) => value,
-                    Err(_) => return make_response(503, json!({"error":"waf data unavailable"})),
-                },
+                }
             };
             let challenge = optional_call(
                 &context,
@@ -443,7 +452,7 @@ async fn dispatch(
             .unwrap_or(json!({}));
             (
                 200,
-                json!({"available":true,"persistent":false,"version":0,"updated_at":null,"mode":runtime["mode"],"challenge_enabled":challenge["enabled"].as_bool().unwrap_or(false),"rate_limit_enabled":rate["enabled"].as_bool().unwrap_or(false),"categories":runtime["categories"],"applied_version":runtime["applied_version"]}),
+                json!({"available":true,"persistent":false,"version":0,"updated_at":null,"mode":mode,"challenge_enabled":challenge["enabled"].as_bool().unwrap_or(false),"rate_limit_enabled":rate["enabled"].as_bool().unwrap_or(false),"categories":categories,"applied_version":applied_version}),
             )
         }
         ("GET", "/api/rate-limit") => {
