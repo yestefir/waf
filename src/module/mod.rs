@@ -47,6 +47,13 @@ pub struct CallContext {
 }
 
 impl CallContext {
+    pub fn with_timeout(timeout: Duration) -> Self {
+        Self::new(
+            CancellationToken::new(),
+            Instant::now().checked_add(timeout),
+        )
+    }
+
     pub fn is_cancelled(&self) -> bool {
         self.cancellation.is_cancelled()
     }

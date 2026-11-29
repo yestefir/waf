@@ -21,8 +21,9 @@ use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{net::TcpListener, sync::Mutex, task::JoinHandle};
+use tokio_util::sync::CancellationToken;
 use tonic::Status;
-use waf::module::{self, Client, Hooks, Manifest, Peer};
+use waf::module::{self, CallContext, Client, Hooks, Manifest, Peer};
 
 const MAX_BODY: usize = 256 * 1024;
 const MAX_HEADER_BYTES: usize = 16 * 1024;
@@ -100,6 +101,7 @@ async fn dispatch(State(state): State<HttpState>, request: Request<Body>) -> Res
     if method == "HEAD" {
         method = "GET".into();
     }
+    let context = CallContext::with_timeout(state.timeout);
     if uri.path().contains('%')
         || uri.path().contains("//")
         || uri
@@ -120,7 +122,7 @@ async fn dispatch(State(state): State<HttpState>, request: Request<Body>) -> Res
         if method != "GET" {
             return api_error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
         }
-        return ready(&state).await;
+        return ready(&state, &context).await;
     }
     let module_status = uri.path() == "/__waf/modules" && method == "GET";
     let route = state
@@ -160,11 +162,11 @@ async fn dispatch(State(state): State<HttpState>, request: Request<Body>) -> Res
         .unwrap_or("");
     let decision: Value = match state
         .auth
-        .call_with_timeout(
+        .call_with_context(
+            &context,
             "server-auth.authorize",
             json!({ "authorization": authorization, "legacy_token": legacy_token,
                 "scope": route.as_ref().map(|r| r.scope.as_str()).unwrap_or("data.read") }),
-            state.timeout,
         )
         .await
     {
@@ -188,15 +190,22 @@ async fn dispatch(State(state): State<HttpState>, request: Request<Body>) -> Res
         );
     }
     if module_status {
-        return match state.host.statuses().await {
+        return match state.host.statuses_with_context(&context).await {
             Ok(statuses) => Json(statuses).into_response(),
             Err(_) => api_error(StatusCode::SERVICE_UNAVAILABLE, "module status unavailable"),
         };
     }
     let route = route.expect("route checked");
-    let body = match to_bytes(request.into_body(), 64 * 1024).await {
-        Ok(body) => body,
-        Err(_) => return api_error(StatusCode::PAYLOAD_TOO_LARGE, "request body too large"),
+    let remaining = context
+        .deadline()
+        .map(|deadline| deadline.saturating_duration_since(std::time::Instant::now()))
+        .unwrap_or_default();
+    let body = match tokio::time::timeout(remaining, to_bytes(request.into_body(), 64 * 1024)).await
+    {
+        Ok(Ok(body)) => body,
+        Ok(Err(_)) | Err(_) => {
+            return api_error(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
+        }
     };
     let key = format!("{} {}", method, uri.path());
     let client = match state.providers.read().ok().and_then(|registry| {
@@ -225,7 +234,7 @@ async fn dispatch(State(state): State<HttpState>, request: Request<Body>) -> Res
         provider_request["body"] = json!(BASE64.encode(body.as_ref()));
     }
     let result: Value = match client
-        .call_with_timeout("rest-api.handle", provider_request, state.timeout)
+        .call_with_context(&context, "rest-api.handle", provider_request)
         .await
     {
         Ok(result) => result,
@@ -260,8 +269,8 @@ async fn dispatch(State(state): State<HttpState>, request: Request<Body>) -> Res
         .unwrap_or_else(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error"))
 }
 
-async fn ready(state: &HttpState) -> Response {
-    let statuses = match state.host.statuses().await {
+async fn ready(state: &HttpState, context: &CallContext) -> Response {
+    let statuses = match state.host.statuses_with_context(context).await {
         Ok(s) => s,
         Err(_) => return api_error(StatusCode::SERVICE_UNAVAILABLE, "modules unavailable"),
     };
@@ -300,21 +309,17 @@ async fn ready(state: &HttpState) -> Response {
         let management = id == state.default_provider;
         let ready = if management {
             client
-                .call_with_timeout::<_, Value>(
+                .call_with_context::<_, Value>(
+                    context,
                     "rest-api.handle",
                     json!({"method":"GET","uri":"/readyz"}),
-                    state.timeout,
                 )
                 .await
                 .map(|response| response["status"].as_u64() == Some(200))
                 .unwrap_or(false)
         } else {
             client
-                .call_with_timeout::<_, waf::module::ModuleStatus>(
-                    "runtime.status",
-                    (),
-                    state.timeout,
-                )
+                .call_with_context::<_, waf::module::ModuleStatus>(context, "runtime.status", ())
                 .await
                 .map(|status| status.ready)
                 .unwrap_or(false)
@@ -560,11 +565,12 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
             }
         }
         let http_task: Arc<Mutex<Option<JoinHandle<()>>>> = Arc::default();
+        let http_shutdown = CancellationToken::new();
         let providers: Providers = Arc::default();
         let registrations = providers.clone();
         let route_config = routes.clone();
         let default_provider = config.provider.clone();
-        host.handle("rest-api.register", move |value| {
+        host.handle_with_context("rest-api.register", move |context, value| {
             let registrations = registrations.clone();
             let route_config = route_config.clone();
             let default_provider = default_provider.clone();
@@ -609,7 +615,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                 }
                 let client = Client::dial(&registration.peer)?;
                 let status: waf::module::ModuleStatus = client
-                    .call_with_timeout("runtime.status", (), timeout)
+                    .call_with_context(&context, "runtime.status", ())
                     .await?;
                 if !status.ready || status.manifest.id != id {
                     return Err(Status::failed_precondition(
@@ -624,7 +630,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
             }
         })?;
         let backend_map = Arc::new(backend_map);
-        host.handle("rest-api.call", move |value| {
+        host.handle_with_context("rest-api.call", move |context, value| {
             let backend_map = backend_map.clone();
             async move {
                 let request: BackendRequest = serde_json::from_value(value)
@@ -663,11 +669,18 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                 if !backend.token.is_empty() {
                     outbound = outbound.bearer_auth(&backend.token);
                 }
-                let response = outbound
-                    .body(request.body)
-                    .send()
-                    .await
-                    .map_err(|_| Status::unavailable("backend unavailable"))?;
+                let response = tokio::select! {
+                    result = outbound.body(request.body).send() => {
+                        result.map_err(|_| Status::unavailable("backend unavailable"))?
+                    }
+                    () = context.cancelled() => {
+                        return Err(if context.deadline().is_some_and(|deadline| deadline <= std::time::Instant::now()) {
+                            Status::deadline_exceeded("context deadline exceeded")
+                        } else {
+                            Status::cancelled("context canceled")
+                        });
+                    }
+                };
                 let status = response.status();
                 let content_type = response
                     .headers()
@@ -675,10 +688,18 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("application/octet-stream")
                     .to_owned();
-                let body = response
-                    .bytes()
-                    .await
-                    .map_err(|_| Status::unavailable("backend unavailable"))?;
+                let body = tokio::select! {
+                    result = response.bytes() => {
+                        result.map_err(|_| Status::unavailable("backend unavailable"))?
+                    }
+                    () = context.cancelled() => {
+                        return Err(if context.deadline().is_some_and(|deadline| deadline <= std::time::Instant::now()) {
+                            Status::deadline_exceeded("context deadline exceeded")
+                        } else {
+                            Status::cancelled("context canceled")
+                        });
+                    }
+                };
                 if body.len() > MAX_BODY {
                     return Err(Status::resource_exhausted("backend response too large"));
                 }
@@ -691,6 +712,8 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
             }
         })?;
         let starting = http_task.clone();
+        let start_shutdown = http_shutdown.clone();
+        let stop_shutdown = http_shutdown.clone();
         let config_tls_cert = config.tls_cert.clone();
         let config_tls_key = config.tls_key.clone();
         let default_provider = config.provider.clone();
@@ -702,6 +725,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                 let config_tls_cert = config_tls_cert.clone();
                 let config_tls_key = config_tls_key.clone();
                 let default_provider = default_provider.clone();
+                let shutdown = start_shutdown.clone();
                 Box::pin(async move {
                     let auth = host.service("server-auth")?;
                     let http_state = HttpState {
@@ -729,22 +753,31 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                         .fallback(dispatch)
                         .layer(middleware::from_fn(response_policy))
                         .with_state(http_state);
-                    let stop = host.context();
+                    let fail_host = host.clone();
                     *task.lock().await = Some(tokio::spawn(async move {
-                        tokio::select! {
-                            _ = stop.cancelled() => {}
-                            _ = serve_http(listener, app, tls) => {}
+                        if let Err(error) = serve_http(listener, app, tls, shutdown).await {
+                            fail_host.fail(error);
                         }
                     }));
                     Ok(())
                 })
             })),
-            stop: Some(Arc::new(move |_| {
+            stop_with_context: Some(Arc::new(move |_, context| {
                 let task = http_task.clone();
+                let shutdown = stop_shutdown.clone();
                 Box::pin(async move {
-                    if let Some(task) = task.lock().await.take() {
-                        task.abort();
-                        let _ = task.await;
+                    shutdown.cancel();
+                    if let Some(mut task) = task.lock().await.take() {
+                        tokio::select! {
+                            result = &mut task => {
+                                result.map_err(|_| Status::internal("REST API server task failed"))?;
+                            }
+                            () = context.cancelled() => {
+                                task.abort();
+                                let _ = task.await;
+                                return Err(Status::deadline_exceeded("context deadline exceeded"));
+                            }
+                        }
                     }
                     Ok(())
                 })
@@ -764,23 +797,36 @@ fn valid_backend_path(path: &str) -> bool {
         && !path.split('/').any(|part| part == "..")
 }
 
-async fn serve_http(listener: TcpListener, app: Router, tls: Option<tokio_rustls::TlsAcceptor>) {
+async fn serve_http(
+    listener: TcpListener,
+    app: Router,
+    tls: Option<tokio_rustls::TlsAcceptor>,
+    shutdown: CancellationToken,
+) -> Result<(), std::io::Error> {
+    let mut connections = tokio::task::JoinSet::new();
     loop {
-        let Ok((stream, _)) = listener.accept().await else {
-            break;
-        };
-        let app = app.clone();
-        let tls = tls.clone();
-        tokio::spawn(async move {
-            if let Some(tls) = tls {
-                if let Ok(stream) = tls.accept(stream).await {
-                    serve_connection(stream, app).await;
-                }
-            } else {
-                serve_connection(stream, app).await;
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => break,
+            accepted = listener.accept() => {
+                let (stream, _) = accepted?;
+                let app = app.clone();
+                let tls = tls.clone();
+                connections.spawn(async move {
+                    if let Some(tls) = tls {
+                        if let Ok(stream) = tls.accept(stream).await {
+                            serve_connection(stream, app).await;
+                        }
+                    } else {
+                        serve_connection(stream, app).await;
+                    }
+                });
             }
-        });
+            Some(_) = connections.join_next(), if !connections.is_empty() => {}
+        }
     }
+    while connections.join_next().await.is_some() {}
+    Ok(())
 }
 
 async fn serve_connection<I>(io: I, app: Router)
