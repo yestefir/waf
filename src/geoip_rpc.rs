@@ -14,7 +14,7 @@ use serde_json::{json, value::RawValue};
 use tonic::Status;
 use waf::{
     geoip::{Config as ResolverConfig, Info, Network, Resolver},
-    modruntime::parse_duration,
+    modruntime::parse_duration_allow_zero,
     module::{self, CallContext, Hooks, Manifest},
 };
 
@@ -149,8 +149,9 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
     }));
     module::run_with_args(manifest, args, |host| {
         let config: Config = module::load_config(host.directory())?;
-        let timeout = parse_duration(&config.timeout).ok_or("invalid GeoIP timeout")?;
-        let cache_ttl = parse_duration(&config.cache_ttl).ok_or("invalid GeoIP cache TTL")?;
+        let timeout = parse_duration_allow_zero(&config.timeout).ok_or("invalid GeoIP timeout")?;
+        let cache_ttl =
+            parse_duration_allow_zero(&config.cache_ttl).ok_or("invalid GeoIP cache TTL")?;
         let timeout = if timeout.is_zero() {
             Duration::from_millis(1500)
         } else {

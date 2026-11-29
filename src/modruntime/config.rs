@@ -102,7 +102,29 @@ fn duration<'de, D: Deserializer<'de>>(source: D) -> std::result::Result<Duratio
 }
 
 pub fn parse_duration(input: &str) -> Option<Duration> {
+    let duration = parse_duration_allow_zero_inner(input)?;
+    (!duration.is_zero()).then_some(duration)
+}
+
+pub fn parse_duration_allow_zero(input: &str) -> Option<Duration> {
+    parse_duration_allow_zero_inner(input)
+}
+
+fn parse_duration_allow_zero_inner(input: &str) -> Option<Duration> {
+    if let Some(rest) = input.strip_prefix('-') {
+        if rest.starts_with(['-', '+']) {
+            return None;
+        }
+        let duration = parse_duration_allow_zero_inner(rest)?;
+        return duration.is_zero().then_some(Duration::ZERO);
+    }
     let mut rest = input.strip_prefix('+').unwrap_or(input);
+    if rest == "0" {
+        return Some(Duration::ZERO);
+    }
+    if rest.is_empty() {
+        return None;
+    }
     let mut total = 0_u64;
     let is_number = |ch: char| ch.is_ascii_digit() || ch == '.';
     while !rest.is_empty() {
@@ -138,7 +160,7 @@ pub fn parse_duration(input: &str) -> Option<Duration> {
             .checked_add(fraction)?;
         rest = remainder;
     }
-    (total != 0 && total <= i64::MAX as u64).then(|| Duration::from_nanos(total))
+    (total <= i64::MAX as u64).then(|| Duration::from_nanos(total))
 }
 
 #[cfg(test)]
