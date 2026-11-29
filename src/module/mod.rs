@@ -3,7 +3,11 @@ mod host;
 pub mod http_wire;
 pub mod resources;
 
-use std::{collections::BTreeMap, net::SocketAddr, time::Duration};
+use std::{
+    collections::BTreeMap,
+    net::{IpAddr, SocketAddr},
+    time::Duration,
+};
 
 use serde::{
     Deserialize, Deserializer, Serialize,
@@ -1285,13 +1289,22 @@ fn raw_null() -> Box<RawValue> {
 }
 
 pub fn local_address(address: &str) -> Option<SocketAddr> {
-    if address.contains('%') {
+    let (host, port) = if let Some(address) = address.strip_prefix('[') {
+        address.split_once("]:")?
+    } else {
+        let (host, port) = address.split_once(':')?;
+        if host.contains(':') {
+            return None;
+        }
+        (host, port)
+    };
+    let ip = host.parse::<IpAddr>().ok()?;
+    if !ip.to_canonical().is_loopback() {
         return None;
     }
-    address
-        .parse::<SocketAddr>()
-        .ok()
-        .filter(|address| address.port() != 0 && address.ip().to_canonical().is_loopback())
+    let port = port.parse::<i64>().ok()?;
+    let port = u16::try_from(port).ok().filter(|port| *port > 0)?;
+    Some(SocketAddr::new(ip, port))
 }
 
 fn bearer(token: &str) -> Result<MetadataValue<tonic::metadata::Ascii>, Status> {
