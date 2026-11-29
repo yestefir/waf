@@ -1,11 +1,8 @@
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
-    sync::{
-        Arc, RwLock,
-        atomic::{AtomicUsize, Ordering},
-    },
-    time::Duration,
+    sync::{Arc, Mutex as StdMutex, RwLock},
+    time::{Duration, Instant},
 };
 
 use axum::{
@@ -17,8 +14,8 @@ use axum::{
 use redis::aio::{ConnectionManager, ConnectionManagerConfig};
 use serde::{Deserialize, Serialize};
 use tokio::{
-    sync::{Semaphore, watch},
-    time::timeout,
+    sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore, watch},
+    time::{timeout, timeout_at},
 };
 use waf::modruntime::parse_duration;
 
@@ -89,28 +86,111 @@ pub enum SetError {
 }
 
 struct RedisState {
-    connections: Vec<ConnectionManager>,
-    next_connection: AtomicUsize,
+    connections: Vec<Arc<RedisPoolSlot>>,
     permits: Arc<Semaphore>,
+    available: Arc<Notify>,
     pool_timeout: Duration,
+    pool_fifo: bool,
+    idle_timeout: Option<Duration>,
+    max_lifetime: Option<Duration>,
+    client: redis::Client,
+    connection_options: ConnectionManagerConfig,
     script: redis::Script,
     state_key: String,
     version_key: String,
 }
 
+struct RedisPoolSlot {
+    connection: Mutex<ConnectionManager>,
+    permit: Arc<Semaphore>,
+    created_at: StdMutex<Instant>,
+    last_used: StdMutex<Instant>,
+}
+
+struct RedisPoolLease {
+    connection: ConnectionManager,
+    slot: Arc<RedisPoolSlot>,
+    slot_permit: Option<OwnedSemaphorePermit>,
+    pool_permit: Option<OwnedSemaphorePermit>,
+    available: Arc<Notify>,
+}
+
+impl Drop for RedisPoolLease {
+    fn drop(&mut self) {
+        *self.slot.last_used.lock().expect("Redis slot timestamp") = Instant::now();
+        self.slot_permit.take();
+        self.pool_permit.take();
+        self.available.notify_one();
+    }
+}
+
 impl RedisState {
-    async fn acquire(&self) -> Option<(ConnectionManager, tokio::sync::OwnedSemaphorePermit)> {
+    async fn acquire(&self) -> Option<RedisPoolLease> {
+        let deadline = tokio::time::Instant::now() + self.pool_timeout;
         let permits = self.permits.clone();
-        let permit = if let Ok(permit) = permits.clone().try_acquire_owned() {
+        let pool_permit = if let Ok(permit) = permits.clone().try_acquire_owned() {
             permit
         } else {
-            timeout(self.pool_timeout, permits.acquire_owned())
+            timeout_at(deadline, permits.acquire_owned())
                 .await
                 .ok()?
                 .ok()?
         };
-        let index = self.next_connection.fetch_add(1, Ordering::Relaxed) % self.connections.len();
-        Some((self.connections[index].clone(), permit))
+        loop {
+            let notified = self.available.notified();
+            let mut order = (0..self.connections.len()).collect::<Vec<_>>();
+            order.sort_by(|left, right| {
+                let left = *self.connections[*left]
+                    .last_used
+                    .lock()
+                    .expect("Redis slot timestamp");
+                let right = *self.connections[*right]
+                    .last_used
+                    .lock()
+                    .expect("Redis slot timestamp");
+                if self.pool_fifo {
+                    left.cmp(&right)
+                } else {
+                    right.cmp(&left)
+                }
+            });
+            for index in order {
+                let slot = self.connections[index].clone();
+                let Ok(slot_permit) = slot.permit.clone().try_acquire_owned() else {
+                    continue;
+                };
+                let mut manager = slot.connection.lock().await;
+                let now = Instant::now();
+                let idle_expired = self.idle_timeout.is_some_and(|limit| {
+                    now.duration_since(*slot.last_used.lock().expect("Redis slot timestamp"))
+                        >= limit
+                });
+                let age_expired = self.max_lifetime.is_some_and(|limit| {
+                    now.duration_since(*slot.created_at.lock().expect("Redis slot timestamp"))
+                        >= limit
+                });
+                if idle_expired || age_expired {
+                    *manager = ConnectionManager::new_lazy_with_config(
+                        self.client.clone(),
+                        self.connection_options.clone(),
+                    )
+                    .ok()?;
+                    *slot.created_at.lock().expect("Redis slot timestamp") = now;
+                }
+                let connection = manager.clone();
+                drop(manager);
+                return Some(RedisPoolLease {
+                    connection,
+                    slot,
+                    slot_permit: Some(slot_permit),
+                    pool_permit: Some(pool_permit),
+                    available: self.available.clone(),
+                });
+            }
+            if timeout_at(deadline, notified).await.is_err() {
+                return None;
+            }
+        }
     }
 }
 
@@ -267,6 +347,15 @@ impl Maintenance {
                     .map(|timeout| timeout + Duration::from_secs(1))
                     .unwrap_or(Duration::from_secs(30)),
             )?;
+            let pool_fifo = option("pool_fifo").is_some_and(|value| matches!(value, "true" | "1"));
+            let idle_timeout = redis_pool_duration(
+                option("conn_max_idle_time").or_else(|| option("idle_timeout")),
+                Some(Duration::from_secs(30 * 60)),
+            )?;
+            let max_lifetime = redis_pool_duration(
+                option("conn_max_lifetime").or_else(|| option("max_conn_age")),
+                None,
+            )?;
             let retries = match option("max_retries") {
                 None | Some("") | Some("0") => 3,
                 Some("-1") => 0,
@@ -297,14 +386,30 @@ impl Maintenance {
                 .set_connection_timeout(connection_timeout)
                 .set_number_of_retries(retries);
             let client = redis::Client::open(url).map_err(|_| "invalid maintenance.redis_url")?;
+            let now = Instant::now();
             let connections = (0..connection_count)
-                .map(|_| ConnectionManager::new_lazy_with_config(client.clone(), options.clone()))
-                .collect::<Result<Vec<_>, _>>()?;
+                .map(|_| {
+                    Ok(Arc::new(RedisPoolSlot {
+                        connection: Mutex::new(ConnectionManager::new_lazy_with_config(
+                            client.clone(),
+                            options.clone(),
+                        )?),
+                        permit: Arc::new(Semaphore::new(1)),
+                        created_at: StdMutex::new(now),
+                        last_used: StdMutex::new(now),
+                    }))
+                })
+                .collect::<Result<Vec<_>, redis::RedisError>>()?;
             Some(RedisState {
                 connections,
-                next_connection: AtomicUsize::new(0),
                 permits: Arc::new(Semaphore::new(connection_count)),
+                available: Arc::new(Notify::new()),
                 pool_timeout,
+                pool_fifo,
+                idle_timeout,
+                max_lifetime,
+                client,
+                connection_options: options,
                 script: redis::Script::new(SET_STATE),
                 state_key: config.state_key.clone(),
                 version_key: config.version_key.clone(),
@@ -357,7 +462,8 @@ impl Maintenance {
             return;
         };
         let read = async {
-            let (mut connection, _permit) = redis.acquire().await?;
+            let lease = redis.acquire().await?;
+            let mut connection = lease.connection.clone();
             let (enabled, version): (Option<String>, Option<String>) = redis::cmd("MGET")
                 .arg(&redis.state_key)
                 .arg(&redis.version_key)
@@ -402,7 +508,8 @@ impl Maintenance {
 
     pub async fn set(&self, next: State) -> Result<(), SetError> {
         if let Some(redis) = &self.redis {
-            let (mut connection, _permit) = redis.acquire().await.ok_or(SetError::Unavailable)?;
+            let lease = redis.acquire().await.ok_or(SetError::Unavailable)?;
+            let mut connection = lease.connection.clone();
             let mut command = redis.script.prepare_invoke();
             command
                 .key(&redis.state_key)
@@ -716,4 +823,30 @@ fn redis_pool_timeout(
         }
     }
     parse_duration(value).ok_or_else(|| "invalid maintenance Redis pool timeout".into())
+}
+
+fn redis_pool_duration(
+    value: Option<&str>,
+    default: Option<Duration>,
+) -> Result<Option<Duration>, Box<dyn std::error::Error>> {
+    let Some(value) = value.filter(|value| !value.is_empty()) else {
+        return Ok(default);
+    };
+    if let Ok(seconds) = value.parse::<i64>() {
+        return Ok((seconds > 0).then(|| Duration::from_secs(seconds as u64)));
+    }
+    if is_zero_go_duration(value) {
+        return Ok(default);
+    }
+    if let Some(positive) = value.strip_prefix('-') {
+        if is_zero_go_duration(positive) {
+            return Ok(default);
+        }
+        if parse_duration(positive).is_some() {
+            return Ok(None);
+        }
+    }
+    parse_duration(value)
+        .map(Some)
+        .ok_or_else(|| "invalid maintenance Redis pool duration".into())
 }
