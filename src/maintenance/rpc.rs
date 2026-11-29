@@ -3,9 +3,9 @@ use std::{error::Error, ffi::OsString, future::Future, sync::Arc};
 use axum::http::{HeaderMap, Uri};
 use serde::{
     Deserialize, Deserializer, Serialize,
-    de::{DeserializeOwned, IgnoredAny, MapAccess, Visitor},
+    de::{IgnoredAny, MapAccess, Visitor},
 };
-use serde_json::{Value, json};
+use serde_json::{json, value::RawValue};
 use tokio::sync::watch;
 use tonic::Status;
 use waf::module::{
@@ -226,10 +226,102 @@ impl<'de> Deserialize<'de> for PageRequest {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Default)]
 struct Authorize {
-    #[serde(default)]
-    access_token: Option<String>,
+    access_token: String,
+}
+
+#[derive(Default)]
+struct SetRequest {
+    enabled: bool,
+    version: u64,
+}
+
+impl<'de> Deserialize<'de> for Authorize {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct AuthorizeVisitor;
+
+        impl<'de> Visitor<'de> for AuthorizeVisitor {
+            type Value = Authorize;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a maintenance authorization request")
+            }
+
+            fn visit_unit<E>(self) -> Result<Authorize, E> {
+                Ok(Authorize::default())
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Authorize, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut request = Authorize::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    if key.eq_ignore_ascii_case("access_token") {
+                        decode_field(
+                            map.next_value::<Box<RawValue>>()?.as_ref(),
+                            &mut request.access_token,
+                        )?;
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(request)
+            }
+        }
+
+        deserializer.deserialize_any(AuthorizeVisitor)
+    }
+}
+
+impl<'de> Deserialize<'de> for SetRequest {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct SetRequestVisitor;
+
+        impl<'de> Visitor<'de> for SetRequestVisitor {
+            type Value = SetRequest;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a maintenance state")
+            }
+
+            fn visit_unit<E>(self) -> Result<SetRequest, E> {
+                Ok(SetRequest::default())
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<SetRequest, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut request = SetRequest::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    if key.eq_ignore_ascii_case("enabled") {
+                        decode_field(
+                            map.next_value::<Box<RawValue>>()?.as_ref(),
+                            &mut request.enabled,
+                        )?;
+                    } else if key.eq_ignore_ascii_case("version") {
+                        decode_field(
+                            map.next_value::<Box<RawValue>>()?.as_ref(),
+                            &mut request.version,
+                        )?;
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(request)
+            }
+        }
+
+        deserializer.deserialize_any(SetRequestVisitor)
+    }
 }
 
 #[derive(Serialize)]
@@ -239,22 +331,15 @@ struct Access<'a> {
     user: Option<&'a auth::User>,
 }
 
-fn input<T: DeserializeOwned>(value: Value) -> Result<T, Status> {
-    serde_json::from_value(normalize_keys(value))
-        .map_err(|_| Status::invalid_argument("invalid maintenance request"))
-}
-
-fn normalize_keys(value: Value) -> Value {
-    match value {
-        Value::Object(fields) => Value::Object(
-            fields
-                .into_iter()
-                .map(|(key, value)| (key.to_ascii_lowercase(), normalize_keys(value)))
-                .collect(),
-        ),
-        Value::Array(values) => Value::Array(values.into_iter().map(normalize_keys).collect()),
-        value => value,
+fn decode_field<E, T>(raw: &RawValue, target: &mut T) -> Result<(), E>
+where
+    E: serde::de::Error,
+    T: serde::de::DeserializeOwned,
+{
+    if raw.get().trim() != "null" {
+        *target = serde_json::from_str(raw.get()).map_err(E::custom)?;
     }
+    Ok(())
 }
 
 async fn state(
@@ -344,10 +429,16 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
             }
         })?;
         let service = store.clone();
-        host.handle_with_context("maintenance.set", move |context, value| {
+        host.handle_raw_with_context("maintenance.set", move |context, raw| {
             let store = service.clone();
             async move {
-                let next = input::<Option<State>>(value)?.unwrap_or_default();
+                let request = serde_json::from_str::<Option<SetRequest>>(raw.get())
+                    .map_err(|_| Status::invalid_argument("invalid maintenance request"))?
+                    .unwrap_or_default();
+                let next = State {
+                    enabled: request.enabled,
+                    version: request.version,
+                };
                 let deadline = context.deadline();
                 with_call_context(context, async move {
                     store
@@ -377,20 +468,15 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
             }
         })?;
         let service = store.clone();
-        host.handle_with_context("maintenance.authorize", move |context, value| {
+        host.handle_raw_with_context("maintenance.authorize", move |context, raw| {
             let store = service.clone();
             async move {
-                let request =
-                    input::<Option<Authorize>>(value)?.unwrap_or(Authorize { access_token: None });
+                let request = serde_json::from_str::<Option<Authorize>>(raw.get())
+                    .map_err(|_| Status::invalid_argument("invalid maintenance request"))?
+                    .unwrap_or_default();
                 with_call_context(context, async move {
                     let result = match &store.authorizer {
-                        Some(authorizer) => {
-                            authorizer
-                                .authorize_token(
-                                    request.access_token.as_deref().unwrap_or_default(),
-                                )
-                                .await
-                        }
+                        Some(authorizer) => authorizer.authorize_token(&request.access_token).await,
                         None => Arc::default(),
                     };
                     serde_json::to_value(Access {
