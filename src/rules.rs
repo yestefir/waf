@@ -14,7 +14,7 @@ pub type Files = Vec<(PathBuf, Vec<u8>)>;
 
 pub fn go_regex_pattern(pattern: &str) -> String {
     let mut output = String::with_capacity(pattern.len());
-    let mut chars = pattern.chars();
+    let mut chars = pattern.chars().peekable();
     let mut in_class = false;
     while let Some(ch) = chars.next() {
         if ch == '\\' {
@@ -22,6 +22,29 @@ pub fn go_regex_pattern(pattern: &str) -> String {
                 output.push(ch);
                 break;
             };
+            if next == 'Q' {
+                let mut quoted = String::new();
+                loop {
+                    match chars.next() {
+                        Some('\\') if chars.peek() == Some(&'E') => {
+                            chars.next();
+                            break;
+                        }
+                        Some('\\') => {
+                            quoted.push('\\');
+                            if let Some(ch) = chars.next() {
+                                quoted.push(ch);
+                            }
+                        }
+                        Some(ch) => quoted.push(ch),
+                        None => break,
+                    }
+                }
+                for ch in quoted.chars() {
+                    output.push_str(&format!(r"\x{{{:X}}}", ch as u32));
+                }
+                continue;
+            }
             if !in_class {
                 let replacement = match next {
                     'b' => Some(r"(?-u:\b)"),
@@ -41,8 +64,11 @@ pub fn go_regex_pattern(pattern: &str) -> String {
             } else {
                 let replacement = match next {
                     'w' => Some("A-Za-z0-9_"),
+                    'W' => Some("[^A-Za-z0-9_]"),
                     'd' => Some("0-9"),
+                    'D' => Some("[^0-9]"),
                     's' => Some(r"\x09-\x0D "),
+                    'S' => Some(r"[^\x09-\x0D ]"),
                     'b' => Some(r"\x08"),
                     _ => None,
                 };
