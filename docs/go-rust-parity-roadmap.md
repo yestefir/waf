@@ -91,6 +91,7 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 - PostgreSQL `sslrootcert=system` Go pgx gibi sistem CA deposunu kullanıp `verify-full` seçiyor; Rustls system-roots özelliği etkin. Canlı PostgreSQL TLS doğrulaması bekliyor.
 - PostgreSQL Go pgx v5.11 `PGSSLPASSWORD`/`sslpassword` ile parola korumalı RSA PKCS#1 client key PEM'lerini açıyor; Rust tarafında DES, 3DES ve AES-CBC ile bu davranış eklendi. Canlı PostgreSQL client-certificate doğrulaması bekliyor.
 - PostgreSQL Go pgx v5.11 `sslnegotiation=direct` ve `PGSSLNEGOTIATION` ayarları TLS-first bağlantı, `postgresql` ALPN ve `prefer`→`require` dönüşümüyle karşılandı; canlı PostgreSQL 17+ doğrulaması bekliyor.
+- PostgreSQL Go pgx v5.11 `channel_binding`/`PGCHANNELBINDING` SCRAM-SHA-256-PLUS ve `tls-server-end-point` bağlamasıyla eşitlendi; canlı SCRAM channel-binding doğrulaması bekliyor.
 - PostgreSQL bağlantı portları Go pgx gibi 1–65535 aralığında doğrulanıyor; açık boş port öğeleri varsayılan 5432'ye dönüyor.
 - PostgreSQL boş olmayan, geçersiz `PGSSLMODE` env değerini Go pgx gibi reddediyor; URL veya service-file `sslmode` değeri env'i gölgeler.
 - PostgreSQL `options` parametresinde URL/service-file değeri `PGOPTIONS` env varsayılanını gölgeler; tekrarlanan URL değerlerinde son değer kullanılır.

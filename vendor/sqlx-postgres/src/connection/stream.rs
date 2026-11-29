@@ -40,6 +40,11 @@ pub struct PgStream {
 }
 
 impl PgStream {
+    pub(crate) fn tls_channel_binding_info(&self) -> (bool, Option<Vec<u8>>) {
+        let socket = self.inner.socket();
+        (socket.is_tls(), socket.peer_certificate_der())
+    }
+
     pub(super) async fn connect(options: &PgConnectOptions) -> Result<Self, Error> {
         let mut plain_options = None;
         let socket = loop {

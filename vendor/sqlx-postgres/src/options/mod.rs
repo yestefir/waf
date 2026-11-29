@@ -28,6 +28,7 @@ pub struct PgConnectOptions {
     pub(crate) database: Option<String>,
     pub(crate) ssl_options: SslOptions,
     pub(crate) ssl_mode_error: Option<String>,
+    pub(crate) channel_binding_error: Option<String>,
     pub(crate) statement_cache_capacity: usize,
     pub(crate) application_name: Option<String>,
     pub(crate) log_settings: LogSettings,
@@ -83,12 +84,20 @@ pub(crate) struct SslOptions {
     pub(crate) ssl_mode: PgSslMode,
     pub(crate) enable_sni: bool,
     pub(crate) ssl_negotiation_direct: bool,
+    pub(crate) channel_binding: ChannelBinding,
     pub(crate) ssl_root_cert: Option<CertificateInput>,
     pub(crate) ssl_root_cert_system: bool,
     pub(crate) ssl_client_cert: Option<CertificateInput>,
     pub(crate) ssl_client_key: Option<CertificateInput>,
     pub(crate) ssl_password: Option<String>,
     pub(crate) cached_connector: Arc<OnceLock<TlsConnector>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChannelBinding {
+    Prefer,
+    Disable,
+    Require,
 }
 
 fn env_nonempty(name: &str) -> Option<String> {
@@ -168,6 +177,15 @@ impl PgConnectOptions {
         let enable_sni = env_nonempty("PGSSLSNI").is_none_or(|value| value == "1");
         let ssl_negotiation_direct =
             env_nonempty("PGSSLNEGOTIATION").is_some_and(|value| value == "direct");
+        let channel_binding_setting = env_nonempty("PGCHANNELBINDING");
+        let channel_binding = match channel_binding_setting.as_deref() {
+            None | Some("prefer") => ChannelBinding::Prefer,
+            Some("disable") => ChannelBinding::Disable,
+            Some("require") => ChannelBinding::Require,
+            _ => ChannelBinding::Prefer,
+        };
+        let channel_binding_error = channel_binding_setting
+            .filter(|value| !matches!(value.as_str(), "prefer" | "disable" | "require"));
         let connect_timeout_setting = env_nonempty("PGCONNECT_TIMEOUT");
         let connect_timeout = connect_timeout_setting
             .as_deref()
@@ -209,9 +227,11 @@ impl PgConnectOptions {
                 ssl_mode: ssl_mode.unwrap_or_default(),
                 enable_sni,
                 ssl_negotiation_direct,
+                channel_binding,
                 cached_connector: Arc::new(OnceLock::new()),
             },
             ssl_mode_error,
+            channel_binding_error,
             statement_cache_capacity: 100,
             application_name: env_nonempty("PGAPPNAME"),
             extra_float_digits: Some("2".into()),

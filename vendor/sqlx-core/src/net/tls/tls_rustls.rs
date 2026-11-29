@@ -54,6 +54,17 @@ impl<S: Socket> RustlsSocket<S> {
 }
 
 impl<S: Socket> Socket for RustlsSocket<S> {
+    fn is_tls(&self) -> bool {
+        true
+    }
+
+    fn peer_certificate_der(&self) -> Option<Vec<u8>> {
+        self.state
+            .peer_certificates()
+            .and_then(|certificates| certificates.first())
+            .map(|certificate| certificate.as_ref().to_vec())
+    }
+
     fn try_read(&mut self, buf: &mut dyn ReadBuf) -> io::Result<usize> {
         self.state.reader().read(buf.init_mut())
     }

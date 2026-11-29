@@ -13,6 +13,14 @@ use cfg_if::cfg_if;
 mod buffered;
 
 pub trait Socket: Send + Sync + Unpin + 'static {
+    fn is_tls(&self) -> bool {
+        false
+    }
+
+    fn peer_certificate_der(&self) -> Option<Vec<u8>> {
+        None
+    }
+
     fn try_read(&mut self, buf: &mut dyn ReadBuf) -> io::Result<usize>;
 
     fn try_write(&mut self, buf: &[u8]) -> io::Result<usize>;

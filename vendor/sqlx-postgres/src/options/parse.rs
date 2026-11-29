@@ -1,5 +1,6 @@
 use crate::error::Error;
 use super::{PgHostCandidate, TargetSessionAttrs};
+use crate::options::ChannelBinding;
 use crate::{PgConnectOptions, PgSslMode};
 use sqlx_core::net::UrlHost;
 use sqlx_core::percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
@@ -67,6 +68,21 @@ impl PgConnectOptions {
 
                 "sslnegotiation" => {
                     options.ssl_options.ssl_negotiation_direct = value == "direct";
+                }
+
+                "channel_binding" => {
+                    options.ssl_options.channel_binding = match value.as_ref() {
+                        "" | "prefer" => ChannelBinding::Prefer,
+                        "disable" => ChannelBinding::Disable,
+                        "require" => ChannelBinding::Require,
+                        _ => {
+                            return Err(Error::config(std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                format!("unknown channel_binding value: {value}"),
+                            )));
+                        }
+                    };
+                    options.channel_binding_error = None;
                 }
 
                 "sslrootcert" | "ssl-root-cert" | "ssl-ca" => {
@@ -282,6 +298,12 @@ impl PgConnectOptions {
                 format!("invalid sslmode: {value}"),
             )));
         }
+        if let Some(value) = options.channel_binding_error.take() {
+            return Err(Error::config(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("unknown channel_binding value: {value}"),
+            )));
+        }
         if let Some(value) = options.connect_timeout_error.take() {
             return Err(Error::config(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -346,6 +368,16 @@ impl PgConnectOptions {
 
         if self.ssl_options.ssl_negotiation_direct {
             url_query.append_pair("sslnegotiation", "direct");
+        }
+
+        match self.ssl_options.channel_binding {
+            ChannelBinding::Prefer => {}
+            ChannelBinding::Disable => {
+                url_query.append_pair("channel_binding", "disable");
+            }
+            ChannelBinding::Require => {
+                url_query.append_pair("channel_binding", "require");
+            }
         }
 
         if self.ssl_options.ssl_root_cert_system {

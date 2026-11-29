@@ -15,6 +15,18 @@ pub struct NativeTlsSocket<S: Socket> {
 }
 
 impl<S: Socket> Socket for NativeTlsSocket<S> {
+    fn is_tls(&self) -> bool {
+        true
+    }
+
+    fn peer_certificate_der(&self) -> Option<Vec<u8>> {
+        self.stream
+            .peer_certificate()
+            .ok()
+            .flatten()
+            .and_then(|certificate| certificate.to_der().ok())
+    }
+
     fn try_read(&mut self, buf: &mut dyn ReadBuf) -> io::Result<usize> {
         self.stream.read(buf.init_mut())
     }

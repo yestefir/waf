@@ -1,17 +1,17 @@
 use crate::connection::stream::PgStream;
 use crate::error::Error;
 use crate::message::{Authentication, AuthenticationSasl, SaslInitialResponse, SaslResponse};
+use crate::options::ChannelBinding;
 use crate::rt;
 use crate::PgConnectOptions;
 use hmac::{Hmac, Mac};
 use hmac::{HmacReset, KeyInit};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha384, Sha512};
 use stringprep::saslprep;
 
 use base64::prelude::{Engine as _, BASE64_STANDARD};
 use rand::RngExt;
 
-const GS2_HEADER: &str = "n,,";
 const CHANNEL_ATTR: &str = "c";
 const USERNAME_ATTR: &str = "n";
 const CLIENT_PROOF_ATTR: &str = "p";
@@ -24,7 +24,6 @@ pub(crate) async fn authenticate(
 ) -> Result<(), Error> {
     let mut has_sasl = false;
     let mut has_sasl_plus = false;
-    let mut unknown = Vec::new();
 
     for mechanism in data.mechanisms() {
         match mechanism {
@@ -36,22 +35,63 @@ pub(crate) async fn authenticate(
                 has_sasl_plus = true;
             }
 
-            _ => {
-                unknown.push(mechanism.to_owned());
-            }
+            _ => {}
         }
     }
 
-    if !has_sasl_plus && !has_sasl {
-        return Err(err_protocol!(
-            "unsupported SASL authentication mechanisms: {}",
-            unknown.join(", ")
+    if !has_sasl {
+        return Err(err_protocol!("server does not support SCRAM-SHA-256"));
+    }
+
+    let channel_binding_mode = options.ssl_options.channel_binding;
+    if channel_binding_mode == ChannelBinding::Require && !has_sasl_plus {
+        return Err(Error::protocol(
+            "channel binding required but server does not support SCRAM-SHA-256-PLUS",
         ));
     }
 
+    let (has_tls, peer_certificate) = stream.tls_channel_binding_info();
+    let binding_result = if channel_binding_mode == ChannelBinding::Disable {
+        Ok(None)
+    } else if let Some(certificate) = peer_certificate.as_deref() {
+        tls_server_end_point_hash(certificate).map(Some)
+    } else if has_tls {
+        Err("no peer certificates for channel binding")
+    } else {
+        Ok(None)
+    };
+    if channel_binding_mode == ChannelBinding::Require {
+        match &binding_result {
+            Err(error) => {
+                return Err(Error::protocol(format!(
+                    "channel binding required but failed to get server certificate hash: {error}"
+                )));
+            }
+            Ok(None) => {
+                return Err(Error::protocol(
+                    "channel binding required but channel binding data is not available",
+                ));
+            }
+            Ok(Some(_)) => {}
+        }
+    }
+    let binding_data = binding_result.ok().flatten();
+    let plus = has_tls && has_sasl_plus && binding_data.is_some();
+    let gs2_header = if plus {
+        "p=tls-server-end-point,,"
+    } else if has_tls && channel_binding_mode != ChannelBinding::Disable {
+        "y,,"
+    } else {
+        "n,,"
+    };
+
     // channel-binding = "c=" base64
     let mut channel_binding = format!("{CHANNEL_ATTR}=");
-    BASE64_STANDARD.encode_string(GS2_HEADER, &mut channel_binding);
+    let mut binding_input = gs2_header.as_bytes().to_vec();
+    if plus {
+        binding_input.extend_from_slice(binding_data.as_deref().unwrap_or_default());
+    }
+    BASE64_STANDARD.encode_string(binding_input, &mut channel_binding);
 
     // "n=" saslname ;; Usernames are prepared using SASLprep.
     let username = format!("{}={}", USERNAME_ATTR, options.username);
@@ -70,12 +110,12 @@ pub(crate) async fn authenticate(
     // client-first-message-bare = [reserved-mext ","] username "," nonce ["," extensions]
     let client_first_message_bare = format!("{username},{nonce}");
 
-    let client_first_message = format!("{GS2_HEADER}{client_first_message_bare}");
+    let client_first_message = format!("{gs2_header}{client_first_message_bare}");
 
     stream
         .send(SaslInitialResponse {
             response: &client_first_message,
-            plus: false,
+            plus,
         })
         .await?;
 
@@ -169,6 +209,105 @@ pub(crate) async fn authenticate(
     mac.verify_slice(&data.verifier).map_err(Error::protocol)?;
 
     Ok(())
+}
+
+fn tls_server_end_point_hash(certificate: &[u8]) -> Result<Vec<u8>, &'static str> {
+    let (tag, certificate_body, _) =
+        read_der_tlv(certificate, 0).ok_or("invalid certificate DER")?;
+    if tag != 0x30 {
+        return Err("invalid certificate DER");
+    }
+    let (tag, _, algorithm_offset) =
+        read_der_tlv(certificate_body, 0).ok_or("invalid certificate DER")?;
+    if tag != 0x30 {
+        return Err("invalid certificate DER");
+    }
+    let (tag, algorithm, _) =
+        read_der_tlv(certificate_body, algorithm_offset).ok_or("invalid certificate DER")?;
+    if tag != 0x30 {
+        return Err("invalid certificate signature algorithm");
+    }
+    let (tag, oid, params_offset) = read_der_tlv(algorithm, 0).ok_or("invalid signature OID")?;
+    if tag != 0x06 {
+        return Err("invalid signature OID");
+    }
+
+    let digest = match oid {
+        [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x04]
+        | [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x05]
+        | [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x01]
+        | [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b]
+        | [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02] => 256,
+        [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0c]
+        | [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03] => 384,
+        [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0d]
+        | [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x04] => 512,
+        [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a] => {
+            pss_digest(algorithm, params_offset)?
+        }
+        _ => return Err("unsupported certificate signature algorithm"),
+    };
+
+    Ok(match digest {
+        256 => Sha256::digest(certificate).to_vec(),
+        384 => Sha384::digest(certificate).to_vec(),
+        512 => Sha512::digest(certificate).to_vec(),
+        _ => return Err("unsupported certificate signature hash"),
+    })
+}
+
+fn pss_digest(algorithm: &[u8], mut offset: usize) -> Result<usize, &'static str> {
+    let Some((0x30, params, _)) = read_der_tlv(algorithm, offset) else {
+        return Ok(256);
+    };
+    offset = 0;
+    while offset < params.len() {
+        let (tag, field, next) =
+            read_der_tlv(params, offset).ok_or("invalid RSA-PSS parameters")?;
+        offset = next;
+        if tag != 0xa0 {
+            continue;
+        }
+        let (0x30, hash_algorithm, _) =
+            read_der_tlv(field, 0).ok_or("invalid RSA-PSS hash algorithm")?
+        else {
+            return Err("invalid RSA-PSS hash algorithm");
+        };
+        let (0x06, oid, _) = read_der_tlv(hash_algorithm, 0).ok_or("invalid RSA-PSS hash OID")?
+        else {
+            return Err("invalid RSA-PSS hash OID");
+        };
+        return match oid {
+            [0x2b, 0x0e, 0x03, 0x02, 0x1a]
+            | [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01] => Ok(256),
+            [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02] => Ok(384),
+            [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03] => Ok(512),
+            _ => Err("unsupported RSA-PSS hash algorithm"),
+        };
+    }
+    Ok(256)
+}
+
+fn read_der_tlv(input: &[u8], offset: usize) -> Option<(u8, &[u8], usize)> {
+    let tag = *input.get(offset)?;
+    let first_length = *input.get(offset.checked_add(1)?)?;
+    let mut cursor = offset + 2;
+    let length = if first_length & 0x80 == 0 {
+        first_length as usize
+    } else {
+        let length_bytes = (first_length & 0x7f) as usize;
+        if length_bytes == 0 || length_bytes > std::mem::size_of::<usize>() {
+            return None;
+        }
+        let mut length = 0usize;
+        for byte in input.get(cursor..cursor.checked_add(length_bytes)?)? {
+            length = length.checked_mul(256)?.checked_add(*byte as usize)?;
+        }
+        cursor += length_bytes;
+        length
+    };
+    let end = cursor.checked_add(length)?;
+    Some((tag, input.get(cursor..end)?, end))
 }
 
 // nonce is a sequence of random printable bytes
