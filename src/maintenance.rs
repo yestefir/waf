@@ -67,7 +67,7 @@ impl Default for Config {
 }
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default)]
 pub struct State {
     pub enabled: bool,
     pub version: u64,

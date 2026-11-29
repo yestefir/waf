@@ -104,7 +104,8 @@ struct PageRequest {
 
 #[derive(Deserialize)]
 struct Authorize {
-    access_token: String,
+    #[serde(default)]
+    access_token: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -181,7 +182,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
             let store = service.clone();
             async move {
                 store
-                    .set(input(value)?)
+                    .set(input::<Option<State>>(value)?.unwrap_or_default())
                     .await
                     .map_err(|error| match error {
                         SetError::Stale => Status::failed_precondition("stale maintenance version"),
@@ -204,9 +205,14 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
         host.handle("maintenance.authorize", move |value| {
             let store = service.clone();
             async move {
-                let request: Authorize = input(value)?;
+                let request =
+                    input::<Option<Authorize>>(value)?.unwrap_or(Authorize { access_token: None });
                 let result = match &store.authorizer {
-                    Some(authorizer) => authorizer.authorize_token(&request.access_token).await,
+                    Some(authorizer) => {
+                        authorizer
+                            .authorize_token(request.access_token.as_deref().unwrap_or_default())
+                            .await
+                    }
                     None => Arc::default(),
                 };
                 serde_json::to_value(Access {
