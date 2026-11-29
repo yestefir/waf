@@ -240,6 +240,9 @@ pub fn go_regex_error(pattern: &str, error: regex::Error) -> String {
             .map(|(offset, expression)| (offset, "invalid character class range", expression)),
         invalid_go_capture_name(pattern)
             .map(|(offset, expression)| (offset, "invalid named capture", expression)),
+        invalid_go_inline_flags(pattern)
+            .map(|(offset, expression)| (offset, "invalid or unsupported Perl syntax", expression)),
+        invalid_go_escape(pattern).map(|(offset, code, expression)| (offset, code, expression)),
     ]
     .into_iter()
     .flatten()
@@ -479,6 +482,161 @@ fn invalid_go_capture_name(pattern: &str) -> Option<(usize, String)> {
                     return Some((index, chars[index..=name_end].iter().collect()));
                 }
             }
+        }
+        if chars[index] == '[' {
+            if in_class && chars.get(index + 1) == Some(&':') {
+                in_posix_class = true;
+            } else if !in_class {
+                in_class = true;
+                class_first = true;
+            }
+        } else if chars[index] == ']' {
+            if in_posix_class && previous_unescaped == Some(':') {
+                in_posix_class = false;
+                class_first = false;
+            } else if in_class && class_first {
+                class_first = false;
+            } else if in_class {
+                in_class = false;
+                class_first = false;
+            }
+        }
+        if in_class && !(class_first && chars[index] == '^') {
+            class_first = false;
+        }
+        previous_unescaped = Some(chars[index]);
+        index += 1;
+    }
+    None
+}
+
+fn invalid_go_inline_flags(pattern: &str) -> Option<(usize, String)> {
+    let chars = pattern.chars().collect::<Vec<_>>();
+    let mut index = 0;
+    let mut in_class = false;
+    let mut in_posix_class = false;
+    let mut previous_unescaped = None;
+    while index < chars.len() {
+        if chars[index] == '\\' {
+            if chars.get(index + 1) == Some(&'Q') && !in_class {
+                index += 2;
+                while index < chars.len() {
+                    if chars[index] == '\\' && chars.get(index + 1) == Some(&'E') {
+                        index += 2;
+                        break;
+                    }
+                    index += 1;
+                }
+                previous_unescaped = None;
+                continue;
+            }
+            index += 2;
+            previous_unescaped = None;
+            continue;
+        }
+        if !in_class && chars[index] == '(' && chars.get(index + 1) == Some(&'?') {
+            let named_capture = (chars.get(index + 2) == Some(&'P')
+                && chars.get(index + 3) == Some(&'<')
+                && chars.len() > index + 4)
+                || (chars.get(index + 2) == Some(&'<') && chars.len() > index + 3);
+            if named_capture {
+                if let Some(name_end) = chars[index..].iter().position(|&ch| ch == '>') {
+                    index += name_end + 1;
+                    previous_unescaped = None;
+                    continue;
+                }
+                return None;
+            }
+            let mut cursor = index + 2;
+            let mut negated = false;
+            let mut saw_flag = false;
+            while cursor < chars.len() {
+                match chars[cursor] {
+                    'i' | 'm' | 's' | 'U' => {
+                        saw_flag = true;
+                        cursor += 1;
+                    }
+                    '-' if !negated => {
+                        negated = true;
+                        saw_flag = false;
+                        cursor += 1;
+                    }
+                    ':' | ')' if !negated || saw_flag => break,
+                    _ => return Some((index, chars[index..=cursor].iter().collect())),
+                }
+            }
+            if cursor == chars.len() || negated && !saw_flag {
+                let end = (cursor + 1).min(chars.len());
+                return Some((index, chars[index..end].iter().collect()));
+            }
+            index = cursor + 1;
+            previous_unescaped = None;
+            continue;
+        }
+        if chars[index] == '[' {
+            if in_class && chars.get(index + 1) == Some(&':') {
+                in_posix_class = true;
+            } else if !in_class {
+                in_class = true;
+            }
+        } else if chars[index] == ']' {
+            if in_posix_class && previous_unescaped == Some(':') {
+                in_posix_class = false;
+            } else if in_class {
+                in_class = false;
+            }
+        }
+        previous_unescaped = Some(chars[index]);
+        index += 1;
+    }
+    None
+}
+
+fn invalid_go_escape(pattern: &str) -> Option<(usize, &'static str, String)> {
+    let chars = pattern.chars().collect::<Vec<_>>();
+    let mut index = 0;
+    let mut in_class = false;
+    let mut in_posix_class = false;
+    let mut class_first = false;
+    let mut previous_unescaped = None;
+    while index < chars.len() {
+        if chars[index] == '\\' {
+            let Some(&escaped) = chars.get(index + 1) else {
+                return Some((
+                    index,
+                    "trailing backslash at end of expression",
+                    String::new(),
+                ));
+            };
+            if escaped == 'Q' && !in_class {
+                index += 2;
+                while index < chars.len() {
+                    if chars[index] == '\\' && chars.get(index + 1) == Some(&'E') {
+                        index += 2;
+                        break;
+                    }
+                    index += 1;
+                }
+                previous_unescaped = None;
+                continue;
+            }
+            if matches!(escaped, 'u' | 'U')
+                || in_class && matches!(escaped, 'Q' | 'b')
+                || matches!(escaped, '8' | '9')
+                || matches!(escaped, '1'..='7')
+                    && !chars
+                        .get(index + 2)
+                        .is_some_and(|ch| matches!(ch, '0'..='7'))
+            {
+                return Some((
+                    index,
+                    "invalid escape sequence",
+                    chars[index..(index + 2).min(chars.len())].iter().collect(),
+                ));
+            }
+            index += 2;
+            previous_unescaped = None;
+            continue;
         }
         if chars[index] == '[' {
             if in_class && chars.get(index + 1) == Some(&':') {
