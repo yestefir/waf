@@ -9,8 +9,8 @@ use std::{
     time::Duration,
 };
 
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde::{Deserialize, Deserializer, de::IgnoredAny};
+use serde_json::{Value, json, value::RawValue};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tonic::Status;
 use waf::{
@@ -42,14 +42,94 @@ impl Default for Config {
     }
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default)]
 struct AssertionRequest {
     ip: String,
 }
 
-#[derive(Default, Deserialize)]
+impl<'de> Deserialize<'de> for AssertionRequest {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct RequestVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for RequestVisitor {
+            type Value = AssertionRequest;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("an identity assertion request")
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(AssertionRequest::default())
+            }
+
+            fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+            where
+                M: serde::de::MapAccess<'de>,
+            {
+                let mut request = AssertionRequest::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    if key.eq_ignore_ascii_case("ip") {
+                        if let Some(value) = map.next_value::<Option<String>>()? {
+                            request.ip = value;
+                        }
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(request)
+            }
+        }
+
+        deserializer.deserialize_any(RequestVisitor)
+    }
+}
+
+#[derive(Default)]
 struct VerifyRequest {
     token: String,
+}
+
+impl<'de> Deserialize<'de> for VerifyRequest {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct RequestVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for RequestVisitor {
+            type Value = VerifyRequest;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("an identity verification request")
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(VerifyRequest::default())
+            }
+
+            fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+            where
+                M: serde::de::MapAccess<'de>,
+            {
+                let mut request = VerifyRequest::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    if key.eq_ignore_ascii_case("token") {
+                        if let Some(value) = map.next_value::<Option<String>>()? {
+                            request.token = value;
+                        }
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(request)
+            }
+        }
+
+        deserializer.deserialize_any(RequestVisitor)
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -137,21 +217,20 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
             last_warning: AtomicI64::new(0),
         });
         let asserting = service.clone();
-        host.handle_with_context("identity.assert", move |context, value| {
+        host.handle_raw_with_context("identity.assert", move |context, input| {
             let service = asserting.clone();
-            async move { assertion(&service, &context, value).await }
+            async move { assertion(&service, &context, input).await }
         })?;
         let verifying = service.clone();
-        host.handle("identity.verify", move |value| {
+        host.handle_raw("identity.verify", move |input| {
             let service = verifying.clone();
             async move {
-                let request: VerifyRequest = serde_json::from_value(value).map_err(|_| {
-                    Status::invalid_argument("invalid identity verification request")
-                })?;
+                let request: VerifyRequest = serde_json::from_str(input.get())
+                    .map_err(|error| Status::unknown(error.to_string()))?;
                 let claims = service
                     .signer
                     .verify_at(&request.token, OffsetDateTime::now_utc(), service.max_skew)
-                    .map_err(Status::unauthenticated)?;
+                    .map_err(Status::unknown)?;
                 serde_json::to_value(claims)
                     .map_err(|_| Status::internal("identity claims unavailable"))
             }
@@ -188,14 +267,14 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
 async fn assertion(
     service: &Service,
     context: &CallContext,
-    value: Value,
+    input: Box<RawValue>,
 ) -> Result<Value, Status> {
-    let request: AssertionRequest = serde_json::from_value(value)
-        .map_err(|_| Status::invalid_argument("invalid identity assertion request"))?;
+    let request: AssertionRequest =
+        serde_json::from_str(input.get()).map_err(|error| Status::unknown(error.to_string()))?;
     let ip = request
         .ip
         .parse::<IpAddr>()
-        .map_err(|_| Status::invalid_argument("invalid IP"))?
+        .map_err(|_| Status::unknown("invalid IP"))?
         .to_canonical();
     let mut claims = Claims::new(ip);
     let (geoip, postgres) = {
@@ -216,7 +295,7 @@ async fn assertion(
             .await
             .and_then(|value| {
                 serde_json::from_value::<GeoLookup>(value)
-                    .map_err(|_| Status::invalid_argument("invalid GeoIP response"))
+                    .map_err(|_| Status::unknown("invalid GeoIP response"))
             })
             .and_then(validate_geo);
         match result {
@@ -248,11 +327,11 @@ async fn assertion(
             .await
             .and_then(|value| {
                 serde_json::from_value::<VisitorTouch>(value)
-                    .map_err(|_| Status::invalid_argument("missing first-seen record"))
+                    .map_err(|_| Status::unknown("missing first-seen record"))
             })
             .and_then(|result| {
                 OffsetDateTime::parse(&result.first_seen, &Rfc3339)
-                    .map_err(|_| Status::invalid_argument("invalid first-seen record"))
+                    .map_err(|_| Status::unknown("invalid first-seen record"))
             });
         match result {
             Ok(first_seen) => {
@@ -282,14 +361,14 @@ fn validate_geo(result: GeoLookup) -> Result<GeoLookup, Status> {
                 || result.info.lat.abs() > 90.0
                 || result.info.lon.abs() > 180.0)
     {
-        return Err(Status::invalid_argument("invalid GeoIP response"));
+        return Err(Status::unknown("invalid GeoIP response"));
     }
     Ok(result)
 }
 
 fn dependency_failure(service: &Service, dependency: &str, error: Status) -> Result<(), Status> {
     if !service.dependency_errors_omit {
-        return Err(Status::unavailable(format!("{dependency} unavailable")));
+        return Err(error);
     }
     let now = OffsetDateTime::now_utc().unix_timestamp();
     let previous = service.last_warning.swap(now, Ordering::Relaxed);
