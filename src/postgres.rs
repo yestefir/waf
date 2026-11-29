@@ -702,10 +702,12 @@ impl Database {
     }
 
     pub async fn ping(&self) -> bool {
-        let Ok(mut connection) = self.pool.acquire().await else {
-            return false;
-        };
-        sqlx::Connection::ping(&mut *connection).await.is_ok()
+        self.ping_result().await.is_ok()
+    }
+
+    pub async fn ping_result(&self) -> Result<(), sqlx::Error> {
+        let mut connection = self.pool.acquire().await?;
+        sqlx::Connection::ping(&mut *connection).await
     }
 
     pub async fn history(&self, filter: &Filter) -> Result<Vec<Value>, sqlx::Error> {
@@ -1271,9 +1273,9 @@ impl Database {
                 let _ = startup.send(Err("PostgreSQL startup cancelled".to_owned()));
                 return;
             }
-            result = time::timeout(Duration::from_secs(10), self.ping()) => match result {
-                Ok(true) => Ok(()),
-                Ok(false) => Err("PostgreSQL connection failed".to_owned()),
+            result = time::timeout(Duration::from_secs(10), self.ping_result()) => match result {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(error)) => Err(error.to_string()),
                 Err(_) => Err("PostgreSQL connection timed out".to_owned()),
             }
         };

@@ -172,3 +172,4 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 - SDK `handle`/`handle_with_context` ve `challenge-agear` JSON handler decode hataları, Go handler’larının plain error dönüşü gibi `Unknown` gRPC koduyla dönüyor.
 - `maintenance` RPC’lerinde istek/URI decode, state unavailable ve stale-version hataları Go plain handler error sözleşmesi gibi `Unknown` koduna hizalandı.
 - PostgreSQL connection ping ve migration hazırlığı Go setup’ı gibi bootstrap/listener öncesindeki SDK preflight’ında bekleniyor; başlangıç hataları Go plain error gibi `Unknown` dönüyor ve başarısız preflight writer task’ini kapatıyor.
+- PostgreSQL startup ping hatası artık generic “connection failed” yerine SQLx bağlantı/ping hata ayrıntısını taşıyor; status RPC’si Go gibi yalnızca bool readiness sonucu kullanıyor.
