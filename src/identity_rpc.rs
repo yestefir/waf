@@ -278,7 +278,7 @@ async fn assertion(
     };
     if let Some(geoip) = geoip {
         let result = geoip
-            .call_with_caller_context::<_, Value>(context, "geo.lookup", json!({"ip":claims.ip}))
+            .call_with_context::<_, Value>(context, "geo.lookup", json!({"ip":claims.ip}))
             .await
             .and_then(|value| {
                 serde_json::from_value::<GeoLookup>(value)
@@ -300,7 +300,7 @@ async fn assertion(
     }
     if let Some(postgres) = postgres {
         let result = postgres
-            .call_with_caller_context::<_, Value>(
+            .call_with_context::<_, Value>(
                 context,
                 "postgres.visitors.touch",
                 json!({"ip":claims.ip}),
