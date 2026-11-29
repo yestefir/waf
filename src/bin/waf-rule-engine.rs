@@ -187,6 +187,14 @@ impl RuleEngine {
         if body.len() > self.max_inspect_bytes {
             return Err(Status::unknown("inspection sample exceeds limit"));
         }
+        if request
+            .client_ip
+            .as_deref()
+            .and_then(|address| address.parse::<IpAddr>().ok())
+            .is_none()
+        {
+            return Err(Status::unknown("valid client_ip required"));
+        }
         let current = self.snapshot.load_full();
         if matches!(phase, Phase::Response) {
             let scope = Scope::decoded(&current.categories, &self.exclusions, "", &request.uri);
@@ -319,8 +327,9 @@ impl RuleEngine {
 #[derive(Deserialize)]
 struct Inspection {
     #[serde(rename = "client_ip")]
-    _client_ip: IpAddr,
+    client_ip: Option<String>,
     method: Option<String>,
+    #[serde(default)]
     uri: String,
     header: Option<HashMap<String, Option<Vec<Option<String>>>>>,
     body: Option<String>,
