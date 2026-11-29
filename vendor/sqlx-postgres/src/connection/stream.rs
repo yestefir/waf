@@ -9,7 +9,7 @@ use crate::message::{
     ParameterStatus, ReceivedMessage,
 };
 use crate::net::{self, BufferedSocket, Socket};
-use crate::{PgConnectOptions, PgDatabaseError, PgSeverity};
+use crate::{PgConnectOptions, PgDatabaseError, PgSeverity, PgSslMode};
 use futures_channel::mpsc::UnboundedSender;
 use futures_util::SinkExt;
 use log::Level;
@@ -41,21 +41,34 @@ pub struct PgStream {
 
 impl PgStream {
     pub(super) async fn connect(options: &PgConnectOptions) -> Result<Self, Error> {
-        let socket_result = match options.make_socket_path() {
-            Some(ref path) => net::connect_uds(path, MaybeUpgradeTls(options)).await?,
-            None => {
-                net::connect_tcp(
-                    options
-                        .hostaddr
-                        .map_or_else(|| (&options.host).into(), Into::into),
-                    options.port,
-                    MaybeUpgradeTls(options),
-                )
-                .await?
-            }
-        };
+        let mut plain_options = None;
+        let socket = loop {
+            let attempt_options = plain_options.as_ref().unwrap_or(options);
+            let socket_result = match attempt_options.make_socket_path() {
+                Some(ref path) => {
+                    net::connect_uds(path, MaybeUpgradeTls(attempt_options)).await?
+                }
+                None => {
+                    net::connect_tcp(
+                        attempt_options
+                            .hostaddr
+                            .map_or_else(|| (&attempt_options.host).into(), Into::into),
+                        attempt_options.port,
+                        MaybeUpgradeTls(attempt_options),
+                    )
+                    .await?
+                }
+            };
 
-        let socket = socket_result?;
+            let (socket, reconnect_plain) = socket_result?;
+            if reconnect_plain {
+                let mut plain = options.clone();
+                plain.ssl_options.ssl_mode = PgSslMode::Disable;
+                plain_options = Some(plain);
+                continue;
+            }
+            break socket;
+        };
 
         Ok(Self {
             inner: BufferedSocket::new(socket),

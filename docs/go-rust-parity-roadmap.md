@@ -90,6 +90,6 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 - PostgreSQL boş olmayan, geçersiz `PGSSLMODE` env değerini Go pgx gibi reddediyor; URL veya service-file `sslmode` değeri env'i gölgeler.
 - PostgreSQL `options` parametresinde URL/service-file değeri `PGOPTIONS` env varsayılanını gölgeler; tekrarlanan URL değerlerinde son değer kullanılır.
 - PostgreSQL `sslmode=allow`, Go pgx gibi önce TLS'siz bağlantıyı dener; bağlantı başarısızsa TLS ile tekrar dener ve kimlik doğrulama, bulunmayan veritabanı ve yetki SQLSTATE'lerinde fallback yapmaz.
-- PostgreSQL `sslmode=prefer`, TLS bağlantısı kurulamazsa Go pgx gibi yeni bir TLS'siz bağlantı dener; kimlik doğrulama, bulunmayan veritabanı ve yetki SQLSTATE'lerinde fallback yapmaz.
+- PostgreSQL `sslmode=prefer`, sunucu TLS'yi reddederse veya TLS el sıkışması başarısızsa yeni bir TLS'siz bağlantı dener; kimlik doğrulama, bulunmayan veritabanı ve yetki SQLSTATE'lerinde fallback yapmaz.
 - PostgreSQL `connect_timeout` URL/env/service-file önceliğiyle ayrıştırılıyor; DNS sonuçları sıralı ayrı adaylara açılıyor ve timeout her IP bağlantısı ile target doğrulamasına ayrı uygulanıyor. Havuz kuyruğu sınırından ayrıdır, başlangıç toplamı Go modülündeki 10 saniyedir.
 - Derleme ve Clippy yerel statik kanıt sağlar; davranış eşitliği için yeterli değildir.

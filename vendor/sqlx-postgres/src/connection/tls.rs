@@ -10,7 +10,7 @@ use crate::{PgConnectOptions, PgSslMode};
 pub struct MaybeUpgradeTls<'a>(pub &'a PgConnectOptions);
 
 impl WithSocket for MaybeUpgradeTls<'_> {
-    type Output = crate::Result<Box<dyn Socket>>;
+    type Output = crate::Result<(Box<dyn Socket>, bool)>;
 
     async fn with_socket<S: Socket>(self, socket: S) -> Self::Output {
         maybe_upgrade(socket, self.0).await
@@ -20,20 +20,19 @@ impl WithSocket for MaybeUpgradeTls<'_> {
 async fn maybe_upgrade<S: Socket>(
     mut socket: S,
     options: &PgConnectOptions,
-) -> Result<Box<dyn Socket>, Error> {
+) -> Result<(Box<dyn Socket>, bool), Error> {
     // https://www.postgresql.org/docs/12/libpq-ssl.html#LIBPQ-SSL-SSLMODE-STATEMENTS
     match options.ssl_options.ssl_mode {
-        // FIXME: Implement ALLOW
-        PgSslMode::Allow | PgSslMode::Disable => return Ok(Box::new(socket)),
+        PgSslMode::Allow | PgSslMode::Disable => return Ok((Box::new(socket), false)),
 
         PgSslMode::Prefer => {
             if !tls::available() {
-                return Ok(Box::new(socket));
+                return Ok((Box::new(socket), false));
             }
 
             // try upgrade, but its okay if we fail
             if !request_upgrade(&mut socket, options).await? {
-                return Ok(Box::new(socket));
+                return Ok((Box::new(socket), true));
             }
         }
 
@@ -71,7 +70,9 @@ async fn maybe_upgrade<S: Socket>(
             .get_or_init(|| connector)
     };
 
-    tls::handshake(socket, options.host.stripped(), connector, SocketIntoBox).await
+    tls::handshake(socket, options.host.stripped(), connector, SocketIntoBox)
+        .await
+        .map(|socket| (socket, false))
 }
 
 async fn request_upgrade(
