@@ -503,19 +503,20 @@ impl Host {
         let service = RuntimeServer::new(self.clone())
             .max_decoding_message_size(MAX_MESSAGE)
             .max_encoding_message_size(MAX_MESSAGE);
-        let result = Server::builder()
-            .add_service(InterceptedService::new(service, authenticate))
-            .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
-                tokio::select! {
-                    () = shutdown.cancelled() => {},
-                    () = self.0.failure.cancelled() => {},
-                }
-                let _ = self.stop().await;
-            })
-            .await;
+        let mut server = Box::pin(
+            Server::builder()
+                .add_service(InterceptedService::new(service, authenticate))
+                .serve_with_incoming(TcpListenerStream::new(listener)),
+        );
+        let (result, failed) = tokio::select! {
+            result = &mut server => (result, false),
+            () = shutdown.cancelled() => (Ok(()), false),
+            () = self.0.failure.cancelled() => (Ok(()), true),
+        };
+        drop(server);
         let stop = self.stop().await;
         result?;
-        if self.0.failure.is_cancelled() {
+        if failed {
             let message = self
                 .0
                 .failure_reason
