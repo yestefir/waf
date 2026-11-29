@@ -5,6 +5,7 @@ use std::{
         Arc, Mutex, RwLock,
         atomic::{AtomicI64, AtomicU64, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize};
@@ -480,12 +481,12 @@ struct Monitor {
     buckets: Vec<Bucket>,
     state: Mutex<MonitorState>,
     next_eval: AtomicI64,
+    started: Instant,
 }
 
 struct MonitorState {
     offenders: Vec<HashSet<String>>,
-    started: i64,
-    last_high: i64,
+    last_high: Instant,
     attack_start: i64,
     gear: usize,
     baseline: f64,
@@ -498,6 +499,7 @@ struct MonitorState {
 impl Monitor {
     fn new(now: i64, config: &Config) -> Self {
         let bucket_count = usize::try_from(config.window_seconds / 5 + 1).unwrap_or(1);
+        let started = Instant::now();
         Self {
             buckets: (0..bucket_count)
                 .map(|_| Bucket {
@@ -508,8 +510,7 @@ impl Monitor {
                 .collect(),
             state: Mutex::new(MonitorState {
                 offenders: (0..bucket_count).map(|_| HashSet::new()).collect(),
-                started: now,
-                last_high: now,
+                last_high: started,
                 attack_start: 0,
                 gear: 0,
                 baseline: 0.0,
@@ -519,10 +520,22 @@ impl Monitor {
                 window: Window::default(),
             }),
             next_eval: AtomicI64::new(now),
+            started,
         }
     }
 
     fn record(&self, now: i64, blocked: bool, offender: Option<&str>, config: &Config) {
+        self.record_at(now, Instant::now(), blocked, offender, config);
+    }
+
+    fn record_at(
+        &self,
+        now: i64,
+        monotonic: Instant,
+        blocked: bool,
+        offender: Option<&str>,
+        config: &Config,
+    ) {
         let epoch = now.div_euclid(BUCKET_NS);
         let index = epoch.rem_euclid(self.buckets.len() as i64) as usize;
         let bucket = &self.buckets[index];
@@ -548,10 +561,14 @@ impl Monitor {
                 }
             }
         }
-        self.evaluate(now, config);
+        self.evaluate_at(now, monotonic, config);
     }
 
     fn evaluate(&self, now: i64, config: &Config) {
+        self.evaluate_at(now, Instant::now(), config);
+    }
+
+    fn evaluate_at(&self, now: i64, monotonic: Instant, config: &Config) {
         if now < self.next_eval.load(Ordering::SeqCst) {
             return;
         }
@@ -561,12 +578,19 @@ impl Monitor {
         }
         self.next_eval
             .store(now + config.eval_interval_ms * 1_000_000, Ordering::SeqCst);
-        state.evaluate(now, &self.buckets, config);
+        state.evaluate(now, monotonic, self.started, &self.buckets, config);
     }
 }
 
 impl MonitorState {
-    fn evaluate(&mut self, now: i64, buckets: &[Bucket], config: &Config) {
+    fn evaluate(
+        &mut self,
+        now: i64,
+        monotonic: Instant,
+        started: Instant,
+        buckets: &[Bucket],
+        config: &Config,
+    ) {
         let mut window = Window::default();
         let mut offenders = HashSet::new();
         let current_epoch = now.div_euclid(BUCKET_NS);
@@ -581,9 +605,12 @@ impl MonitorState {
             offenders.extend(self.offenders[index].iter().cloned());
         }
         window.offenders = offenders.len();
-        let elapsed =
-            (now - self.started).clamp(1_000_000_000, config.window_seconds * 1_000_000_000);
-        window.rps = window.total as f64 * 1_000_000_000.0 / elapsed as f64;
+        let elapsed = monotonic
+            .saturating_duration_since(started)
+            .min(Duration::from_secs(config.window_seconds as u64))
+            .as_secs_f64()
+            .max(1.0);
+        window.rps = window.total as f64 / elapsed;
         let ratio = window.blocked as f64 / window.total.max(1) as f64;
         let mut raw = 0;
         let mut reason = String::new();
@@ -627,7 +654,10 @@ impl MonitorState {
                 reason = candidate;
             }
         }
-        if raw == 0 && self.gear == 0 && now - self.started >= config.window_seconds * 1_000_000_000
+        if raw == 0
+            && self.gear == 0
+            && monotonic.saturating_duration_since(started)
+                >= Duration::from_secs(config.window_seconds as u64)
         {
             self.baseline = if self.evals == 0 {
                 window.rps
@@ -642,15 +672,17 @@ impl MonitorState {
                 self.attack_start = now;
             }
             self.gear = raw;
-            self.last_high = now;
+            self.last_high = monotonic;
             self.escalations += 1;
             self.reason = reason;
         } else if raw == self.gear && raw > 0 {
-            self.last_high = now;
-        } else if raw < self.gear && now - self.last_high >= config.cooldown_seconds * 1_000_000_000
+            self.last_high = monotonic;
+        } else if raw < self.gear
+            && monotonic.saturating_duration_since(self.last_high)
+                >= Duration::from_secs(config.cooldown_seconds as u64)
         {
             self.gear -= 1;
-            self.last_high = now;
+            self.last_high = monotonic;
             if self.gear == 0 {
                 self.attack_start = 0;
                 self.reason.clear();
@@ -706,14 +738,21 @@ mod tests {
             ..Config::default()
         };
         let monitor = Monitor::new(0, &config);
+        let start = monitor.started;
         for now in (0..7_000_000_000).step_by(config.eval_interval_ms as usize * 1_000_000) {
-            monitor.evaluate(now, &config);
+            monitor.evaluate_at(now, start + Duration::from_nanos(now as u64), &config);
         }
         assert!(monitor.state.lock().expect("adaptive site").evals >= WARMUP);
         for _ in 0..120 {
-            monitor.record(7_000_000_000, false, None, &config);
+            monitor.record_at(
+                7_000_000_000,
+                start + Duration::from_secs(7),
+                false,
+                None,
+                &config,
+            );
         }
-        monitor.evaluate(7_100_000_000, &config);
+        monitor.evaluate_at(7_100_000_000, start + Duration::from_millis(7_100), &config);
         let state = monitor.state.lock().expect("adaptive site");
         assert_eq!(state.gear, 3);
         assert_eq!(state.window.blocked, 0);
