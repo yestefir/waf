@@ -582,24 +582,38 @@ impl Database {
             .collect()
     }
 
-    pub async fn stats(&self) -> Result<Stats, sqlx::Error> {
+    pub async fn event_stats(
+        &self,
+    ) -> Result<(i64, std::collections::BTreeMap<String, i64>), sqlx::Error> {
         let pool = self.migrated_pool()?;
-        let (requests, Json(categories)) = time::timeout(
+        let rows = time::timeout(
             QUERY_TIMEOUT,
-            sqlx::query_as::<_, (i64, Json<std::collections::BTreeMap<String, u64>>)>(
-                "SELECT total_requests,
-                        (SELECT COALESCE(jsonb_object_agg(category, event_count), '{}'::jsonb)
-                         FROM waf_event_stats)
-                 FROM waf_request_stats WHERE id",
+            sqlx::query_as::<_, (String, i64)>(
+                "SELECT category, event_count FROM waf_event_stats ORDER BY category",
             )
-            .fetch_one(pool),
+            .fetch_all(pool),
         )
         .await
         .map_err(|_| sqlx::Error::PoolTimedOut)??;
+        let mut total = 0_i64;
+        let mut by_category = std::collections::BTreeMap::new();
+        for (category, count) in rows {
+            total = total.wrapping_add(count);
+            by_category.insert(category, count);
+        }
+        Ok((total, by_category))
+    }
+
+    pub async fn stats(&self) -> Result<Stats, sqlx::Error> {
+        let total_requests = self.request_stats().await?;
+        let (total_events, categories) = self.event_stats().await?;
         Ok(Stats {
-            total_requests: requests.max(0) as u64,
-            total_events: categories.values().sum(),
-            by_category: categories,
+            total_requests,
+            total_events: total_events.max(0) as u64,
+            by_category: categories
+                .into_iter()
+                .map(|(category, count)| (category, count.max(0) as u64))
+                .collect(),
         })
     }
 

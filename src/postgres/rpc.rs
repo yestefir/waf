@@ -589,8 +589,8 @@ async fn call(
         }
         "postgres.requests.stats" => Ok(json!(db.request_stats().await.map_err(internal)?)),
         "postgres.events.stats" => {
-            let stats = db.stats().await.map_err(internal)?;
-            Ok(json!({"TotalEvents":stats.total_events,"ByCategory":stats.by_category}))
+            let (total_events, by_category) = db.event_stats().await.map_err(internal)?;
+            Ok(json!({"TotalEvents":total_events,"ByCategory":by_category}))
         }
         "postgres.events.history" => {
             let filter = crate::events::Filter {
