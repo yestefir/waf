@@ -32,7 +32,7 @@ const METHODS: [&str; 5] = [
     "reputation.bans.add",
     "reputation.bans.remove",
 ];
-const TIMEOUT: Duration = Duration::from_secs(2);
+const BAN_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 pub struct Peer {
@@ -79,7 +79,7 @@ impl Peer {
                 json!({
                     "ip": ip, "reason": reason, "hours": hours,
                 }),
-                TIMEOUT,
+                BAN_WRITE_TIMEOUT,
             )
             .await?;
         Ok(())
@@ -87,7 +87,11 @@ impl Peer {
 
     pub async fn remove(&self, ip: IpAddr) -> Result<(), Status> {
         self.client
-            .call_with_timeout::<_, Value>("reputation.bans.remove", json!({"ip": ip}), TIMEOUT)
+            .call_with_timeout::<_, Value>(
+                "reputation.bans.remove",
+                json!({"ip": ip}),
+                BAN_WRITE_TIMEOUT,
+            )
             .await?;
         Ok(())
     }
