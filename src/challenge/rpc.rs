@@ -327,7 +327,7 @@ async fn check_redis(redis: &Client) -> Result<(), Status> {
     }
     let reply: Reply = redis.call_with_timeout("redis.status", (), TIMEOUT).await?;
     if !reply.ready {
-        return Err(Status::unknown("challenge Redis storage is not ready"));
+        return Err(Status::unknown("Redis service not ready"));
     }
     Ok(())
 }
@@ -339,9 +339,39 @@ async fn check_redis_for(redis: &Client, context: &CallContext) -> Result<(), St
     }
     let reply: Reply = peer_call(redis, context, "redis.status", ()).await?;
     if !reply.ready {
-        return Err(Status::unknown("challenge Redis storage is not ready"));
+        return Err(Status::unknown("Redis service not ready"));
     }
     Ok(())
+}
+
+fn storage_error(error: Status) -> Status {
+    let code = match error.code() {
+        tonic::Code::Ok => "OK",
+        tonic::Code::Cancelled => "Canceled",
+        tonic::Code::Unknown => "Unknown",
+        tonic::Code::InvalidArgument => "InvalidArgument",
+        tonic::Code::DeadlineExceeded => "DeadlineExceeded",
+        tonic::Code::NotFound => "NotFound",
+        tonic::Code::AlreadyExists => "AlreadyExists",
+        tonic::Code::PermissionDenied => "PermissionDenied",
+        tonic::Code::ResourceExhausted => "ResourceExhausted",
+        tonic::Code::FailedPrecondition => "FailedPrecondition",
+        tonic::Code::Aborted => "Aborted",
+        tonic::Code::OutOfRange => "OutOfRange",
+        tonic::Code::Unauthenticated => "Unauthenticated",
+        tonic::Code::Internal => "Internal",
+        tonic::Code::Unavailable => "Unavailable",
+        tonic::Code::DataLoss => "DataLoss",
+        tonic::Code::Unimplemented => "Unimplemented",
+    };
+    Status::with_details(
+        error.code(),
+        format!(
+            "shared challenge storage unavailable: rpc error: code = {code} desc = {}",
+            error.message()
+        ),
+        bytes::Bytes::copy_from_slice(error.details()),
+    )
 }
 
 impl Service {
@@ -533,10 +563,21 @@ impl Service {
         }
         if operation == "challenge.check"
             && let Some(redis) = &self.redis
-            && check_redis_for(redis, context).await.is_err()
         {
-            self.challenge.record_storage_error();
-            return Err(Status::unknown("shared challenge storage unavailable"));
+            if let Err(error) = check_redis_for(redis, context).await {
+                self.challenge.record_storage_error();
+                return Err(
+                    if error.code() == tonic::Code::Unknown
+                        && error.message() == "Redis service not ready"
+                    {
+                        Status::unknown(
+                            "shared challenge storage unavailable: Redis service not ready",
+                        )
+                    } else {
+                        storage_error(error)
+                    },
+                );
+            }
         }
         let input = decode_raw::<Option<Call>>(
             raw.as_ref(),
@@ -764,18 +805,17 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                             .call_with_timeout("runtime.status", (), TIMEOUT)
                             .await?;
                         if !status.ready {
-                            return Err(Status::unavailable(
-                                "adaptive challenge module is not ready",
-                            ));
+                            return Err(Status::unknown("challenge-agear not ready"));
                         }
-                    } else if !config.adaptive.enabled
-                        && (!config.always_challenge
-                            || config.sites.values().any(|site| {
-                                site.enabled != Some(false) && site.always_challenge == Some(false)
-                            }))
-                    {
-                        return Err(Status::failed_precondition(
-                            "adaptive-only challenge requires adaptive policy or challenge-agear",
+                    } else if !config.always_challenge {
+                        return Err(Status::unknown(
+                            "adaptive-only challenge requires challenge-agear",
+                        ));
+                    } else if config.sites.values().any(|site| {
+                        site.enabled != Some(false) && site.always_challenge == Some(false)
+                    }) {
+                        return Err(Status::unknown(
+                            "adaptive-only site challenge requires challenge-agear",
                         ));
                     }
                     let challenge = Challenge::build(
