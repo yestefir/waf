@@ -15,7 +15,10 @@ use axum::{
 use futures_util::{Stream, StreamExt, stream};
 use ipnet::IpNet;
 use reqwest::Url;
-use tokio::{sync::Semaphore, time::timeout};
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore},
+    time::timeout,
+};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::warn;
@@ -41,6 +44,9 @@ use crate::{
     websocket::{self, Handshake},
 };
 
+const INSPECTION_MEMORY_UNIT_BYTES: usize = 1024;
+const INSPECTION_MEMORY_MULTIPLIER: usize = 8;
+
 struct SiteRuntime {
     site: Site,
     permits: Arc<Semaphore>,
@@ -55,6 +61,7 @@ pub struct AppState {
     block_empty_user_agent: bool,
     limits: Limits,
     inspection_timeout: Duration,
+    inspection_memory: Arc<Semaphore>,
     upstream_timeout: Duration,
     read_timeout: Option<Duration>,
     ingress_tls: bool,
@@ -107,6 +114,9 @@ impl AppState {
             block_empty_user_agent: cfg.ip_filter.block_empty_user_agent,
             limits: cfg.limits.clone(),
             inspection_timeout: Duration::from_secs(cfg.timeouts.request_body_seconds.max(1)),
+            inspection_memory: Arc::new(Semaphore::new(
+                cfg.limits.max_inspection_memory_bytes / INSPECTION_MEMORY_UNIT_BYTES,
+            )),
             upstream_timeout: Duration::from_secs(cfg.timeouts.upstream_seconds.max(1)),
             read_timeout: duration(cfg.timeouts.read_seconds),
             ingress_tls: cfg.tls.enabled,
@@ -1269,6 +1279,38 @@ pub async fn handle(
             ),
         );
     }
+    let request_inspection_memory = if inspect_body {
+        let buffers_body = boundary.is_some()
+            || requires_full_body_scan
+            || content_length.is_some_and(|length| length <= body_scan_limit as u64)
+            || (content_length.is_none() && structured);
+        let bytes = if buffers_body {
+            content_length
+                .and_then(|length| usize::try_from(length).ok())
+                .unwrap_or(body_scan_limit)
+                .min(body_scan_limit)
+        } else {
+            modules.map_or(256 * 1024, |clients| clients.sample_bytes)
+        };
+        match reserve_inspection_memory(&state, bytes) {
+            Ok(permit) => Some(permit),
+            Err(()) => return inspection_memory_unavailable(&audit),
+        }
+    } else {
+        None
+    };
+    let response_inspection_possible = state.limits.response_inspection_bytes > 0
+        && parts.method != Method::HEAD
+        && !state.paths.skip_response(target_uri.path())
+        && (modules.is_some() || rules.has_response_rules(599, &scope));
+    let response_inspection_memory = if response_inspection_possible {
+        match reserve_inspection_memory(&state, state.limits.response_inspection_bytes) {
+            Ok(permit) => Some(permit),
+            Err(()) => return inspection_memory_unavailable(&audit),
+        }
+    } else {
+        None
+    };
     let mut multipart_buffered = false;
     let mut complete_body_buffered = false;
     if inspect_body && content_length.is_none() && (boundary.is_some() || requires_full_body_scan) {
@@ -1481,7 +1523,12 @@ pub async fn handle(
             "upstream concurrency limit reached",
         );
     };
-    let permits = (permit, upstream_permit);
+    let mut permits = (
+        permit,
+        upstream_permit,
+        request_inspection_memory,
+        response_inspection_memory,
+    );
     let (upstream_input, inspection) = if stream_body {
         let (sender, checked) = body_inspect::channel();
         let skip = CancellationToken::new();
@@ -1641,6 +1688,7 @@ pub async fn handle(
             return error(StatusCode::BAD_REQUEST, "request body could not be read");
         }
     };
+    drop(permits.2.take());
 
     let status = response.status();
     let mut headers = response.headers().clone();
@@ -1678,6 +1726,7 @@ pub async fn handle(
         };
         headers.insert("x-waf-site", site_header(site));
         let stop = state.modules.as_ref().map(|modules| modules.stop_token());
+        drop(permits.3.take());
         let inspector = if allowed_ip {
             None
         } else if let Some(clients) = &state.modules {
@@ -1792,6 +1841,9 @@ pub async fn handle(
                 "upstream response exceeds inspection limit",
             ),
         );
+    }
+    if !inspect_response {
+        drop(permits.3.take());
     }
     let mut upstream_stream = response.bytes_stream();
     let (prefix, remainder) = if inspect_response {
@@ -2105,6 +2157,33 @@ fn request_content_length(headers: &HeaderMap) -> Result<Option<u64>, ()> {
                 .map_err(|_| ())
         })
         .transpose()
+}
+
+fn reserve_inspection_memory(
+    state: &AppState,
+    body_bytes: usize,
+) -> Result<OwnedSemaphorePermit, ()> {
+    let permits = body_bytes
+        .saturating_mul(INSPECTION_MEMORY_MULTIPLIER)
+        .div_ceil(INSPECTION_MEMORY_UNIT_BYTES)
+        .max(1);
+    let permits = u32::try_from(permits).map_err(|_| ())?;
+    state
+        .inspection_memory
+        .clone()
+        .try_acquire_many_owned(permits)
+        .map_err(|_| ())
+}
+
+fn inspection_memory_unavailable(audit: &Audit<'_>) -> Response<Body> {
+    let mut response = error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "WAF inspection capacity exhausted",
+    );
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("2"));
+    blocked(audit, "limit", "inspection-memory-limit", response)
 }
 
 fn body_limit(

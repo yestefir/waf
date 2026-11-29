@@ -292,6 +292,7 @@ pub struct Limits {
     pub chunk_paths: Vec<String>,
     pub max_concurrent_requests: usize,
     pub request_inspection_bytes: usize,
+    pub max_inspection_memory_bytes: usize,
     pub response_inspection_bytes: usize,
 }
 impl Default for Limits {
@@ -307,6 +308,7 @@ impl Default for Limits {
             chunk_paths: vec!["upload/chunk".into(), "chunked/chunk".into()],
             max_concurrent_requests: 1024,
             request_inspection_bytes: 1024 * 1024,
+            max_inspection_memory_bytes: 64 * 1024 * 1024,
             response_inspection_bytes: 512 * 1024,
         }
     }
@@ -625,8 +627,13 @@ impl Config {
             || self.limits.max_action_bytes == 0
             || self.limits.max_concurrent_requests == 0
             || self.limits.max_concurrent_requests > tokio::sync::Semaphore::MAX_PERMITS
+            || self.limits.max_inspection_memory_bytes < 1024
+            || self.limits.max_inspection_memory_bytes.div_ceil(1024)
+                > tokio::sync::Semaphore::MAX_PERMITS as usize
         {
-            return Err("invalid connection/URL/header/body/concurrency limits".into());
+            return Err(
+                "invalid connection/URL/header/body/concurrency/inspection-memory limits".into(),
+            );
         }
         if self.upstream_pool.max_in_flight_per_origin > tokio::sync::Semaphore::MAX_PERMITS
             || self.upstream_pool.dial_timeout_seconds == 0

@@ -107,6 +107,8 @@ duyurur. WebSocket tüneli HTTP/1.1 Upgrade kullanır.
 sınırlar; varsayılanı 2048'dir. Dolu dinleyici yeni bağlantı kabul etmez.
 `limits.max_concurrent_requests` dinleyici başına çalışan istek ve yanıt
 sayısını da sınırlar; kapasite dolduğunda yeni istek 503 ve `Retry-After` alır.
+Gövde ve yanıt incelemeleri süreç genelinde `limits.max_inspection_memory_bytes`
+kotası paylaşır; varsayılan 64 MiB'dir ve kapasite dolduğunda tarama 503 alır.
 `timeouts.idle_seconds`, ilk HTTP isteği gelmeden açık kalan HTTP/2
 bağlantılarına da uygulanır.
 

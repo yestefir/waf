@@ -227,6 +227,7 @@
 - Response inspection artık yanıttan yalnızca sınırlı bir prefix geçirip kalanını atlamıyor; `Content-Length` olmayan yanıtlarda da sınırın hemen sonrasını okuyup gövde yapılandırılmış sınırı aşarsa upstream içeriğini istemciye vermeden `502` ile kesiyor.
 - Saklanan event alanları 512 UTF-8 baytla, kategori istatistikleri 256 anahtarla sınırlandırıldı; ek kategoriler `__other__` kovasına sayılıyor.
 - İncelenen multipart yüklemelerinde dosya adı yanında dosya içeriği de kurallarla taranıyor; quoted-printable çözülüyor, yinelenen/desteklenmeyen parça kodlamaları reddediliyor ve gövde inspection bütçesini aşarsa upload engelleniyor.
+- Eşzamanlı istek ve yanıt incelemeleri süreç genelindeki `max_inspection_memory_bytes` kotasından ağırlıklı izin alıyor; kapasite dolunca yeni tarama 503 ile hızlı reddediliyor.
 - IP çözümlemesi tekrarlı X-Forwarded-For alanlarını sırayla birleştiriyor; çoklu `CF-Connecting-IP` belirsiz sayılıyor ve bu başlık yalnızca yapılandırılmış Cloudflare peer'inden güveniliyor. XFF zincirinde güvenilmeyen hop bulunmazsa istemci IP'si doğrudan peer kabul ediliyor.
 - Crawler doğrulamasında cache 100.000 kayıt, eşzamanlı miss 256 istek, sistem reverse-DNS işi 64 çağrı ve cache TTL 24 saat ile sınırlandırıldı.
 - Shielded yollarda Origin ve Referer ayrı ayrı doğrulanıyor; yinelenen/geçersiz başlıklar reddediliyor. Modüler proxy block/monitor modunu rate-limit, IP-filter ve rule-engine kararlarına uyguluyor; koruma RPC kesintileri her iki modda da kapalı kalıyor.
