@@ -1,16 +1,87 @@
-use serde::{Deserialize, Serialize};
+use std::fmt;
 
-#[derive(Default, Deserialize, Serialize)]
-#[serde(default)]
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{MapAccess, Visitor},
+};
+use serde_json::value::RawValue;
+
+#[derive(Default, Serialize)]
 pub struct Resources {
-    #[serde(deserialize_with = "super::null_i64")]
     pub process_id: i64,
-    #[serde(deserialize_with = "super::null_default")]
     pub cpu_seconds: f64,
-    #[serde(deserialize_with = "super::null_default")]
     pub resident_bytes: u64,
-    #[serde(deserialize_with = "super::null_bool")]
     pub available: bool,
+}
+
+impl<'de> Deserialize<'de> for Resources {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct ResourcesVisitor;
+
+        impl<'de> Visitor<'de> for ResourcesVisitor {
+            type Value = Resources;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a module resources object")
+            }
+
+            fn visit_unit<E>(self) -> Result<Resources, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(Resources::default())
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Resources, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut resources = Resources::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    if key.eq_ignore_ascii_case("process_id") {
+                        decode_field(
+                            map.next_value::<Box<RawValue>>()?.as_ref(),
+                            &mut resources.process_id,
+                        )?;
+                    } else if key.eq_ignore_ascii_case("cpu_seconds") {
+                        decode_field(
+                            map.next_value::<Box<RawValue>>()?.as_ref(),
+                            &mut resources.cpu_seconds,
+                        )?;
+                    } else if key.eq_ignore_ascii_case("resident_bytes") {
+                        decode_field(
+                            map.next_value::<Box<RawValue>>()?.as_ref(),
+                            &mut resources.resident_bytes,
+                        )?;
+                    } else if key.eq_ignore_ascii_case("available") {
+                        decode_field(
+                            map.next_value::<Box<RawValue>>()?.as_ref(),
+                            &mut resources.available,
+                        )?;
+                    } else {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(resources)
+            }
+        }
+
+        deserializer.deserialize_any(ResourcesVisitor)
+    }
+}
+
+fn decode_field<E, T>(raw: &RawValue, value: &mut T) -> Result<(), E>
+where
+    E: serde::de::Error,
+    T: serde::de::DeserializeOwned,
+{
+    if raw.get().trim() != "null" {
+        *value = serde_json::from_str(raw.get()).map_err(E::custom)?;
+    }
+    Ok(())
 }
 
 #[derive(Default)]

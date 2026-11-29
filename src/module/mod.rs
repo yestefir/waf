@@ -798,72 +798,262 @@ where
     Ok(())
 }
 
-fn nullable_map<'de, D, T>(deserializer: D) -> Result<BTreeMap<String, T>, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Deserialize<'de> + Default,
-{
-    Ok(
-        Option::<BTreeMap<String, Option<T>>>::deserialize(deserializer)?
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(key, value)| (key, value.unwrap_or_default()))
-            .collect(),
-    )
-}
-
-#[derive(Default, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Default, Serialize)]
 pub struct Bootstrap {
-    #[serde(deserialize_with = "null_string")]
     pub id: String,
-    #[serde(deserialize_with = "null_i64")]
     pub protocol: i64,
-    #[serde(deserialize_with = "null_string")]
     pub address: String,
 }
 
-#[derive(Default, Serialize, Deserialize)]
-#[serde(default)]
+impl<'de> Deserialize<'de> for Bootstrap {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct BootstrapVisitor;
+
+        impl<'de> Visitor<'de> for BootstrapVisitor {
+            type Value = Bootstrap;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a module bootstrap object")
+            }
+
+            fn visit_unit<E>(self) -> Result<Bootstrap, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(Bootstrap::default())
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Bootstrap, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut bootstrap = Bootstrap::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    if key.eq_ignore_ascii_case("id") {
+                        decode_string_field(
+                            map.next_value::<Box<RawValue>>()?.as_ref(),
+                            &mut bootstrap.id,
+                        )?;
+                    } else if key.eq_ignore_ascii_case("protocol") {
+                        decode_i64_field(
+                            map.next_value::<Box<RawValue>>()?.as_ref(),
+                            &mut bootstrap.protocol,
+                        )?;
+                    } else if key.eq_ignore_ascii_case("address") {
+                        decode_string_field(
+                            map.next_value::<Box<RawValue>>()?.as_ref(),
+                            &mut bootstrap.address,
+                        )?;
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(bootstrap)
+            }
+        }
+
+        deserializer.deserialize_any(BootstrapVisitor)
+    }
+}
+
+#[derive(Default, Serialize)]
 pub struct ModuleStatus {
-    #[serde(deserialize_with = "null_default")]
     pub manifest: Manifest,
-    #[serde(deserialize_with = "null_bool")]
     pub ready: bool,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default)]
+impl<'de> Deserialize<'de> for ModuleStatus {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct StatusVisitor;
+
+        impl<'de> Visitor<'de> for StatusVisitor {
+            type Value = ModuleStatus;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a module status object")
+            }
+
+            fn visit_unit<E>(self) -> Result<ModuleStatus, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(ModuleStatus::default())
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<ModuleStatus, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut status = ModuleStatus::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    if key.eq_ignore_ascii_case("manifest") {
+                        let raw = map.next_value::<Box<RawValue>>()?;
+                        if raw.get().trim() != "null" {
+                            status.manifest = serde_json::from_str(raw.get())
+                                .map_err(serde::de::Error::custom)?;
+                        }
+                    } else if key.eq_ignore_ascii_case("ready") {
+                        decode_bool_field(
+                            map.next_value::<Box<RawValue>>()?.as_ref(),
+                            &mut status.ready,
+                        )?;
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(status)
+            }
+        }
+
+        deserializer.deserialize_any(StatusVisitor)
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct Request {
-    #[serde(deserialize_with = "null_string")]
     pub site: String,
-    #[serde(deserialize_with = "null_string")]
     pub client_ip: String,
-    #[serde(deserialize_with = "null_string")]
     pub method: String,
-    #[serde(deserialize_with = "null_string")]
     pub uri: String,
-    #[serde(
-        deserialize_with = "nullable_map",
-        skip_serializing_if = "BTreeMap::is_empty"
-    )]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub header: BTreeMap<String, Option<Vec<String>>>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default)]
+impl<'de> Deserialize<'de> for Request {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct RequestVisitor;
+
+        impl<'de> Visitor<'de> for RequestVisitor {
+            type Value = Request;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a module request object")
+            }
+
+            fn visit_unit<E>(self) -> Result<Request, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(Request::default())
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Request, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut request = Request::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    if key.eq_ignore_ascii_case("site") {
+                        decode_string_field(
+                            map.next_value::<Box<RawValue>>()?.as_ref(),
+                            &mut request.site,
+                        )?;
+                    } else if key.eq_ignore_ascii_case("client_ip") {
+                        decode_string_field(
+                            map.next_value::<Box<RawValue>>()?.as_ref(),
+                            &mut request.client_ip,
+                        )?;
+                    } else if key.eq_ignore_ascii_case("method") {
+                        decode_string_field(
+                            map.next_value::<Box<RawValue>>()?.as_ref(),
+                            &mut request.method,
+                        )?;
+                    } else if key.eq_ignore_ascii_case("uri") {
+                        decode_string_field(
+                            map.next_value::<Box<RawValue>>()?.as_ref(),
+                            &mut request.uri,
+                        )?;
+                    } else if key.eq_ignore_ascii_case("header") {
+                        decode_request_headers(map.next_value()?, &mut request.header)?;
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(request)
+            }
+        }
+
+        deserializer.deserialize_any(RequestVisitor)
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct Decision {
-    #[serde(deserialize_with = "null_bool")]
     pub allowed: bool,
-    #[serde(deserialize_with = "null_i64", skip_serializing_if = "is_zero_i64")]
+    #[serde(skip_serializing_if = "is_zero_i64")]
     pub status: i64,
-    #[serde(
-        deserialize_with = "null_string",
-        skip_serializing_if = "String::is_empty"
-    )]
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub reason: String,
-    #[serde(deserialize_with = "null_i64", skip_serializing_if = "is_zero_i64")]
+    #[serde(skip_serializing_if = "is_zero_i64")]
     pub retry_after: i64,
+}
+
+impl<'de> Deserialize<'de> for Decision {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct DecisionVisitor;
+
+        impl<'de> Visitor<'de> for DecisionVisitor {
+            type Value = Decision;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a module decision object")
+            }
+
+            fn visit_unit<E>(self) -> Result<Decision, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(Decision::default())
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Decision, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut decision = Decision::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    if key.eq_ignore_ascii_case("allowed") {
+                        decode_bool_field(
+                            map.next_value::<Box<RawValue>>()?.as_ref(),
+                            &mut decision.allowed,
+                        )?;
+                    } else if key.eq_ignore_ascii_case("status") {
+                        decode_i64_field(
+                            map.next_value::<Box<RawValue>>()?.as_ref(),
+                            &mut decision.status,
+                        )?;
+                    } else if key.eq_ignore_ascii_case("reason") {
+                        decode_string_field(
+                            map.next_value::<Box<RawValue>>()?.as_ref(),
+                            &mut decision.reason,
+                        )?;
+                    } else if key.eq_ignore_ascii_case("retry_after") {
+                        decode_i64_field(
+                            map.next_value::<Box<RawValue>>()?.as_ref(),
+                            &mut decision.retry_after,
+                        )?;
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(decision)
+            }
+        }
+
+        deserializer.deserialize_any(DecisionVisitor)
+    }
 }
 
 fn is_zero_i64(value: &i64) -> bool {
@@ -955,6 +1145,40 @@ where
     Ok(())
 }
 
+fn decode_i64_field<E>(raw: &RawValue, value: &mut i64) -> Result<(), E>
+where
+    E: serde::de::Error,
+{
+    if raw.get().trim() != "null" {
+        *value = serde_json::from_str(raw.get()).map_err(E::custom)?;
+    }
+    Ok(())
+}
+
+fn decode_request_headers<E>(
+    raw: Box<RawValue>,
+    headers: &mut BTreeMap<String, Option<Vec<String>>>,
+) -> Result<(), E>
+where
+    E: serde::de::Error,
+{
+    if raw.get().trim() == "null" {
+        headers.clear();
+        return Ok(());
+    }
+    let decoded = serde_json::from_str::<BTreeMap<String, Option<Vec<Option<String>>>>>(raw.get())
+        .map_err(E::custom)?
+        .into_iter()
+        .map(|(name, values)| {
+            (
+                name,
+                values.map(|values| values.into_iter().map(Option::unwrap_or_default).collect()),
+            )
+        });
+    headers.extend(decoded);
+    Ok(())
+}
+
 fn decode_dependencies<E>(raw: Box<RawValue>) -> Result<Vec<DependencyRequirement>, E>
 where
     E: serde::de::Error,
@@ -983,35 +1207,6 @@ where
             })
             .collect(),
     )
-}
-
-fn null_string<'de, D>(deserializer: D) -> Result<String, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
-}
-
-fn null_bool<'de, D>(deserializer: D) -> Result<bool, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or_default())
-}
-
-fn null_i64<'de, D>(deserializer: D) -> Result<i64, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    Ok(Option::<i64>::deserialize(deserializer)?.unwrap_or_default())
-}
-
-fn null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Deserialize<'de> + Default,
-{
-    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 #[derive(Serialize)]
