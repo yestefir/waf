@@ -512,9 +512,6 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
             .unwrap_or_else(|| default_routes(&config.provider));
         let mut backend_map = BTreeMap::new();
         for (name, backend) in &config.backends {
-            if !module::valid_id(name) {
-                return Err("invalid backend id".into());
-            }
             let base = url::Url::parse(&backend.url)?;
             if base.host_str().is_none()
                 || !base.username().is_empty()
@@ -686,7 +683,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                     .headers()
                     .get(header::CONTENT_TYPE)
                     .and_then(|v| v.to_str().ok())
-                    .unwrap_or("application/octet-stream")
+                    .unwrap_or("")
                     .to_owned();
                 let body = tokio::select! {
                     result = response.bytes() => {
