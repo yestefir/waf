@@ -75,7 +75,7 @@ struct State {
 impl Store {
     pub fn new(url: &str, namespace: &str, deadline: Duration) -> Result<Self, Error> {
         if namespace.is_empty() || namespace.len() > 128 {
-            return Err(Error::Invalid("Redis namespace must be 1..128 bytes"));
+            return Err(Error::Invalid("Redis namespace is required"));
         }
         if !(Duration::from_millis(1)..=Duration::from_secs(5)).contains(&deadline) {
             return Err(Error::Invalid("Redis state timeout must be 1..5000ms"));
