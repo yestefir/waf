@@ -191,7 +191,7 @@ impl Local {
 
 pub struct Scope {
     fingerprint: String,
-    origin: Option<url::Url>,
+    origin: Option<(String, String)>,
     secure: bool,
     ip: IpAddr,
 }
@@ -219,23 +219,10 @@ impl RiskSignal {
 
 impl Scope {
     pub fn new(site: &str, scheme: &str, authority: &str, headers: &HeaderMap, ip: IpAddr) -> Self {
-        let origin = url::Url::parse(&format!("{scheme}://{authority}")).ok();
-        let host = authority
-            .parse::<http::uri::Authority>()
-            .ok()
-            .map(|authority| {
-                let host = authority.host().trim_end_matches('.').to_ascii_lowercase();
-                match authority.port_u16() {
-                    Some(port)
-                        if !(port == 80 && scheme == "http"
-                            || port == 443 && scheme == "https") =>
-                    {
-                        format!("{host}:{port}")
-                    }
-                    _ => host,
-                }
-            })
-            .unwrap_or_default();
+        let origin = Some((scheme.to_owned(), canonical_authority(authority, scheme)));
+        let host = origin
+            .as_ref()
+            .map_or_else(String::new, |(_, host)| host.clone());
         let ua = headers
             .get(header::USER_AGENT)
             .map_or(&[][..], HeaderValue::as_bytes);
@@ -269,23 +256,30 @@ impl Scope {
         let Some((scheme, authority)) = origin.split_once("://") else {
             return false;
         };
-        if self
-            .origin
-            .as_ref()
-            .is_none_or(|expected| scheme != expected.scheme())
+        let Some((expected_scheme, expected_authority)) = self.origin.as_ref() else {
+            return false;
+        };
+        if scheme != expected_scheme
             || authority.is_empty()
-            || authority.contains(['/', '?', '#'])
+            || authority.contains(['/', '?', '#', '@'])
         {
             return false;
         }
-        url::Url::parse(origin).is_ok_and(|origin| {
-            origin.username().is_empty()
-                && origin.password().is_none()
-                && self
-                    .origin
-                    .as_ref()
-                    .is_some_and(|expected| origin.origin() == expected.origin())
-        })
+        canonical_authority(authority, scheme) == *expected_authority
+    }
+}
+
+fn canonical_authority(authority: &str, scheme: &str) -> String {
+    let normalized = authority.trim().to_ascii_lowercase();
+    let Ok(authority) = normalized.parse::<http::uri::Authority>() else {
+        return normalized.trim_end_matches('.').to_owned();
+    };
+    let host = authority.host().trim_end_matches('.');
+    match authority.port().map(|port| port.as_str()) {
+        Some("80") if scheme == "http" => host.to_owned(),
+        Some("443") if scheme == "https" => host.to_owned(),
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_owned(),
     }
 }
 
