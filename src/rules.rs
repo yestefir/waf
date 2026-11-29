@@ -554,7 +554,12 @@ impl RuleSet {
                 .as_deref()
                 .and_then(|body| self.stored_leak(body, scope));
         }
-        let mut inputs = vec![(Target::Path, decode(uri.path()))];
+        let raw_path = uri.path();
+        let decoded_path = percent_decode_str(raw_path).decode_utf8_lossy();
+        let mut inputs = vec![
+            (Target::Path, decode(raw_path)),
+            (Target::Path, decode(&decoded_path)),
+        ];
         if let Some(query) = uri.query() {
             inputs.push((Target::Query, decode(query)));
         }
