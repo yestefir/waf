@@ -14,8 +14,11 @@ use waf::{
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Config {
+    #[serde(deserialize_with = "waf::module::deserialize_go_string_vec")]
     allow: Vec<String>,
+    #[serde(deserialize_with = "waf::module::deserialize_go_string_vec")]
     block: Vec<String>,
+    #[serde(deserialize_with = "waf::module::deserialize_go_optional_string_vec")]
     blocked_user_agents: Option<Vec<String>>,
     #[serde(deserialize_with = "deserialize_go_bool")]
     block_empty_user_agent: bool,
