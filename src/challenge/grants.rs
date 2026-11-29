@@ -144,7 +144,7 @@ impl Grants {
                 .risk(address, None)
                 .await
                 .map_err(|_| unavailable())?;
-            if risk.banned || risk.cutoff() >= cutoff {
+            if risk.banned || risk.risk_at > cutoff {
                 return Ok(false);
             }
             if address == ip {
