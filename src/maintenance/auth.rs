@@ -8,36 +8,162 @@ use http::{HeaderMap, HeaderValue, StatusCode, header};
 use moka::{Expiry, future::Cache};
 use reqwest::{Client, Url};
 use ring::digest::{SHA256, digest};
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize, Serialize,
+    de::{IgnoredAny, MapAccess, Visitor},
+};
 use tokio::sync::{Mutex, OnceCell, Semaphore};
 
 use super::Config;
 
 const MAX_CACHE_ENTRIES: u64 = 4096;
 
-#[derive(Deserialize, Serialize)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct User {
-    #[serde(default)]
     pub username: String,
-    #[serde(default)]
     pub avatar_url: String,
 }
 
-#[derive(Default, Deserialize)]
+impl<'de> Deserialize<'de> for User {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct UserVisitor;
+
+        impl<'de> Visitor<'de> for UserVisitor {
+            type Value = User;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("an authorization user object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<User, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut username = None;
+                let mut avatar_url = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.to_ascii_lowercase().as_str() {
+                        "username" => username = map.next_value::<Option<String>>()?,
+                        "avatarurl" => avatar_url = map.next_value::<Option<String>>()?,
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(User {
+                    username: username.unwrap_or_default(),
+                    avatar_url: avatar_url.unwrap_or_default(),
+                })
+            }
+        }
+
+        deserializer.deserialize_map(UserVisitor)
+    }
+}
+
+#[derive(Default)]
 pub(super) struct Access {
-    #[serde(default)]
     pub allowed: bool,
     pub user: Option<User>,
-    #[serde(skip)]
     cache_ttl: Option<Duration>,
 }
 
-#[derive(Deserialize)]
 struct WireResponse {
-    #[serde(flatten)]
     direct: Access,
     response: Option<Access>,
+}
+
+impl<'de> Deserialize<'de> for Access {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct AccessVisitor;
+
+        impl<'de> Visitor<'de> for AccessVisitor {
+            type Value = Access;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("an authorization response object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Access, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut access = Access::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.to_ascii_lowercase().as_str() {
+                        "allowed" => {
+                            if let Some(allowed) = map.next_value::<Option<bool>>()? {
+                                access.allowed = allowed;
+                            }
+                        }
+                        "user" => access.user = map.next_value()?,
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(access)
+            }
+        }
+
+        deserializer.deserialize_map(AccessVisitor)
+    }
+}
+
+impl<'de> Deserialize<'de> for WireResponse {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct WireResponseVisitor;
+
+        impl<'de> Visitor<'de> for WireResponseVisitor {
+            type Value = WireResponse;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("an authorization response object")
+            }
+
+            fn visit_unit<E>(self) -> Result<WireResponse, E> {
+                Ok(WireResponse {
+                    direct: Access::default(),
+                    response: None,
+                })
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<WireResponse, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut direct = Access::default();
+                let mut response = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.to_ascii_lowercase().as_str() {
+                        "allowed" => {
+                            if let Some(allowed) = map.next_value::<Option<bool>>()? {
+                                direct.allowed = allowed;
+                            }
+                        }
+                        "user" => direct.user = map.next_value()?,
+                        "response" => response = map.next_value()?,
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(WireResponse { direct, response })
+            }
+        }
+
+        deserializer.deserialize_any(WireResponseVisitor)
+    }
 }
 
 struct Expiration;
@@ -214,13 +340,19 @@ impl Authorizer {
             return None;
         }
         let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.ok()? {
-            if body.len() + chunk.len() > 65536 {
-                return None;
+        let data: WireResponse = loop {
+            let parsed = {
+                let mut deserializer = serde_json::Deserializer::from_slice(&body);
+                WireResponse::deserialize(&mut deserializer)
+            };
+            match parsed {
+                Ok(data) => break data,
+                Err(error) if error.is_eof() => {
+                    body.extend_from_slice(&response.chunk().await.ok()??);
+                }
+                Err(_) => return None,
             }
-            body.extend_from_slice(&chunk);
-        }
-        let data: WireResponse = serde_json::from_slice(&body).ok()?;
+        };
         let mut access = data.response.unwrap_or(data.direct);
         access.cache_ttl = Some(Duration::from_secs(5));
         Some(access)
