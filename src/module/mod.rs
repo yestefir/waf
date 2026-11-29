@@ -23,6 +23,97 @@ mod wire {
 pub const PROTOCOL_VERSION: i64 = 1;
 pub const MAX_MESSAGE: usize = 1 << 20;
 
+#[derive(Default, Deserialize, Serialize)]
+struct ModuleRequirement {
+    #[serde(default, deserialize_with = "null_string")]
+    module: String,
+    #[serde(
+        default,
+        deserialize_with = "null_string",
+        skip_serializing_if = "String::is_empty"
+    )]
+    name: String,
+    #[serde(
+        default,
+        deserialize_with = "null_string",
+        skip_serializing_if = "String::is_empty"
+    )]
+    description: String,
+    #[serde(
+        default,
+        deserialize_with = "nullable_strings",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    provides: Vec<String>,
+    #[serde(
+        default,
+        deserialize_with = "nullable_dependencies",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    dependencies: Vec<DependencyRequirement>,
+    #[serde(
+        default,
+        deserialize_with = "nullable_strings",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    subscribes: Vec<String>,
+    #[serde(
+        default,
+        deserialize_with = "nullable_strings",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    emits: Vec<String>,
+    #[serde(
+        default,
+        deserialize_with = "nullable_strings",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    consumers: Vec<String>,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct DependencyRequirement {
+    #[serde(default, deserialize_with = "null_string")]
+    module: String,
+    #[serde(default, deserialize_with = "null_bool")]
+    required: bool,
+    #[serde(
+        default,
+        deserialize_with = "null_string",
+        skip_serializing_if = "String::is_empty"
+    )]
+    version: String,
+    #[serde(default, deserialize_with = "null_bool")]
+    active_when_missing: bool,
+    #[serde(
+        default,
+        deserialize_with = "null_string",
+        skip_serializing_if = "String::is_empty"
+    )]
+    fallback_behavior: String,
+    #[serde(
+        default,
+        deserialize_with = "nullable_strings",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    capabilities_used: Vec<String>,
+    #[serde(
+        default,
+        deserialize_with = "null_string",
+        skip_serializing_if = "String::is_empty"
+    )]
+    description: String,
+}
+
+fn requirements_value<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<ModuleRequirement>::deserialize(deserializer)?
+        .map(|value| serde_json::to_value(value).map_err(serde::de::Error::custom))
+        .transpose()
+}
+
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Manifest {
     pub id: String,
@@ -38,7 +129,11 @@ pub struct Manifest {
     pub optional: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subscriptions: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "requirements_value",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub requirements: Option<Value>,
 }
 
@@ -219,6 +314,37 @@ where
     D: Deserializer<'de>,
 {
     Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn null_bool<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn nullable_strings<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<Vec<Option<String>>>::deserialize(deserializer)?
+        .unwrap_or_default()
+        .into_iter()
+        .map(Option::unwrap_or_default)
+        .collect())
+}
+
+fn nullable_dependencies<'de, D>(deserializer: D) -> Result<Vec<DependencyRequirement>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(
+        Option::<Vec<Option<DependencyRequirement>>>::deserialize(deserializer)?
+            .unwrap_or_default()
+            .into_iter()
+            .map(Option::unwrap_or_default)
+            .collect(),
+    )
 }
 
 #[derive(Default, Deserialize, Serialize)]
