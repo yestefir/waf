@@ -257,18 +257,18 @@ impl Controller {
     }
 
     fn observe_on(&self, monitor: &Mutex<Monitor>, ip: Option<String>, kind: Observation) {
-        let now = now_ms();
+        let monitor_now = now_ms();
         let blocked = matches!(kind, Observation::Blocked);
         let mut monitor = monitor.lock().expect("adaptive site");
-        monitor.record(now, blocked, ip.as_deref(), &self.config);
+        monitor.record(monitor_now, blocked, ip.as_deref(), &self.config);
         drop(monitor);
-        let now = now.div_euclid(1_000) * 1_000;
         if matches!(kind, Observation::Challenged) {
             return;
         }
         let Some(ip) = ip else {
             return;
         };
+        let now = now_ms().div_euclid(1_000) * 1_000;
         let mut visitors = self.visitors(&ip);
         let visitor = self.entry(&mut visitors, &ip, now);
         let is_new = visitor.clean == 0 && visitor.slots == 0;
