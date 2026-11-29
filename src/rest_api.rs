@@ -369,6 +369,11 @@ async fn dispatch(State(state): State<HttpState>, request: Request<Body>) -> Res
         .status(StatusCode::from_u16(result.status as u16).unwrap())
         .header(header::CACHE_CONTROL, "no-store");
     for name in [header::CONTENT_TYPE, header::RETRY_AFTER] {
+        if result.status == i64::from(StatusCode::NOT_MODIFIED.as_u16())
+            && name == header::CONTENT_TYPE
+        {
+            continue;
+        }
         if let Some(Some(values)) = result
             .header
             .as_ref()
