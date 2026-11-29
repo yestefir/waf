@@ -428,8 +428,26 @@ impl Service {
     }
 
     async fn run(&self, scan_every: Duration, refresh_every: Duration, cancel: CancellationToken) {
+        let refresh_result = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return,
+            result = self.refresh() => result,
+        };
+        if let Err(status) = refresh_result {
+            tracing::debug!(code = %status.code(), "reputation background check failed");
+        }
+        if self.policy.auto_ban {
+            let scan_result = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return,
+                result = self.scan(&cancel) => result,
+            };
+            if let Err(status) = scan_result {
+                tracing::debug!(code = %status.code(), "reputation background check failed");
+            }
+        }
         let now = tokio::time::Instant::now();
-        let mut scan = tokio::time::interval_at(now, scan_every);
+        let mut scan = tokio::time::interval_at(now + scan_every, scan_every);
         let mut refresh = tokio::time::interval_at(now + refresh_every, refresh_every);
         scan.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -547,7 +565,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                         bans: Mutex::default(),
                         task: Mutex::new(None),
                     });
-                    instance.refresh().await?;
+                    instance.list().await?;
                     let mut task = instance.task.lock().await;
                     if host.context().is_cancelled() {
                         return Err(Status::unavailable("reputation stopping"));
