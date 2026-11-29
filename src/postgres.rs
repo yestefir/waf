@@ -1247,7 +1247,7 @@ impl Database {
                 sqlx::raw_sql(migration).execute(&mut *tx).await?;
                 sqlx::query(
                     "INSERT INTO waf_rust_migrations (version, checksum, applied_at, duration_ms)
-                             VALUES ($1, $2, clock_timestamp(), $3)",
+                             VALUES ($1, $2, now(), $3)",
                 )
                 .bind(version)
                 .bind(checksum.as_ref())
