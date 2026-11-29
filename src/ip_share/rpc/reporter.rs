@@ -41,10 +41,14 @@ struct Batch {
 #[serde(default)]
 struct State {
     next_seq: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pending: Option<Batch>,
     #[serde(deserialize_with = "read_marks")]
     ban_marks: Marks,
-    #[serde(deserialize_with = "read_marks")]
+    #[serde(
+        deserialize_with = "read_marks",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
     offender_marks: Marks,
     #[serde(skip)]
     trust_marks: Marks,

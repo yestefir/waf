@@ -114,6 +114,7 @@ pub(super) struct Entry {
     pub ip: IpAddr,
     pub kind: Kind,
     pub weight: i32,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub reason: String,
     #[serde(rename = "observedAt", with = "time::serde::rfc3339")]
     pub observed_at: OffsetDateTime,
