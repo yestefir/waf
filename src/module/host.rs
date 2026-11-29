@@ -525,7 +525,7 @@ impl Host {
             "runtime.configure" => return self.configure(&message.payload),
             "runtime.start" => return self.start().await,
             "runtime.status" => return encode(self.status()),
-            "runtime.resources" => return encode(resources::snapshot()),
+            "runtime.resources" => return encode(resources::process_resources()),
             "runtime.stop" => {
                 self.stop_with_context(call_context).await?;
                 return Ok(json!({}));

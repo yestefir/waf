@@ -1,11 +1,16 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Serialize)]
-pub(super) struct Resources {
-    process_id: u32,
-    cpu_seconds: f64,
-    resident_bytes: u64,
-    available: bool,
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Resources {
+    #[serde(deserialize_with = "super::null_i64")]
+    pub process_id: i64,
+    #[serde(deserialize_with = "super::null_default")]
+    pub cpu_seconds: f64,
+    #[serde(deserialize_with = "super::null_default")]
+    pub resident_bytes: u64,
+    #[serde(deserialize_with = "super::null_bool")]
+    pub available: bool,
 }
 
 #[derive(Default)]
@@ -15,10 +20,10 @@ struct Sample {
     available: bool,
 }
 
-pub(super) fn snapshot() -> Resources {
+pub fn process_resources() -> Resources {
     let sample = sample();
     Resources {
-        process_id: std::process::id(),
+        process_id: i64::from(std::process::id()),
         cpu_seconds: sample.cpu_seconds,
         resident_bytes: sample.resident_bytes,
         available: sample.available,

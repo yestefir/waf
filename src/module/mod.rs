@@ -1,7 +1,7 @@
 mod config;
 mod host;
 pub mod http_wire;
-mod resources;
+pub mod resources;
 
 use std::{collections::BTreeMap, net::SocketAddr, time::Duration};
 
