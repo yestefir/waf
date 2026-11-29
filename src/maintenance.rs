@@ -130,7 +130,7 @@ impl Maintenance {
         site_key: &str,
         authorizer: Option<auth::Authorizer>,
     ) -> Result<Arc<Self>, Box<dyn std::error::Error>> {
-        let redis = if config.redis_url.trim().is_empty() {
+        let redis = if config.redis_url.is_empty() {
             None
         } else {
             let url =
