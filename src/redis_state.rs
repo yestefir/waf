@@ -451,7 +451,8 @@ impl Store {
     }
 
     pub async fn get(&self, key: &str) -> Result<Option<String>, Error> {
-        self.query(redis::cmd("GET").arg(self.key(key)?)).await
+        let value: Option<Vec<u8>> = self.query(redis::cmd("GET").arg(self.key(key)?)).await?;
+        Ok(value.map(|value| String::from_utf8_lossy(&value).into_owned()))
     }
 
     pub async fn set(&self, key: &str, value: &str, ttl: Duration) -> Result<(), Error> {
