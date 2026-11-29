@@ -1,11 +1,15 @@
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
+    io,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
 use axum::body::{Body, Bytes};
-use futures_util::StreamExt;
+use futures_util::{StreamExt, stream};
 use reqwest::{Client, RequestBuilder, Response, Url};
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, oneshot},
@@ -104,30 +108,60 @@ pub enum SendError {
 
 pub fn request_body(
     body: Body,
-    length: u64,
+    length: Option<u64>,
 ) -> (reqwest::Body, Option<oneshot::Receiver<Result<(), ()>>>) {
-    if length == 0 {
+    if length == Some(0) {
         return (reqwest::Body::from(Bytes::new()), None);
     }
-    let (done, complete) = oneshot::channel();
-    let mut done = Some(done);
-    let mut remaining = length;
-    let stream = body.into_data_stream().map(move |item| {
-        let result = match &item {
-            Ok(bytes) => {
-                remaining = remaining.saturating_sub(bytes.len() as u64);
-                (remaining == 0).then_some(Ok(()))
+    if let Some(length) = length {
+        let (done, complete) = oneshot::channel();
+        let mut done = Some(done);
+        let mut remaining = length;
+        let stream = body.into_data_stream().map(move |item| {
+            let result = match &item {
+                Ok(bytes) => {
+                    remaining = remaining.saturating_sub(bytes.len() as u64);
+                    (remaining == 0).then_some(Ok(()))
+                }
+                Err(_) => Some(Err(())),
+            };
+            if let Some(result) = result
+                && let Some(done) = done.take()
+            {
+                let _ = done.send(result);
             }
-            Err(_) => Some(Err(())),
-        };
-        if let Some(result) = result
-            && let Some(done) = done.take()
-        {
-            let _ = done.send(result);
-        }
-        item
-    });
-    (reqwest::Body::wrap_stream(stream), Some(complete))
+            item
+        });
+        return (reqwest::Body::wrap_stream(stream), Some(complete));
+    }
+    (reqwest::Body::wrap_stream(body.into_data_stream()), None)
+}
+
+pub fn limit_request_body(body: Body, limit: u64) -> (Body, Arc<AtomicBool>) {
+    let exceeded = Arc::new(AtomicBool::new(false));
+    let signal = exceeded.clone();
+    let stream = stream::unfold(
+        (body.into_data_stream(), 0_u64, signal),
+        move |(mut input, received, signal)| async move {
+            let item = input.next().await?;
+            match item {
+                Ok(bytes) => {
+                    let next = received.saturating_add(bytes.len() as u64);
+                    if next > limit {
+                        signal.store(true, Ordering::Release);
+                        Some((
+                            Err(io::Error::other("request body too large")),
+                            (input, next, signal),
+                        ))
+                    } else {
+                        Some((Ok(bytes), (input, next, signal)))
+                    }
+                }
+                Err(error) => Some((Err(io::Error::other(error)), (input, received, signal))),
+            }
+        },
+    );
+    (Body::from_stream(stream), exceeded)
 }
 
 pub async fn send(

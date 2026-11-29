@@ -566,22 +566,6 @@ pub async fn handle(
     if content_length.is_some_and(|length| length > body_limit) {
         return blocked(&audit, "limit", "body-too-large", body_too_large());
     }
-    if content_length.is_none()
-        && (request.headers().contains_key(header::TRANSFER_ENCODING)
-            || request.body().size_hint().exact() != Some(0))
-    {
-        // axum/hyper knows whether the incoming body can contain data.
-        return blocked(
-            &audit,
-            "limit",
-            "content-length-required",
-            error(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "request body must declare content-length",
-            ),
-        );
-    }
-
     let admission = match &policy {
         Some(policy) => Admission::acquire(&site.modular_active, policy.max_concurrent_requests)
             .map(|permit| (None, Some(permit))),
@@ -1078,7 +1062,10 @@ pub async fn handle(
         }
     }
 
+    let body_present = request.body().size_hint().exact() != Some(0);
     let (mut parts, incoming_body) = request.into_parts();
+    let (incoming_body, body_limit_exceeded) =
+        upstream::limit_request_body(incoming_body, body_limit);
     let path_and_query = target_uri
         .path_and_query()
         .map_or("/", |value| value.as_str());
@@ -1097,17 +1084,16 @@ pub async fn handle(
         );
     }
 
-    let length = content_length.unwrap_or(0);
     let binary = media == "application/octet-stream"
         || ["image/", "audio/", "video/"]
             .iter()
             .any(|prefix| media.starts_with(prefix));
     let inspect_body = inspect_requests
-        && length > 0
+        && body_present
         && (modules.is_some() || rules.has_request_body_rules(&scope))
         && !binary;
     let mut boundary = None;
-    if inspect_requests && length > 0 {
+    if inspect_requests && body_present {
         let content_type = if let Some(value) = parts.headers.get(header::CONTENT_TYPE) {
             let Some(value) = value
                 .to_str()
@@ -1142,7 +1128,7 @@ pub async fn handle(
     let structured = media.contains("json")
         || media.contains("xml")
         || media == "application/x-www-form-urlencoded";
-    if inspect_body && structured && length > limit as u64 {
+    if inspect_body && structured && content_length.is_some_and(|length| length > limit as u64) {
         return blocked(
             &audit,
             "limit",
@@ -1153,7 +1139,8 @@ pub async fn handle(
             ),
         );
     }
-    let buffer_body = inspect_body && length <= limit as u64;
+    let buffer_body =
+        inspect_body && content_length.map_or(structured, |length| length <= limit as u64);
     let stream_body = inspect_body && !buffer_body;
     let mut observed = false;
     let inspect = modular_inspection.as_ref();
@@ -1186,6 +1173,20 @@ pub async fn handle(
         let deadline = read_deadline.map_or(inspection_deadline, |at| at.min(inspection_deadline));
         let bytes = match tokio::time::timeout_at(deadline, to_bytes(incoming_body, limit)).await {
             Ok(Ok(bytes)) => bytes,
+            Ok(Err(_)) if body_limit_exceeded.load(std::sync::atomic::Ordering::Acquire) => {
+                return blocked(&audit, "limit", "body-too-large", body_too_large());
+            }
+            Ok(Err(_)) if content_length.is_none() && structured => {
+                return blocked(
+                    &audit,
+                    "limit",
+                    "inspection-body-too-large",
+                    error(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "structured body exceeds inspection limit",
+                    ),
+                );
+            }
             Ok(Err(_)) | Err(_) => {
                 return error(StatusCode::BAD_REQUEST, "could not read request body");
             }
@@ -1193,7 +1194,7 @@ pub async fn handle(
         if boundary.is_some() {
             if let Err(failure) = body_inspect::inspect_stream_async(
                 Body::from(bytes.clone()),
-                length,
+                bytes.len() as u64,
                 boundary.as_deref(),
                 None,
                 &mut inspect_window,
@@ -1300,7 +1301,12 @@ pub async fn handle(
     } else {
         (outgoing_body, None)
     };
-    let (upstream_body, complete) = upstream::request_body(upstream_input, length);
+    let upstream_length = if body_present {
+        content_length
+    } else {
+        Some(0)
+    };
+    let (upstream_body, complete) = upstream::request_body(upstream_input, upstream_length);
     strip_hop_headers(&mut parts.headers);
     if let Some(length) = content_length {
         parts
@@ -1354,23 +1360,30 @@ pub async fn handle(
     let started = tokio::time::Instant::now();
     let header_timeout = state.upstreams.header_timeout(upload);
     let result = if let Some((body, sender, skip)) = inspection {
+        let complete_scan = |result| match result {
+            Err(_) if body_limit_exceeded.load(std::sync::atomic::Ordering::Acquire) => {
+                Err(blocked(&audit, "limit", "body-too-large", body_too_large()))
+            }
+            Err(failure) => Err(inspection_failure(failure)),
+            Ok(()) => Ok(()),
+        };
         let scanning = async {
-            let scan = body_inspect::inspect_stream_async(
+            let scan = body_inspect::inspect_stream_async_with_length(
                 body,
-                length,
+                content_length,
                 boundary.as_deref(),
                 Some((sender, skip.clone())),
                 inspect_window,
             );
             match read_deadline {
                 Some(deadline) => match tokio::time::timeout_at(deadline, scan).await {
-                    Ok(result) => result.map_err(inspection_failure),
+                    Ok(result) => complete_scan(result),
                     Err(_) => Err(error(
                         StatusCode::REQUEST_TIMEOUT,
                         "request body read timed out",
                     )),
                 },
-                None => scan.await.map_err(inspection_failure),
+                None => complete_scan(scan.await),
             }
         };
         let sending = upstream::send(request, complete, None, header_timeout);
@@ -1399,6 +1412,11 @@ pub async fn handle(
     };
     let response = match result {
         Ok(response) => response,
+        Err(SendError::Upstream(_))
+            if body_limit_exceeded.load(std::sync::atomic::Ordering::Acquire) =>
+        {
+            return blocked(&audit, "limit", "body-too-large", body_too_large());
+        }
         Err(SendError::Upstream(err)) => {
             let timed_out = err.is_timeout();
             warn!(site = %site.site.name, error = %err.without_url(), "upstream request failed");
@@ -1414,6 +1432,9 @@ pub async fn handle(
             return error(StatusCode::REQUEST_TIMEOUT, "request body read timed out");
         }
         Err(SendError::Body) => {
+            if body_limit_exceeded.load(std::sync::atomic::Ordering::Acquire) {
+                return blocked(&audit, "limit", "body-too-large", body_too_large());
+            }
             return error(StatusCode::BAD_REQUEST, "request body could not be read");
         }
     };

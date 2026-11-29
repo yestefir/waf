@@ -45,6 +45,16 @@ pub async fn inspect_stream_async<E, F: Future<Output = Result<(), E>>>(
     body: Body,
     length: u64,
     boundary: Option<&str>,
+    forward: Option<(mpsc::Sender<Bytes>, CancellationToken)>,
+    inspect: impl FnMut(Bytes) -> F,
+) -> Result<(), Failure<E>> {
+    inspect_stream_async_with_length(body, Some(length), boundary, forward, inspect).await
+}
+
+pub async fn inspect_stream_async_with_length<E, F: Future<Output = Result<(), E>>>(
+    body: Body,
+    length: Option<u64>,
+    boundary: Option<&str>,
     mut forward: Option<(mpsc::Sender<Bytes>, CancellationToken)>,
     mut inspect: impl FnMut(Bytes) -> F,
 ) -> Result<(), Failure<E>> {
@@ -59,14 +69,18 @@ pub async fn inspect_stream_async<E, F: Future<Output = Result<(), E>>>(
         while !chunk.is_empty() {
             let slice = chunk.split_to(chunk.len().min(STEP));
             received += slice.len() as u64;
-            if received > length {
+            if length.is_some_and(|length| received > length) {
                 return Err(Failure::Invalid);
             }
             let mut windows = Vec::new();
-            let scanned = scanner.push(&slice, received == length, &mut |sample| {
-                windows.push(Bytes::copy_from_slice(sample));
-                Ok::<_, E>(())
-            });
+            let scanned = scanner.push(
+                &slice,
+                length.is_some_and(|length| received == length),
+                &mut |sample| {
+                    windows.push(Bytes::copy_from_slice(sample));
+                    Ok::<_, E>(())
+                },
+            );
             for window in windows {
                 inspect(window).await.map_err(Failure::Blocked)?;
             }
@@ -83,8 +97,19 @@ pub async fn inspect_stream_async<E, F: Future<Output = Result<(), E>>>(
             }
         }
     }
-    if received != length {
-        return Err(Failure::Invalid);
+    if let Some(length) = length {
+        if received != length {
+            return Err(Failure::Invalid);
+        }
+    } else {
+        let mut windows = Vec::new();
+        scanner.push(&[], true, &mut |sample| {
+            windows.push(Bytes::copy_from_slice(sample));
+            Ok::<_, E>(())
+        })?;
+        for window in windows {
+            inspect(window).await.map_err(Failure::Blocked)?;
+        }
     }
     Ok(())
 }
