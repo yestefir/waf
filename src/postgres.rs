@@ -649,11 +649,29 @@ impl Database {
                  checksum BYTEA NOT NULL
              );
              ALTER TABLE waf_rust_migrations ADD COLUMN IF NOT EXISTS applied_at TIMESTAMPTZ,
-                 ADD COLUMN IF NOT EXISTS duration_ms BIGINT;",
+                 ADD COLUMN IF NOT EXISTS duration_ms BIGINT;
+             CREATE TABLE IF NOT EXISTS waf_migrations (
+                 id BIGINT PRIMARY KEY,
+                 name TEXT NOT NULL,
+                 checksum TEXT NOT NULL,
+                 applied_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                 duration_ms INTEGER NOT NULL DEFAULT 0
+             );",
         )
         .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
+
         for &(version, _, migration) in MIGRATIONS {
+            let mut tx = self.pool.begin().await?;
+            sqlx::raw_sql(
+                "SET LOCAL lock_timeout = '60s';
+                 SELECT pg_advisory_xact_lock(hashtext('waf:migrations'));
+                 SET LOCAL lock_timeout = '0';
+                 SET LOCAL statement_timeout = '10min';",
+            )
+            .execute(&mut *tx)
+            .await?;
             let checksum = migration_checksum(migration);
             let applied: Option<Vec<u8>> =
                 sqlx::query_scalar("SELECT checksum FROM waf_rust_migrations WHERE version = $1")
@@ -679,19 +697,18 @@ impl Database {
                 .execute(&mut *tx)
                 .await?;
             }
+            tx.commit().await?;
         }
-        sqlx::raw_sql(
-            "CREATE TABLE IF NOT EXISTS waf_migrations (
-                id BIGINT PRIMARY KEY,
-                name TEXT NOT NULL,
-                checksum TEXT NOT NULL,
-                applied_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-                duration_ms INTEGER NOT NULL DEFAULT 0
-            );",
-        )
-        .execute(&mut *tx)
-        .await?;
         for &(id, name, checksum) in GO_MIGRATIONS {
+            let mut tx = self.pool.begin().await?;
+            sqlx::raw_sql(
+                "SET LOCAL lock_timeout = '60s';
+                 SELECT pg_advisory_xact_lock(hashtext('waf:migrations'));
+                 SET LOCAL lock_timeout = '0';
+                 SET LOCAL statement_timeout = '10min';",
+            )
+            .execute(&mut *tx)
+            .await?;
             let applied: Option<(String, String)> =
                 sqlx::query_as("SELECT name, checksum FROM waf_migrations WHERE id = $1")
                     .bind(id)
@@ -717,8 +734,9 @@ impl Database {
                     .await?;
                 }
             }
+            tx.commit().await?;
         }
-        tx.commit().await
+        Ok(())
     }
 
     async fn prepare_schema(&self, migrations_run: bool) -> Result<(), sqlx::Error> {
