@@ -48,6 +48,7 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 ## Çalışma notları
 
 - Commitler tek davranış değişikliği veya tek dar metadata düzeltmesi etrafında tutuluyor.
+- SDK `Host` normal kontrol akışı (configure/start/stop, event dispatch, readiness ve Serve teardown) Go kaynağıyla statik karşılaştırıldı; bu bölümde somut fark bulunmadı. Runtime client wire ve gerçek subprocess lifecycle doğrulaması açık.
 - Önceki kullanıcı değişiklikleri özellikle `src/ip_share/rpc.rs` dosyasında ayrı tutulmalı ve bu migration commitlerine eklenmemeli.
 - Go regex parser/derleyici sınırları Rust tarafında 1000 nesting ve her regex için 128 MiB olarak uygulanıyor; `skip_paths` her desen için ayrı derleniyor.
 - Go `\Q...\E` literal quoting yalnızca sınıf dışında desteklenir, sınıf içi kullanım reddedilir ve kapanış ilk ham `\E` dizisinde yapılır. Rule YAML keşfi Go `DirEntry.IsDir`/`ReadFile` akışına hizalandı; `.yaml` symlink girdileri atlanmıyor. Boş dizin, dizin/dosya okuma, duplicate-name ve bilinmeyen overlay disable hata bağlamları Go ile hizalandı.
