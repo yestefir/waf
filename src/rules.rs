@@ -70,6 +70,27 @@ enum Target {
     Body,
 }
 
+impl Target {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "path" => Some(Self::Path),
+            "query" => Some(Self::Query),
+            "headers" => Some(Self::Headers),
+            "body" => Some(Self::Body),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Path => "path",
+            Self::Query => "query",
+            Self::Headers => "headers",
+            Self::Body => "body",
+        }
+    }
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Exclusion {
@@ -189,7 +210,7 @@ pub struct Pattern {
     #[serde(alias = "pattern")]
     pattern: String,
     #[serde(alias = "targets")]
-    targets: Option<Vec<Target>>,
+    targets: Option<Vec<String>>,
     #[serde(alias = "severity", serialize_with = "serialize_empty_string")]
     severity: Option<String>,
     #[serde(alias = "description", serialize_with = "serialize_empty_string")]
@@ -327,12 +348,21 @@ impl RuleSet {
                 .unicode(false)
                 .build()
                 .map_err(|err| format!("{source}: rule {:?}: {err}", pattern.name))?;
+            let targets = pattern
+                .targets
+                .unwrap_or_default()
+                .into_iter()
+                .map(|value| {
+                    Target::parse(&value)
+                        .ok_or_else(|| format!("{source}: unsupported target {value:?}"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
             target.push(Rule {
                 name: pattern.name,
                 category: pattern.category,
                 severity,
                 regex,
-                targets: pattern.targets.unwrap_or_default(),
+                targets,
                 min_status: pattern.min_status,
                 description: pattern.description,
             });
@@ -367,7 +397,12 @@ impl RuleSet {
                         name: rule.name.clone(),
                         category: rule.category.clone(),
                         pattern: rule.regex.as_str().into(),
-                        targets: Some(rule.targets.clone()),
+                        targets: Some(
+                            rule.targets
+                                .iter()
+                                .map(|target| target.as_str().to_owned())
+                                .collect(),
+                        ),
                         severity: Some(rule.severity.clone()),
                         description: Some(rule.description.clone().unwrap_or_default()),
                         min_status: rule.min_status,
