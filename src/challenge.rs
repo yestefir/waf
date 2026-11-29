@@ -4,7 +4,7 @@ use std::{
     net::IpAddr,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering::Relaxed},
     },
     time::Duration,
@@ -282,6 +282,23 @@ fn canonical_authority(authority: &str, scheme: &str) -> String {
         Some(port) => format!("{host}:{port}"),
         None => host.to_owned(),
     }
+}
+
+fn max_cookie_count() -> Option<usize> {
+    static LIMIT: OnceLock<Option<usize>> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let mut limit = Some(3_000);
+        for setting in std::env::var("GODEBUG").unwrap_or_default().split(',') {
+            if let Some(("httpcookiemaxnum", value)) = setting.split_once('=') {
+                limit = match value.parse::<usize>() {
+                    Ok(0) => None,
+                    Ok(value) => Some(value),
+                    Err(_) => Some(3_000),
+                };
+            }
+        }
+        limit
+    })
 }
 
 #[derive(Default)]
@@ -881,8 +898,22 @@ impl Challenge {
         {
             return true;
         }
-        headers
-            .get_all(header::COOKIE)
+        let cookies = headers.get_all(header::COOKIE);
+        let cookie_count = cookies
+            .iter()
+            .map(|value| {
+                value
+                    .as_bytes()
+                    .iter()
+                    .filter(|byte| **byte == b';')
+                    .count()
+                    + 1
+            })
+            .sum::<usize>();
+        if max_cookie_count().is_some_and(|limit| cookie_count > limit) {
+            return false;
+        }
+        cookies
             .iter()
             .filter_map(|value| value.to_str().ok())
             .flat_map(|header| header.split(';'))
