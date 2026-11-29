@@ -11,11 +11,16 @@ use waf::module::{self, Hooks, Manifest};
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 struct SiteLimits {
+    #[serde(deserialize_with = "deserialize_go_i64")]
     max_body_bytes: i64,
+    #[serde(deserialize_with = "deserialize_go_i64")]
     max_action_bytes: i64,
+    #[serde(deserialize_with = "deserialize_go_i64")]
     max_upload_bytes: i64,
+    #[serde(deserialize_with = "deserialize_go_i64")]
     max_chunk_bytes: i64,
     chunk_paths: Option<Vec<String>>,
+    #[serde(deserialize_with = "deserialize_go_i64")]
     max_concurrent_requests: i64,
 }
 
@@ -84,11 +89,56 @@ impl SiteLimits {
 struct Policy {
     #[serde(flatten)]
     defaults: SiteLimits,
+    #[serde(deserialize_with = "deserialize_go_i64")]
     max_url_bytes: i64,
+    #[serde(deserialize_with = "deserialize_go_i64")]
     max_header_bytes: i64,
     sites: Option<BTreeMap<String, SiteLimits>>,
     #[serde(flatten, skip_serializing)]
     unknown: BTreeMap<String, IgnoredAny>,
+}
+
+fn deserialize_go_i64<'de, D>(deserializer: D) -> Result<i64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct GoI64Visitor;
+
+    impl<'de> Visitor<'de> for GoI64Visitor {
+        type Value = i64;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("an integer-compatible Go YAML value")
+        }
+
+        fn visit_i64<E>(self, value: i64) -> Result<i64, E> {
+            Ok(value)
+        }
+
+        fn visit_u64<E>(self, value: u64) -> Result<i64, E>
+        where
+            E: serde::de::Error,
+        {
+            i64::try_from(value).map_err(E::custom)
+        }
+
+        fn visit_f64<E>(self, value: f64) -> Result<i64, E>
+        where
+            E: serde::de::Error,
+        {
+            if !value.is_finite() || value < i64::MIN as f64 || value >= 9_223_372_036_854_775_808.0
+            {
+                return Err(E::custom("value out of range for int64"));
+            }
+            Ok(value as i64)
+        }
+
+        fn visit_unit<E>(self) -> Result<i64, E> {
+            Ok(0)
+        }
+    }
+
+    deserializer.deserialize_any(GoI64Visitor)
 }
 
 impl Policy {

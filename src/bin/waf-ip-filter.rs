@@ -1,8 +1,8 @@
-use std::{net::IpAddr, sync::Arc, time::Instant};
+use std::{fmt, net::IpAddr, sync::Arc, time::Instant};
 
 use ipnet::IpNet;
 use regex::{Regex, RegexBuilder};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::Visitor};
 use serde_json::{json, value::RawValue};
 use tonic::Status;
 use waf::{
@@ -19,7 +19,44 @@ struct Config {
     #[serde(deserialize_with = "deserialize_networks")]
     block: Vec<IpNet>,
     blocked_user_agents: Option<Vec<String>>,
-    block_empty_user_agent: Option<bool>,
+    #[serde(deserialize_with = "deserialize_go_bool")]
+    block_empty_user_agent: bool,
+}
+
+fn deserialize_go_bool<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct GoBoolVisitor;
+
+    impl<'de> Visitor<'de> for GoBoolVisitor {
+        type Value = bool;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a Go YAML boolean value")
+        }
+
+        fn visit_bool<E>(self, value: bool) -> Result<bool, E> {
+            Ok(value)
+        }
+
+        fn visit_str<E>(self, value: &str) -> Result<bool, E>
+        where
+            E: serde::de::Error,
+        {
+            match value {
+                "y" | "Y" | "yes" | "Yes" | "YES" | "on" | "On" | "ON" => Ok(true),
+                "n" | "N" | "no" | "No" | "NO" | "off" | "Off" | "OFF" => Ok(false),
+                _ => Err(E::custom("expected a Go YAML boolean value")),
+            }
+        }
+
+        fn visit_unit<E>(self) -> Result<bool, E> {
+            Ok(false)
+        }
+    }
+
+    deserializer.deserialize_any(GoBoolVisitor)
 }
 
 struct NetworkIndex(Vec<(u128, u128)>);
@@ -90,7 +127,7 @@ impl Filter {
             allow: NetworkIndex::new(config.allow),
             block: NetworkIndex::new(config.block),
             blocked_user_agents,
-            block_empty_user_agent: config.block_empty_user_agent.unwrap_or_default(),
+            block_empty_user_agent: config.block_empty_user_agent,
         })
     }
 
