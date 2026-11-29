@@ -14,15 +14,23 @@ use waf::module::{self, Event, Hooks, Manifest};
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Config {
+    #[serde(default, deserialize_with = "null_default")]
     prefix: String,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
-            prefix: "audit".into(),
+            prefix: String::new(),
         }
     }
+}
+
+fn null_default<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
@@ -34,7 +42,8 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
         "description":"Example module subscribing to blocked request security events for external audit feeds",
         "dependencies":[{"module":"events","version":"^1.0.0","required":false,
           "active_when_missing":true,"fallback_behavior":"idle_listener",
-          "capabilities_used":["events.recent","events.stats"]}],
+          "capabilities_used":["events.recent","events.stats"],
+          "description":"Optional event stream ingestion."}],
         "subscribes":manifest.subscriptions,"consumers":["rest-api"],
     }));
     module::run_with_args(manifest, args, |host| {
