@@ -4,8 +4,7 @@ use std::{
     path::Path,
 };
 
-use ring::rand::{SecureRandom, SystemRandom};
-use serde::de::DeserializeOwned;
+use serde::{Deserialize, de::DeserializeOwned};
 
 pub fn load_config<T: DeserializeOwned>(directory: &Path) -> Result<T, Box<dyn std::error::Error>> {
     create_directory(directory)?;
@@ -92,16 +91,37 @@ fn read(path: &Path) -> io::Result<Vec<u8>> {
 
 pub fn create_config(config: &Path, template: &Path) -> io::Result<bool> {
     match fs::metadata(config) {
-        Ok(metadata) if metadata.is_file() => Ok(false),
-        Ok(_) => Err(io::Error::other(
-            "configuration path must be a regular file",
-        )),
+        Ok(_) => Ok(false),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let bytes = read(template)?;
-            let mapping: serde_yaml::Mapping =
-                serde_yaml::from_slice(&bytes).map_err(io::Error::other)?;
-            if mapping.is_empty() {
-                return Err(io::Error::other("empty configuration template"));
+            let bytes = read(template).map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!(
+                        "configuration {} missing; external template required: {error}",
+                        config.display()
+                    ),
+                )
+            })?;
+            let mut documents = serde_yaml::Deserializer::from_slice(&bytes);
+            let Some(document) = documents.next() else {
+                return Err(io::Error::other(format!(
+                    "{}: empty configuration template",
+                    template.display()
+                )));
+            };
+            let mapping =
+                Option::<serde_yaml::Mapping>::deserialize(document).map_err(io::Error::other)?;
+            if mapping.as_ref().is_none_or(serde_yaml::Mapping::is_empty) {
+                return Err(io::Error::other(format!(
+                    "empty configuration template: {}",
+                    template.display()
+                )));
+            }
+            if documents.next().is_some() {
+                return Err(io::Error::other(format!(
+                    "{}: expected one YAML document",
+                    template.display()
+                )));
             }
             if let Some(parent) = config
                 .parent()
@@ -109,29 +129,19 @@ pub fn create_config(config: &Path, template: &Path) -> io::Result<bool> {
             {
                 fs::create_dir_all(parent)?;
             }
-            install_default(config, &bytes)
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            match options.open(config) {
+                Ok(mut file) => {
+                    file.write_all(&bytes)?;
+                    Ok(true)
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+                Err(error) => Err(error),
+            }
         }
         Err(error) => Err(error),
     }
-}
-
-fn install_default(config: &Path, bytes: &[u8]) -> io::Result<bool> {
-    let mut id = [0; 16];
-    SystemRandom::new()
-        .fill(&mut id)
-        .map_err(|_| io::Error::other("cannot generate temporary config name"))?;
-    let temp = config.with_file_name(format!(".config-{:032x}.tmp", u128::from_be_bytes(id)));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(&temp)?;
-    let result = file.write_all(bytes).and_then(|_| file.sync_all());
-    drop(file);
-    let result = result.and_then(|_| match fs::hard_link(&temp, config) {
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
-        result => result.map(|()| true),
-    });
-    let _ = fs::remove_file(temp);
-    result
 }
