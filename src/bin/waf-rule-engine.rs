@@ -122,6 +122,7 @@ impl RuleEngine {
                     .nest_limit(GO_REGEX_NEST_LIMIT)
                     .size_limit(GO_REGEX_SIZE_LIMIT)
                     .build()
+                    .map_err(|err| std::io::Error::other(format!("skip_paths {pattern:?}: {err}")))
             })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {

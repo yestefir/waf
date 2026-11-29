@@ -906,7 +906,7 @@ fn deserialize_regex<'de, D: de::Deserializer<'de>>(deserializer: D) -> Result<R
         .nest_limit(GO_REGEX_NEST_LIMIT)
         .size_limit(GO_REGEX_SIZE_LIMIT)
         .build()
-        .map_err(de::Error::custom)
+        .map_err(|err| de::Error::custom(format!("exclusions path {pattern:?}: {err}")))
 }
 
 fn deserialize_methods<'de, D: de::Deserializer<'de>>(
