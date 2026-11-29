@@ -620,21 +620,90 @@ fn invalid_go_escape(pattern: &str) -> Option<(usize, &'static str, String)> {
                 previous_unescaped = None;
                 continue;
             }
-            if matches!(escaped, 'u' | 'U')
-                || in_class && matches!(escaped, 'Q' | 'b')
-                || matches!(escaped, '8' | '9')
-                || matches!(escaped, '1'..='7')
-                    && !chars
-                        .get(index + 2)
-                        .is_some_and(|ch| matches!(ch, '0'..='7'))
-            {
+            if escaped == 'x' {
+                if chars.get(index + 2) == Some(&'{') {
+                    let mut cursor = index + 3;
+                    let digits_start = cursor;
+                    let mut value = 0_u32;
+                    while let Some(ch) = chars.get(cursor).and_then(|ch| ch.to_digit(16)) {
+                        value = value.saturating_mul(16).saturating_add(ch);
+                        cursor += 1;
+                        if value > 0x10ffff {
+                            break;
+                        }
+                    }
+                    if cursor == digits_start || chars.get(cursor) != Some(&'}') || value > 0x10ffff
+                    {
+                        let end = if chars.get(cursor) == Some(&'}') || cursor < chars.len() {
+                            cursor + 1
+                        } else {
+                            cursor.max((index + 3).min(chars.len()))
+                        };
+                        return Some((
+                            index,
+                            "invalid escape sequence",
+                            chars[index..end].iter().collect(),
+                        ));
+                    }
+                    index = cursor + 1;
+                    previous_unescaped = None;
+                    continue;
+                }
+                if !chars
+                    .get(index + 2)
+                    .is_some_and(|ch| ch.is_ascii_hexdigit())
+                    || !chars
+                        .get(index + 3)
+                        .is_some_and(|ch| ch.is_ascii_hexdigit())
+                {
+                    let end = (index + 4).min(chars.len());
+                    return Some((
+                        index,
+                        "invalid escape sequence",
+                        chars[index..end].iter().collect(),
+                    ));
+                }
+                index += 4;
+                previous_unescaped = None;
+                continue;
+            }
+
+            let mut octal_end = index + 2;
+            if matches!(escaped, '0'..='7') {
+                while octal_end < (index + 4).min(chars.len())
+                    && matches!(chars[octal_end], '0'..='7')
+                {
+                    octal_end += 1;
+                }
+            }
+            let valid = match escaped {
+                'a' | 'f' | 'n' | 'r' | 't' | 'v' | 'd' | 'D' | 's' | 'S' | 'w' | 'W' | 'p'
+                | 'P' => true,
+                '0' => true,
+                '1'..='7' => chars
+                    .get(index + 2)
+                    .is_some_and(|ch| matches!(ch, '0'..='7')),
+                'A' | 'B' | 'z' => !in_class,
+                'b' => !in_class,
+                'C' | 'u' | 'U' | '8' | '9' => false,
+                ch if ch.is_ascii_alphanumeric() => false,
+                ch if ch.is_ascii() => true,
+                _ => false,
+            };
+            if !valid {
                 return Some((
                     index,
                     "invalid escape sequence",
                     chars[index..(index + 2).min(chars.len())].iter().collect(),
                 ));
             }
-            index += 2;
+
+            let end = if matches!(escaped, '0'..='7') {
+                octal_end
+            } else {
+                index + 2
+            };
+            index = end;
             previous_unescaped = None;
             continue;
         }
