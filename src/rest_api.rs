@@ -1000,11 +1000,14 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
         let registrations = providers.clone();
         let route_config = routes.clone();
         let default_provider = config.provider.clone();
-        host.handle_with_context("rest-api.register", move |context, value| {
+        host.handle_with_context_presence("rest-api.register", move |context, value, payload_present| {
             let registrations = registrations.clone();
             let route_config = route_config.clone();
             let default_provider = default_provider.clone();
             async move {
+                if !payload_present {
+                    return Err(Status::unknown("unexpected end of JSON input"));
+                }
                 let registration: Registration = serde_json::from_value(value)
                     .map_err(|_| Status::invalid_argument("invalid provider registration"))?;
                 if registration.peer.manifest.validate().is_err()
@@ -1070,9 +1073,12 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
         })?;
         let backend_map: Backends = Arc::new(RwLock::new(Some(backend_map)));
         let stop_backends = backend_map.clone();
-        host.handle_with_context("rest-api.call", move |context, value| {
+        host.handle_with_context_presence("rest-api.call", move |context, value, payload_present| {
             let backend_map = backend_map.clone();
             async move {
+                if !payload_present {
+                    return Err(Status::unknown("unexpected end of JSON input"));
+                }
                 let request: BackendRequest = serde_json::from_value(value)
                     .map_err(|_| Status::invalid_argument("invalid provider request"))?;
                 if request.body.len() > 64 * 1024

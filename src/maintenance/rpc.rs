@@ -426,26 +426,32 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
         let config: Settings = module::load_config(host.directory())?;
         let store = config.build(host.directory())?;
         let service = store.clone();
-        host.handle_raw_with_context("maintenance.check", move |context, raw| {
-            let store = service.clone();
-            async move {
-                let request = serde_json::from_str::<module::Request>(raw.get())
-                    .map_err(|error| Status::unknown(error.to_string()))?;
-                let request = Check {
-                    method: request.method,
-                    uri: request.uri,
-                    header: Some(
-                        request
-                            .header
-                            .into_iter()
-                            .filter_map(|(name, values)| values.map(|values| (name, values)))
-                            .collect(),
-                    ),
-                };
-                let deadline = context.deadline();
-                with_call_context(context, check(&store, request, deadline)).await
-            }
-        })?;
+        host.handle_raw_with_context_presence(
+            "maintenance.check",
+            move |context, raw, payload_present| {
+                let store = service.clone();
+                async move {
+                    if !payload_present {
+                        return Err(Status::unknown("unexpected end of JSON input"));
+                    }
+                    let request = serde_json::from_str::<module::Request>(raw.get())
+                        .map_err(|error| Status::unknown(error.to_string()))?;
+                    let request = Check {
+                        method: request.method,
+                        uri: request.uri,
+                        header: Some(
+                            request
+                                .header
+                                .into_iter()
+                                .filter_map(|(name, values)| values.map(|values| (name, values)))
+                                .collect(),
+                        ),
+                    };
+                    let deadline = context.deadline();
+                    with_call_context(context, check(&store, request, deadline)).await
+                }
+            },
+        )?;
         let service = store.clone();
         host.handle_with_context("maintenance.state", move |context, _| {
             let store = service.clone();
@@ -455,36 +461,45 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
             }
         })?;
         let service = store.clone();
-        host.handle_raw_with_context("maintenance.set", move |context, raw| {
-            let store = service.clone();
-            async move {
-                let request = serde_json::from_str::<Option<SetRequest>>(raw.get())
-                    .map_err(|error| Status::unknown(error.to_string()))?
-                    .unwrap_or_default();
-                let next = State {
-                    enabled: request.enabled,
-                    version: request.version,
-                };
-                let deadline = context.deadline();
-                with_call_context(context, async move {
-                    store
-                        .set(next, deadline)
-                        .await
-                        .map_err(|error| match error {
-                            SetError::Stale => Status::unknown("stale maintenance version"),
-                            SetError::Unavailable => {
-                                Status::unknown("maintenance state unavailable")
-                            }
-                        })?;
-                    Ok(json!({}))
-                })
-                .await
-            }
-        })?;
+        host.handle_raw_with_context_presence(
+            "maintenance.set",
+            move |context, raw, payload_present| {
+                let store = service.clone();
+                async move {
+                    if !payload_present {
+                        return Err(Status::unknown("unexpected end of JSON input"));
+                    }
+                    let request = serde_json::from_str::<Option<SetRequest>>(raw.get())
+                        .map_err(|error| Status::unknown(error.to_string()))?
+                        .unwrap_or_default();
+                    let next = State {
+                        enabled: request.enabled,
+                        version: request.version,
+                    };
+                    let deadline = context.deadline();
+                    with_call_context(context, async move {
+                        store
+                            .set(next, deadline)
+                            .await
+                            .map_err(|error| match error {
+                                SetError::Stale => Status::unknown("stale maintenance version"),
+                                SetError::Unavailable => {
+                                    Status::unknown("maintenance state unavailable")
+                                }
+                            })?;
+                        Ok(json!({}))
+                    })
+                    .await
+                }
+            },
+        )?;
         let service = store.clone();
-        host.handle_raw("maintenance.page", move |raw| {
+        host.handle_raw_with_presence("maintenance.page", move |raw, payload_present| {
             let store = service.clone();
             async move {
+                if !payload_present {
+                    return Err(Status::unknown("unexpected end of JSON input"));
+                }
                 let request = serde_json::from_str::<Option<PageRequest>>(raw.get())
                     .map_err(|error| Status::unknown(error.to_string()))?
                     .unwrap_or_default();
@@ -492,26 +507,34 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
             }
         })?;
         let service = store.clone();
-        host.handle_raw_with_context("maintenance.authorize", move |context, raw| {
-            let store = service.clone();
-            async move {
-                let request = serde_json::from_str::<Option<Authorize>>(raw.get())
-                    .map_err(|error| Status::unknown(error.to_string()))?
-                    .unwrap_or_default();
-                with_call_context(context, async move {
-                    let result = match &store.authorizer {
-                        Some(authorizer) => authorizer.authorize_token(&request.access_token).await,
-                        None => Arc::default(),
-                    };
-                    serde_json::to_value(Access {
-                        allowed: result.allowed,
-                        user: result.user.as_ref(),
+        host.handle_raw_with_context_presence(
+            "maintenance.authorize",
+            move |context, raw, payload_present| {
+                let store = service.clone();
+                async move {
+                    if !payload_present {
+                        return Err(Status::unknown("unexpected end of JSON input"));
+                    }
+                    let request = serde_json::from_str::<Option<Authorize>>(raw.get())
+                        .map_err(|error| Status::unknown(error.to_string()))?
+                        .unwrap_or_default();
+                    with_call_context(context, async move {
+                        let result = match &store.authorizer {
+                            Some(authorizer) => {
+                                authorizer.authorize_token(&request.access_token).await
+                            }
+                            None => Arc::default(),
+                        };
+                        serde_json::to_value(Access {
+                            allowed: result.allowed,
+                            user: result.user.as_ref(),
+                        })
+                        .map_err(|_| Status::internal("invalid maintenance authorization"))
                     })
-                    .map_err(|_| Status::internal("invalid maintenance authorization"))
-                })
-                .await
-            }
-        })?;
+                    .await
+                }
+            },
+        )?;
         Ok(Hooks {
             start: Some(Arc::new(move |host| {
                 let store = store.clone();

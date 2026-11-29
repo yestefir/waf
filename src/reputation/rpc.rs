@@ -571,9 +571,13 @@ impl Service {
         context: &CallContext,
         method: &str,
         input: Box<RawValue>,
+        payload_present: bool,
     ) -> Result<Value, Status> {
         if method == "reputation.bans.list" {
             return Ok(json!(self.list_for(context).await?));
+        }
+        if !payload_present {
+            return Err(Status::unknown("unexpected end of JSON input"));
         }
         let request = decode_request(&input)?;
         let ip = parse_go_ip(&request.ip).map_err(|_| Status::unknown("invalid IP"))?;
@@ -659,13 +663,13 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
         let service = Arc::new(OnceLock::<Arc<Service>>::new());
         for method in METHODS {
             let service = service.clone();
-            host.handle_raw_with_context(method, move |context, value| {
+            host.handle_raw_with_context_presence(method, move |context, value, payload_present| {
                 let service = service.clone();
                 async move {
                     service
                         .get()
                         .ok_or_else(|| Status::unavailable("reputation unavailable"))?
-                        .dispatch(&context, method, value)
+                        .dispatch(&context, method, value, payload_present)
                         .await
                 }
             })?;

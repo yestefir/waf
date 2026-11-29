@@ -167,6 +167,30 @@ impl HostBuilder {
         )
     }
 
+    pub fn handle_with_context_presence<F, Fut, R>(
+        &mut self,
+        method: &str,
+        handler: F,
+    ) -> Result<(), String>
+    where
+        F: Fn(CallContext, Value, bool) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<R, Status>> + Send + 'static,
+        R: Serialize + 'static,
+    {
+        let handler = Arc::new(handler);
+        self.register(
+            method,
+            Arc::new(move |raw, payload_present, context| {
+                let handler = handler.clone();
+                Box::pin(async move {
+                    let value = serde_json::from_str::<Value>(raw.get())
+                        .map_err(|error| Status::unknown(error.to_string()))?;
+                    encode(handler(context, value, payload_present).await?)
+                })
+            }),
+        )
+    }
+
     pub fn handle_raw_with_context<F, Fut, R>(
         &mut self,
         method: &str,
