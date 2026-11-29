@@ -132,8 +132,7 @@ pub fn read_files(dir: &Path, optional: bool) -> io::Result<Files> {
     Ok(files)
 }
 
-#[derive(Clone, Copy, Deserialize, PartialEq)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, PartialEq)]
 enum Kind {
     Request,
     Response,
@@ -270,11 +269,13 @@ impl<'a> Scope<'a> {
 
 #[derive(Deserialize)]
 struct RuleFile {
-    version: u32,
-    kind: Kind,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_default_on_null")]
+    version: i64,
+    #[serde(default, deserialize_with = "deserialize_default_on_null")]
+    kind: String,
+    #[serde(default, deserialize_with = "deserialize_default_on_null")]
     patterns: Vec<Pattern>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_default_on_null")]
     disable: Vec<String>,
 }
 
@@ -372,20 +373,40 @@ impl RuleSet {
         for (path, data) in files {
             let doc: RuleFile =
                 serde_yaml::from_slice(data).map_err(|err| format!("{}: {err}", path.display()))?;
-            if doc.version != 1 || doc.patterns.is_empty() && doc.disable.is_empty() {
+            if doc.version != 1 {
                 return Err(format!(
-                    "{}: expected version 1 and rules or disable entries",
+                    "rule file {:?}: unsupported version {}",
+                    path.display(),
+                    doc.version
+                )
+                .into());
+            }
+            let kind = match doc.kind.as_str() {
+                "request" => Kind::Request,
+                "response" => Kind::Response,
+                "user_agents" => Kind::UserAgents,
+                _ => {
+                    return Err(format!(
+                        "rule file {:?}: kind must be \"request\", \"response\" or \"user_agents\"",
+                        path.display()
+                    )
+                    .into());
+                }
+            };
+            if !overlay && !doc.disable.is_empty() {
+                return Err(format!(
+                    "rule file {:?}: disable is only allowed in site rule files",
                     path.display()
                 )
                 .into());
             }
-            if !overlay && !doc.disable.is_empty() {
+            if doc.patterns.is_empty() && doc.disable.is_empty() {
                 return Err(
-                    format!("{}: disable is only valid in an overlay", path.display()).into(),
+                    format!("rule file {:?}: patterns cannot be empty", path.display()).into(),
                 );
             }
             disabled.extend(doc.disable);
-            self.add_patterns(doc.kind, doc.patterns, seen, &path.display().to_string())?;
+            self.add_patterns(kind, doc.patterns, seen, &path.display().to_string())?;
         }
         if let Some(name) = disabled.iter().find(|name| !seen.contains(*name)) {
             return Err(
