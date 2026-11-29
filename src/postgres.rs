@@ -196,6 +196,14 @@ pub struct ConnectionOptions {
     min_connections: u32,
     max_lifetime: Option<Duration>,
     idle_timeout: Option<Duration>,
+    ping_timeout: Option<Duration>,
+}
+
+fn parse_pool_duration(value: &str) -> Option<Duration> {
+    value.strip_prefix('-').map_or_else(
+        || parse_duration_allow_zero(value),
+        |positive| parse_duration_allow_zero(positive).map(|_| Duration::ZERO),
+    )
 }
 
 pub fn options(cfg: &config::Postgres) -> Result<Option<ConnectionOptions>, &'static str> {
@@ -252,11 +260,14 @@ pub fn options(cfg: &config::Postgres) -> Result<Option<ConnectionOptions>, &'st
     let min_connections = pool_integer("pool_min_conns", 0, 0)? as u32;
     let min_idle_connections = pool_integer("pool_min_idle_conns", 0, 0)? as u32;
     let max_lifetime = pool_option("pool_max_conn_lifetime")
-        .map(|value| parse_duration_allow_zero(&value).ok_or(invalid))
+        .map(|value| parse_pool_duration(&value).ok_or(invalid))
         .unwrap_or(Ok(Duration::from_secs(60 * 60)))?;
     let idle_timeout = pool_option("pool_max_conn_idle_time")
-        .map(|value| parse_duration_allow_zero(&value).ok_or(invalid))
+        .map(|value| parse_pool_duration(&value).ok_or(invalid))
         .unwrap_or(Ok(Duration::from_secs(30 * 60)))?;
+    let ping_timeout = pool_option("pool_ping_timeout")
+        .map(|value| parse_pool_duration(&value).ok_or(invalid))
+        .transpose()?;
     Ok(Some(ConnectionOptions {
         options: parsed,
         connect_timeout,
@@ -266,6 +277,7 @@ pub fn options(cfg: &config::Postgres) -> Result<Option<ConnectionOptions>, &'st
             .min(max_connections),
         max_lifetime: (!max_lifetime.is_zero()).then_some(max_lifetime),
         idle_timeout: (!idle_timeout.is_zero()).then_some(idle_timeout),
+        ping_timeout: ping_timeout.filter(|timeout| !timeout.is_zero()),
     }))
 }
 
@@ -275,12 +287,29 @@ impl Database {
             .connect_timeout
             .filter(|timeout| !timeout.is_zero())
             .unwrap_or(Duration::from_secs(10));
+        let ping_timeout = options.ping_timeout;
         let pool = PgPoolOptions::new()
             .max_connections(options.max_connections)
             .min_connections(options.min_connections)
             .acquire_timeout(connect_timeout)
             .max_lifetime(options.max_lifetime)
             .idle_timeout(options.idle_timeout)
+            .test_before_acquire(false)
+            .before_acquire(move |connection, metadata| {
+                Box::pin(async move {
+                    if metadata.idle_for <= Duration::from_secs(1) {
+                        return Ok(true);
+                    }
+                    let ping = sqlx::Connection::ping(connection);
+                    let healthy = match ping_timeout {
+                        Some(timeout) => time::timeout(timeout, ping)
+                            .await
+                            .is_ok_and(|result| result.is_ok()),
+                        None => ping.await.is_ok(),
+                    };
+                    Ok(healthy)
+                })
+            })
             .connect_lazy_with(options.options);
         let (queue, rx) = mpsc::channel(8192);
         let (startup_tx, startup_rx) = oneshot::channel();
