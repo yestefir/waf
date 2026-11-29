@@ -673,7 +673,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                 if !backend.token.is_empty() {
                     outbound = outbound.bearer_auth(&backend.token);
                 }
-                let response = tokio::select! {
+                let mut response = tokio::select! {
                     result = outbound.body(request.body).send() => {
                         result.map_err(|_| Status::unavailable("backend unavailable"))?
                     }
@@ -692,25 +692,35 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("")
                     .to_owned();
-                let body = tokio::select! {
-                    result = response.bytes() => {
-                        result.map_err(|_| Status::unavailable("backend unavailable"))?
-                    }
-                    () = context.cancelled() => {
-                        return Err(if context.deadline().is_some_and(|deadline| deadline <= std::time::Instant::now()) {
-                            Status::deadline_exceeded("context deadline exceeded")
-                        } else {
-                            Status::cancelled("context canceled")
-                        });
-                    }
-                };
-                if body.len() > MAX_BODY {
+                if response.content_length().is_some_and(|size| size > MAX_BODY as u64) {
                     return Err(Status::resource_exhausted("backend response too large"));
+                }
+                let mut body = Vec::new();
+                loop {
+                    let chunk = tokio::select! {
+                        result = response.chunk() => {
+                            result.map_err(|_| Status::unavailable("backend unavailable"))?
+                        }
+                        () = context.cancelled() => {
+                            return Err(if context.deadline().is_some_and(|deadline| deadline <= std::time::Instant::now()) {
+                                Status::deadline_exceeded("context deadline exceeded")
+                            } else {
+                                Status::cancelled("context canceled")
+                            });
+                        }
+                    };
+                    let Some(chunk) = chunk else {
+                        break;
+                    };
+                    if body.len() + chunk.len() > MAX_BODY {
+                        return Err(Status::resource_exhausted("backend response too large"));
+                    }
+                    body.extend_from_slice(&chunk);
                 }
                 let mut response =
                     json!({"status":status.as_u16(),"header":{"Content-Type":[content_type]}});
                 if !body.is_empty() {
-                    response["body"] = json!(BASE64.encode(&body));
+                    response["body"] = json!(BASE64.encode(body));
                 }
                 Ok(response)
             }
