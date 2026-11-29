@@ -19,13 +19,6 @@ pub(super) struct Page {
 
 impl Page {
     pub(super) fn load(dir: &Path, logout_path: &str, site_key: &str) -> io::Result<Self> {
-        if !logout_path.starts_with('/')
-            || logout_path.starts_with("//")
-            || logout_path.contains('\\')
-            || logout_path.chars().any(char::is_control)
-        {
-            return Err(io::Error::other("invalid maintenance.logout_path"));
-        }
         let html = assemble(dir, &["src/runtime.js", "src/api.js", "src/app.js"])?;
         if html.len() > 512 * 1024
             || !html.contains("__LOGIN_CONTENT__")
@@ -39,7 +32,11 @@ impl Page {
             html,
             login: read(dir, "login.html")?,
             profile: read(dir, "profile.html")?,
-            logout_path: escape(logout_path),
+            logout_path: escape(if logout_path.is_empty() {
+                "/auth/logout"
+            } else {
+                logout_path
+            }),
             site_key: escape(site_key),
         })
     }
@@ -53,7 +50,7 @@ impl Page {
                 .chars()
                 .next()
                 .map_or_else(|| "U".into(), |letter| letter.to_uppercase().to_string());
-            let avatar = if safe_image_url(&user.avatar_url) {
+            let avatar = if !user.avatar_url.is_empty() {
                 format!(
                     r#"<img class="profile-avatar" src="{}" alt="{name}">"#,
                     escape(&user.avatar_url)
@@ -94,12 +91,6 @@ impl Page {
                 .into_response(),
         )
     }
-}
-
-fn safe_image_url(value: &str) -> bool {
-    value.starts_with('/') && !value.starts_with("//") && !value.contains('\\')
-        || url::Url::parse(value)
-            .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.host().is_some())
 }
 
 fn escape(value: &str) -> String {
