@@ -65,6 +65,10 @@ impl PgConnectOptions {
 
                 "sslsni" => options.ssl_options.enable_sni = value == "1",
 
+                "sslnegotiation" => {
+                    options.ssl_options.ssl_negotiation_direct = value == "direct";
+                }
+
                 "sslrootcert" | "ssl-root-cert" | "ssl-ca" => {
                     if value == "system" {
                         options.ssl_options.ssl_root_cert = None;
@@ -164,6 +168,7 @@ impl PgConnectOptions {
             }
         }
 
+        options.apply_ssl_negotiation();
         options.apply_system_root_cert();
 
         let hosts = url
@@ -337,6 +342,10 @@ impl PgConnectOptions {
 
         if !self.ssl_options.enable_sni {
             url_query.append_pair("sslsni", "0");
+        }
+
+        if self.ssl_options.ssl_negotiation_direct {
+            url_query.append_pair("sslnegotiation", "direct");
         }
 
         if self.ssl_options.ssl_root_cert_system {

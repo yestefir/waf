@@ -82,6 +82,7 @@ impl Default for PgConnectOptions {
 pub(crate) struct SslOptions {
     pub(crate) ssl_mode: PgSslMode,
     pub(crate) enable_sni: bool,
+    pub(crate) ssl_negotiation_direct: bool,
     pub(crate) ssl_root_cert: Option<CertificateInput>,
     pub(crate) ssl_root_cert_system: bool,
     pub(crate) ssl_client_cert: Option<CertificateInput>,
@@ -132,6 +133,7 @@ impl PgConnectOptions {
     /// See the type-level documentation for details.
     pub fn new_without_pgpass() -> Self {
         let mut options = Self::new_without_pgpass_raw();
+        options.apply_ssl_negotiation();
         options.apply_system_root_cert();
         options
     }
@@ -164,6 +166,8 @@ impl PgConnectOptions {
         let ssl_root_cert_system = ssl_root_cert_setting.as_deref() == Some("system");
         let ssl_mode_error = ssl_mode_setting.filter(|_| ssl_mode.is_none());
         let enable_sni = env_nonempty("PGSSLSNI").is_none_or(|value| value == "1");
+        let ssl_negotiation_direct =
+            env_nonempty("PGSSLNEGOTIATION").is_some_and(|value| value == "direct");
         let connect_timeout_setting = env_nonempty("PGCONNECT_TIMEOUT");
         let connect_timeout = connect_timeout_setting
             .as_deref()
@@ -204,6 +208,7 @@ impl PgConnectOptions {
                 ssl_password: env_nonempty("PGSSLPASSWORD"),
                 ssl_mode: ssl_mode.unwrap_or_default(),
                 enable_sni,
+                ssl_negotiation_direct,
                 cached_connector: Arc::new(OnceLock::new()),
             },
             ssl_mode_error,
@@ -228,6 +233,14 @@ impl PgConnectOptions {
         if self.ssl_options.ssl_root_cert_system {
             self.ssl_options.ssl_mode = PgSslMode::VerifyFull;
             self.ssl_mode_error = None;
+        }
+    }
+
+    pub(crate) fn apply_ssl_negotiation(&mut self) {
+        if self.ssl_options.ssl_negotiation_direct
+            && matches!(self.ssl_options.ssl_mode, PgSslMode::Prefer)
+        {
+            self.ssl_options.ssl_mode = PgSslMode::Require;
         }
     }
 

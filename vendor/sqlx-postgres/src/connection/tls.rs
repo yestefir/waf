@@ -21,6 +21,7 @@ async fn maybe_upgrade<S: Socket>(
     mut socket: S,
     options: &PgConnectOptions,
 ) -> Result<(Box<dyn Socket>, bool), Error> {
+    let direct_tls = options.ssl_options.ssl_negotiation_direct;
     // https://www.postgresql.org/docs/12/libpq-ssl.html#LIBPQ-SSL-SSLMODE-STATEMENTS
     match options.ssl_options.ssl_mode {
         PgSslMode::Allow | PgSslMode::Disable => return Ok((Box::new(socket), false)),
@@ -31,7 +32,7 @@ async fn maybe_upgrade<S: Socket>(
             }
 
             // try upgrade, but its okay if we fail
-            if !request_upgrade(&mut socket, options).await? {
+            if !direct_tls && !request_upgrade(&mut socket, options).await? {
                 return Ok((Box::new(socket), true));
             }
         }
@@ -39,7 +40,7 @@ async fn maybe_upgrade<S: Socket>(
         PgSslMode::Require | PgSslMode::VerifyFull | PgSslMode::VerifyCa => {
             tls::error_if_unavailable()?;
 
-            if !request_upgrade(&mut socket, options).await? {
+            if !direct_tls && !request_upgrade(&mut socket, options).await? {
                 // upgrade failed, die
                 return Err(Error::Tls("server does not support TLS".into()));
             }
@@ -67,6 +68,7 @@ async fn maybe_upgrade<S: Socket>(
             client_cert_path: options.ssl_options.ssl_client_cert.as_ref(),
             client_key_path: options.ssl_options.ssl_client_key.as_ref(),
             client_key_password: options.ssl_options.ssl_password.as_deref(),
+            direct_postgres_tls: direct_tls,
         };
         let connector = tls::connector(config).await?;
         options

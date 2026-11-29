@@ -33,6 +33,7 @@ if a parameter is not passed in via URL, it is populated by reading
 | `port`             | `PGPORT`             | `5432`                                                      |
 | `dbname`           | `PGDATABASE`         | Unset; defaults to the username server-side.                |
 | `sslmode`          | `PGSSLMODE`          | `prefer`. See [`PgSslMode`] for details.                    |
+| `sslnegotiation`   | `PGSSLNEGOTIATION`   | `postgres`; `direct` enables PostgreSQL TLS with ALPN.     |
 | `sslrootcert`      | `PGSSLROOTCERT`      | Platform default file if present; see [Note: SSL](#note-ssl). |
 | `sslcert`          | `PGSSLCERT`          | Platform default file if certificate and key both exist.   |
 | `sslkey`           | `PGSSLKEY`           | Platform default file if certificate and key both exist.   |

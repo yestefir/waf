@@ -65,6 +65,7 @@ pub struct TlsConfig<'a> {
     pub client_cert_path: Option<&'a CertificateInput>,
     pub client_key_path: Option<&'a CertificateInput>,
     pub client_key_password: Option<&'a str>,
+    pub direct_postgres_tls: bool,
 }
 
 #[cfg(feature = "_tls-native-tls")]

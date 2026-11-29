@@ -51,6 +51,9 @@ pub async fn connector(config: TlsConfig<'_>) -> crate::Result<NativeTlsConnecto
         .danger_accept_invalid_certs(config.accept_invalid_certs)
         .danger_accept_invalid_hostnames(config.accept_invalid_hostnames)
         .use_sni(config.enable_sni);
+    if config.direct_postgres_tls {
+        builder.request_alpns(&["postgresql"]);
+    }
 
     if let Some(root_cert_path) = config.root_cert_path {
         let data = root_cert_path.data().await?;

@@ -207,6 +207,9 @@ pub async fn connector(tls_config: TlsConfig<'_>) -> Result<RustlsConnector, Err
                 .with_no_client_auth()
         }
     };
+    if tls_config.direct_postgres_tls {
+        config.alpn_protocols = vec![b"postgresql".to_vec()];
+    }
     config.enable_sni = tls_config.enable_sni;
 
     Ok(RustlsConnector {
@@ -625,6 +628,7 @@ MC4CAQAwBQYDK2VwBCIEID8jex+k7LAgC5JfhRHaleP+dhL1s4NemFDa1CMKvcuu
             client_cert_path: None,
             client_key_path: None,
             client_key_password: None,
+            direct_postgres_tls: false,
         };
         let Poll::Ready(Ok(RustlsConnector { config })) = pin!(connector(tls_config)).poll(&mut cx)
         else {
