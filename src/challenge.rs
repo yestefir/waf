@@ -234,7 +234,9 @@ impl Scope {
         Self {
             fingerprint: hex(hash.finish().as_ref()),
             origin,
-            secure: scheme == "https",
+            secure: headers
+                .get("x-forwarded-proto")
+                .is_some_and(|value| value.as_bytes() == b"https"),
             ip,
         }
     }
