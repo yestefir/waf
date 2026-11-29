@@ -254,9 +254,34 @@ fn normalize_object(raw: &RawValue, fields: &[&str]) -> Result<Value, Status> {
             _ => serde_json::from_str(value.get())
                 .map_err(|_| Status::unknown("invalid PostgreSQL request"))?,
         };
+        if matches!(canonical, "event" | "set")
+            && let Some(previous) = normalized.get_mut(canonical)
+        {
+            merge_json_object(previous, value);
+            continue;
+        }
         normalized.insert(canonical.to_owned(), value);
     }
     Ok(Value::Object(normalized))
+}
+
+fn merge_json_object(target: &mut Value, source: Value) {
+    match source {
+        Value::Object(source) => {
+            if let Value::Object(target) = target {
+                for (key, value) in source {
+                    if let Some(previous) = target.get_mut(&key) {
+                        merge_json_object(previous, value);
+                    } else {
+                        target.insert(key, value);
+                    }
+                }
+            } else {
+                *target = Value::Object(source);
+            }
+        }
+        value => *target = value,
+    }
 }
 
 fn null_preserves(fields: &[&str], field: &str) -> bool {
@@ -447,14 +472,20 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                 let lifecycle = lifecycle.clone();
                 let op = op.to_owned();
                 async move {
-                    with_call_context(context, async move {
+                    let local_operation =
+                        matches!(op.as_str(), "postgres.events.add" | "postgres.requests.add");
+                    let work = async move {
                         let stopped = lifecycle.read().await;
                         if *stopped {
                             return Err(Status::unknown("PostgreSQL module stopped"));
                         }
                         call(&db, &visitor_store, &op, raw).await
-                    })
-                    .await
+                    };
+                    if local_operation {
+                        work.await
+                    } else {
+                        with_call_context(context, work).await
+                    }
                 }
             })?;
         }
