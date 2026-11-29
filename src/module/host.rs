@@ -654,7 +654,7 @@ impl Host {
 impl Runtime for Host {
     async fn call(&self, request: Request<Vec<u8>>) -> Result<Response<Vec<u8>>, Status> {
         let cancellation = CancellationToken::new();
-        let call_context = CallContext::new(cancellation.clone(), grpc_deadline(&request));
+        let call_context = CallContext::new(cancellation.clone(), grpc_deadline(&request)?);
         let _cancel_context = CancelCallContextOnDrop(cancellation);
         let message = serde_json::from_slice::<Option<Envelope>>(&request.into_inner())
             .map_err(|_| Status::invalid_argument("invalid API envelope"))?
@@ -673,23 +673,60 @@ fn encode(value: impl Serialize) -> Result<Value, Status> {
     serde_json::to_value(value).map_err(|_| Status::internal("response serialization failed"))
 }
 
-fn grpc_deadline(request: &Request<Vec<u8>>) -> Option<Instant> {
-    let timeout = request.metadata().get("grpc-timeout")?.to_str().ok()?;
-    let (number, unit) = timeout.split_at(timeout.len().checked_sub(1)?);
-    if number.is_empty() || number.len() > 8 {
-        return None;
-    }
-    let number = number.parse::<u64>().ok()?;
-    let duration = match unit {
-        "H" => Duration::from_secs(number.checked_mul(60 * 60)?),
-        "M" => Duration::from_secs(number.checked_mul(60)?),
-        "S" => Duration::from_secs(number),
-        "m" => Duration::from_millis(number),
-        "u" => Duration::from_micros(number),
-        "n" => Duration::from_nanos(number),
-        _ => return None,
+fn grpc_deadline(request: &Request<Vec<u8>>) -> Result<Option<Instant>, Status> {
+    let Some(timeout) = request.metadata().get("grpc-timeout") else {
+        return Ok(None);
     };
-    Instant::now().checked_add(duration)
+    let bytes = timeout.as_bytes();
+    let value = String::from_utf8_lossy(bytes);
+    let malformed = |reason: String| Status::internal(format!("malformed grpc-timeout: {reason}"));
+    if bytes.len() < 2 {
+        return Err(malformed(format!(
+            "transport: timeout string is too short: {value:?}"
+        )));
+    }
+    if bytes.len() > 9 {
+        return Err(malformed(format!(
+            "transport: timeout string is too long: {value:?}"
+        )));
+    }
+    let unit = bytes[bytes.len() - 1];
+    let nanos_per_unit: i64 = match unit {
+        b'H' => 3_600_000_000_000,
+        b'M' => 60_000_000_000,
+        b'S' => 1_000_000_000,
+        b'm' => 1_000_000,
+        b'u' => 1_000,
+        b'n' => 1,
+        _ => {
+            return Err(malformed(format!(
+                "transport: timeout unit is not recognized: {value:?}"
+            )));
+        }
+    };
+    let number = &value[..value.len() - 1];
+    let parsed_number = number.strip_prefix('+').unwrap_or(number);
+    if parsed_number.is_empty() || !parsed_number.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(malformed(format!(
+            "strconv.ParseUint: parsing {number:?}: invalid syntax"
+        )));
+    }
+    let number_value = parsed_number.parse::<u64>().map_err(|_| {
+        malformed(format!(
+            "strconv.ParseUint: parsing {number:?}: value out of range"
+        ))
+    })?;
+    let max_hours = i64::MAX as u64 / 3_600_000_000_000;
+    let nanos = if unit == b'H' && number_value > max_hours {
+        i64::MAX
+    } else {
+        (number_value as i64).wrapping_mul(nanos_per_unit)
+    };
+    let now = Instant::now();
+    if nanos <= 0 {
+        return Ok(Some(now));
+    }
+    Ok(now.checked_add(Duration::from_nanos(nanos as u64)))
 }
 
 pub async fn run(
