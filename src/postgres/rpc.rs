@@ -209,10 +209,10 @@ const PATTERN_FIELDS: &[&str] = &[
 fn normalize_object(raw: &RawValue, fields: &[&str]) -> Result<Value, Status> {
     if !raw.get().trim_start().starts_with('{') {
         return serde_json::from_str(raw.get())
-            .map_err(|_| Status::invalid_argument("invalid PostgreSQL request"));
+            .map_err(|_| Status::unknown("invalid PostgreSQL request"));
     }
     let raw_fields: RawFields = serde_json::from_str(raw.get())
-        .map_err(|_| Status::invalid_argument("invalid PostgreSQL request"))?;
+        .map_err(|_| Status::unknown("invalid PostgreSQL request"))?;
     let mut normalized = serde_json::Map::new();
     for (key, value) in raw_fields.0 {
         let canonical = fields
@@ -225,7 +225,7 @@ fn normalize_object(raw: &RawValue, fields: &[&str]) -> Result<Value, Status> {
             "records" => normalize_array(&value, VISITOR_FIELDS)?,
             "set" => normalize_set(&value)?,
             _ => serde_json::from_str(value.get())
-                .map_err(|_| Status::invalid_argument("invalid PostgreSQL request"))?,
+                .map_err(|_| Status::unknown("invalid PostgreSQL request"))?,
         };
         normalized.insert(canonical.to_owned(), value);
     }
@@ -235,10 +235,10 @@ fn normalize_object(raw: &RawValue, fields: &[&str]) -> Result<Value, Status> {
 fn normalize_set(raw: &RawValue) -> Result<Value, Status> {
     if !raw.get().trim_start().starts_with('{') {
         return serde_json::from_str(raw.get())
-            .map_err(|_| Status::invalid_argument("invalid PostgreSQL request"));
+            .map_err(|_| Status::unknown("invalid PostgreSQL request"));
     }
     let raw_fields: RawFields = serde_json::from_str(raw.get())
-        .map_err(|_| Status::invalid_argument("invalid PostgreSQL request"))?;
+        .map_err(|_| Status::unknown("invalid PostgreSQL request"))?;
     let mut normalized = serde_json::Map::new();
     for (key, value) in raw_fields.0 {
         let canonical = SET_FIELDS
@@ -253,7 +253,7 @@ fn normalize_set(raw: &RawValue) -> Result<Value, Status> {
             normalize_array(&value, PATTERN_FIELDS)?
         } else {
             serde_json::from_str(value.get())
-                .map_err(|_| Status::invalid_argument("invalid PostgreSQL request"))?
+                .map_err(|_| Status::unknown("invalid PostgreSQL request"))?
         };
         normalized.insert(canonical.to_owned(), value);
     }
@@ -263,10 +263,10 @@ fn normalize_set(raw: &RawValue) -> Result<Value, Status> {
 fn normalize_array(raw: &RawValue, fields: &[&str]) -> Result<Value, Status> {
     if !raw.get().trim_start().starts_with('[') {
         return serde_json::from_str(raw.get())
-            .map_err(|_| Status::invalid_argument("invalid PostgreSQL request"));
+            .map_err(|_| Status::unknown("invalid PostgreSQL request"));
     }
     let items: Vec<Box<RawValue>> = serde_json::from_str(raw.get())
-        .map_err(|_| Status::invalid_argument("invalid PostgreSQL request"))?;
+        .map_err(|_| Status::unknown("invalid PostgreSQL request"))?;
     items
         .iter()
         .map(|item| {
@@ -393,7 +393,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                 with_call_context(context, async move {
                     let stopped = lifecycle.read().await;
                     if *stopped {
-                        return Err(Status::unavailable("PostgreSQL module stopped"));
+                        return Err(Status::unknown("PostgreSQL module stopped"));
                     }
                     decode_request(normalize_request(raw.as_ref())?)?;
                     Ok(json!({"ready":db.ping().await}))
@@ -440,7 +440,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                     with_call_context(context, async move {
                         let stopped = lifecycle.read().await;
                         if *stopped {
-                            return Err(Status::unavailable("PostgreSQL module stopped"));
+                            return Err(Status::unknown("PostgreSQL module stopped"));
                         }
                         call(&db, &visitor_store, &op, raw).await
                     })
@@ -542,19 +542,17 @@ async fn call(
                 })
             })
     {
-        return Err(Status::invalid_argument("event IP and category required"));
+        return Err(Status::unknown("event IP and category required"));
     }
     let hours = input.hours as i32;
     let limit = input.limit as i32;
-    let ip = || canonical_ip(&input.ip).ok_or_else(|| Status::invalid_argument("invalid IP"));
+    let ip = || canonical_ip(&input.ip).ok_or_else(|| Status::unknown("invalid IP"));
     match op {
         "postgres.events.add" => {
             let mut event = input
                 .event
-                .ok_or_else(|| Status::invalid_argument("event is required"))?;
-            event
-                .normalize_module_time()
-                .map_err(Status::invalid_argument)?;
+                .ok_or_else(|| Status::unknown("event is required"))?;
+            event.normalize_module_time().map_err(Status::unknown)?;
             db.enqueue(Arc::new(event));
             Ok(json!({}))
         }
@@ -606,7 +604,7 @@ async fn call(
         }
         "postgres.bans.candidates" => {
             if input.threshold < 1 {
-                return Err(Status::invalid_argument("positive threshold required"));
+                return Err(Status::unknown("positive threshold required"));
             }
             let candidates = db
                 .ban_candidates(hours, input.threshold)
@@ -620,7 +618,7 @@ async fn call(
         }
         "postgres.events.offenders" => {
             if input.threshold < 1 || input.days < 1 {
-                return Err(Status::invalid_argument(
+                return Err(Status::unknown(
                     "positive hours, threshold and days required",
                 ));
             }
@@ -635,7 +633,7 @@ async fn call(
             let first_seen = visitors
                 .touch_ip(&ip)
                 .await
-                .map_err(|_| Status::unavailable("visitor history unavailable"))?;
+                .map_err(|_| Status::unknown("visitor history unavailable"))?;
             Ok(
                 json!({"first_seen":first_seen.format(&time::format_description::well_known::Rfc3339).map_err(internal)?}),
             )
@@ -658,7 +656,7 @@ async fn call(
         }
         "postgres.visitors.save" => {
             if input.records.len() > 2000 {
-                return Err(Status::invalid_argument("visitor batch too large"));
+                return Err(Status::unknown("visitor batch too large"));
             }
             visitors
                 .save_module(&input.records)
@@ -743,19 +741,19 @@ async fn call(
             let get_set_value =
                 |lower: &str, upper: &str| input.set.get(lower).or_else(|| input.set.get(upper));
             if !input.set.is_null() && !input.set.is_object() {
-                return Err(Status::invalid_argument("invalid rule set"));
+                return Err(Status::unknown("invalid rule set"));
             }
             let digest = match get_set_value("digest", "Digest") {
                 None | Some(Value::Null) => "",
                 Some(Value::String(digest)) => digest,
-                Some(_) => return Err(Status::invalid_argument("invalid rule set")),
+                Some(_) => return Err(Status::unknown("invalid rule set")),
             };
             let core: crate::rules::RulePatterns = serde_json::from_value(json!({
                 "requests":get_set_value("requests", "Requests").cloned().unwrap_or(Value::Null),
                 "responses":get_set_value("responses", "Responses").cloned().unwrap_or(Value::Null),
                 "user_agents":get_set_value("user_agents", "UserAgents").cloned().unwrap_or(Value::Null)
             }))
-            .map_err(|_| Status::invalid_argument("invalid rule set"))?;
+            .map_err(|_| Status::unknown("invalid rule set"))?;
             let rules = crate::postgres_rules::StoredRules {
                 directory: input.directory,
                 core,
@@ -779,7 +777,7 @@ async fn call(
 
 fn decode_request(value: Value) -> Result<Request, Status> {
     let mut request = serde_json::from_value::<Option<Request>>(value)
-        .map_err(|_| Status::invalid_argument("invalid PostgreSQL request"))?
+        .map_err(|_| Status::unknown("invalid PostgreSQL request"))?
         .unwrap_or_default();
     if request.limit == 0 {
         request.limit = 100;
@@ -788,13 +786,13 @@ fn decode_request(value: Value) -> Result<Request, Status> {
         request.hours = 24;
     }
     if !(1..=8760).contains(&request.hours) || !(1..=1000).contains(&request.limit) {
-        return Err(Status::invalid_argument("query bounds invalid"));
+        return Err(Status::unknown("query bounds invalid"));
     }
     Ok(request)
 }
 
 fn internal(error: impl std::fmt::Display) -> Status {
-    Status::unavailable(error.to_string())
+    Status::unknown(error.to_string())
 }
 
 fn zero_time() -> ::time::OffsetDateTime {
