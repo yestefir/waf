@@ -37,6 +37,8 @@ type Service = Arc<
     dyn Fn(Box<RawValue>, CallContext) -> BoxFuture<'static, Result<Value, Status>> + Send + Sync,
 >;
 type LifecycleHook = Arc<dyn Fn(Host) -> BoxFuture<'static, Result<(), Status>> + Send + Sync>;
+type ContextLifecycleHook =
+    Arc<dyn Fn(Host, CallContext) -> BoxFuture<'static, Result<(), Status>> + Send + Sync>;
 type EventHook = Arc<dyn Fn(Event) -> BoxFuture<'static, Result<(), Status>> + Send + Sync>;
 type ContextEventHook =
     Arc<dyn Fn(Event, CallContext) -> BoxFuture<'static, Result<(), Status>> + Send + Sync>;
@@ -45,6 +47,7 @@ type ContextEventHook =
 pub struct Hooks {
     pub start: Option<LifecycleHook>,
     pub stop: Option<LifecycleHook>,
+    pub stop_with_context: Option<ContextLifecycleHook>,
     pub event: Option<EventHook>,
     pub event_with_context: Option<ContextEventHook>,
 }
@@ -449,6 +452,14 @@ impl Host {
     }
 
     pub async fn stop(&self) -> Result<(), Status> {
+        let context = CallContext::new(
+            CancellationToken::new(),
+            Instant::now().checked_add(Duration::from_secs(5)),
+        );
+        self.stop_with_context(context).await
+    }
+
+    async fn stop_with_context(&self, call_context: CallContext) -> Result<(), Status> {
         if !self.0.stopping.swap(true, Ordering::AcqRel) {
             let host = self.clone();
             {
@@ -457,17 +468,38 @@ impl Host {
                 host.0.context.cancel();
             }
             tokio::spawn(async move {
-                let result = match &host.0.hooks.stop {
-                    Some(stop) => {
-                        let work =
-                            AssertUnwindSafe(async { stop(host.clone()).await }).catch_unwind();
-                        match tokio::time::timeout(Duration::from_secs(5), work).await {
-                            Ok(Ok(result)) => result,
-                            Ok(Err(_)) => Err(Status::internal("module stop handler failed")),
-                            Err(_) => Err(Status::deadline_exceeded("context deadline exceeded")),
-                        }
+                let result = if let Some(stop) = &host.0.hooks.stop_with_context {
+                    let timer = call_context.deadline().map(|deadline| {
+                        let context = call_context.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep_until(deadline.into()).await;
+                            context.cancel();
+                        })
+                    });
+                    let result =
+                        AssertUnwindSafe(async { stop(host.clone(), call_context.clone()).await })
+                            .catch_unwind()
+                            .await
+                            .unwrap_or_else(|_| {
+                                Err(Status::internal("module stop handler failed"))
+                            });
+                    if let Some(timer) = timer {
+                        timer.abort();
                     }
-                    None => Ok(()),
+                    result
+                } else if let Some(stop) = &host.0.hooks.stop {
+                    let work = AssertUnwindSafe(async { stop(host.clone()).await }).catch_unwind();
+                    let timeout = call_context
+                        .deadline()
+                        .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+                        .unwrap_or(Duration::from_secs(5));
+                    match tokio::time::timeout(timeout, work).await {
+                        Ok(Ok(result)) => result,
+                        Ok(Err(_)) => Err(Status::internal("module stop handler failed")),
+                        Err(_) => Err(Status::deadline_exceeded("context deadline exceeded")),
+                    }
+                } else {
+                    Ok(())
                 };
                 let state = host.0.state.lock().expect("module state");
                 for client in state.clients.values() {
@@ -495,7 +527,7 @@ impl Host {
             "runtime.status" => return encode(self.status()),
             "runtime.resources" => return encode(resources::snapshot()),
             "runtime.stop" => {
-                self.stop().await?;
+                self.stop_with_context(call_context).await?;
                 return Ok(json!({}));
             }
             _ => {}
@@ -562,7 +594,11 @@ impl Host {
             () = self.0.failure.cancelled() => (Ok(()), true),
         };
         drop(server);
-        let stop = self.stop().await;
+        let stop_context = CallContext::new(
+            CancellationToken::new(),
+            Instant::now().checked_add(Duration::from_secs(5)),
+        );
+        let stop = self.stop_with_context(stop_context).await;
         result?;
         if failed {
             let message = self

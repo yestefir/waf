@@ -40,6 +40,10 @@ impl CallContext {
         self.cancellation.cancelled().await;
     }
 
+    fn cancel(&self) {
+        self.cancellation.cancel();
+    }
+
     fn new(cancellation: CancellationToken, deadline: Option<Instant>) -> Self {
         Self {
             cancellation,
