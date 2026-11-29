@@ -5,21 +5,21 @@ use ipnet::IpNet;
 use serde::{Deserialize, Deserializer, de};
 
 pub struct Resolver {
-    trusted: Vec<IpNet>,
-    cloudflare: Vec<IpNet>,
+    trusted: NetworkIndex,
+    cloudflare: NetworkIndex,
 }
 
 impl Resolver {
     pub fn new(trusted: &[IpNet], cloudflare: &[IpNet]) -> Self {
         Self {
-            trusted: trusted.to_vec(),
-            cloudflare: cloudflare.to_vec(),
+            trusted: NetworkIndex::new(trusted),
+            cloudflare: NetworkIndex::new(cloudflare),
         }
     }
 
     pub fn trusts(&self, address: IpAddr) -> bool {
         let address = address.to_canonical();
-        contains(&self.trusted, address) || contains(&self.cloudflare, address)
+        self.trusted.contains(address) || self.cloudflare.contains(address)
     }
 
     pub fn resolve(&self, headers: &HeaderMap, peer: IpAddr) -> IpAddr {
@@ -59,7 +59,7 @@ impl Resolver {
         let cf_ip = cloudflare
             .filter(|value| !value.is_empty())
             .and_then(parse_ip);
-        if contains(&self.cloudflare, peer)
+        if self.cloudflare.contains(peer)
             && let Some(ip) = cf_ip
         {
             return ip;
@@ -85,6 +85,66 @@ impl Resolver {
 
 pub fn contains(networks: &[IpNet], ip: IpAddr) -> bool {
     networks.iter().any(|network| network.contains(&ip))
+}
+
+#[derive(Default)]
+struct NetworkIndex {
+    ranges: Vec<(u128, u128)>,
+}
+
+impl NetworkIndex {
+    fn new(networks: &[IpNet]) -> Self {
+        let mut ranges = networks
+            .iter()
+            .map(|network| match network {
+                IpNet::V4(network) => {
+                    let prefix = 96 + network.prefix_len();
+                    let base = mapped_v4(u32::from(network.network()));
+                    let mask = if prefix == 0 {
+                        0
+                    } else {
+                        u128::MAX << (128 - prefix)
+                    };
+                    (base & mask, (base & mask) | !mask)
+                }
+                IpNet::V6(network) => {
+                    let prefix = network.prefix_len();
+                    let base = u128::from(network.network());
+                    let mask = if prefix == 0 {
+                        0
+                    } else {
+                        u128::MAX << (128 - prefix)
+                    };
+                    (base & mask, (base & mask) | !mask)
+                }
+            })
+            .collect::<Vec<_>>();
+        ranges.sort_unstable_by_key(|range| range.0);
+        let mut merged: Vec<(u128, u128)> = Vec::with_capacity(ranges.len());
+        for (lo, hi) in ranges {
+            if let Some(last) = merged.last_mut()
+                && (lo <= last.1 || last.1.checked_add(1).is_some_and(|next| lo <= next))
+            {
+                last.1 = last.1.max(hi);
+            } else {
+                merged.push((lo, hi));
+            }
+        }
+        Self { ranges: merged }
+    }
+
+    fn contains(&self, address: IpAddr) -> bool {
+        let address = match address {
+            IpAddr::V4(address) => mapped_v4(u32::from(address)),
+            IpAddr::V6(address) => u128::from(address),
+        };
+        let index = self.ranges.partition_point(|(lo, _)| *lo <= address);
+        index > 0 && self.ranges[index - 1].1 >= address
+    }
+}
+
+fn mapped_v4(address: u32) -> u128 {
+    (0xffff_u128 << 32) | u128::from(address)
 }
 
 pub fn deserialize_networks<'de, D: Deserializer<'de>>(
