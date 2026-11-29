@@ -601,8 +601,8 @@ impl Maintenance {
             }
             url.set_fragment((url.scheme() == "rediss" && skip_verify).then_some("insecure"));
             let options = ConnectionManagerConfig::new()
-                .set_min_delay(Duration::from_millis(100))
-                .set_max_delay(Duration::from_millis(100))
+                .set_min_delay(Duration::from_millis(66))
+                .set_max_delay(Duration::from_millis(66))
                 .set_exponent_base(2.0)
                 .set_response_timeout(response_timeout)
                 .set_connection_timeout(connection_timeout)
