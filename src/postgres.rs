@@ -89,6 +89,13 @@ const FLUSH_ATTEMPTS: usize = 3;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(10);
 const RETENTION_TIMEOUT: Duration = Duration::from_secs(30);
+const NANOS_PER_MINUTE: i64 = 60_000_000_000;
+
+fn purge_interval(minutes: i64) -> Duration {
+    let nanos = minutes.wrapping_mul(NANOS_PER_MINUTE);
+    assert!(nanos > 0, "non-positive interval for NewTicker");
+    Duration::from_nanos(nanos as u64)
+}
 #[derive(Clone)]
 struct MigrationSettings {
     allow_drift: bool,
@@ -639,7 +646,7 @@ impl Database {
             rx,
             stop.clone(),
             cfg.retention_days,
-            Duration::from_secs(u64::from(cfg.purge_interval_minutes) * 60),
+            purge_interval(cfg.purge_interval_minutes),
             cfg.migrations_run,
             migrations,
             startup_tx,
@@ -1250,7 +1257,7 @@ impl Database {
         self: Arc<Self>,
         mut queue: mpsc::Receiver<Arc<Event>>,
         stop: CancellationToken,
-        retention_days: i32,
+        retention_days: i64,
         purge_interval: Duration,
         migrations_run: bool,
         migrations: MigrationSettings,
@@ -1444,7 +1451,10 @@ impl Database {
         tx.commit().await
     }
 
-    async fn purge(&self, retention_days: i32) -> Result<(), sqlx::Error> {
+    async fn purge(&self, retention_days: i64) -> Result<(), sqlx::Error> {
+        let retention_days = i32::try_from(retention_days).map_err(|_| {
+            sqlx::Error::Protocol("retention_days exceeds PostgreSQL interval range".into())
+        })?;
         let mut tx = self.pool.begin().await?;
         sqlx::raw_sql("SET LOCAL statement_timeout = '30s';")
             .execute(&mut *tx)

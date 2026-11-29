@@ -110,8 +110,8 @@ impl Default for Reputation {
 #[serde(default, deny_unknown_fields)]
 pub struct Postgres {
     pub url: String,
-    pub retention_days: i32,
-    pub purge_interval_minutes: u32,
+    pub retention_days: i64,
+    pub purge_interval_minutes: i64,
     pub migrations_run: bool,
     pub migrations_allow_drift: bool,
     pub migrations_table: String,

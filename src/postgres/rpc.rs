@@ -15,8 +15,8 @@ use super::Database;
 #[serde(default, deny_unknown_fields)]
 struct Config {
     url_env: String,
-    retention_days: i32,
-    purge_interval_minutes: i32,
+    retention_days: i64,
+    purge_interval_minutes: i64,
     migrations_run: bool,
     #[serde(default)]
     migrations_allow_drift: bool,
@@ -385,7 +385,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
         let pg_config = crate::config::Postgres {
             url,
             retention_days,
-            purge_interval_minutes: purge_interval_minutes as u32,
+            purge_interval_minutes,
             migrations_run: cfg.migrations_run,
             migrations_allow_drift: cfg.migrations_allow_drift,
             migrations_table: cfg.migrations_table,
