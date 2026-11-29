@@ -1456,6 +1456,7 @@ impl Client {
         let deadline = context.deadline.map_or(timeout, |deadline| {
             timeout.min(deadline.saturating_duration_since(Instant::now()))
         });
+        let request = self.build_request(method, payload, Some(deadline))?;
         tokio::select! {
             biased;
             () = self.closed.cancelled() => Err(Status::unavailable("module client connection is closed")),
@@ -1464,7 +1465,7 @@ impl Client {
             } else {
                 Status::cancelled("context canceled")
             }),
-            result = tokio::time::timeout(deadline, self.send(method, payload, deadline)) => {
+            result = tokio::time::timeout(deadline, self.send_request(request)) => {
                 result.map_err(|_| Status::deadline_exceeded("context deadline exceeded"))?
             }
         }
@@ -1479,6 +1480,7 @@ impl Client {
         let deadline = context
             .deadline
             .map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        let request = self.build_request(method, payload, deadline)?;
         tokio::select! {
             biased;
             () = self.closed.cancelled() => Err(Status::unavailable("module client connection is closed")),
@@ -1487,7 +1489,7 @@ impl Client {
             } else {
                 Status::cancelled("context canceled")
             }),
-            result = self.send_with_deadline(method, payload, deadline) => result,
+            result = self.send_request(request) => result,
         }
     }
 
@@ -1498,11 +1500,12 @@ impl Client {
         payload: T,
     ) -> Result<R, Status> {
         let timeout = Duration::from_secs(5);
+        let request = self.build_request(method, payload, Some(timeout))?;
         tokio::select! {
             biased;
             () = self.closed.cancelled() => Err(Status::unavailable("module client connection is closed")),
             () = cancellation.cancelled() => Err(Status::cancelled("context canceled")),
-            result = tokio::time::timeout(timeout, self.send(method, payload, timeout)) => {
+            result = tokio::time::timeout(timeout, self.send_request(request)) => {
                 result.map_err(|_| Status::deadline_exceeded("context deadline exceeded"))?
             }
         }
@@ -1514,31 +1517,22 @@ impl Client {
         payload: T,
         deadline: Duration,
     ) -> Result<R, Status> {
+        let request = self.build_request(method, payload, Some(deadline))?;
         tokio::select! {
             biased;
             () = self.closed.cancelled() => Err(Status::unavailable("module client connection is closed")),
-            result = tokio::time::timeout(deadline, self.send(method, payload, deadline)) => {
+            result = tokio::time::timeout(deadline, self.send_request(request)) => {
                 result.map_err(|_| Status::deadline_exceeded("context deadline exceeded"))?
             }
         }
     }
 
-    async fn send<T: Serialize, R: DeserializeOwned>(
-        &self,
-        method: &str,
-        payload: T,
-        deadline: Duration,
-    ) -> Result<R, Status> {
-        self.send_with_deadline(method, payload, Some(deadline))
-            .await
-    }
-
-    async fn send_with_deadline<T: Serialize, R: DeserializeOwned>(
+    fn build_request<T: Serialize>(
         &self,
         method: &str,
         payload: T,
         deadline: Option<Duration>,
-    ) -> Result<R, Status> {
+    ) -> Result<RpcRequest<Vec<u8>>, Status> {
         let message = Envelope {
             method: method.into(),
             payload: go_json_to_raw_value(&payload)
@@ -1555,6 +1549,13 @@ impl Client {
         if let Some(deadline) = deadline {
             request.set_timeout(deadline);
         }
+        Ok(request)
+    }
+
+    async fn send_request<R: DeserializeOwned>(
+        &self,
+        request: RpcRequest<Vec<u8>>,
+    ) -> Result<R, Status> {
         let result = self.inner.clone().call(request).await?.into_inner();
         serde_json::from_slice(&result).map_err(|error| Status::unknown(error.to_string()))
     }
