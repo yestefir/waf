@@ -175,7 +175,7 @@ impl AppState {
         bypass: impl std::future::Future<Output = bool>,
     ) -> Option<Response<Body>> {
         let store = self.maintenance.as_ref()?;
-        let Some(current) = store.state() else {
+        let Some(current) = store.current_state().await else {
             return Some(
                 (
                     StatusCode::SERVICE_UNAVAILABLE,

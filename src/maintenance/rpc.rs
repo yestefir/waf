@@ -127,9 +127,10 @@ fn normalize_keys(value: Value) -> Value {
     }
 }
 
-fn state(store: &Maintenance) -> Result<State, Status> {
+async fn state(store: &Maintenance) -> Result<State, Status> {
     store
-        .state()
+        .current_state()
+        .await
         .ok_or_else(|| Status::unavailable("maintenance state unavailable"))
 }
 
@@ -138,7 +139,7 @@ async fn check(store: &Maintenance, request: Check) -> Result<Gate, Status> {
         .uri
         .parse::<Uri>()
         .map_err(|_| Status::invalid_argument("invalid request URI"))?;
-    if !state(store)?.enabled || store.exempt(&request.method, uri.path()) {
+    if !state(store).await?.enabled || store.exempt(&request.method, uri.path()) {
         return Ok(Gate {
             allowed: true,
             page: None,
@@ -178,7 +179,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
         let service = store.clone();
         host.handle("maintenance.state", move |_| {
             let store = service.clone();
-            async move { state(&store) }
+            async move { state(&store).await }
         })?;
         let service = store.clone();
         host.handle("maintenance.set", move |value| {

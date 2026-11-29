@@ -287,6 +287,13 @@ impl Maintenance {
         self.cached.read().expect("maintenance state").state
     }
 
+    pub async fn current_state(&self) -> Option<State> {
+        if self.state().is_none() {
+            self.refresh().await;
+        }
+        self.state()
+    }
+
     pub fn status(&self) -> &'static str {
         let current = self.cached.read().expect("maintenance state");
         if current.state.is_none() {
