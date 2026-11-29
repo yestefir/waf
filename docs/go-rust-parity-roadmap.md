@@ -98,4 +98,5 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 - PostgreSQL `sslmode=allow`, Go pgx gibi önce TLS'siz bağlantıyı dener; bağlantı başarısızsa TLS ile tekrar dener ve kimlik doğrulama, bulunmayan veritabanı ve yetki SQLSTATE'lerinde fallback yapmaz.
 - PostgreSQL `sslmode=prefer`, sunucu TLS'yi reddederse veya TLS el sıkışması başarısızsa yeni bir TLS'siz bağlantı dener; kimlik doğrulama, bulunmayan veritabanı ve yetki SQLSTATE'lerinde fallback yapmaz.
 - PostgreSQL `connect_timeout` URL/env/service-file önceliğiyle ayrıştırılıyor; DNS sonuçları sıralı ayrı adaylara açılıyor ve timeout her IP bağlantısı ile target doğrulamasına ayrı uygulanıyor. Havuz kuyruğu sınırından ayrıdır, başlangıç toplamı Go modülündeki 10 saniyedir.
+- Reputation policy config’i eksik/null Go zero-value alanlarını, `auto_ban` YAML boolean alias’larını, Go `int` genişliğinde sayıları ve float→int dönüşümünü kullanıyor; geçersiz policy alanları Go’daki ortak hata ile reddediliyor.
 - Derleme ve Clippy yerel statik kanıt sağlar; davranış eşitliği için yeterli değildir.

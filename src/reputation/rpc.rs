@@ -2,6 +2,7 @@ use std::{
     collections::HashMap,
     error::Error,
     ffi::OsString,
+    fmt,
     net::IpAddr,
     sync::{Arc, OnceLock},
     time::Duration,
@@ -111,37 +112,125 @@ impl Peer {
     }
 }
 
-#[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 struct Settings {
-    window_hours: i32,
+    #[serde(deserialize_with = "deserialize_go_i64")]
+    window_hours: i64,
+    #[serde(deserialize_with = "deserialize_go_i64")]
     threshold: i64,
-    #[serde(default)]
+    #[serde(deserialize_with = "deserialize_null_bool")]
     auto_ban: bool,
-    #[serde(default)]
-    ban_hours: i32,
+    #[serde(deserialize_with = "deserialize_go_i64")]
+    ban_hours: i64,
+    #[serde(deserialize_with = "deserialize_null_string")]
     scan_interval: String,
+    #[serde(deserialize_with = "deserialize_null_string")]
     refresh_interval: String,
 }
 
 impl Settings {
     fn validate(&self) -> Result<(Duration, Duration), Box<dyn Error>> {
+        let duration =
+            |input: &str| parse_duration(input).filter(|time| *time >= Duration::from_secs(1));
+        let scan_interval = duration(&self.scan_interval);
+        let refresh_interval = duration(&self.refresh_interval);
         if !(1..=8760).contains(&self.window_hours)
             || self.threshold < 1
             || !(0..=8760).contains(&self.ban_hours)
+            || scan_interval.is_none()
+            || refresh_interval.is_none()
         {
             return Err("invalid reputation policy".into());
-        }
-        let duration = |input: &str| {
-            parse_duration(input)
-                .filter(|time| *time >= Duration::from_secs(1))
-                .ok_or("reputation intervals must be at least one second")
         };
-        Ok((
-            duration(&self.scan_interval)?,
-            duration(&self.refresh_interval)?,
-        ))
+        Ok((scan_interval.unwrap(), refresh_interval.unwrap()))
     }
+}
+
+fn deserialize_null_bool<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct GoBoolVisitor;
+
+    impl<'de> Visitor<'de> for GoBoolVisitor {
+        type Value = bool;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a Go YAML boolean value")
+        }
+
+        fn visit_bool<E>(self, value: bool) -> Result<bool, E> {
+            Ok(value)
+        }
+
+        fn visit_str<E>(self, value: &str) -> Result<bool, E>
+        where
+            E: serde::de::Error,
+        {
+            match value {
+                "y" | "Y" | "yes" | "Yes" | "YES" | "on" | "On" | "ON" => Ok(true),
+                "n" | "N" | "no" | "No" | "NO" | "off" | "Off" | "OFF" => Ok(false),
+                _ => Err(E::custom("expected a Go YAML boolean value")),
+            }
+        }
+
+        fn visit_unit<E>(self) -> Result<bool, E> {
+            Ok(false)
+        }
+    }
+
+    deserializer.deserialize_any(GoBoolVisitor)
+}
+
+fn deserialize_null_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn deserialize_go_i64<'de, D>(deserializer: D) -> Result<i64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct GoIntVisitor;
+
+    impl Visitor<'_> for GoIntVisitor {
+        type Value = i64;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("an integer-compatible Go YAML value")
+        }
+
+        fn visit_i64<E>(self, value: i64) -> Result<i64, E> {
+            Ok(value)
+        }
+
+        fn visit_u64<E>(self, value: u64) -> Result<i64, E>
+        where
+            E: serde::de::Error,
+        {
+            i64::try_from(value).map_err(E::custom)
+        }
+
+        fn visit_f64<E>(self, value: f64) -> Result<i64, E>
+        where
+            E: serde::de::Error,
+        {
+            if !value.is_finite() || value < i64::MIN as f64 || value >= 9_223_372_036_854_775_808.0
+            {
+                return Err(E::custom("value out of range for int64"));
+            }
+            Ok(value as i64)
+        }
+
+        fn visit_unit<E>(self) -> Result<i64, E> {
+            Ok(0)
+        }
+    }
+
+    deserializer.deserialize_any(GoIntVisitor)
 }
 
 struct Service {
@@ -166,7 +255,7 @@ struct Score {
 struct Request {
     ip: String,
     reason: String,
-    hours: i32,
+    hours: i64,
     site: String,
     rule: String,
     category: String,
@@ -339,10 +428,9 @@ impl Service {
         ip: &str,
         reason: &str,
         source: &str,
-        hours: i32,
+        hours: i64,
     ) -> Result<Option<OffsetDateTime>, Status> {
-        let expiry = (hours != 0)
-            .then(|| OffsetDateTime::now_utc() + time::Duration::hours(i64::from(hours)));
+        let expiry = (hours != 0).then(|| OffsetDateTime::now_utc() + time::Duration::hours(hours));
         let request = json!({
             "ip": ip, "reason": reason, "source": source, "expires_at": expiry.map(timestamp).transpose()?,
         });
