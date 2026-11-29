@@ -84,4 +84,5 @@ Go kaynak ağacı `../waf-old` davranış referansıdır. Bu liste modül kodlar
 - PostgreSQL migration başlangıç denetimi Go gibi kayıtlı migration adlarını ASCII case-insensitive karşılaştırıyor; SQL checksum karşılaştırması case-sensitive kalıyor.
 - PostgreSQL, Go ile ortak advisory lock altında mevcut migration drift'ini kendi şema adımlarından önce denetliyor.
 - PostgreSQL event ve IP-saat aggregate backfill'i Go gibi ilgili advisory lock'ları, `waf_events` paylaşım kilidi ve boş tablo kontrolüyle çalıştırıyor; mevcut Rust kurulumlarına yeni migration ile uygulanıyor.
+- PostgreSQL servis dosyası varsayılanı pgx v5.11 gibi Windows'ta `%USERPROFILE%\\.pg_service.conf` yolunu kullanıyor; APPDATA yalnız passfile ve TLS dosyası varsayılanları için kullanılıyor.
 - Derleme ve Clippy yerel statik kanıt sağlar; davranış eşitliği için yeterli değildir.

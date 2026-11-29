@@ -521,7 +521,14 @@ fn canonical_pg_key(key: &str) -> &str {
 
 #[cfg(windows)]
 fn default_service_file() -> Option<PathBuf> {
-    env::var_os("APPDATA").map(|path| PathBuf::from(path).join("postgresql/pg_service.conf"))
+    let home = env::var_os("USERPROFILE").or_else(|| {
+        let drive = env::var_os("HOMEDRIVE")?;
+        let home = env::var_os("HOMEPATH")?;
+        let mut path = PathBuf::from(drive);
+        path.push(home);
+        Some(path.into_os_string())
+    })?;
+    Some(PathBuf::from(home).join(".pg_service.conf"))
 }
 
 #[cfg(not(windows))]
