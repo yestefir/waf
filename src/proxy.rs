@@ -1575,6 +1575,7 @@ pub async fn handle(
                     rules.response_body(i64::from(status.as_u16()), &prefix, &scope)
                     && let Some(response) = Detection::Rule(rule).apply(&audit, state.mode, true)
                 {
+                    crate::proxy_metrics::block("rule-engine");
                     return response;
                 }
                 (prefix, remainder)
