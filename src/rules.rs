@@ -550,9 +550,10 @@ impl RuleSet {
 
 pub fn inspectable_text<'a>(body: &'a [u8], media: &str) -> std::borrow::Cow<'a, str> {
     if media.contains("json")
-        && let Ok(parsed) = serde_json::from_slice::<JsonText>(body)
+        && let Ok(raw) = serde_json::from_slice::<Box<serde_json::value::RawValue>>(body)
+        && let Ok(parsed) = json_text(raw.get())
     {
-        return parsed.0.into();
+        return parsed.unwrap_or_default().into();
     }
     String::from_utf8_lossy(body)
 }
@@ -566,15 +567,8 @@ pub fn decode(input: &str) -> String {
         .into_owned()
 }
 
-// Visit all object entries, including duplicate keys, in input order.
 #[derive(Default)]
 struct JsonText(String);
-
-impl<'de> Deserialize<'de> for JsonText {
-    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_any(JsonText::default())
-    }
-}
 
 impl JsonText {
     fn append(&mut self, text: &str) {
@@ -585,51 +579,76 @@ impl JsonText {
     }
 }
 
-impl<'de> de::Visitor<'de> for JsonText {
-    type Value = Self;
+fn json_text(raw: &str) -> Result<Option<String>, serde_json::Error> {
+    let value = raw.trim_start();
+    match value.as_bytes().first() {
+        Some(b'"') => serde_json::from_str::<String>(value).map(Some),
+        Some(b'{') => serde_json::from_str::<JsonObject>(value)
+            .map(|value| (!value.0.0.is_empty()).then_some(value.0.0)),
+        Some(b'[') => serde_json::from_str::<JsonArray>(value)
+            .map(|value| (!value.0.0.is_empty()).then_some(value.0.0)),
+        Some(b'-' | b'0'..=b'9') => Ok(Some(value.to_owned())),
+        _ => Ok(None),
+    }
+}
+
+struct JsonObject(JsonText);
+
+impl<'de> Deserialize<'de> for JsonObject {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(JsonObjectVisitor)
+    }
+}
+
+struct JsonArray(JsonText);
+
+impl<'de> Deserialize<'de> for JsonArray {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_seq(JsonArrayVisitor)
+    }
+}
+
+struct JsonObjectVisitor;
+
+impl<'de> de::Visitor<'de> for JsonObjectVisitor {
+    type Value = JsonObject;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("a JSON value")
     }
 
-    fn visit_str<E: de::Error>(self, value: &str) -> Result<Self, E> {
-        Ok(Self(value.to_owned()))
-    }
-
-    fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self, E> {
-        Ok(Self(value.to_string()))
-    }
-
-    fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self, E> {
-        Ok(Self(value.to_string()))
-    }
-
-    fn visit_f64<E: de::Error>(self, value: f64) -> Result<Self, E> {
-        Ok(Self(value.to_string()))
-    }
-
-    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self, E> {
-        Ok(self)
-    }
-
-    fn visit_unit<E: de::Error>(self) -> Result<Self, E> {
-        Ok(self)
-    }
-
-    fn visit_seq<A: de::SeqAccess<'de>>(mut self, mut seq: A) -> Result<Self, A::Error> {
-        while let Some(value) = seq.next_element::<Self>()? {
-            self.append(&value.0);
-        }
-        Ok(self)
-    }
-
-    fn visit_map<A: de::MapAccess<'de>>(mut self, mut map: A) -> Result<Self, A::Error> {
-        while let Some((mut key, value)) = map.next_entry::<String, Self>()? {
+    fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut text = JsonText::default();
+        while let Some(key) = map.next_key::<String>()? {
+            let value = map.next_value::<Box<serde_json::value::RawValue>>()?;
+            let mut key = key;
             key.push(':');
-            self.append(&key);
-            self.0.push_str(&value.0);
+            text.append(&key);
+            if let Some(value) = json_text(value.get()).map_err(de::Error::custom)? {
+                text.0.push_str(&value);
+            }
         }
-        Ok(self)
+        Ok(JsonObject(text))
+    }
+}
+
+struct JsonArrayVisitor;
+
+impl<'de> de::Visitor<'de> for JsonArrayVisitor {
+    type Value = JsonArray;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON array")
+    }
+
+    fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut text = JsonText::default();
+        while let Some(value) = seq.next_element::<Box<serde_json::value::RawValue>>()? {
+            if let Some(value) = json_text(value.get()).map_err(de::Error::custom)? {
+                text.append(&value);
+            }
+        }
+        Ok(JsonArray(text))
     }
 }
 
