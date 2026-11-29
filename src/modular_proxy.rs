@@ -186,11 +186,6 @@ impl ModuleConfig {
         if let Some(bytes) = self.response_scan_bytes.filter(|bytes| *bytes != 0) {
             self.config.limits.response_inspection_bytes = usize::try_from(bytes.max(0))?;
         }
-        for site in &mut self.config.sites {
-            if site.listen.starts_with(':') {
-                site.listen.insert_str(0, "0.0.0.0");
-            }
-        }
         self.config.validate(&directory.join("config.yml"))?;
         if let Some(address) = &self.metrics_listen {
             validate_metrics_listen(address)?;

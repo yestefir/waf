@@ -472,16 +472,22 @@ impl Config {
             return Err("configuration must define at least one site".into());
         }
         let mut names = std::collections::HashSet::new();
-        let mut listens = std::collections::HashMap::<SocketAddr, Vec<&str>>::new();
+        let mut listens = std::collections::HashMap::<String, Vec<&str>>::new();
         for site in &mut self.sites {
             if site.name.is_empty() || !names.insert(site.name.clone()) || site.listen.is_empty() {
                 return Err("unique site names and listen addresses required".into());
             }
-            let listen: SocketAddr = site
-                .listen
-                .parse()
-                .map_err(|e| format!("site {} listen address: {e}", site.name))?;
-            site.listen = listen.to_string();
+            let listen_address = if site.listen.starts_with(':') {
+                format!("0.0.0.0{}", site.listen)
+            } else {
+                site.listen.clone()
+            };
+            let listen = listen_address
+                .parse::<http::uri::Authority>()
+                .map_err(|error| format!("site {} listen address: {error}", site.name))?;
+            if listen.host().is_empty() || listen.port_u16().is_none() {
+                return Err(format!("site {}: invalid listen address", site.name).into());
+            }
             site.upstream = normalize_upstream(&site.upstream)
                 .map_err(|err| format!("site {} upstream: {err}", site.name))?;
             if let Some(upstream) = &mut site.ws_upstream {
@@ -531,7 +537,7 @@ impl Config {
             for host in &mut site.hosts {
                 *host = normalize_host(host);
             }
-            let hosts = listens.entry(listen).or_default();
+            let hosts = listens.entry(site.listen.clone()).or_default();
             if site.hosts.is_empty() {
                 hosts.push("");
             } else {
@@ -554,11 +560,18 @@ impl Config {
         if let Some(admin) = self.data_api.address()?
             && admin.port() != 0
             && self.sites.iter().any(|site| {
-                let listen: SocketAddr = site.listen.parse().expect("validated site listener");
-                admin.port() == listen.port()
-                    && (admin.ip() == listen.ip()
-                        || admin.ip().is_unspecified()
-                        || listen.ip().is_unspecified())
+                let Some((host, port)) = site.listen.rsplit_once(':') else {
+                    return false;
+                };
+                port.parse::<u16>().is_ok_and(|port| {
+                    admin.port() == port
+                        && site.listen.parse::<SocketAddr>().map_or(true, |listen| {
+                            admin.ip() == listen.ip()
+                                || admin.ip().is_unspecified()
+                                || listen.ip().is_unspecified()
+                                || host.eq_ignore_ascii_case("localhost")
+                        })
+                })
             })
         {
             return Err("data_api.listen overlaps a proxy listener".into());

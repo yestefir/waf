@@ -27,7 +27,7 @@ mod upstream;
 mod visitors;
 mod websocket;
 
-use std::{net::SocketAddr, process::ExitCode, sync::Arc, time::Duration};
+use std::{process::ExitCode, sync::Arc, time::Duration};
 
 use axum::{
     Router,
@@ -209,8 +209,12 @@ async fn serve(
             );
         }
         let app = app.with_state(state);
-        let addr: SocketAddr = listen.parse()?;
-        let listener = TcpListener::bind(addr).await?;
+        let bind_address = if listen.starts_with(':') {
+            format!("0.0.0.0{listen}")
+        } else {
+            listen.clone()
+        };
+        let listener = TcpListener::bind(bind_address.as_str()).await?;
         listeners.push((listener, app, tls.clone(), None));
     }
     let admin_address = cfg.data_api.address()?;
