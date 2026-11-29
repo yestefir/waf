@@ -248,27 +248,29 @@ impl RuleEngine {
         if !body.is_empty() && media.contains("multipart/form-data") {
             let Some(boundary) = body_inspect::multipart_boundary(content_type) else {
                 return Ok(Decision::from_rule(
-                    current.rules.request_head(&uri, &headers, &scope),
+                    current
+                        .rules
+                        .request_sample(&uri, &headers, &body, &media, &scope),
                 ));
             };
             let mut text = Vec::new();
             let length = body.len() as u64;
             let scan = body_inspect::inspect_stream(
-                Body::from(body),
+                Body::from(body.clone()),
                 length,
                 Some(&boundary),
                 None,
                 |part| {
                     if !text.is_empty() {
-                        text.push(b'\n');
+                        text.push(b' ');
                     }
                     text.extend_from_slice(part);
                     Ok::<_, std::convert::Infallible>(())
                 },
             )
             .await;
-            if scan.is_err() {
-                text.clear();
+            if scan.is_err() && text.is_empty() {
+                text = body;
             }
             return Ok(Decision::from_rule(
                 current
