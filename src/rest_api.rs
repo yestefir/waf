@@ -9,7 +9,7 @@ use std::{
     pin::Pin,
     sync::{Arc, RwLock},
     task::{Context, Poll},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use axum::{
@@ -207,6 +207,13 @@ async fn response_policy(request: Request<Body>, next: Next) -> Response {
         header::CACHE_CONTROL,
         "no-store".parse().expect("valid cache header"),
     );
+    if !response.headers().contains_key(header::DATE) {
+        let date = httpdate::fmt_http_date(SystemTime::now());
+        response.headers_mut().insert(
+            header::DATE,
+            HeaderValue::from_str(&date).expect("valid HTTP date"),
+        );
+    }
     if head_request {
         let status = response.status();
         if status != StatusCode::NO_CONTENT
