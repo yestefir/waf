@@ -242,6 +242,7 @@ pub struct Serving {
     pub admin_token: Option<String>,
     pub timeouts: ProxyTimeoutOverrides,
     pub metrics_listen: Option<String>,
+    pub status_timeout: Duration,
 }
 
 pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
@@ -400,6 +401,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                         admin_token,
                         timeouts,
                         metrics_listen,
+                        status_timeout: timeout,
                     };
                     *task.lock().await = Some(tokio::spawn(async move {
                         if let Err(error) = crate::serve(config, None, Some(serving)).await {
@@ -1083,21 +1085,58 @@ pub async fn status_response(
     host: Host,
     token: Option<String>,
     headers: HeaderMap,
+    timeout: Duration,
 ) -> Response<Body> {
-    use axum::response::IntoResponse;
     use subtle::ConstantTimeEq;
     let Some(token) = token else {
-        return StatusCode::NOT_FOUND.into_response();
+        return proxy_not_found();
     };
     let expect = format!("Bearer {token}");
     if !headers
         .get(header::AUTHORIZATION)
         .is_some_and(|value| bool::from(value.as_bytes().ct_eq(expect.as_bytes())))
     {
-        return StatusCode::UNAUTHORIZED.into_response();
+        return proxy_json_response(
+            StatusCode::UNAUTHORIZED,
+            serde_json::json!({"error": "unauthorized"}),
+        );
     }
-    match host.statuses().await {
-        Ok(states) => axum::Json(states).into_response(),
-        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    match tokio::time::timeout(timeout, host.statuses()).await {
+        Ok(Ok(states)) => proxy_json_response(StatusCode::OK, states),
+        Ok(Err(_)) | Err(_) => proxy_json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({"error": "module status unavailable"}),
+        ),
     }
+}
+
+fn proxy_json_response(status: StatusCode, value: impl Serialize) -> Response<Body> {
+    use axum::response::IntoResponse;
+    let body = serde_json::to_string(&value)
+        .unwrap_or_default()
+        .replace('&', "\\u0026")
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029");
+    let mut response = (status, format!("{body}\n")).into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    response
+}
+
+fn proxy_not_found() -> Response<Body> {
+    use axum::response::IntoResponse;
+    let mut response = (StatusCode::NOT_FOUND, "404 page not found\n").into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    response.headers_mut().insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
+    response
 }

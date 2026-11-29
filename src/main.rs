@@ -196,11 +196,15 @@ async fn serve(
             .route("/__waf/ready", get(proxy::ready))
             .fallback(proxy::handle);
         if let Some(runtime) = &modular {
-            let (host, token) = (runtime.host.clone(), runtime.admin_token.clone());
+            let (host, token, timeout) = (
+                runtime.host.clone(),
+                runtime.admin_token.clone(),
+                runtime.status_timeout,
+            );
             app = app.route(
                 "/__waf/modules",
                 get(move |headers| {
-                    modular_proxy::status_response(host.clone(), token.clone(), headers)
+                    modular_proxy::status_response(host.clone(), token.clone(), headers, timeout)
                 }),
             );
         }
