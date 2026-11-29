@@ -127,23 +127,20 @@ impl Authorizer {
     }
 
     pub async fn authorize(&self, headers: &HeaderMap) -> Arc<Access> {
-        let mut tokens = headers
+        let token = headers
             .get_all(header::COOKIE)
             .iter()
             .filter_map(|value| value.to_str().ok())
             .flat_map(|value| value.split(';'))
             .filter_map(|part| part.trim().split_once('='))
-            .filter_map(|(name, value)| (name == self.cookie).then_some(value));
-        let Some(token) = tokens.next() else {
+            .find_map(|(name, value)| (name == self.cookie).then_some(value));
+        let Some(token) = token else {
             return Arc::default();
         };
         let token = token
             .strip_prefix('"')
             .and_then(|value| value.strip_suffix('"'))
             .unwrap_or(token);
-        if tokens.next().is_some() {
-            return Arc::default();
-        }
         self.authorize_token(token).await
     }
 
