@@ -452,7 +452,16 @@ impl Store {
     async fn query<T: FromRedisValue>(&self, cmd: &Cmd) -> Result<T, Error> {
         let deadline = tokio::time::Instant::now() + self.state.deadline;
         for attempt in 0..=self.state.max_retries {
-            let lease = self.acquire(deadline, false).await?;
+            let lease = match self.acquire(deadline, false).await {
+                Ok(lease) => lease,
+                Err(error)
+                    if attempt < self.state.max_retries && redis_error_should_retry(&error) =>
+                {
+                    self.wait_retry(deadline, attempt).await?;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             let mut connection = clone_connection(&lease.slot);
             match tokio::time::timeout_at(deadline, cmd.query_async(&mut connection)).await {
                 Ok(Ok(value)) => {
@@ -492,7 +501,16 @@ impl Store {
     async fn invoke<T: FromRedisValue>(&self, call: &ScriptInvocation<'_>) -> Result<T, Error> {
         let deadline = tokio::time::Instant::now() + self.state.deadline;
         for attempt in 0..=self.state.max_retries {
-            let lease = self.acquire(deadline, false).await?;
+            let lease = match self.acquire(deadline, false).await {
+                Ok(lease) => lease,
+                Err(error)
+                    if attempt < self.state.max_retries && redis_error_should_retry(&error) =>
+                {
+                    self.wait_retry(deadline, attempt).await?;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             let mut connection = clone_connection(&lease.slot);
             match tokio::time::timeout_at(deadline, call.invoke_async(&mut connection)).await {
                 Ok(Ok(value)) => {
@@ -838,6 +856,14 @@ fn redis_command_should_retry(error: &redis::RedisError) -> bool {
         || error
             .to_string()
             .starts_with("ERR max number of clients reached")
+}
+
+fn redis_error_should_retry(error: &Error) -> bool {
+    match error {
+        Error::Busy => true,
+        Error::Redis(error) => redis_command_should_retry(error),
+        Error::Invalid(_) | Error::Timeout => false,
+    }
 }
 
 fn redis_retry_delay(attempt: usize, min: Duration, max: Duration) -> Duration {
