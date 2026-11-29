@@ -1114,7 +1114,11 @@ fn redis_command_should_retry(error: &redis::RedisError) -> bool {
         redis::RetryMethod::Reconnect
             | redis::RetryMethod::RetryImmediately
             | redis::RetryMethod::WaitAndRetry
-    )
+            | redis::RetryMethod::RefreshSlotsAndRetry
+    ) || matches!(error.code(), Some("READONLY" | "NOREPLICAS"))
+        || error
+            .to_string()
+            .starts_with("ERR max number of clients reached")
 }
 
 fn redis_retry_delay(attempt: usize, min: Duration, max: Duration) -> Duration {

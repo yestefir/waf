@@ -1,4 +1,4 @@
-use std::{error::Error, ffi::OsString, sync::Arc};
+use std::{error::Error, ffi::OsString, future::Future, sync::Arc};
 
 use axum::http::{HeaderMap, Uri};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -6,11 +6,33 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 use tonic::Status;
 use waf::module::{
-    self, Hooks, Manifest,
+    self, CallContext, Hooks, Manifest,
     http_wire::{Gate, Headers, Page, decode_headers},
 };
 
 use super::{Config, Maintenance, SetError, State, auth};
+
+async fn with_call_context<T>(
+    context: CallContext,
+    future: impl Future<Output = Result<T, Status>>,
+) -> Result<T, Status> {
+    if let Some(deadline) = context.deadline() {
+        tokio::select! {
+            biased;
+            _ = context.cancelled() => Err(Status::cancelled("maintenance call canceled")),
+            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+                Err(Status::deadline_exceeded("maintenance call deadline exceeded"))
+            },
+            result = future => result,
+        }
+    } else {
+        tokio::select! {
+            biased;
+            _ = context.cancelled() => Err(Status::cancelled("maintenance call canceled")),
+            result = future => result,
+        }
+    }
+}
 
 const OPERATIONS: [&str; 5] = [
     "maintenance.check",
@@ -172,29 +194,33 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
         let config: Settings = module::load_config(host.directory())?;
         let store = config.build(host.directory())?;
         let service = store.clone();
-        host.handle("maintenance.check", move |value| {
-            let store = service.clone();
-            async move { check(&store, input::<Option<Check>>(value)?.unwrap_or_default()).await }
-        })?;
-        let service = store.clone();
-        host.handle("maintenance.state", move |_| {
-            let store = service.clone();
-            async move { state(&store).await }
-        })?;
-        let service = store.clone();
-        host.handle("maintenance.set", move |value| {
+        host.handle_with_context("maintenance.check", move |context, value| {
             let store = service.clone();
             async move {
-                store
-                    .set(input::<Option<State>>(value)?.unwrap_or_default())
-                    .await
-                    .map_err(|error| match error {
+                let request = input::<Option<Check>>(value)?.unwrap_or_default();
+                with_call_context(context, check(&store, request)).await
+            }
+        })?;
+        let service = store.clone();
+        host.handle_with_context("maintenance.state", move |context, _| {
+            let store = service.clone();
+            async move { with_call_context(context, state(&store)).await }
+        })?;
+        let service = store.clone();
+        host.handle_with_context("maintenance.set", move |context, value| {
+            let store = service.clone();
+            async move {
+                let next = input::<Option<State>>(value)?.unwrap_or_default();
+                with_call_context(context, async move {
+                    store.set(next).await.map_err(|error| match error {
                         SetError::Stale => Status::failed_precondition("stale maintenance version"),
                         SetError::Unavailable => {
                             Status::unavailable("maintenance state unavailable")
                         }
                     })?;
-                Ok(json!({}))
+                    Ok(json!({}))
+                })
+                .await
             }
         })?;
         let service = store.clone();
