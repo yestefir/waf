@@ -52,7 +52,11 @@ impl fmt::Display for Error {
             Self::Invalid(message) => f.write_str(message),
             Self::Busy => f.write_str("redis: connection pool timeout"),
             Self::Timeout => f.write_str("Redis state operation timed out"),
-            Self::Redis(err) => write!(f, "Redis state operation failed ({:?})", err.kind()),
+            Self::Redis(err) => match (err.code(), err.detail()) {
+                (Some(code), Some(detail)) => write!(f, "{code} {detail}"),
+                (Some(code), None) => f.write_str(code),
+                (None, _) => write!(f, "{err}"),
+            },
         }
     }
 }
