@@ -2,7 +2,7 @@ use std::{
     collections::HashMap,
     net::IpAddr,
     sync::{Arc, atomic::AtomicUsize},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use axum::{
@@ -436,6 +436,9 @@ pub async fn handle(
         Err(message) => return error(StatusCode::BAD_REQUEST, message),
     };
     if !site.site.allowed_paths.permits(target_uri.path()) {
+        if modules.is_some() {
+            crate::proxy_metrics::block("request-limits");
+        }
         return blocked(
             &audit,
             "site_path",
@@ -591,7 +594,10 @@ pub async fn handle(
             return response;
         }
         if let Some(reputation) = &clients.reputation {
-            match reputation.score(client_ip).await {
+            let started = Instant::now();
+            let result = reputation.score(client_ip).await;
+            crate::proxy_metrics::observe("reputation", started.elapsed(), result.is_err());
+            match result {
                 Ok(true) => {
                     if let Err(error) = clients
                         .observe_challenge(&site.site.name, client_ip, "blocked")
@@ -618,7 +624,10 @@ pub async fn handle(
             }
         }
         if let Some(shared) = &clients.ip_share {
-            match shared.inspect(&site.site.name, client_ip).await {
+            let started = Instant::now();
+            let result = shared.inspect(&site.site.name, client_ip).await;
+            crate::proxy_metrics::observe("ip-share", started.elapsed(), result.is_err());
+            match result {
                 Ok(verdict) if !verdict.allowed && verdict.status == Some(403) => {
                     if let Err(error) = clients
                         .observe_challenge(&site.site.name, client_ip, "blocked")
@@ -816,6 +825,7 @@ pub async fn handle(
             && let Some(response) =
                 state.crawler_denial(&audit, denial.category, denial.rule, "", denial.message)
         {
+            crate::proxy_metrics::block("crawler");
             record_module_blocked(
                 clients,
                 &audit,
@@ -844,6 +854,7 @@ pub async fn handle(
     {
         let (rule, _) = violation.decision();
         if let Some(response) = Detection::Shield(violation).apply(&audit, state.mode, false) {
+            crate::proxy_metrics::block("rule-engine");
             record_module_blocked(
                 clients,
                 &audit,
@@ -1552,6 +1563,7 @@ async fn module_rejection(
     response_body: bool,
     clients: Option<&Clients>,
 ) -> Response<Body> {
+    crate::proxy_metrics::block(stage);
     let reason = decision.reason.as_deref().unwrap_or("rejected");
     let (category, rule) = reason.split_once(':').unwrap_or((stage, reason));
     let ray = audit.record(category, rule, "medium", "blocked", "");

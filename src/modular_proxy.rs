@@ -8,7 +8,7 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use axum::{
@@ -18,6 +18,7 @@ use axum::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use percent_encoding::percent_decode_str;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, oneshot};
@@ -54,6 +55,7 @@ struct ModuleConfig {
     max_buffered_body_bytes: Option<i64>,
     response_scan_bytes: Option<i64>,
     admin_token_env: Option<String>,
+    metrics_listen: Option<String>,
     #[serde(flatten)]
     config: Config,
 }
@@ -190,13 +192,45 @@ impl ModuleConfig {
             }
         }
         self.config.validate(&directory.join("config.yml"))?;
-        let timeout = self
-            .inspect_timeout
-            .as_deref()
-            .map_or(Ok(Duration::from_secs(1)), |input| {
-                parse_duration(input).ok_or_else(|| "invalid inspect_timeout".into())
-            })?;
+        if let Some(address) = &self.metrics_listen {
+            validate_metrics_listen(address)?;
+        }
+        let timeout = self.inspect_timeout.as_deref().map_or(
+            Ok::<Duration, Box<dyn Error>>(Duration::from_secs(1)),
+            |input| parse_duration(input).ok_or_else(|| "invalid inspect_timeout".into()),
+        )?;
         Ok((timeout, timeouts))
+    }
+}
+
+fn validate_metrics_listen(address: &str) -> Result<(), Box<dyn Error>> {
+    let (host, port) = if let Some(value) = address.strip_prefix('[') {
+        let (host, suffix) = value
+            .split_once(']')
+            .ok_or("metrics_listen: invalid address")?;
+        let port = suffix
+            .strip_prefix(':')
+            .ok_or("metrics_listen: invalid address")?;
+        (host, port)
+    } else {
+        let (host, port) = address
+            .rsplit_once(':')
+            .ok_or("metrics_listen: invalid address")?;
+        if host.contains(':') {
+            return Err("metrics_listen: IPv6 addresses must be bracketed".into());
+        }
+        (host, port)
+    };
+    port.parse::<u16>()
+        .map_err(|_| "metrics_listen: invalid port")?;
+    if host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
+    {
+        Ok(())
+    } else {
+        Err("metrics_listen must be a loopback address".into())
     }
 }
 
@@ -207,6 +241,7 @@ pub struct Serving {
     pub host: Host,
     pub admin_token: Option<String>,
     pub timeouts: ProxyTimeoutOverrides,
+    pub metrics_listen: Option<String>,
 }
 
 pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
@@ -306,13 +341,18 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
             .as_deref()
             .and_then(|name| std::env::var(name).ok())
             .filter(|token| !token.is_empty());
+        let metrics_listen = config.metrics_listen.clone();
         let config = Arc::new(Mutex::new(Some(config.config)));
         let task = Arc::new(Mutex::new(None::<tokio::task::JoinHandle<()>>));
         let start_task = task.clone();
         Ok(Hooks {
             start: Some(Arc::new(move |host| {
-                let (config, task, admin_token) =
-                    (config.clone(), start_task.clone(), admin_token.clone());
+                let (config, task, admin_token, metrics_listen) = (
+                    config.clone(),
+                    start_task.clone(),
+                    admin_token.clone(),
+                    metrics_listen.clone(),
+                );
                 Box::pin(async move {
                     let clients =
                         Arc::new(Clients::connect(&host, timeout, crawler_timeout, bots).await?);
@@ -359,6 +399,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                         host: host.clone(),
                         admin_token,
                         timeouts,
+                        metrics_listen,
                     };
                     *task.lock().await = Some(tokio::spawn(async move {
                         if let Err(error) = crate::serve(config, None, Some(serving)).await {
@@ -407,6 +448,19 @@ pub struct Clients {
     timeout: Duration,
     pub sample_bytes: usize,
     max_header_bytes: usize,
+}
+
+async fn timed_call<T: DeserializeOwned>(
+    stage: &str,
+    client: &Client,
+    method: &str,
+    input: impl Serialize,
+    timeout: Duration,
+) -> Result<T, Status> {
+    let started = Instant::now();
+    let result = client.call_with_timeout(method, input, timeout).await;
+    crate::proxy_metrics::observe(stage, started.elapsed(), result.is_err());
+    result
 }
 
 #[derive(Deserialize)]
@@ -564,16 +618,14 @@ impl Clients {
         for values in headers.values_mut() {
             values.truncate(1);
         }
-        self.ip
-            .call_with_timeout(
-                "client-ip.resolve",
-                json!({
-                    "remote_addr": peer,
-                    "header": headers,
-                }),
-                self.timeout,
-            )
-            .await
+        timed_call(
+            "client-ip",
+            &self.ip,
+            "client-ip.resolve",
+            json!({"remote_addr": peer, "header": headers}),
+            self.timeout,
+        )
+        .await
     }
 
     pub async fn identity_assertion(&self, ip: IpAddr) -> Result<Option<String>, Status> {
@@ -689,21 +741,41 @@ impl Clients {
     }
 
     pub async fn limits(&self, input: Value) -> Result<RequestPolicy, Status> {
-        self.limits
-            .call_with_timeout("request-limits.check", input, self.timeout)
-            .await
+        timed_call(
+            "request-limits",
+            &self.limits,
+            "request-limits.check",
+            input,
+            self.timeout,
+        )
+        .await
     }
 
     pub async fn rate(&self, inspect: &Inspection<'_>) -> Result<Decision, Status> {
-        self.rate.call_with_timeout("request.inspect", json!({
-            "site": inspect.site, "client_ip": inspect.client_ip, "method": inspect.method, "uri": inspect.uri,
-        }), self.timeout).await
+        timed_call(
+            "rate-limit",
+            &self.rate,
+            "request.inspect",
+            json!({
+                "site": inspect.site,
+                "client_ip": inspect.client_ip,
+                "method": inspect.method,
+                "uri": inspect.uri,
+            }),
+            self.timeout,
+        )
+        .await
     }
 
     pub async fn filter(&self, inspect: &Inspection<'_>) -> Result<Decision, Status> {
-        self.filter
-            .call_with_timeout("ipfilter.inspect", inspect, self.timeout)
-            .await
+        timed_call(
+            "ip-filter",
+            &self.filter,
+            "ipfilter.inspect",
+            inspect,
+            self.timeout,
+        )
+        .await
     }
 
     pub async fn inspect(
@@ -724,16 +796,17 @@ impl Clients {
             inspect: Inspection<'a>,
             body: String,
         }
-        self.rules
-            .call_with_timeout(
-                "rules.inspect",
-                Sample {
-                    inspect,
-                    body: STANDARD.encode(sample),
-                },
-                self.timeout,
-            )
-            .await
+        timed_call(
+            "rule-engine",
+            &self.rules,
+            "rules.inspect",
+            Sample {
+                inspect,
+                body: STANDARD.encode(sample),
+            },
+            self.timeout,
+        )
+        .await
     }
 
     pub async fn windows(
@@ -769,10 +842,8 @@ impl Clients {
         loop {
             let end = window_size.min(bytes.len());
             input["body"] = Value::String(STANDARD.encode(&bytes[..end]));
-            let decision: Decision = self
-                .rules
-                .call_with_timeout(method, &input, self.timeout)
-                .await?;
+            let decision: Decision =
+                timed_call("rule-engine", &self.rules, method, &input, self.timeout).await?;
             if !decision.allowed || end == bytes.len() {
                 return Ok(decision);
             }
@@ -824,16 +895,18 @@ impl Clients {
         let Some(client) = &self.maintenance else {
             return Ok(None);
         };
-        let result: Gate = client
-            .call_with_timeout(
-                "maintenance.check",
-                json!({
-                    "method": request.method, "uri": request.uri,
-                    "header": request.header.get("Cookie").map(|cookie| json!({"Cookie": cookie})),
-                }),
-                self.timeout,
-            )
-            .await?;
+        let result: Gate = timed_call(
+            "maintenance",
+            client,
+            "maintenance.check",
+            json!({
+                "method": request.method,
+                "uri": request.uri,
+                "header": request.header.get("Cookie").map(|cookie| json!({"Cookie": cookie})),
+            }),
+            self.timeout,
+        )
+        .await?;
         if result.allowed {
             return Ok(None);
         }
@@ -866,15 +939,14 @@ impl Clients {
         let Some(client) = &self.crawler else {
             return Ok(BotVerdict::default());
         };
-        let result: CheckResult<'static> = client
-            .call_with_timeout(
-                "crawler.verify",
-                json!({
-                    "ip": ip, "user_agent": ua,
-                }),
-                self.crawler_timeout,
-            )
-            .await?;
+        let result: CheckResult<'static> = timed_call(
+            "crawler",
+            client,
+            "crawler.verify",
+            json!({"ip": ip, "user_agent": ua}),
+            self.crawler_timeout,
+        )
+        .await?;
         Ok(self.bots.judge(result, public_read, path))
     }
 
@@ -954,11 +1026,23 @@ impl Clients {
                     .and_then(|host| host.to_str().ok())
             })
             .unwrap_or_default();
-        let result: Gate = client.call_with_timeout("challenge.check", json!({
-            "site": inspect.site, "ip": inspect.client_ip, "host": host, "method": inspect.method,
-            "uri": if verification { VERIFY_PATH } else { &inspect.uri },
-            "header": headers, "body": content, "verified": verified,
-        }), self.timeout).await?;
+        let result: Gate = timed_call(
+            "challenge",
+            client,
+            "challenge.check",
+            json!({
+                "site": inspect.site,
+                "ip": inspect.client_ip,
+                "host": host,
+                "method": inspect.method,
+                "uri": if verification { VERIFY_PATH } else { &inspect.uri },
+                "header": headers,
+                "body": content,
+                "verified": verified,
+            }),
+            self.timeout,
+        )
+        .await?;
         if result.allowed {
             return Ok(verification.then(|| StatusCode::NOT_FOUND.into_response()));
         }

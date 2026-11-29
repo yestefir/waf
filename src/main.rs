@@ -17,6 +17,7 @@ mod path_policy;
 mod postgres;
 mod postgres_rules;
 mod proxy;
+mod proxy_metrics;
 mod rate_limit;
 mod reputation;
 mod rest_api;
@@ -30,7 +31,7 @@ use std::{net::SocketAddr, process::ExitCode, sync::Arc, time::Duration};
 
 use axum::{
     Router,
-    http::StatusCode,
+    http::{StatusCode, header},
     response::IntoResponse,
     routing::{any, get},
 };
@@ -233,6 +234,16 @@ async fn serve(
         );
         listeners.push((listener, app, None));
     }
+    if let Some(addr) = modular
+        .as_ref()
+        .and_then(|runtime| runtime.metrics_listen.as_deref())
+    {
+        let listener = TcpListener::bind(addr).await?;
+        let app = Router::new()
+            .route("/metrics", get(proxy_metrics))
+            .fallback(|| async { (StatusCode::NOT_FOUND, "404 page not found\n") });
+        listeners.push((listener, app, None));
+    }
 
     let (shutdown, _) = watch::channel(false);
     let maintenance_task = maintenance.map(|store| tokio::spawn(store.run(shutdown.subscribe())));
@@ -350,6 +361,16 @@ async fn serve_stop(module_stop: Option<CancellationToken>) {
 
 async fn health() -> impl IntoResponse {
     (StatusCode::OK, "ok\n")
+}
+
+async fn proxy_metrics() -> impl IntoResponse {
+    (
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        proxy_metrics::render(),
+    )
 }
 
 async fn shutdown_signal() {
