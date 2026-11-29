@@ -800,7 +800,7 @@ impl Client {
         let message = Envelope {
             method: method.into(),
             payload: serde_json::value::to_raw_value(&payload)
-                .map_err(|_| Status::invalid_argument("invalid module payload"))?,
+                .map_err(|error| Status::unknown(error.to_string()))?,
         };
         let mut request = RpcRequest::new(
             serde_json::to_vec(&message)
@@ -811,6 +811,6 @@ impl Client {
             .insert("authorization", self.authorization.clone());
         request.set_timeout(deadline);
         let result = self.inner.clone().call(request).await?.into_inner();
-        serde_json::from_slice(&result).map_err(|_| Status::internal("invalid module response"))
+        serde_json::from_slice(&result).map_err(|error| Status::unknown(error.to_string()))
     }
 }
