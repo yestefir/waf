@@ -57,6 +57,7 @@ struct BackendConfig {
     token_env: String,
 }
 
+#[derive(Clone)]
 struct Backend {
     base: url::Url,
     token: String,
@@ -330,6 +331,7 @@ async fn dispatch(State(state): State<HttpState>, request: Request<Body>) -> Res
     let key = format!("{} {path}", method);
     let client = match state.providers.read().ok().and_then(|registry| {
         registry
+            .providers
             .get(&route.provider)
             .filter(|p| p.endpoints.contains(&key))
             .map(|p| p.client.clone())
@@ -401,7 +403,8 @@ async fn ready(state: &HttpState, context: &CallContext) -> Response {
             .read()
             .ok()
             .and_then(|p| {
-                p.get(&route.provider)
+                p.providers
+                    .get(&route.provider)
                     .map(|p| p.endpoints.contains(&ready_key))
             })
             .unwrap_or(false);
@@ -415,7 +418,7 @@ async fn ready(state: &HttpState, context: &CallContext) -> Response {
             .providers
             .read()
             .ok()
-            .and_then(|p| p.get(&id).map(|p| p.client.clone()));
+            .and_then(|p| p.providers.get(&id).map(|p| p.client.clone()));
         let Some(client) = client else {
             return api_error(StatusCode::SERVICE_UNAVAILABLE, "provider unavailable");
         };
@@ -566,7 +569,15 @@ struct Provider {
     client: Client,
     endpoints: BTreeSet<String>,
 }
-type Providers = Arc<RwLock<BTreeMap<String, Provider>>>;
+
+#[derive(Default)]
+struct ProviderRegistry {
+    closed: bool,
+    providers: BTreeMap<String, Provider>,
+}
+
+type Providers = Arc<RwLock<ProviderRegistry>>;
+type Backends = Arc<RwLock<Option<BTreeMap<String, Backend>>>>;
 
 fn valid_endpoint(endpoint: &Endpoint) -> bool {
     matches!(
@@ -735,14 +746,24 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                         "provider identity probe failed",
                     ));
                 }
-                registrations
+                let mut registry = registrations
                     .write()
-                    .map_err(|_| Status::internal("provider registry unavailable"))?
-                    .insert(id, Provider { client, endpoints });
+                    .map_err(|_| Status::internal("provider registry unavailable"))?;
+                if registry.closed {
+                    client.close();
+                    return Err(Status::failed_precondition("rest-api is stopped"));
+                }
+                if let Some(previous) = registry
+                    .providers
+                    .insert(id, Provider { client, endpoints })
+                {
+                    previous.client.close();
+                }
                 Ok(json!({}))
             }
         })?;
-        let backend_map = Arc::new(backend_map);
+        let backend_map: Backends = Arc::new(RwLock::new(Some(backend_map)));
+        let stop_backends = backend_map.clone();
         host.handle_with_context("rest-api.call", move |context, value| {
             let backend_map = backend_map.clone();
             async move {
@@ -758,7 +779,9 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                     return Err(Status::invalid_argument("invalid provider request"));
                 }
                 let backend = backend_map
-                    .get(&request.target)
+                    .read()
+                    .ok()
+                    .and_then(|backends| backends.as_ref()?.get(&request.target).cloned())
                     .ok_or_else(|| Status::not_found("unknown backend target"))?;
                 let suffix = url::Url::parse(&format!("http://local{}", request.path))
                     .map_err(|_| Status::invalid_argument("invalid backend path"))?;
@@ -843,6 +866,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
         let starting = http_task.clone();
         let start_shutdown = http_shutdown.clone();
         let stop_shutdown = http_shutdown.clone();
+        let stop_providers = providers.clone();
         let config_tls_cert = config.tls_cert.clone();
         let config_tls_key = config.tls_key.clone();
         let config_listen = config.listen.clone();
@@ -896,21 +920,35 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
             stop_with_context: Some(Arc::new(move |_, context| {
                 let task = http_task.clone();
                 let shutdown = stop_shutdown.clone();
+                let providers = stop_providers.clone();
+                let backends = stop_backends.clone();
                 Box::pin(async move {
                     shutdown.cancel();
-                    if let Some(mut task) = task.lock().await.take() {
+                    let stop_result = if let Some(mut task) = task.lock().await.take() {
                         tokio::select! {
                             result = &mut task => {
-                                result.map_err(|_| Status::internal("REST API server task failed"))?;
+                                result.map_err(|_| Status::internal("REST API server task failed"))
                             }
                             () = context.cancelled() => {
                                 task.abort();
                                 let _ = task.await;
-                                return Err(Status::deadline_exceeded("context deadline exceeded"));
+                                Err(Status::deadline_exceeded("context deadline exceeded"))
                             }
                         }
+                    } else {
+                        Ok(())
+                    };
+                    if let Ok(mut registry) = providers.write() {
+                        registry.closed = true;
+                        for provider in registry.providers.values() {
+                            provider.client.close();
+                        }
+                        registry.providers.clear();
                     }
-                    Ok(())
+                    if let Ok(mut backends) = backends.write() {
+                        backends.take();
+                    }
+                    stop_result
                 })
             })),
             ..Hooks::default()
