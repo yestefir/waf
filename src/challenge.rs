@@ -19,7 +19,10 @@ use axum::{
 use base64::alphabet::Alphabet;
 use base64::{
     Engine,
-    engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig},
+    engine::{
+        DecodePaddingMode,
+        general_purpose::{GeneralPurpose, GeneralPurposeConfig},
+    },
 };
 use ring::{
     digest::{Context, Digest, SHA256, digest},
@@ -65,6 +68,7 @@ const GO_RAW_URL: GeneralPurpose = GeneralPurpose::new(
     &URL_SAFE_ALPHABET,
     GeneralPurposeConfig::new()
         .with_encode_padding(false)
+        .with_decode_padding_mode(DecodePaddingMode::RequireNone)
         .with_decode_allow_trailing_bits(true),
 );
 
