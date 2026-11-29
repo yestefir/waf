@@ -135,9 +135,9 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
         let identity_ttl = config.identity_link_ttl_seconds;
         let backends = Arc::new(RwLock::new(Backends::default()));
         let handler_backends = backends.clone();
-        host.handle("rest-api.handle", move |value| {
+        host.handle_with_context("rest-api.handle", move |context, value| {
             let backends = handler_backends.clone();
-            async move { dispatch(backends, timeout, identity_ttl, value).await }
+            async move { dispatch(backends, timeout, identity_ttl, context, value).await }
         })?;
         Ok(Hooks {
             start: Some(Arc::new(move |host| {
@@ -179,6 +179,7 @@ async fn dispatch(
     backends: Arc<RwLock<Backends>>,
     timeout: Duration,
     identity_ttl: i64,
+    context: module::CallContext,
     value: Value,
 ) -> Result<Response, Status> {
     let request: Request = serde_json::from_value(value)
@@ -205,7 +206,12 @@ async fn dispatch(
                     ready = false;
                 }
                 Some(client) => match client
-                    .call_with_timeout::<_, Value>("rules.status", json!({}), timeout)
+                    .call_with_context_timeout::<_, Value>(
+                        &context,
+                        "rules.status",
+                        json!({}),
+                        timeout,
+                    )
                     .await
                 {
                     Ok(state)
@@ -228,7 +234,12 @@ async fn dispatch(
                 }
                 Some(client) => {
                     let healthy = client
-                        .call_with_timeout::<_, Value>("postgres.status", json!({}), timeout)
+                        .call_with_context_timeout::<_, Value>(
+                            &context,
+                            "postgres.status",
+                            json!({}),
+                            timeout,
+                        )
                         .await
                         .is_ok_and(|v| v["ready"].as_bool() == Some(true));
                     checks.insert(
@@ -249,7 +260,12 @@ async fn dispatch(
                 }
                 Some(client) => {
                     let healthy = client
-                        .call_with_timeout::<_, Value>("rate-limit.status", json!({}), timeout)
+                        .call_with_context_timeout::<_, Value>(
+                            &context,
+                            "rate-limit.status",
+                            json!({}),
+                            timeout,
+                        )
                         .await
                         .is_ok_and(|v| v["fallback"].as_bool() != Some(true));
                     checks.insert(
@@ -265,7 +281,12 @@ async fn dispatch(
             };
             if let Some(client) = services.maintenance.as_ref() {
                 if client
-                    .call_with_timeout::<_, Value>("maintenance.state", json!({}), timeout)
+                    .call_with_context_timeout::<_, Value>(
+                        &context,
+                        "maintenance.state",
+                        json!({}),
+                        timeout,
+                    )
                     .await
                     .is_ok()
                 {
@@ -284,6 +305,7 @@ async fn dispatch(
         }
         ("GET", "/api/stats") => {
             let requests = match optional_call(
+                &context,
                 services.postgres.as_ref(),
                 "postgres.requests.stats",
                 json!({}),
@@ -295,6 +317,7 @@ async fn dispatch(
                 Err(_) => return make_response(503, json!({"error":"event stats unavailable"})),
             };
             let events = match optional_call(
+                &context,
                 services.postgres.as_ref(),
                 "postgres.events.stats",
                 json!({}),
@@ -306,6 +329,7 @@ async fn dispatch(
                 Err(_) => return make_response(503, json!({"error":"event stats unavailable"})),
             };
             let runtime = optional_call(
+                &context,
                 services.rules.as_ref(),
                 "rules.runtime",
                 json!({"mode":"block"}),
@@ -316,6 +340,7 @@ async fn dispatch(
             .flatten()
             .unwrap_or(json!({"mode":"block"}));
             let rate = optional_call(
+                &context,
                 services.rate.as_ref(),
                 "rate-limit.status",
                 json!({"enabled":false}),
@@ -325,11 +350,17 @@ async fn dispatch(
             .ok()
             .flatten()
             .unwrap_or(json!({"enabled":false}));
-            let rules = optional_call(services.rules.as_ref(), "rules.status", json!({}), timeout)
-                .await
-                .ok()
-                .flatten()
-                .unwrap_or(json!({}));
+            let rules = optional_call(
+                &context,
+                services.rules.as_ref(),
+                "rules.status",
+                json!({}),
+                timeout,
+            )
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(json!({}));
             (
                 200,
                 json!({"stats":{"total_requests":requests,"total_events":events["total_events"],"by_category":events["by_category"]},"mode":runtime["mode"].as_str().unwrap_or("block"),"db":services.postgres.is_some(),"capabilities":{"database":services.postgres.is_some(),"reputation":services.reputation.is_some(),"challenge":services.challenge.is_some(),"maintenance":services.maintenance.is_some()},"rate_limit":rate,"rules":rules}),
@@ -340,7 +371,12 @@ async fn dispatch(
                 return make_response(503, json!({"error":"waf data unavailable"}));
             };
             match client
-                .call_with_timeout::<_, Value>("rules.categories", json!({}), timeout)
+                .call_with_context_timeout::<_, Value>(
+                    &context,
+                    "rules.categories",
+                    json!({}),
+                    timeout,
+                )
                 .await
             {
                 Ok(value) => (200, value),
@@ -352,7 +388,7 @@ async fn dispatch(
                 return make_response(503, json!({"error":"waf data unavailable"}));
             };
             match client
-                .call_with_timeout::<_, Value>("rules.status", json!({}), timeout)
+                .call_with_context_timeout::<_, Value>(&context, "rules.status", json!({}), timeout)
                 .await
             {
                 Ok(value) => (200, value),
@@ -363,7 +399,12 @@ async fn dispatch(
             let runtime = match services.rules.as_ref() {
                 None => json!({"mode":"block","categories":{},"applied_version":0}),
                 Some(client) => match client
-                    .call_with_timeout::<_, Value>("rules.runtime", json!({}), timeout)
+                    .call_with_context_timeout::<_, Value>(
+                        &context,
+                        "rules.runtime",
+                        json!({}),
+                        timeout,
+                    )
                     .await
                 {
                     Ok(value) => value,
@@ -371,6 +412,7 @@ async fn dispatch(
                 },
             };
             let challenge = optional_call(
+                &context,
                 services.challenge.as_ref(),
                 "challenge.status",
                 json!({}),
@@ -381,6 +423,7 @@ async fn dispatch(
             .flatten()
             .unwrap_or(json!({}));
             let rate = optional_call(
+                &context,
                 services.rate.as_ref(),
                 "rate-limit.status",
                 json!({}),
@@ -398,6 +441,7 @@ async fn dispatch(
         ("GET", "/api/rate-limit") => {
             let fallback = json!({"enabled":false,"configurable":false,"profiles":[],"skip_paths":[],"backend":"none","fallback":false,"redis_errors":0,"active_bans":[],"ban_scope":"observed_on_this_instance"});
             let value = optional_call(
+                &context,
                 services.rate.as_ref(),
                 "rate-limit.status",
                 json!({}),
@@ -411,7 +455,12 @@ async fn dispatch(
         }
         ("GET", "/api/ip-share") => match services.ip_share.as_ref() {
             Some(client) => match client
-                .call_with_timeout::<_, Value>("ipshare.status", json!({}), timeout)
+                .call_with_context_timeout::<_, Value>(
+                    &context,
+                    "ipshare.status",
+                    json!({}),
+                    timeout,
+                )
                 .await
             {
                 Ok(status) => (200, status),
@@ -423,6 +472,7 @@ async fn dispatch(
         },
         ("GET", "/api/bans") => {
             pass(
+                &context,
                 services.reputation.as_ref(),
                 "reputation.bans.list",
                 timeout,
@@ -432,6 +482,7 @@ async fn dispatch(
         }
         ("GET", "/api/challenge") => {
             pass(
+                &context,
                 services.challenge.as_ref(),
                 "challenge.status",
                 timeout,
@@ -441,6 +492,7 @@ async fn dispatch(
         }
         ("GET", "/api/maintenance") => {
             pass(
+                &context,
                 services.maintenance.as_ref(),
                 "maintenance.state",
                 timeout,
@@ -451,7 +503,12 @@ async fn dispatch(
         ("GET", "/api/migrations") => match services.postgres.as_ref() {
             Some(client) => {
                 let status = client
-                    .call_with_timeout::<_, Value>("postgres.migrations", json!({}), timeout)
+                    .call_with_context_timeout::<_, Value>(
+                        &context,
+                        "postgres.migrations",
+                        json!({}),
+                        timeout,
+                    )
                     .await;
                 let status = match status {
                     Ok(value) => value,
@@ -507,7 +564,7 @@ async fn dispatch(
                 return make_response(200, json!([]));
             };
             let data = match client
-                .call_with_timeout::<_, Value>(rpc, input, timeout)
+                .call_with_context_timeout::<_, Value>(&context, rpc, input, timeout)
                 .await
             {
                 Ok(data) => data,
@@ -561,7 +618,8 @@ async fn dispatch(
                 .filter(|r| !r.is_empty())
                 .unwrap_or("manuel ban");
             if client
-                .call_with_timeout::<_, Value>(
+                .call_with_context_timeout::<_, Value>(
+                    &context,
                     "reputation.bans.add",
                     json!({"ip":ip,"reason":reason,"hours":hours}),
                     timeout,
@@ -589,7 +647,12 @@ async fn dispatch(
             };
             let ip = canonical_ip(ip);
             if client
-                .call_with_timeout::<_, Value>("reputation.bans.remove", json!({"ip":ip}), timeout)
+                .call_with_context_timeout::<_, Value>(
+                    &context,
+                    "reputation.bans.remove",
+                    json!({"ip":ip}),
+                    timeout,
+                )
                 .await
                 .is_err()
             {
@@ -600,7 +663,12 @@ async fn dispatch(
         ("GET", "/api/defense") => match services.gear.as_ref() {
             Some(client) => {
                 let state = match client
-                    .call_with_timeout::<_, Value>("challenge.status", json!({}), timeout)
+                    .call_with_context_timeout::<_, Value>(
+                        &context,
+                        "challenge.status",
+                        json!({}),
+                        timeout,
+                    )
                     .await
                 {
                     Ok(state) => state,
@@ -646,6 +714,7 @@ async fn dispatch(
         },
         ("GET", "/metrics") => {
             let events = match optional_call(
+                &context,
                 services.postgres.as_ref(),
                 "postgres.events.stats",
                 json!({}),
@@ -660,6 +729,7 @@ async fn dispatch(
             }
             .unwrap_or(json!({"total_events":0,"by_category":{}}));
             let requests = match optional_call(
+                &context,
                 services.postgres.as_ref(),
                 "postgres.requests.stats",
                 json!({}),
@@ -673,12 +743,19 @@ async fn dispatch(
                 }
             }
             .unwrap_or(json!(0));
-            let rules = optional_call(services.rules.as_ref(), "rules.status", json!({}), timeout)
-                .await
-                .ok()
-                .flatten()
-                .unwrap_or(json!({}));
+            let rules = optional_call(
+                &context,
+                services.rules.as_ref(),
+                "rules.status",
+                json!({}),
+                timeout,
+            )
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(json!({}));
             let rate = optional_call(
+                &context,
                 services.rate.as_ref(),
                 "rate-limit.status",
                 json!({}),
@@ -688,12 +765,17 @@ async fn dispatch(
             .ok()
             .flatten()
             .unwrap_or(json!({}));
-            let runtime =
-                optional_call(services.rules.as_ref(), "rules.runtime", json!({}), timeout)
-                    .await
-                    .ok()
-                    .flatten()
-                    .unwrap_or(json!({}));
+            let runtime = optional_call(
+                &context,
+                services.rules.as_ref(),
+                "rules.runtime",
+                json!({}),
+                timeout,
+            )
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(json!({}));
             let mut body = format!(
                 "# TYPE waf_requests_total counter\nwaf_requests_total {}\n# TYPE waf_events_total counter\nwaf_events_total {}\n# TYPE waf_rule_snapshot_version gauge\nwaf_rule_snapshot_version {}\n# TYPE waf_rule_persistent_version gauge\nwaf_rule_persistent_version {}\n# TYPE waf_rule_request_count gauge\nwaf_rule_request_count {}\n# TYPE waf_rule_response_count gauge\nwaf_rule_response_count {}\n# TYPE waf_rule_reload_attempts_total counter\nwaf_rule_reload_attempts_total {}\n# TYPE waf_rule_reload_successes_total counter\nwaf_rule_reload_successes_total {}\n# TYPE waf_rule_reload_failures_total counter\nwaf_rule_reload_failures_total {}\n# TYPE waf_runtime_applied_version gauge\nwaf_runtime_applied_version {}\n# TYPE waf_rate_limit_enabled gauge\nwaf_rate_limit_enabled {}\n# TYPE waf_rate_limit_configurable gauge\nwaf_rate_limit_configurable {}\n# TYPE waf_rate_limit_fallback gauge\nwaf_rate_limit_fallback {}\n# TYPE waf_rate_limit_redis_errors counter\nwaf_rate_limit_redis_errors {}\n",
                 requests.as_i64().unwrap_or(0),
@@ -721,6 +803,7 @@ async fn dispatch(
                 }
             }
             if let Some(challenge) = optional_call(
+                &context,
                 services.challenge.as_ref(),
                 "challenge.status",
                 json!({}),
@@ -752,6 +835,7 @@ async fn dispatch(
                 body.push_str(&format!("waf_challenge_solve_duration_seconds_bucket{{le=\"+Inf\"}} {}\nwaf_challenge_solve_duration_seconds_sum {}\nwaf_challenge_solve_duration_seconds_count {}\n",challenge["solve_duration_count"].as_u64().unwrap_or(0),challenge["solve_duration_sum_seconds"].as_f64().unwrap_or(0.0),challenge["solve_duration_count"].as_u64().unwrap_or(0)));
             }
             if let Some(gear) = optional_call(
+                &context,
                 services.gear.as_ref(),
                 "challenge.status",
                 json!({}),
@@ -795,7 +879,12 @@ async fn dispatch(
                 return make_response(503, json!({"error":"challenge yapılandırılmamış"}));
             };
             match client
-                .call_with_timeout::<_, Value>("challenge.sites", json!({"sites":sites}), timeout)
+                .call_with_context_timeout::<_, Value>(
+                    &context,
+                    "challenge.sites",
+                    json!({"sites":sites}),
+                    timeout,
+                )
                 .await
             {
                 Ok(value) => (200, value),
@@ -836,7 +925,8 @@ async fn dispatch(
                 return make_response(400, json!({"error":"enabled true, false veya null olmalı"}));
             };
             match client
-                .call_with_timeout::<_, Value>(
+                .call_with_context_timeout::<_, Value>(
+                    &context,
                     "challenge.site.set",
                     json!({"site":site,"enabled":enabled}),
                     timeout,
@@ -865,7 +955,12 @@ async fn dispatch(
             }
             let state = json!({"enabled":input["enabled"],"version":input["version"]});
             let result = client
-                .call_with_timeout::<_, Value>("maintenance.set", state.clone(), timeout)
+                .call_with_context_timeout::<_, Value>(
+                    &context,
+                    "maintenance.set",
+                    state.clone(),
+                    timeout,
+                )
                 .await;
             let result = match result {
                 Ok(value) => value,
@@ -937,7 +1032,8 @@ async fn dispatch(
                 canonical_ip(raw_old_ip.parse().expect("validated public IP"))
             };
             let result = client
-                .call_with_timeout::<_, Value>(
+                .call_with_context_timeout::<_, Value>(
+                    &context,
                     "challenge.vouch",
                     json!({"old_ip":old_ip,"new_ip":new_ip,"ttl_seconds":identity_ttl}),
                     timeout,
@@ -983,6 +1079,7 @@ fn make_text_response(status: u16, body: String) -> Result<Response, Status> {
 }
 
 async fn pass(
+    context: &module::CallContext,
     client: Option<&Client>,
     method: &str,
     timeout: Duration,
@@ -995,7 +1092,7 @@ async fn pass(
         return Ok((200, fallback));
     };
     match client
-        .call_with_timeout::<_, Value>(method, json!({}), timeout)
+        .call_with_context_timeout::<_, Value>(context, method, json!({}), timeout)
         .await
     {
         Ok(value) => Ok((200, value)),
@@ -1011,6 +1108,7 @@ async fn pass(
 }
 
 async fn optional_call(
+    context: &module::CallContext,
     client: Option<&Client>,
     method: &str,
     input: Value,
@@ -1020,7 +1118,7 @@ async fn optional_call(
         return Ok(None);
     };
     client
-        .call_with_timeout(method, input, timeout)
+        .call_with_context_timeout(context, method, input, timeout)
         .await
         .map(Some)
 }
