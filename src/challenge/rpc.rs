@@ -562,9 +562,6 @@ impl Service {
         if operation == "challenge.verify" && input.body.len() > 64 * 1024 {
             return Err(Status::unknown("verification body exceeds 64 KiB"));
         }
-        if gateway && verification && input.body.len() > 4096 {
-            return Err(Status::unknown("verification body exceeds 4096 bytes"));
-        }
         if matches!(operation, "challenge.page" | "challenge.clearance")
             && input.body.len() > 64 * 1024
         {
@@ -583,6 +580,9 @@ impl Service {
                 || !decision.required)
         {
             return Ok(json!({"allowed": true}));
+        }
+        if gateway && verification && input.body.len() > 4096 {
+            return Err(Status::unknown("verification body exceeds 4096 bytes"));
         }
         let headers = decode_headers(input.header.unwrap_or_default())?;
         let scheme = if headers
