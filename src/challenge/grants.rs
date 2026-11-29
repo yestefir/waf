@@ -206,10 +206,10 @@ impl Grants {
         let mut grants = self.0.lock().expect("challenge grants");
         if grants.len() >= 10_000 && !grants.contains_key(&ip) {
             grants.retain(|_, current| current.expires > now);
-            if grants.len() >= 10_000 {
-                return Err(Status::resource_exhausted(
-                    "challenge grant capacity exhausted",
-                ));
+            if grants.len() >= 10_000
+                && let Some(evicted) = grants.keys().next().copied()
+            {
+                grants.remove(&evicted);
             }
         }
         if grants.get(&ip).is_none_or(|current| current.issued <= now) {
