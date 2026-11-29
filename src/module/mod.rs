@@ -20,14 +20,14 @@ mod wire {
     tonic::include_proto!("waf.module.v1");
 }
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: i64 = 1;
 pub const MAX_MESSAGE: usize = 1 << 20;
 
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Manifest {
     pub id: String,
     pub version: String,
-    pub protocol: u32,
+    pub protocol: i64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub description: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -58,26 +58,54 @@ impl Manifest {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if !valid_id(&self.id)
-            || parse_version(&self.version).is_none()
-            || self.protocol != PROTOCOL_VERSION
-        {
-            return Err("invalid module identity, version or protocol".into());
-        }
         if self
             .requirements
             .as_ref()
             .is_some_and(|info| info.get("module").and_then(Value::as_str) != Some(&self.id))
         {
-            return Err("requirement contract belongs to a different module".into());
+            let module = self
+                .requirements
+                .as_ref()
+                .and_then(|info| info.get("module"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            return Err(format!(
+                "module {}: requirement contract belongs to {}",
+                self.id, module
+            ));
         }
-        for (id, requirement) in self.requires.iter().chain(&self.optional) {
-            if !valid_id(id)
-                || id == &self.id
-                || parse_version(requirement.strip_prefix('^').unwrap_or(requirement)).is_none()
-                || (self.requires.contains_key(id) && self.optional.contains_key(id))
+        if !valid_id(&self.id) {
+            return Err(format!("invalid module id {:?}", self.id));
+        }
+        version_error(&self.version)?;
+        if self.protocol != PROTOCOL_VERSION {
+            return Err(format!(
+                "module {} uses protocol {}; core supports {}",
+                self.id, self.protocol, PROTOCOL_VERSION
+            ));
+        }
+        for (id, requirement) in &self.requires {
+            if !valid_id(id) || id == &self.id {
+                return Err(format!("module {}: invalid dependency {:?}", self.id, id));
+            }
+            if let Err(error) = version_error(requirement.strip_prefix('^').unwrap_or(requirement))
             {
-                return Err(format!("invalid or duplicate dependency {id}"));
+                return Err(format!("dependency {id}: {error}"));
+            }
+        }
+        for (id, requirement) in &self.optional {
+            if !valid_id(id) || id == &self.id {
+                return Err(format!(
+                    "module {}: invalid optional dependency {:?}",
+                    self.id, id
+                ));
+            }
+            if self.requires.contains_key(id) {
+                return Err(format!("module {}: duplicate dependency {:?}", self.id, id));
+            }
+            if let Err(error) = version_error(requirement.strip_prefix('^').unwrap_or(requirement))
+            {
+                return Err(format!("optional dependency {id}: {error}"));
             }
         }
         Ok(())
@@ -105,6 +133,26 @@ fn parse_version(text: &str) -> Option<[u64; 3]> {
         *part = text.parse::<i64>().ok()?.try_into().ok()?;
     }
     parts.next().is_none().then_some(version)
+}
+
+fn version_error(text: &str) -> Result<(), String> {
+    let quoted = format!("{text:?}");
+    let parts: Vec<_> = text.split('.').collect();
+    if parts.len() != 3 {
+        return Err(format!(
+            "invalid version {quoted}: expected major.minor.patch"
+        ));
+    }
+    for part in parts {
+        if part.is_empty()
+            || (part.len() > 1 && part.starts_with('0'))
+            || !part.bytes().all(|byte| byte.is_ascii_digit())
+            || part.parse::<i64>().is_err()
+        {
+            return Err(format!("invalid version {quoted}"));
+        }
+    }
+    Ok(())
 }
 
 pub fn compatible(actual: &str, requirement: &str) -> bool {
@@ -146,7 +194,7 @@ fn nullable_map<'de, D: serde::Deserializer<'de>>(
 #[derive(Serialize, Deserialize)]
 pub struct Bootstrap {
     pub id: String,
-    pub protocol: u32,
+    pub protocol: i64,
     pub address: String,
 }
 
