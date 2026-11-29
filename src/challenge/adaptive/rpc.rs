@@ -287,6 +287,19 @@ impl Service {
                     .as_ref()
                     .map(|history| history.errors.load(Ordering::Relaxed));
                 let mut status = self.controller.status(errors);
+                if status
+                    .get("sites")
+                    .and_then(Value::as_array)
+                    .is_some_and(|sites| {
+                        sites.iter().any(|site| {
+                            ["rps", "baseline_rps"]
+                                .into_iter()
+                                .any(|field| site.get(field).is_some_and(Value::is_null))
+                        })
+                    })
+                {
+                    return Err(Status::internal("response serialization failed"));
+                }
                 let fields = status.as_object_mut().expect("adaptive status");
                 fields.remove("enabled");
                 if let Some(sites) = fields.get_mut("sites").and_then(Value::as_array_mut) {
