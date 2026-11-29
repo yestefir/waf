@@ -431,9 +431,13 @@ impl Service {
                 } else {
                     self.challenge.set_site(&change.site, change.enabled).await
                 };
-                let state =
-                    updated.ok_or_else(|| Status::unknown("challenge site update refused"))?;
-                return Ok(json!({"sites": {(change.site): state}}));
+                updated.ok_or_else(|| Status::unknown("challenge site update refused"))?;
+                let sites = self
+                    .challenge
+                    .site_states(std::slice::from_ref(&change.site))
+                    .await
+                    .ok_or_else(|| Status::unavailable("challenge site state unavailable"))?;
+                return Ok(json!({"sites": sites}));
             }
             "challenge.observe" => {
                 let event = decode_raw::<Option<Event>>(
