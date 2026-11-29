@@ -136,8 +136,11 @@ impl Maintenance {
         } else {
             let mut url =
                 url::Url::parse(&config.redis_url).map_err(|_| "invalid maintenance.redis_url")?;
-            if !matches!(url.scheme(), "redis" | "rediss")
-                || url.host().is_none()
+            let tcp = matches!(url.scheme(), "redis" | "rediss");
+            let unix = url.scheme() == "unix";
+            if !(tcp || unix)
+                || tcp && url.host().is_none()
+                || unix && url.path().is_empty()
                 || config.state_key.is_empty()
                 || config.version_key.is_empty()
                 || config.state_key == config.version_key
@@ -214,12 +217,14 @@ impl Maintenance {
                     .parse::<usize>()
                     .map_err(|_| "invalid maintenance Redis retry count")?,
             };
-            if let Some(db) = db {
+            if let Some(db) = db.filter(|_| tcp) {
                 db.parse::<i64>()
                     .map_err(|_| "invalid maintenance Redis database")?;
                 url.set_path(&format!("/{db}"));
             }
-            query.retain(|(key, _)| key != "db" && key != "skip_verify" && key != "protocol");
+            query.retain(|(key, _)| {
+                !(tcp && key == "db") && key != "skip_verify" && key != "protocol"
+            });
             query.push(("protocol".into(), protocol));
             url.set_query(None);
             if !query.is_empty() {
