@@ -2240,8 +2240,6 @@ dependencies = [
 [[package]]
 name = "sqlx-core"
 version = "0.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c08f9787cc5aff062567dea2205f8ae37a617b04342633ab4f74944858ea6072"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -2260,6 +2258,7 @@ dependencies = [
  "log",
  "memchr",
  "percent-encoding",
+ "rand",
  "rustls",
  "serde",
  "serde_json",

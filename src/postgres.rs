@@ -200,6 +200,7 @@ pub struct ConnectionOptions {
     min_connections: u32,
     min_idle_connections: u32,
     max_lifetime: Option<Duration>,
+    max_lifetime_jitter: Duration,
     idle_timeout: Option<Duration>,
     health_check_period: Duration,
     ping_timeout: Option<Duration>,
@@ -362,6 +363,9 @@ pub fn options(cfg: &config::Postgres) -> Result<Option<ConnectionOptions>, &'st
     let max_lifetime = pool_option("pool_max_conn_lifetime")
         .map(|value| parse_pool_duration(&value).ok_or(invalid))
         .unwrap_or(Ok(Duration::from_secs(60 * 60)))?;
+    let max_lifetime_jitter = pool_option("pool_max_conn_lifetime_jitter")
+        .map(|value| parse_pool_duration(&value).ok_or(invalid))
+        .unwrap_or(Ok(Duration::ZERO))?;
     let idle_timeout = pool_option("pool_max_conn_idle_time")
         .map(|value| parse_pool_duration(&value).ok_or(invalid))
         .unwrap_or(Ok(Duration::from_secs(30 * 60)))?;
@@ -381,6 +385,7 @@ pub fn options(cfg: &config::Postgres) -> Result<Option<ConnectionOptions>, &'st
         min_connections: min_connections.min(max_connections),
         min_idle_connections: min_idle_connections.min(max_connections),
         max_lifetime: (!max_lifetime.is_zero()).then_some(max_lifetime),
+        max_lifetime_jitter,
         idle_timeout: (!idle_timeout.is_zero()).then_some(idle_timeout),
         health_check_period,
         ping_timeout: ping_timeout.filter(|timeout| !timeout.is_zero()),
@@ -395,6 +400,7 @@ impl Database {
             .unwrap_or(Duration::from_secs(10));
         let ping_timeout = options.ping_timeout;
         let max_lifetime = options.max_lifetime;
+        let max_lifetime_jitter = options.max_lifetime_jitter;
         let max_connections = options.max_connections;
         let min_idle_connections = options.min_idle_connections;
         let health_check_period = options.health_check_period;
@@ -403,6 +409,8 @@ impl Database {
             .min_connections(options.min_connections)
             .acquire_timeout(connect_timeout)
             .max_lifetime(options.max_lifetime)
+            .max_lifetime_jitter(max_lifetime_jitter)
+            .maintenance_interval(health_check_period)
             .idle_timeout(options.idle_timeout)
             .test_before_acquire(false)
             .before_acquire(move |connection, metadata| {
