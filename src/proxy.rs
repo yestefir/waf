@@ -458,6 +458,17 @@ pub async fn handle(
         .events
         .audit(&site.site.name, client_ip, &request)
         .with_challenge(state.challenge.as_deref());
+    if (request.method() == Method::CONNECT
+        || matches!(request.method().as_str(), "TRACE" | "TRACK"))
+        && let Some(response) = Detection::UnsupportedMethod.apply(&audit, state.mode, false)
+    {
+        return response;
+    }
+    if has_request_target_override(request.headers())
+        && let Some(response) = Detection::RequestTargetOverride.apply(&audit, state.mode, false)
+    {
+        return response;
+    }
     if modules.is_none() && request.uri().to_string().len() > state.limits.max_url_length {
         return blocked(
             &audit,
@@ -2018,6 +2029,20 @@ fn media_type(headers: &HeaderMap) -> String {
         .to_ascii_lowercase()
 }
 
+fn has_request_target_override(headers: &HeaderMap) -> bool {
+    [
+        "x-original-url",
+        "x-original-uri",
+        "x-rewrite-url",
+        "x-http-method-override",
+        "x-method-override",
+        "x-http-method",
+        "x-original-method",
+    ]
+    .into_iter()
+    .any(|name| headers.contains_key(name))
+}
+
 fn request_inspectable(media: &str) -> bool {
     media.is_empty()
         || media.starts_with("text/")
@@ -2110,6 +2135,8 @@ enum Detection<'a> {
     Reputation,
     SharedIp,
     MissingUserAgent,
+    UnsupportedMethod,
+    RequestTargetOverride,
     Rate(Limit<'a>),
 }
 
@@ -2127,6 +2154,8 @@ impl Detection<'_> {
             Self::NextJs(name) => (*name, nextjs::CATEGORY, "high"),
             Self::Shield(violation) => (violation.decision().0, "path_shield", "medium"),
             Self::MissingUserAgent => ("empty-user-agent", "bad_user_agent", "medium"),
+            Self::UnsupportedMethod => ("unsupported-http-method", "protocol", "medium"),
+            Self::RequestTargetOverride => ("request-target-override", "protocol", "medium"),
             Self::Rate(violation) => (
                 if violation.banned {
                     "rate-limit-ban"
@@ -2164,6 +2193,11 @@ impl Detection<'_> {
                 error(StatusCode::FORBIDDEN, "client IP blocked")
             }
             Self::MissingUserAgent => error(StatusCode::FORBIDDEN, "user-agent required"),
+            Self::UnsupportedMethod => error(StatusCode::FORBIDDEN, "HTTP method is not permitted"),
+            Self::RequestTargetOverride => error(
+                StatusCode::FORBIDDEN,
+                "request target override is not permitted",
+            ),
             Self::Rate(violation) => {
                 let mut response = error(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
                 response.headers_mut().insert(

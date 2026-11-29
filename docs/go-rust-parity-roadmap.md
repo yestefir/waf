@@ -237,3 +237,4 @@
 - Yerel ve modüler gövde taramasında pencere örtüşmesi, kabul edilen 16 KiB kural kaynak boyutuyla hizalandı.
 - Upstream'e yeniden çerçevelemeden önce yinelenen Content-Length ve Content-Length/Transfer-Encoding çakışmaları reddediliyor.
 - Response kuralı etkin ve upstream yanıtı kodlanmışsa block kipinde içerik incelemeden geçirilmez; monitor kipinde atlanan tarama kaydedilir.
+- CONNECT tüneli, TRACE/TRACK yöntemleri ve origin’in WAF denetlediği hedefi değiştirebilecek method/path override başlıkları varsayılan olarak engellenir; monitor kipinde olay kaydedilir.
