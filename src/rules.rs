@@ -8,7 +8,7 @@ use std::{
 use http::{HeaderMap, Method, Uri};
 use percent_encoding::{percent_decode, percent_decode_str};
 use regex::bytes::{Regex, RegexBuilder};
-use serde::{Deserialize, Serialize, de};
+use serde::{Deserialize, Serialize, Serializer, de};
 
 pub type Files = Vec<(PathBuf, Vec<u8>)>;
 
@@ -191,12 +191,19 @@ pub struct Pattern {
     pattern: String,
     #[serde(alias = "targets")]
     targets: Option<Vec<Target>>,
-    #[serde(alias = "severity")]
+    #[serde(alias = "severity", serialize_with = "serialize_empty_string")]
     severity: Option<String>,
-    #[serde(alias = "description")]
+    #[serde(alias = "description", serialize_with = "serialize_empty_string")]
     description: Option<String>,
     #[serde(alias = "min_status", default)]
     min_status: u16,
+}
+
+fn serialize_empty_string<S>(value: &Option<String>, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    serializer.serialize_str(value.as_deref().unwrap_or_default())
 }
 
 #[derive(Deserialize, Serialize)]
