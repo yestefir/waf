@@ -199,12 +199,14 @@ impl TextPart {
                 return Ok(());
             }
             if !pending.starts_with(b"=\r\n") {
-                let hi = char::from(pending[1])
-                    .to_digit(16)
-                    .ok_or(Failure::Invalid)?;
-                let lo = char::from(pending[2])
-                    .to_digit(16)
-                    .ok_or(Failure::Invalid)?;
+                let Some(hi) = char::from(pending[1]).to_digit(16) else {
+                    self.window.finish(inspect)?;
+                    return Err(Failure::Invalid);
+                };
+                let Some(lo) = char::from(pending[2]).to_digit(16) else {
+                    self.window.finish(inspect)?;
+                    return Err(Failure::Invalid);
+                };
                 self.window.push(&[(hi * 16 + lo) as u8], inspect)?;
             }
             pending.advance(3);
@@ -218,14 +220,16 @@ impl TextPart {
         &mut self,
         inspect: &mut impl FnMut(&[u8]) -> Result<(), E>,
     ) -> Result<(), Failure<E>> {
-        if self
+        let malformed = self
             .quoted
             .as_ref()
-            .is_some_and(|pending| !pending.is_empty())
-        {
-            return Err(Failure::Invalid);
+            .is_some_and(|pending| !pending.is_empty());
+        self.window.finish(inspect)?;
+        if malformed {
+            Err(Failure::Invalid)
+        } else {
+            Ok(())
         }
-        self.window.finish(inspect)
     }
 }
 
