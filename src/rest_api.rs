@@ -21,6 +21,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
+use futures_util::{StreamExt, stream};
 use serde::{
     Deserialize, Deserializer, Serialize,
     de::{self, IgnoredAny, MapAccess, Visitor},
@@ -1117,10 +1118,11 @@ async fn serve_http(
                         if let Ok(Ok(stream)) =
                             tokio::time::timeout(Duration::from_secs(5), tls.accept(stream)).await
                         {
-                            serve_connection(stream, app, connection_shutdown).await;
+                            let http2 = stream.get_ref().1.alpn_protocol() == Some(b"h2");
+                            serve_connection(stream, app, connection_shutdown, http2).await;
                         }
                     } else {
-                        serve_connection(stream, app, connection_shutdown).await;
+                        serve_connection(stream, app, connection_shutdown, false).await;
                     }
                 });
             }
@@ -1131,7 +1133,7 @@ async fn serve_http(
     Ok(())
 }
 
-async fn serve_connection<I>(io: I, app: Router, shutdown: CancellationToken)
+async fn serve_connection<I>(io: I, app: Router, shutdown: CancellationToken, http2: bool)
 where
     I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -1146,7 +1148,13 @@ where
         if let Ok(mut deadline) = request_write_deadline.lock() {
             *deadline = Some(tokio::time::Instant::now() + Duration::from_secs(65));
         }
-        app.clone().oneshot(request)
+        let (parts, body) = request.map(Body::new).into_parts();
+        let body = if http2 {
+            request_body_with_deadline(body, Duration::from_secs(10))
+        } else {
+            body
+        };
+        app.clone().oneshot(Request::from_parts(parts, body))
     });
     let service = TowerToHyperService::new(service);
     let mut builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
@@ -1160,6 +1168,7 @@ where
             io,
             Duration::from_secs(10),
             Duration::from_secs(30),
+            !http2,
             write_deadline,
         )),
         service,
@@ -1173,10 +1182,38 @@ where
     }
 }
 
+fn request_body_with_deadline(body: Body, timeout: Duration) -> Body {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let input = body
+        .into_data_stream()
+        .map(|item| item.map_err(std::io::Error::other));
+    Body::from_stream(stream::unfold(
+        (input, deadline, false),
+        |(mut input, deadline, stopped)| async move {
+            if stopped {
+                return None;
+            }
+            let (item, stopped) = tokio::select! {
+                biased;
+                () = tokio::time::sleep_until(deadline) => (
+                    Some(Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "REST API request body timeout",
+                    ))),
+                    true,
+                ),
+                item = input.next() => (item, false),
+            };
+            item.map(|item| (item, (input, deadline, stopped)))
+        },
+    ))
+}
+
 struct TimeoutIo<T> {
     inner: T,
     read_timeout: Duration,
     idle_timeout: Duration,
+    absolute_read_timeout: bool,
     request_read_started: bool,
     write_deadline_state: Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
     applied_write_deadline: Option<tokio::time::Instant>,
@@ -1189,6 +1226,7 @@ impl<T> TimeoutIo<T> {
         inner: T,
         read_timeout: Duration,
         idle_timeout: Duration,
+        absolute_read_timeout: bool,
         write_deadline_state: Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
     ) -> Self {
         let now = tokio::time::Instant::now();
@@ -1196,10 +1234,17 @@ impl<T> TimeoutIo<T> {
             inner,
             read_timeout,
             idle_timeout,
-            request_read_started: true,
+            absolute_read_timeout,
+            request_read_started: absolute_read_timeout,
             write_deadline_state,
             applied_write_deadline: None,
-            read_deadline: Box::pin(tokio::time::sleep_until(now + read_timeout)),
+            read_deadline: Box::pin(tokio::time::sleep_until(
+                now + if absolute_read_timeout {
+                    read_timeout
+                } else {
+                    idle_timeout
+                },
+            )),
             write_deadline: None,
         }
     }
@@ -1230,12 +1275,20 @@ impl<T: AsyncRead + Unpin> AsyncRead for TimeoutIo<T> {
                 "REST API read timeout",
             )));
         }
-        if !self.request_read_started {
+        if self.absolute_read_timeout && !self.request_read_started {
             self.request_read_started = true;
             let deadline = tokio::time::Instant::now() + self.read_timeout;
             self.read_deadline.as_mut().reset(deadline);
         }
-        Pin::new(&mut self.inner).poll_read(context, buffer)
+        let before = buffer.filled().len();
+        let result = Pin::new(&mut self.inner).poll_read(context, buffer);
+        if !self.absolute_read_timeout
+            && matches!(&result, Poll::Ready(Ok(())) if buffer.filled().len() > before)
+        {
+            let deadline = tokio::time::Instant::now() + self.idle_timeout;
+            self.read_deadline.as_mut().reset(deadline);
+        }
+        result
     }
 }
 
@@ -1273,7 +1326,9 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for TimeoutIo<T> {
         }
         let result = Pin::new(&mut self.inner).poll_flush(context);
         if matches!(result, Poll::Ready(Ok(()))) {
-            self.request_read_started = false;
+            if self.absolute_read_timeout {
+                self.request_read_started = false;
+            }
             let deadline = tokio::time::Instant::now() + self.idle_timeout;
             self.read_deadline.as_mut().reset(deadline);
         }
