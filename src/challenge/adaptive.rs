@@ -248,8 +248,12 @@ impl Controller {
     }
 
     pub fn observe(&self, site: &str, ip: IpAddr, kind: Observation) {
+        self.observe_raw(site, &ip.to_string(), kind);
+    }
+
+    pub fn observe_raw(&self, site: &str, ip: &str, kind: Observation) {
         let monitor = self.monitor(site);
-        self.observe_on(&monitor, Some(ip.to_string()), kind);
+        self.observe_on(&monitor, (!ip.is_empty()).then(|| ip.to_owned()), kind);
     }
 
     fn observe_on(&self, monitor: &Mutex<Monitor>, ip: Option<String>, kind: Observation) {

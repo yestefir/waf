@@ -266,7 +266,13 @@ async fn check_redis(redis: &Client) -> Result<(), Status> {
 }
 
 impl Service {
-    async fn observe(&self, site: &str, ip: IpAddr, kind: &str) -> Result<(), Status> {
+    async fn observe(
+        &self,
+        site: &str,
+        ip: IpAddr,
+        client_ip: &str,
+        kind: &str,
+    ) -> Result<(), Status> {
         if site.is_empty() {
             return Err(Status::unknown("challenge site required"));
         }
@@ -307,13 +313,13 @@ impl Service {
             }
         }
         if let Some(adaptive) = &self.challenge.adaptive {
-            adaptive.observe(site, ip, observation);
+            adaptive.observe_raw(site, client_ip, observation);
         }
         if let Some(gear) = &self.gear {
             gear.call_with_timeout::<_, Value>(
                 "challenge.observe",
                 json!({
-                    "site": site, "client_ip": ip, "type": kind,
+                    "site": site, "client_ip": client_ip, "type": kind,
                 }),
                 TIMEOUT,
             )
@@ -325,7 +331,7 @@ impl Service {
     async fn decision(
         &self,
         site: &str,
-        ip: IpAddr,
+        client_ip: &str,
         gateway: bool,
     ) -> Result<super::Decision, Status> {
         let mut decision = self.challenge.decision(site);
@@ -336,7 +342,7 @@ impl Service {
                 .call_with_timeout(
                     "challenge.gear",
                     json!({
-                        "site": site, "client_ip": ip, "always_challenge": always,
+                        "site": site, "client_ip": client_ip, "always_challenge": always,
                     }),
                     TIMEOUT,
                 )
@@ -447,8 +453,13 @@ impl Service {
                 if event.site.is_empty() {
                     return Err(Status::unknown("site and valid client_ip required"));
                 }
-                self.observe(&event.site, ip.to_canonical(), &event.kind)
-                    .await?;
+                self.observe(
+                    &event.site,
+                    ip.to_canonical(),
+                    &event.client_ip,
+                    &event.kind,
+                )
+                .await?;
                 return Ok(json!({}));
             }
             "challenge.vouch" => {
@@ -534,7 +545,7 @@ impl Service {
         if gateway && !self.challenge.enabled_for(&input.site).await {
             return Ok(json!({"allowed": true}));
         }
-        let decision = self.decision(&input.site, ip, gateway).await?;
+        let decision = self.decision(&input.site, &input.ip, gateway).await?;
         if gateway
             && !verification
             && (verified
@@ -575,6 +586,7 @@ impl Service {
                 self.observe(
                     &input.site,
                     ip,
+                    &input.ip,
                     if blocked { "blocked" } else { "challenged" },
                 )
                 .await?;
@@ -599,7 +611,8 @@ impl Service {
                 return Ok(json!({"allowed": cleared}));
             }
             if gateway {
-                self.observe(&input.site, ip, "challenged").await?;
+                self.observe(&input.site, ip, &input.ip, "challenged")
+                    .await?;
             }
             self.challenge
                 .page(&scope, &crate::events::ray_id(), &assessment)
