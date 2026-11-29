@@ -272,14 +272,10 @@ impl Database {
     }
 
     pub async fn ping(&self) -> bool {
-        matches!(
-            time::timeout(Duration::from_millis(1500), async {
-                let mut connection = self.pool.acquire().await?;
-                sqlx::Connection::ping(&mut *connection).await
-            })
-            .await,
-            Ok(Ok(()))
-        )
+        let Ok(mut connection) = self.pool.acquire().await else {
+            return false;
+        };
+        sqlx::Connection::ping(&mut *connection).await.is_ok()
     }
 
     pub async fn history(&self, filter: &Filter) -> Result<Vec<Value>, sqlx::Error> {
