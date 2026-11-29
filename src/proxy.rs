@@ -1384,6 +1384,9 @@ pub async fn handle(
             Err(_) if body_limit_exceeded.load(std::sync::atomic::Ordering::Acquire) => {
                 Err(blocked(&audit, "limit", "body-too-large", body_too_large()))
             }
+            Err(body_inspect::Failure::Invalid) => {
+                Err(error(StatusCode::BAD_GATEWAY, "upstream unavailable"))
+            }
             Err(failure) => Err(inspection_failure(failure)),
             Ok(()) => Ok(()),
         };
