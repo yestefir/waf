@@ -139,8 +139,14 @@ impl Settings {
 struct Service {
     postgres: Client,
     policy: Settings,
-    bans: Mutex<HashMap<IpAddr, Option<OffsetDateTime>>>,
+    bans: Mutex<BanCache>,
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+#[derive(Default)]
+struct BanCache {
+    bans: HashMap<IpAddr, Option<OffsetDateTime>>,
+    validated_at: HashMap<IpAddr, tokio::time::Instant>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -199,6 +205,52 @@ impl Service {
             .await
     }
 
+    async fn is_banned(&self, ip: IpAddr) -> bool {
+        let now = OffsetDateTime::now_utc();
+        {
+            let mut bans = self.bans.lock().await;
+            let Some(expiry) = bans.bans.get(&ip).copied() else {
+                return false;
+            };
+            if expiry.is_some_and(|expiry| expiry < now) {
+                bans.bans.remove(&ip);
+                return false;
+            }
+            if bans
+                .validated_at
+                .get(&ip)
+                .is_some_and(|validated| validated.elapsed() < Duration::from_secs(5))
+            {
+                return true;
+            }
+        }
+        let active = self
+            .postgres
+            .call_with_timeout::<_, Score>(
+                "postgres.bans.check",
+                json!({"ip": ip}),
+                Duration::from_secs(1),
+            )
+            .await;
+        match active {
+            Ok(active) if active.banned => {
+                self.bans
+                    .lock()
+                    .await
+                    .validated_at
+                    .insert(ip, tokio::time::Instant::now());
+                true
+            }
+            Ok(_) => {
+                let mut bans = self.bans.lock().await;
+                bans.bans.remove(&ip);
+                bans.validated_at.remove(&ip);
+                false
+            }
+            Err(_) => true,
+        }
+    }
+
     async fn ban(
         &self,
         ip: IpAddr,
@@ -215,8 +267,7 @@ impl Service {
     }
 
     async fn refresh(&self) -> Result<(), Status> {
-        let mut bans = self.bans.lock().await;
-        *bans = self
+        let next = self
             .list()
             .await?
             .into_iter()
@@ -227,6 +278,14 @@ impl Service {
                 ))
             })
             .collect();
+        let mut bans = self.bans.lock().await;
+        bans.bans = next;
+        let current = bans
+            .bans
+            .keys()
+            .copied()
+            .collect::<std::collections::HashSet<_>>();
+        bans.validated_at.retain(|ip, _| current.contains(ip));
         Ok(())
     }
 
@@ -253,23 +312,24 @@ impl Service {
                 continue;
             };
             let ip = ip.to_canonical();
-            let mut bans = self.bans.lock().await;
             if cancel.is_cancelled() {
                 break;
             }
-            if bans.get(&ip).is_some_and(|expiry| {
+            if self.bans.lock().await.bans.get(&ip).is_some_and(|expiry| {
                 expiry.is_none_or(|expiry| expiry > OffsetDateTime::now_utc())
             }) {
                 continue;
             }
-            if !self.score(ip).await?.banned && !cancel.is_cancelled() {
+            if !self.is_banned(ip).await && !cancel.is_cancelled() {
                 let reason = automatic_reason(
                     candidate.count,
                     candidate.unique_rules,
                     &candidate.categories,
                 );
                 let expiry = self.ban(ip, &reason, "auto", self.policy.ban_hours).await?;
-                bans.insert(ip, expiry);
+                let mut bans = self.bans.lock().await;
+                bans.bans.insert(ip, expiry);
+                bans.validated_at.remove(&ip);
             }
         }
         Ok(())
@@ -316,7 +376,8 @@ impl Service {
                 let expiry = self
                     .ban(ip, &request.reason, "manual", request.hours)
                     .await?;
-                bans.insert(ip, expiry);
+                bans.bans.insert(ip, expiry);
+                bans.validated_at.remove(&ip);
             }
             "reputation.bans.remove" => {
                 let mut bans = self.bans.lock().await;
@@ -327,7 +388,8 @@ impl Service {
                         TIMEOUT,
                     )
                     .await?;
-                bans.remove(&ip);
+                bans.bans.remove(&ip);
+                bans.validated_at.remove(&ip);
             }
             "reputation.strike" => {
                 if request.rule.is_empty() || request.category.is_empty() {
