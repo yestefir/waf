@@ -200,8 +200,11 @@ pub struct ConnectionOptions {
     min_connections: u32,
     min_idle_connections: u32,
     max_lifetime: Option<Duration>,
+    max_lifetime_negative: bool,
     max_lifetime_jitter: Duration,
+    max_lifetime_jitter_negative: bool,
     idle_timeout: Option<Duration>,
+    idle_timeout_negative: bool,
     health_check_period: Duration,
     ping_timeout: Option<Duration>,
 }
@@ -211,6 +214,13 @@ fn parse_pool_duration(value: &str) -> Option<Duration> {
         || parse_duration_allow_zero(value),
         |positive| parse_duration_allow_zero(positive).map(|_| Duration::ZERO),
     )
+}
+
+fn parse_signed_pool_duration(value: &str) -> Option<(Duration, bool)> {
+    let (value, negative) = value
+        .strip_prefix('-')
+        .map_or((value, false), |value| (value, true));
+    parse_duration_allow_zero(value).map(|duration| (duration, negative))
 }
 
 fn parse_keyword_value(input: &str) -> Result<BTreeMap<String, String>, &'static str> {
@@ -360,15 +370,16 @@ pub fn options(cfg: &config::Postgres) -> Result<Option<ConnectionOptions>, &'st
     )? as u32;
     let min_connections = pool_integer("pool_min_conns", 0, 0)? as u32;
     let min_idle_connections = pool_integer("pool_min_idle_conns", 0, 0)? as u32;
-    let max_lifetime = pool_option("pool_max_conn_lifetime")
-        .map(|value| parse_pool_duration(&value).ok_or(invalid))
-        .unwrap_or(Ok(Duration::from_secs(60 * 60)))?;
-    let max_lifetime_jitter = pool_option("pool_max_conn_lifetime_jitter")
-        .map(|value| parse_pool_duration(&value).ok_or(invalid))
-        .unwrap_or(Ok(Duration::ZERO))?;
-    let idle_timeout = pool_option("pool_max_conn_idle_time")
-        .map(|value| parse_pool_duration(&value).ok_or(invalid))
-        .unwrap_or(Ok(Duration::from_secs(30 * 60)))?;
+    let (max_lifetime, max_lifetime_negative) = pool_option("pool_max_conn_lifetime")
+        .map(|value| parse_signed_pool_duration(&value).ok_or(invalid))
+        .unwrap_or(Ok((Duration::from_secs(60 * 60), false)))?;
+    let (max_lifetime_jitter, max_lifetime_jitter_negative) =
+        pool_option("pool_max_conn_lifetime_jitter")
+            .map(|value| parse_signed_pool_duration(&value).ok_or(invalid))
+            .unwrap_or(Ok((Duration::ZERO, false)))?;
+    let (idle_timeout, idle_timeout_negative) = pool_option("pool_max_conn_idle_time")
+        .map(|value| parse_signed_pool_duration(&value).ok_or(invalid))
+        .unwrap_or(Ok((Duration::from_secs(30 * 60), false)))?;
     let health_check_period = pool_option("pool_health_check_period")
         .map(|value| parse_pool_duration(&value).ok_or(invalid))
         .unwrap_or(Ok(Duration::from_secs(60)))?;
@@ -384,9 +395,12 @@ pub fn options(cfg: &config::Postgres) -> Result<Option<ConnectionOptions>, &'st
         max_connections,
         min_connections: min_connections.min(max_connections),
         min_idle_connections: min_idle_connections.min(max_connections),
-        max_lifetime: (!max_lifetime.is_zero()).then_some(max_lifetime),
+        max_lifetime: Some(max_lifetime),
+        max_lifetime_negative,
         max_lifetime_jitter,
-        idle_timeout: (!idle_timeout.is_zero()).then_some(idle_timeout),
+        max_lifetime_jitter_negative,
+        idle_timeout: Some(idle_timeout),
+        idle_timeout_negative,
         health_check_period,
         ping_timeout: ping_timeout.filter(|timeout| !timeout.is_zero()),
     }))
@@ -399,8 +413,9 @@ impl Database {
             .filter(|timeout| !timeout.is_zero())
             .unwrap_or(Duration::from_secs(10));
         let ping_timeout = options.ping_timeout;
-        let max_lifetime = options.max_lifetime;
+        let max_lifetime_negative = options.max_lifetime_negative;
         let max_lifetime_jitter = options.max_lifetime_jitter;
+        let max_lifetime_jitter_negative = options.max_lifetime_jitter_negative;
         let max_connections = options.max_connections;
         let min_idle_connections = options.min_idle_connections;
         let health_check_period = options.health_check_period;
@@ -409,15 +424,15 @@ impl Database {
             .min_connections(options.min_connections)
             .acquire_timeout(connect_timeout)
             .max_lifetime(options.max_lifetime)
+            .max_lifetime_negative(max_lifetime_negative)
             .max_lifetime_jitter(max_lifetime_jitter)
+            .max_lifetime_jitter_negative(max_lifetime_jitter_negative)
             .maintenance_interval(health_check_period)
             .idle_timeout(options.idle_timeout)
+            .idle_timeout_negative(options.idle_timeout_negative)
             .test_before_acquire(false)
             .before_acquire(move |connection, metadata| {
                 Box::pin(async move {
-                    if max_lifetime.is_some_and(|lifetime| metadata.age > lifetime) {
-                        return Ok(false);
-                    }
                     if metadata.idle_for <= Duration::from_secs(1) {
                         return Ok(true);
                     }

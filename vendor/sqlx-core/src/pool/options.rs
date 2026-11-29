@@ -81,8 +81,11 @@ pub struct PoolOptions<DB: Database> {
     pub(crate) acquire_timeout: Duration,
     pub(crate) min_connections: u32,
     pub(crate) max_lifetime: Option<Duration>,
+    pub(crate) max_lifetime_negative: bool,
     pub(crate) max_lifetime_jitter: Duration,
+    pub(crate) max_lifetime_jitter_negative: bool,
     pub(crate) idle_timeout: Option<Duration>,
+    pub(crate) idle_timeout_negative: bool,
     pub(crate) maintenance_interval: Option<Duration>,
     pub(crate) fair: bool,
 
@@ -106,8 +109,11 @@ impl<DB: Database> Clone for PoolOptions<DB> {
             acquire_timeout: self.acquire_timeout,
             min_connections: self.min_connections,
             max_lifetime: self.max_lifetime,
+            max_lifetime_negative: self.max_lifetime_negative,
             max_lifetime_jitter: self.max_lifetime_jitter,
+            max_lifetime_jitter_negative: self.max_lifetime_jitter_negative,
             idle_timeout: self.idle_timeout,
+            idle_timeout_negative: self.idle_timeout_negative,
             maintenance_interval: self.maintenance_interval,
             fair: self.fair,
             parent_pool: self.parent_pool.clone(),
@@ -164,8 +170,11 @@ impl<DB: Database> PoolOptions<DB> {
             acquire_timeout: Duration::from_secs(30),
             idle_timeout: Some(Duration::from_secs(10 * 60)),
             max_lifetime: Some(Duration::from_secs(30 * 60)),
+            max_lifetime_negative: false,
             max_lifetime_jitter: Duration::ZERO,
+            max_lifetime_jitter_negative: false,
             maintenance_interval: None,
+            idle_timeout_negative: false,
             fair: true,
             parent_pool: None,
         }
@@ -304,6 +313,18 @@ impl<DB: Database> PoolOptions<DB> {
         self
     }
 
+    /// Apply maximum lifetime jitter in the negative direction.
+    pub fn max_lifetime_jitter_negative(mut self, negative: bool) -> Self {
+        self.max_lifetime_jitter_negative = negative;
+        self
+    }
+
+    /// Interpret the configured maximum lifetime as a negative duration.
+    pub fn max_lifetime_negative(mut self, negative: bool) -> Self {
+        self.max_lifetime_negative = negative;
+        self
+    }
+
     /// Set how often idle connections are checked for expiry.
     pub fn maintenance_interval(mut self, interval: Duration) -> Self {
         self.maintenance_interval = Some(interval);
@@ -317,6 +338,12 @@ impl<DB: Database> PoolOptions<DB> {
     /// For usage-based database server billing, this can be a cost saver.
     pub fn idle_timeout(mut self, timeout: impl Into<Option<Duration>>) -> Self {
         self.idle_timeout = timeout.into();
+        self
+    }
+
+    /// Interpret the configured idle timeout as a negative duration.
+    pub fn idle_timeout_negative(mut self, negative: bool) -> Self {
+        self.idle_timeout_negative = negative;
         self
     }
 
@@ -607,8 +634,11 @@ impl<DB: Database> Debug for PoolOptions<DB> {
             .field("min_connections", &self.min_connections)
             .field("connect_timeout", &self.acquire_timeout)
             .field("max_lifetime", &self.max_lifetime)
+            .field("max_lifetime_negative", &self.max_lifetime_negative)
             .field("max_lifetime_jitter", &self.max_lifetime_jitter)
+            .field("max_lifetime_jitter_negative", &self.max_lifetime_jitter_negative)
             .field("idle_timeout", &self.idle_timeout)
+            .field("idle_timeout_negative", &self.idle_timeout_negative)
             .field("maintenance_interval", &self.maintenance_interval)
             .field("test_before_acquire", &self.test_before_acquire)
             .finish()

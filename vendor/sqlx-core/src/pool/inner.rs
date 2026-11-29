@@ -466,21 +466,32 @@ impl<DB: Database> Drop for PoolInner<DB> {
 pub(super) fn is_beyond_max_lifetime<DB: Database>(
     live: &Live<DB>,
 ) -> bool {
-    live.max_lifetime
-        .is_some_and(|max| live.created_at.elapsed() > max)
+    live.max_lifetime_nanos.is_some_and(|max| {
+        (live.created_at.elapsed().as_nanos() as i128) > max
+    })
 }
 
 /// Returns `true` if the connection has exceeded `options.idle_timeout` if set, `false` otherwise.
 fn is_beyond_idle_timeout<DB: Database>(idle: &Idle<DB>, options: &PoolOptions<DB>) -> bool {
-    options
-        .idle_timeout
-        .is_some_and(|timeout| idle.idle_since.elapsed() > timeout)
+    options.idle_timeout.is_some_and(|timeout| {
+        let nanos = timeout.as_nanos() as i128;
+        let nanos = if options.idle_timeout_negative {
+            -nanos
+        } else {
+            nanos
+        };
+        (idle.idle_since.elapsed().as_nanos() as i128) > nanos
+    })
 }
 
 async fn check_idle_conn<DB: Database>(
     mut conn: Floating<DB, Idle<DB>>,
     options: &PoolOptions<DB>,
 ) -> Result<Floating<DB, Live<DB>>, DecrementSizeGuard<DB>> {
+    if is_beyond_max_lifetime(&conn) {
+        return Err(conn.close().await);
+    }
+
     if options.test_before_acquire {
         // Check that the connection is still live
         if let Err(error) = conn.ping().await {

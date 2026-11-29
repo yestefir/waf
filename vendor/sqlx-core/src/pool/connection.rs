@@ -27,7 +27,7 @@ pub struct PoolConnection<DB: Database> {
 pub(super) struct Live<DB: Database> {
     pub(super) raw: DB::Connection,
     pub(super) created_at: Instant,
-    pub(super) max_lifetime: Option<Duration>,
+    pub(super) max_lifetime_nanos: Option<i128>,
 }
 
 pub(super) struct Idle<DB: Database> {
@@ -252,15 +252,29 @@ impl<DB: Database> Floating<DB, Live<DB>> {
                 (rand::random::<f64>() * options.max_lifetime_jitter.as_secs_f64()) as u64,
             )
         };
-        let max_lifetime = options
-            .max_lifetime
-            .map(|lifetime| lifetime.saturating_add(jitter))
-            .or_else(|| (!jitter.is_zero()).then_some(jitter));
+        let base = options.max_lifetime.map_or(0, |lifetime| {
+            let nanos = lifetime.as_nanos() as i128;
+            if options.max_lifetime_negative {
+                -nanos
+            } else {
+                nanos
+            }
+        });
+        let jitter_nanos = jitter.as_nanos() as i128;
+        let jitter_nanos = if options.max_lifetime_jitter_negative {
+            -jitter_nanos
+        } else {
+            jitter_nanos
+        };
+        let max_lifetime_nanos = (options.max_lifetime.is_some()
+            || options.max_lifetime_jitter_negative
+            || !jitter.is_zero())
+            .then_some(base + jitter_nanos);
         Self {
             inner: Live {
                 raw: conn,
                 created_at: Instant::now(),
-                max_lifetime,
+                max_lifetime_nanos,
             },
             guard,
         }
