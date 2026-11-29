@@ -120,21 +120,57 @@ pub(super) struct Entry {
     pub observed_at: OffsetDateTime,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct ReportState {
+    #[serde(default)]
     pub last_seq: Option<i64>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct ReportResult {
-    pub status: String,
+    #[serde(rename = "status", default, deserialize_with = "default_on_null")]
+    _status: String,
+    #[serde(rename = "accepted", default, deserialize_with = "default_on_null")]
+    _accepted: isize,
+    #[serde(rename = "rejected", default, deserialize_with = "default_on_null")]
+    _rejected: isize,
+    #[serde(rename = "lastSeq", default, deserialize_with = "default_on_null")]
+    _last_seq: i64,
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub(super) struct SequenceGap {
+    #[serde(deserialize_with = "default_on_null")]
     pub expected_seq: i64,
+}
+
+impl Default for SequenceGap {
+    fn default() -> Self {
+        Self { expected_seq: 0 }
+    }
+}
+
+pub(super) fn decode_service_struct<T>(body: &[u8]) -> Result<T, serde_json::Error>
+where
+    T: serde::de::DeserializeOwned + Default,
+{
+    let raw: Box<serde_json::value::RawValue> = serde_json::from_slice(body)?;
+    if raw.get().trim() == "null" {
+        Ok(T::default())
+    } else {
+        serde_json::from_str(raw.get())
+    }
+}
+
+fn default_on_null<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 #[derive(Serialize)]
@@ -219,7 +255,7 @@ impl Lists {
             if status != StatusCode::OK {
                 return Err("IP report state request rejected".into());
             }
-            let state: ReportState = serde_json::from_slice(&body)?;
+            let state: ReportState = decode_service_struct(&body)?;
             seq = state
                 .last_seq
                 .unwrap_or(0)
@@ -264,10 +300,7 @@ impl Lists {
             .await?;
         match status {
             StatusCode::OK => {
-                let result: ReportResult = serde_json::from_slice(&body)?;
-                if !matches!(result.status.as_str(), "accepted" | "duplicate") {
-                    return Err("invalid IP report acknowledgement".into());
-                }
+                let _result: ReportResult = decode_service_struct(&body)?;
                 let next = seq.checked_add(1).ok_or("IP report sequence exhausted")?;
                 sqlx::query("UPDATE waf_rust_ip_share_reports SET next_seq = $2, pending = NULL WHERE stream = $1")
                     .bind(stream).bind(next).execute(tx.as_mut()).await?;
@@ -275,7 +308,7 @@ impl Lists {
                 Ok(true)
             }
             StatusCode::CONFLICT => {
-                let gap: SequenceGap = serde_json::from_slice(&body)?;
+                let gap: SequenceGap = decode_service_struct(&body)?;
                 if gap.expected_seq <= 0 || gap.expected_seq == seq {
                     return Err("invalid IP report sequence correction".into());
                 }

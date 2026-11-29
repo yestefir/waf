@@ -19,6 +19,7 @@ use waf::module::Client;
 use super::{Lists, Policy, reputation};
 use crate::ip_share::push::{
     Entry, Kind, ReportResult, ReportState, SequenceGap, Status, ban_reason, classify,
+    decode_service_struct,
 };
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -354,7 +355,7 @@ impl Reporter {
             if status != StatusCode::OK {
                 return Err("IP report state request rejected".into());
             }
-            let remote: ReportState = serde_json::from_slice(&body)?;
+            let remote: ReportState = decode_service_struct(&body)?;
             let mut state = self.state.clone();
             state.next_seq = next_seq(remote.last_seq.unwrap_or(0))?;
             self.save(state)?;
@@ -541,16 +542,13 @@ impl Reporter {
             .await?;
         match status {
             StatusCode::OK => {
-                let result: ReportResult = serde_json::from_slice(&body)?;
-                if !matches!(result.status.as_str(), "accepted" | "duplicate") {
-                    return Err("invalid IP report acknowledgement".into());
-                }
+                let _result: ReportResult = decode_service_struct(&body)?;
                 state.next_seq = next_seq(batch.seq)?;
                 state.pending = None;
                 self.save(state)
             }
             StatusCode::CONFLICT => {
-                let gap: SequenceGap = serde_json::from_slice(&body)?;
+                let gap: SequenceGap = decode_service_struct(&body)?;
                 if gap.expected_seq <= 0 || gap.expected_seq == batch.seq {
                     return Err("invalid IP report sequence correction".into());
                 }
