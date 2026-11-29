@@ -244,6 +244,15 @@ pub fn go_regex_error(pattern: &str, error: regex::Error) -> String {
     parser.octal(true).nest_limit(GO_REGEX_NEST_LIMIT);
     match parser.build().parse(pattern) {
         Err(regex_syntax::Error::Parse(error)) => {
+            if matches!(
+                error.kind(),
+                regex_syntax::ast::ErrorKind::RepetitionMissing
+            ) && let Some(expression) = previous_go_repeat(pattern, error.span().start.offset)
+            {
+                return format!(
+                    "error parsing regexp: invalid nested repetition operator: `{expression}`"
+                );
+            }
             let code = match error.kind() {
                 regex_syntax::ast::ErrorKind::ClassEscapeInvalid
                 | regex_syntax::ast::ErrorKind::EscapeHexEmpty
@@ -314,7 +323,7 @@ pub fn go_regex_error(pattern: &str, error: regex::Error) -> String {
                 regex_syntax::hir::ErrorKind::InvalidUtf8 => "invalid UTF-8",
                 regex_syntax::hir::ErrorKind::UnicodePropertyNotFound
                 | regex_syntax::hir::ErrorKind::UnicodePropertyValueNotFound => {
-                    "invalid character class"
+                    "invalid character class range"
                 }
                 _ => return error.to_string(),
             };
@@ -327,6 +336,40 @@ pub fn go_regex_error(pattern: &str, error: regex::Error) -> String {
         Err(_) => return error.to_string(),
         Ok(_) => return error.to_string(),
     }
+}
+
+fn previous_go_repeat(pattern: &str, end: usize) -> Option<&str> {
+    let prefix = pattern.get(..end)?;
+    let chars = prefix.chars().collect::<Vec<_>>();
+    let last = *chars.last()?;
+    if matches!(last, '*' | '+' | '?') {
+        let backslashes = chars[..chars.len() - 1]
+            .iter()
+            .rev()
+            .take_while(|&&ch| ch == '\\')
+            .count();
+        if backslashes % 2 == 0 {
+            return pattern.get(end - last.len_utf8()..end);
+        }
+    }
+    if last != '}' {
+        return None;
+    }
+    let start = chars.iter().rposition(|&ch| ch == '{')?;
+    let backslashes = chars[..start]
+        .iter()
+        .rev()
+        .take_while(|&&ch| ch == '\\')
+        .count();
+    if backslashes % 2 != 0 {
+        return None;
+    }
+    let (repeat_end, _, _) = go_repeat_bounds(&chars, start)?;
+    if repeat_end != chars.len() {
+        return None;
+    }
+    let start_byte = prefix.char_indices().nth(start)?.0;
+    pattern.get(start_byte..end)
 }
 
 fn has_invalid_go_unicode_properties(pattern: &str) -> bool {
