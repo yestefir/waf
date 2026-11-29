@@ -1288,6 +1288,65 @@ fn raw_null() -> Box<RawValue> {
     RawValue::from_string("null".into()).expect("valid JSON null")
 }
 
+pub(crate) fn go_json_to_vec(value: &impl Serialize) -> Result<Vec<u8>, serde_json::Error> {
+    let json = serde_json::to_vec(value)?;
+    let mut output = Vec::with_capacity(json.len());
+    let mut in_string = false;
+    let mut index = 0;
+    while index < json.len() {
+        let byte = json[index];
+        if !in_string && matches!(byte, b' ' | b'\n' | b'\r' | b'\t') {
+            index += 1;
+            continue;
+        }
+        if in_string && byte == b'\\' {
+            output.extend_from_slice(&json[index..index + 2]);
+            index += 2;
+            continue;
+        }
+        if byte == b'"' {
+            in_string = !in_string;
+            output.push(byte);
+            index += 1;
+            continue;
+        }
+        if in_string {
+            let escaped = match byte {
+                b'<' => Some(&b"\\u003c"[..]),
+                b'>' => Some(&b"\\u003e"[..]),
+                b'&' => Some(&b"\\u0026"[..]),
+                0xe2 if json.get(index..index + 3) == Some(&[0xe2, 0x80, 0xa8]) => {
+                    index += 3;
+                    output.extend_from_slice(b"\\u2028");
+                    continue;
+                }
+                0xe2 if json.get(index..index + 3) == Some(&[0xe2, 0x80, 0xa9]) => {
+                    index += 3;
+                    output.extend_from_slice(b"\\u2029");
+                    continue;
+                }
+                _ => None,
+            };
+            if let Some(escaped) = escaped {
+                output.extend_from_slice(escaped);
+                index += 1;
+                continue;
+            }
+        }
+        output.push(byte);
+        index += 1;
+    }
+    Ok(output)
+}
+
+pub(crate) fn go_json_to_raw_value(
+    value: &impl Serialize,
+) -> Result<Box<RawValue>, serde_json::Error> {
+    let json = go_json_to_vec(value)?;
+    let json = String::from_utf8(json).expect("JSON output is UTF-8");
+    RawValue::from_string(json)
+}
+
 pub fn local_address(address: &str) -> Option<SocketAddr> {
     let (host, port) = if let Some(address) = address.strip_prefix('[') {
         address.split_once("]:")?
@@ -1466,11 +1525,11 @@ impl Client {
     ) -> Result<R, Status> {
         let message = Envelope {
             method: method.into(),
-            payload: serde_json::value::to_raw_value(&payload)
+            payload: go_json_to_raw_value(&payload)
                 .map_err(|error| Status::unknown(error.to_string()))?,
         };
         let mut request = RpcRequest::new(
-            serde_json::to_vec(&message)
+            go_json_to_vec(&message)
                 .map_err(|_| Status::invalid_argument("invalid module envelope"))?,
         );
         request

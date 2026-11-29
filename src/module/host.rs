@@ -29,8 +29,8 @@ use tonic::{
 
 use super::{
     Bootstrap, CallContext, CancelCallContextOnDrop, Client, Configuration, Envelope, Event,
-    MAX_MESSAGE, Manifest, ModuleStatus, PROTOCOL_VERSION, Peer, bearer, compatible, local_address,
-    resources,
+    MAX_MESSAGE, Manifest, ModuleStatus, PROTOCOL_VERSION, Peer, bearer, compatible,
+    go_json_to_raw_value, go_json_to_vec, local_address, resources,
     wire::runtime_server::{Runtime, RuntimeServer},
 };
 
@@ -348,7 +348,7 @@ impl Host {
         let event = Event {
             name: name.into(),
             source: self.manifest().id.clone(),
-            data: serde_json::value::to_raw_value(&data)
+            data: go_json_to_raw_value(&data)
                 .map_err(|error| Status::unknown(error.to_string()))?,
         };
         self.0.events.try_send(event).map_err(|error| match error {
@@ -664,7 +664,7 @@ impl Runtime for Host {
             .catch_unwind()
             .await
             .map_err(|_| Status::internal("module handler failed"))??;
-        let data = serde_json::to_vec(&response)
+        let data = go_json_to_vec(&response)
             .map_err(|_| Status::internal("response serialization failed"))?;
         Ok(Response::new(data))
     }
@@ -838,7 +838,7 @@ pub async fn run_and_exit(run: impl Future<Output = Result<(), RunError>>) -> Ex
 
 fn write_line(value: &impl Serialize) -> Result<(), Box<dyn std::error::Error>> {
     let mut output = io::stdout().lock();
-    serde_json::to_writer(&mut output, value)?;
+    output.write_all(&go_json_to_vec(value)?)?;
     output.write_all(b"\n")?;
     output.flush()?;
     Ok(())
