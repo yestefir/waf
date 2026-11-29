@@ -11,6 +11,7 @@ use serde::{
 };
 use serde_json::{Value, value::RawValue};
 use std::fmt;
+use tokio_util::sync::CancellationToken;
 use tonic::{
     Request, Status,
     metadata::MetadataValue,
@@ -504,6 +505,7 @@ fn bearer(token: &str) -> Result<MetadataValue<tonic::metadata::Ascii>, Status> 
 pub struct Client {
     inner: wire::runtime_client::RuntimeClient<Channel>,
     authorization: MetadataValue<tonic::metadata::Ascii>,
+    closed: CancellationToken,
 }
 
 impl Client {
@@ -521,7 +523,12 @@ impl Client {
         Ok(Self {
             inner,
             authorization,
+            closed: CancellationToken::new(),
         })
+    }
+
+    pub fn close(&self) {
+        self.closed.cancel();
     }
 
     pub async fn call<T: Serialize, R: DeserializeOwned>(
@@ -539,9 +546,13 @@ impl Client {
         payload: T,
         deadline: Duration,
     ) -> Result<R, Status> {
-        tokio::time::timeout(deadline, self.send(method, payload, deadline))
-            .await
-            .map_err(|_| Status::deadline_exceeded("context deadline exceeded"))?
+        tokio::select! {
+            biased;
+            () = self.closed.cancelled() => Err(Status::unavailable("module client connection is closed")),
+            result = tokio::time::timeout(deadline, self.send(method, payload, deadline)) => {
+                result.map_err(|_| Status::deadline_exceeded("context deadline exceeded"))?
+            }
+        }
     }
 
     async fn send<T: Serialize, R: DeserializeOwned>(

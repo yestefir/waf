@@ -428,7 +428,10 @@ impl Host {
                     }
                     None => Ok(()),
                 };
-                host.0.state.lock().expect("module state").clients.clear();
+                let state = host.0.state.lock().expect("module state");
+                for client in state.clients.values() {
+                    client.close();
+                }
                 host.0.stopped.send_replace(Some(result));
             });
         }
