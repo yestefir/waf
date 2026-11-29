@@ -126,7 +126,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                 async move {
                     let _active = runtime.stopped.read().await;
                     if *_active {
-                        return Err(Status::unavailable("event store is stopped"));
+                        return Err(Status::unknown("event store is stopped"));
                     }
                     let store = runtime
                         .store
@@ -137,10 +137,8 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                     match method.as_str() {
                         "events.add" => {
                             let event: Event = serde_json::from_str(input.get())
-                                .map_err(|_| Status::invalid_argument("invalid event"))?;
-                            store
-                                .add_module_event(event)
-                                .map_err(Status::invalid_argument)?;
+                                .map_err(|error| Status::unknown(error.to_string()))?;
+                            store.add_module_event(event).map_err(Status::unknown)?;
                             Ok(json!({}))
                         }
                         "events.count-request" => {
@@ -151,13 +149,9 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                             .map_err(|_| Status::internal("event statistics unavailable")),
                         "events.recent" => {
                             let request: RecentRequest = serde_json::from_str(input.get())
-                                .map_err(|_| {
-                                    Status::invalid_argument("invalid recent events request")
-                                })?;
+                                .map_err(|error| Status::unknown(error.to_string()))?;
                             if !(1..=1000).contains(&request.limit) {
-                                return Err(Status::invalid_argument(
-                                    "limit must be between 1 and 1000",
-                                ));
+                                return Err(Status::unknown("limit must be between 1 and 1000"));
                             }
                             serde_json::to_value(store.recent(&super::Filter {
                                 limit: request.limit as usize,
@@ -204,7 +198,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                     }
                     let _active = runtime.stopped.read().await;
                     if *_active {
-                        return Err(Status::unavailable("event store is stopped"));
+                        return Err(Status::unknown("event store is stopped"));
                     }
                     let store = runtime
                         .store
@@ -213,10 +207,8 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                         .clone()
                         .ok_or_else(|| Status::unavailable("event store is starting"))?;
                     let event: Event = serde_json::from_str(event.data.get())
-                        .map_err(|_| Status::invalid_argument("invalid security event"))?;
-                    store
-                        .add_module_event(event)
-                        .map_err(Status::invalid_argument)?;
+                        .map_err(|error| Status::unknown(error.to_string()))?;
+                    store.add_module_event(event).map_err(Status::unknown)?;
                     Ok(())
                 })
             })),
