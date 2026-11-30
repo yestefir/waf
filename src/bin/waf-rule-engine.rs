@@ -19,6 +19,7 @@ use serde::{
 };
 use serde_json::json;
 use time::{OffsetDateTime, serde::rfc3339};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tonic::Status;
 use waf::{
     body_inspect,
@@ -299,6 +300,7 @@ struct Reloads {
 struct RuleEngine {
     directory: PathBuf,
     max_inspect_bytes: usize,
+    inspection_memory: Arc<Semaphore>,
     exclusions: Vec<Exclusion>,
     skip_paths: Vec<Regex>,
     snapshot: ArcSwap<Snapshot>,
@@ -312,6 +314,7 @@ impl RuleEngine {
         {
             return Err("max_inspect_bytes must be 32768..262144".into());
         }
+        let max_inspection_memory_bytes = (max_inspect_bytes as usize).saturating_mul(256);
         let directory = module_dir.join(config.rules_dir.unwrap_or_default());
         let snapshot = Snapshot::load(&directory, &config.categories.unwrap_or_default(), 1)?;
         let skip_paths = config
@@ -335,6 +338,7 @@ impl RuleEngine {
         Ok(Self {
             directory,
             max_inspect_bytes: max_inspect_bytes as usize,
+            inspection_memory: Arc::new(Semaphore::new(max_inspection_memory_bytes / 1024)),
             exclusions: config.exclusions.unwrap_or_default(),
             skip_paths,
             snapshot: ArcSwap::from_pointee(snapshot),
@@ -644,6 +648,16 @@ impl RuleEngine {
             &scope,
         )))
     }
+
+    fn reserve_inspection(&self, input_bytes: usize) -> Result<OwnedSemaphorePermit, Status> {
+        let units = input_bytes.saturating_mul(8).div_ceil(1024).max(1);
+        let units = u32::try_from(units)
+            .map_err(|_| Status::resource_exhausted("rule-engine inspection memory unavailable"))?;
+        self.inspection_memory
+            .clone()
+            .try_acquire_many_owned(units)
+            .map_err(|_| Status::resource_exhausted("rule-engine inspection memory unavailable"))
+    }
 }
 
 #[derive(Default)]
@@ -895,11 +909,15 @@ async fn main() -> std::process::ExitCode {
             let engine = engine.clone();
             host.handle_raw_with_presence(method, move |input, payload_present| {
                 let engine = engine.clone();
-                let input = input.get().to_owned();
+                let permit = if payload_present {
+                    engine.reserve_inspection(input.get().len())
+                } else {
+                    Err(Status::unknown("unexpected end of JSON input"))
+                };
+                let input = permit.as_ref().ok().map(|_| input.get().to_owned());
                 async move {
-                    if !payload_present {
-                        return Err(Status::unknown("unexpected end of JSON input"));
-                    }
+                    let _permit = permit?;
+                    let input = input.expect("inspection permit acquired");
                     engine.inspect(phase, &input).await
                 }
             })?;
