@@ -357,6 +357,11 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                         .await
                         .take()
                         .ok_or_else(|| Status::failed_precondition("proxy already started"))?;
+                    if config.identity.enabled && clients.identity.is_none() {
+                        return Err(Status::failed_precondition(
+                            "identity.enabled requires the identity module",
+                        ));
+                    }
                     if clients.maintenance.is_some() && config.maintenance.enabled() {
                         return Err(Status::unknown(
                             "configure maintenance in the module or the proxy",
