@@ -2647,7 +2647,7 @@ impl RuleSet {
     pub fn user_agent(&self, value: &str, scope: &Scope<'_>) -> Option<&Rule> {
         self.user_agents
             .iter()
-            .find(|rule| scope.category_enabled(&rule.category) && rule.matches(value))
+            .find(|rule| scope.permits(rule, Some(Target::Headers)) && rule.matches(value))
     }
 
     pub fn has_request_body_rules(&self, scope: &Scope<'_>) -> bool {
