@@ -40,4 +40,4 @@ Metrikler kullanıcı isteğinin son baytına kadar toplam süreyi tek başına 
 
 ## Mevcut kanıt ve açık kabul
 
-İki replika, Redis paylaşımlı kota/challenge davranışı ve kontrollü sentetik yük CI'de doğrulanıyor. Bu kanıt gerçek trafik, gerçek PostgreSQL/DNS kesintisi, yanlış pozitif kabulü veya üretim geri dönüş provasının yerine geçmez. Sonuçları, imaj digest'ini ve kabul eşiklerine göre kararı bu belgeye veya sürüm kayıtlarına ekleyin.
+İki replika, Redis ve PostgreSQL kesinti/toparlanması, erişilemeyen DNS resolver altında crawler kararının fail-open olmadan normal WAF denetimlerine devam etmesi ve kontrollü sentetik yük CI'de doğrulanıyor. Bu kanıt gerçek trafik, üretimdeki bağımlılık kesintisi/gecikmesi, yanlış pozitif kabulü veya üretim geri dönüş provasının yerine geçmez. Sonuçları, imaj digest'ini ve kabul eşiklerine göre kararı bu belgeye veya sürüm kayıtlarına ekleyin.
