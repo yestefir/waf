@@ -186,7 +186,8 @@ döner. Bu ayar HTTP/2 dahil eşzamanlı işlemleri sayar. Go’nun
   `timeouts.upload_seconds` kullanır. Bütçe, gövdenin son baytları HTTP
   taşıyıcısına verildiğinde başlar. Yükleme seçimi gövde boyutu sınırlarını
   değiştirmez. `response_header_seconds` verilmezse `timeouts.upstream_seconds`
-  kullanılır. Bu son ayar yanıt denetimi için ön ek okuma bütçesini de belirler.
+  kullanılır. Aynı bütçe yanıt incelemesinde gövdenin tamamını okuma süresini;
+  akış yanıtlarında ise sonraki veri/kayıt için bekleme süresini sınırlar.
 - `read_header_seconds` HTTP/1.1 başlığının tamamlanmasını sınırlar.
   HTTP/1.1’de sonraki isteği beklerken `idle_seconds` ile etkin başlık
   süresinin küçüğü uygulanır. HTTP/2 başlık boyutuyla sınırlandırılır.

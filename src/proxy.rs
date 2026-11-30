@@ -2520,19 +2520,23 @@ pub async fn handle(
     if !inspect_response && !inspect_stream_response {
         drop(permits.3.take());
     }
+    let response_body_timeout = state
+        .upstreams
+        .header_timeout(false)
+        .unwrap_or(state.upstream_timeout);
     let mut upstream_stream = response.bytes_stream();
     let (prefix, remainder) = if inspect_response {
         let prefix_read = read_prefix(&mut upstream_stream, response_inspection_limit);
-        let prefix_result = if let Some(deadline) = upload_deadline {
-            match tokio::time::timeout_at(deadline, prefix_read).await {
-                Ok(result) => result,
-                Err(_) => return error(StatusCode::GATEWAY_TIMEOUT, "upstream timed out"),
+        let deadline =
+            upload_deadline.unwrap_or_else(|| tokio::time::Instant::now() + response_body_timeout);
+        match tokio::time::timeout_at(deadline, prefix_read).await {
+            Err(_) => {
+                return error(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "upstream response body timed out",
+                );
             }
-        } else {
-            prefix_read.await
-        };
-        match prefix_result {
-            Ok((prefix, remainder)) => {
+            Ok(Ok((prefix, remainder))) => {
                 if !remainder.is_empty() {
                     return blocked(
                         &audit,
@@ -2597,7 +2601,7 @@ pub async fn handle(
                 }
                 (prefix, remainder)
             }
-            Err(_) => {
+            Ok(Err(_)) => {
                 return error(
                     StatusCode::BAD_GATEWAY,
                     "upstream body could not be inspected",
@@ -2611,7 +2615,7 @@ pub async fn handle(
     let response_stream: Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send + '_>> =
         if inspect_stream_response {
             let scanner = ResponseRecordScanner {
-                input: Box::pin(stream::empty::<reqwest::Result<Bytes>>()),
+                input: Box::pin(stream::empty::<Result<Bytes, std::io::Error>>()),
                 kind: stream_kind.expect("stream response kind"),
                 media: response_media,
                 chunk: Bytes::new(),
@@ -2637,7 +2641,8 @@ pub async fn handle(
                 modules: state.modules.clone(),
                 rules_version: module_rule_settings.and_then(|(_, _, version)| version),
             };
-            let scanned = inspect_response_records(Box::pin(upstream_stream), scanner);
+            let upstream_stream = timeout_response_chunks(upstream_stream, response_body_timeout);
+            let scanned = inspect_response_records(upstream_stream, scanner);
             Box::pin(scanned.map(move |chunk| {
                 let _permits = &permits;
                 chunk
@@ -2678,8 +2683,28 @@ pub async fn handle(
                 item.map(|item| (item, (input, deadline, stopped)))
             },
         )) as Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>>
-    } else {
+    } else if inspect_stream_response {
         response_stream
+    } else {
+        Box::pin(stream::unfold(
+            (response_stream, false),
+            move |(mut input, stopped)| async move {
+                if stopped {
+                    return None;
+                }
+                match timeout(response_body_timeout, input.next()).await {
+                    Ok(Some(item)) => Some((item, (input, false))),
+                    Ok(None) => None,
+                    Err(_) => Some((
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "upstream response body timed out",
+                        )),
+                        (input, true),
+                    )),
+                }
+            },
+        )) as Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>>
     };
     let mut out = Response::new(Body::from_stream(response_stream));
     *out.status_mut() = status;
@@ -3091,7 +3116,7 @@ fn response_record_kind(headers: &HeaderMap) -> Option<ResponseRecordKind> {
 }
 
 struct ResponseRecordScanner {
-    input: Pin<Box<dyn Stream<Item = reqwest::Result<Bytes>> + Send>>,
+    input: Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>>,
     kind: ResponseRecordKind,
     media: String,
     chunk: Bytes,
@@ -3290,8 +3315,39 @@ fn response_record_end(kind: ResponseRecordKind, bytes: &[u8]) -> Option<usize> 
     }
 }
 
+fn timeout_response_chunks<S>(
+    input: S,
+    timeout: Duration,
+) -> Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>>
+where
+    S: Stream<Item = reqwest::Result<Bytes>> + Send + 'static,
+{
+    Box::pin(stream::unfold(
+        (Box::pin(input), timeout, false),
+        |(mut input, timeout, stopped)| async move {
+            if stopped {
+                return None;
+            }
+            match tokio::time::timeout(timeout, input.next()).await {
+                Ok(Some(Ok(chunk))) => Some((Ok(chunk), (input, timeout, false))),
+                Ok(Some(Err(error))) => {
+                    Some((Err(std::io::Error::other(error)), (input, timeout, true)))
+                }
+                Ok(None) => None,
+                Err(_) => Some((
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "upstream response body timed out",
+                    )),
+                    (input, timeout, true),
+                )),
+            }
+        },
+    ))
+}
+
 fn inspect_response_records(
-    input: Pin<Box<dyn Stream<Item = reqwest::Result<Bytes>> + Send>>,
+    input: Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>>,
     mut scanner: ResponseRecordScanner,
 ) -> Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>> {
     scanner.input = input;

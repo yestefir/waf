@@ -57,6 +57,7 @@
 - Commitler tek davranış değişikliği veya tek dar metadata düzeltmesi etrafında tutuluyor.
 - Unix event log’u `0600` izinle açılıyor ve önceden var olan dosyanın izinleri de sıkılaştırılıyor; kayıtlar istemci IP’si, yol ve User-Agent içerebildiğinden yerel kullanıcıların okuması engelleniyor.
 - Token’sız yönetim `/readyz` yalnızca kaba hazır durumunu döndürüyor ve probe’ları bir saniye cache’liyor; ayrıntılı bağımlılık ve kural bilgisi auth korumalı `/api/readyz` üzerinden sunuluyor.
+- Yanıt gövdesi incelemesinin tam tamponlama süresi upstream yanıt bütçesiyle sınırlı; akışlı yanıtlar veri/kayıt başına bekleme süresi aşılırsa kesiliyor, origin’in başlık sonrası sessiz bekletmesi slot ve bellek rezervasyonunu süresiz tutamıyor.
 - Her iki çalışma kipinde de IP allowlist içerik kuralı, istek gövdesi, WebSocket ve yanıt taramasını devre dışı bırakmıyor; yalnızca kaynak tabanlı itibar/IP/crawler politikaları, rate limit ve challenge muaf tutuluyor.
 - Reputation ban cache’i 100.000 etkin IP ile sınırlı; tüm PostgreSQL yazma yolları replikalar arası advisory transaction lock altında kapasiteyi denetliyor. Eski veritabanı kapasiteyi aşarsa aktif listenin bir bölümüyle başlamak yerine servis başlangıcı başarısız oluyor; süresi dolan kayıtlar yenileme/yazım başına en çok 1.000 satır temizleniyor. Canlı PostgreSQL concurrency ve kapasite sınırı doğrulaması açık.
 - Modüler proxy’de yerel IP-share monitor eşleşmeleri de artık istek başına audit kaydına yazılıyor; block ve monitor kararlarının görünürlüğü çalışma kipleri arasında tutarlı.
