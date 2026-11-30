@@ -28,7 +28,9 @@ oluşturun; parola bağlantı URL'sine doğrudan eklenir. Güvenli bir değer ü
 için `python -c "import secrets; print(secrets.token_hex(32))"` komutunu
 kullanabilirsiniz. `WAF_UPSTREAM`,
 konteyner içinden erişilebilir uygulamayı göstermelidir. Nginx örneği HTTP
-geliştirme kurulumu içindir. Üretimde bu ingress'e TLS ekleyin veya Nginx'i
+geliştirme kurulumu içindir ve varsayılan olarak yalnızca localhost'tan
+erişilir. `WAF_BIND_ADDRESS` ile dinleme adresini değiştirebilirsiniz. Üretimde
+bu ingress'e TLS ekleyin veya Nginx'i
 TLS sonlandıran ingress ile değiştirin; WAF'ın `trusted_proxies` listesi ve
 forwarding başlıkları doğrudan WAF'a bağlanan proxy zincirini yansıtmalıdır.
 TLS, örnek Nginx'in önünde sonlandırılırsa `nginx.conf` dış proxy'nin
