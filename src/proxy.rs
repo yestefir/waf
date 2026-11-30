@@ -1636,19 +1636,24 @@ pub async fn handle(
         inspection.set_rules_version(module_rule_settings.and_then(|(_, _, version, _)| version));
     }
     let mut observed = false;
+    let mut body_window_count = 0usize;
     let inspect = body_inspection.as_ref();
     let mode = state.mode;
     let audit_ref = &audit;
     let mut inspect_window = |bytes: Bytes| {
         let local_rule = if modules.is_none()
             && !observed
-            && let Some(rule) = rules.request_body(&bytes, "text/plain", &scope)
-        {
+            && let Some(rule) = if body_window_count == 0 {
+                rules.request_body(&bytes, "text/plain", &scope)
+            } else {
+                rules.request_body_window(&bytes, "text/plain", &scope)
+            } {
             observed = true;
             Some(rule)
         } else {
             None
         };
+        body_window_count += 1;
         async move {
             let mut local = Ok(());
             if let Some(rule) = local_rule

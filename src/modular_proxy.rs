@@ -1076,15 +1076,20 @@ impl Clients {
                 "rules.inspect-response"
             }
         };
+        let mut continuation = false;
         loop {
             let end = window_size.min(bytes.len());
             input["body"] = Value::String(STANDARD.encode(&bytes[..end]));
+            if matches!(phase, SamplePhase::Body) {
+                input["body_continuation"] = json!(continuation);
+            }
             let decision: Decision =
                 timed_call("rule-engine", &self.rules, method, &input, self.timeout).await?;
             if !decision.allowed || end == bytes.len() {
                 return Ok(decision);
             }
             bytes = &bytes[end - overlap..];
+            continuation = true;
         }
     }
 

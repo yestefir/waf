@@ -502,7 +502,13 @@ impl RuleEngine {
             let scope = Scope::decoded(&current.categories, &self.exclusions, method, &path);
             return Ok(Decision::from_rule(
                 (!body.is_empty() && !self.skip_paths.iter().any(|regex| regex.is_match(&path)))
-                    .then(|| current.rules.request_body(&body, "", &scope))
+                    .then(|| {
+                        if request.body_continuation {
+                            current.rules.request_body_window(&body, "", &scope)
+                        } else {
+                            current.rules.request_body(&body, "", &scope)
+                        }
+                    })
                     .flatten(),
             ));
         }
@@ -643,6 +649,7 @@ struct Inspection {
     uri: String,
     header: Option<HashMap<String, Option<Vec<Option<String>>>>>,
     body: Option<String>,
+    body_continuation: bool,
     status: i64,
     rules_version: Option<u64>,
 }
@@ -677,6 +684,7 @@ impl<'de> Deserialize<'de> for Inspection {
                         "uri",
                         "header",
                         "body",
+                        "body_continuation",
                         "status",
                         "rules_version",
                     ]
@@ -713,6 +721,10 @@ impl<'de> Deserialize<'de> for Inspection {
                         }
                         Some("body") => {
                             request.body = fields.next_value::<Option<String>>()?;
+                        }
+                        Some("body_continuation") => {
+                            request.body_continuation =
+                                fields.next_value::<Option<bool>>()?.unwrap_or(false);
                         }
                         Some("status") => {
                             if let Some(value) = fields.next_value::<Option<i64>>()? {

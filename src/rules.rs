@@ -2662,7 +2662,7 @@ impl RuleSet {
         let base64_inputs = inputs
             .iter()
             .flat_map(|(target, value)| {
-                base64_targets(value)
+                base64_targets(value, false)
                     .into_iter()
                     .map(|decoded| (*target, decoded))
             })
@@ -2829,11 +2829,30 @@ impl RuleSet {
     }
 
     pub fn request_body(&self, body: &[u8], media: &str, scope: &Scope<'_>) -> Option<&Rule> {
+        self.request_body_inner(body, media, scope, false)
+    }
+
+    pub fn request_body_window(
+        &self,
+        body: &[u8],
+        media: &str,
+        scope: &Scope<'_>,
+    ) -> Option<&Rule> {
+        self.request_body_inner(body, media, scope, true)
+    }
+
+    fn request_body_inner(
+        &self,
+        body: &[u8],
+        media: &str,
+        scope: &Scope<'_>,
+        align_partial_prefix: bool,
+    ) -> Option<&Rule> {
         let text = inspectable_text(body, media);
         let decoded = decode(&text);
         let mut body_inputs = vec![decoded.clone()];
-        body_inputs.extend(base64_targets(&text));
-        body_inputs.extend(base64_targets(&decoded));
+        body_inputs.extend(base64_targets(&text, align_partial_prefix));
+        body_inputs.extend(base64_targets(&decoded, align_partial_prefix));
         let xss_inputs = if self.requests.iter().any(|rule| {
             rule.category == "xss"
                 && rule.targets(Target::Body)
@@ -3271,7 +3290,7 @@ pub fn decode(input: &str) -> String {
         .into_owned()
 }
 
-fn base64_targets(input: &str) -> Vec<String> {
+fn base64_targets(input: &str, align_partial_prefix: bool) -> Vec<String> {
     const MIN_TOKEN_BYTES: usize = 16;
     const TOKEN_WINDOW_BYTES: usize = 64 * 1024;
     const TOKEN_OVERLAP_BYTES: usize = MAX_RULE_PATTERN_BYTES.div_ceil(3) * 4;
@@ -3283,6 +3302,7 @@ fn base64_targets(input: &str) -> Vec<String> {
         while cursor < bytes.len() && !is_base64_byte(bytes[cursor]) {
             cursor += 1;
         }
+        let token_start = cursor;
         let mut token = Vec::new();
         while cursor < bytes.len() {
             if is_base64_byte(bytes[cursor]) {
@@ -3308,22 +3328,35 @@ fn base64_targets(input: &str) -> Vec<String> {
         let Ok(token) = std::str::from_utf8(&token) else {
             continue;
         };
-        if token.len() <= TOKEN_WINDOW_BYTES {
-            if let Some(decoded) = decode_base64(token) {
-                targets.push(decoded);
+        let phase_count = if align_partial_prefix && token_start == 0 {
+            4
+        } else {
+            1
+        };
+        for phase in 0..phase_count {
+            let Some(token) = token.get(phase..) else {
+                continue;
+            };
+            if token.len() < MIN_TOKEN_BYTES {
+                continue;
             }
-            continue;
-        }
-        let mut start = 0;
-        while start < token.len() {
-            let end = (start + TOKEN_WINDOW_BYTES).min(token.len());
-            if let Some(decoded) = decode_base64(&token[start..end]) {
-                targets.push(decoded);
+            if token.len() <= TOKEN_WINDOW_BYTES {
+                if let Some(decoded) = decode_base64(token) {
+                    targets.push(decoded);
+                }
+                continue;
             }
-            if end == token.len() {
-                break;
+            let mut window_start = 0;
+            while window_start < token.len() {
+                let end = (window_start + TOKEN_WINDOW_BYTES).min(token.len());
+                if let Some(decoded) = decode_base64(&token[window_start..end]) {
+                    targets.push(decoded);
+                }
+                if end == token.len() {
+                    break;
+                }
+                window_start = end - TOKEN_OVERLAP_BYTES;
             }
-            start = end - TOKEN_OVERLAP_BYTES;
         }
     }
     targets
