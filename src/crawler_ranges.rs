@@ -82,7 +82,7 @@ pub(crate) struct Report<'a> {
 impl Registry {
     pub(super) fn finding(&self, ua: &str, ip: IpAddr) -> Finding {
         let report = self.report(ua, ip);
-        if report.verified {
+        if report.verified && report.fresh {
             Finding::Verified
         } else if report.fresh {
             Finding::Impostor

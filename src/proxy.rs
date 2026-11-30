@@ -251,7 +251,12 @@ impl AppState {
         }
         if let Some(bot) = crawler::ai_crawler(ua) {
             let impostor = verifier.published.impostor(ua, ip);
-            if verifier.allow_ai_crawlers && crawler::search_crawler(ua) && public_read && !impostor
+            let verified = verifier.verified_seo(ua, ip).await;
+            if verifier.allow_ai_crawlers
+                && crawler::search_crawler(ua)
+                && public_read
+                && verified
+                && !impostor
             {
                 return None;
             }

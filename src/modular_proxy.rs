@@ -111,9 +111,15 @@ impl BotPolicy {
         }
         if self.block_ai_crawlers.unwrap_or(true) {
             let impostor = result.ranges.known && result.ranges.fresh && !result.ranges.verified;
+            let range_verified = result.ranges.verified && result.ranges.fresh;
             if result.is_ai_bot {
-                if self.allow_seo_ai_crawlers && result.is_seo_bot && public_read && !impostor {
-                    verdict.verified |= result.ranges.verified;
+                if self.allow_seo_ai_crawlers
+                    && result.is_seo_bot
+                    && public_read
+                    && !impostor
+                    && (result.dns.verified || range_verified)
+                {
+                    verdict.verified |= range_verified;
                 } else {
                     verdict.denial = Some(BotDenial {
                         category: "ai_bot",
@@ -129,7 +135,8 @@ impl BotPolicy {
                 });
             }
         }
-        verdict.verified |= result.social_preview && result.ranges.verified && public_read;
+        verdict.verified |=
+            result.social_preview && result.ranges.verified && result.ranges.fresh && public_read;
         verdict
     }
 }

@@ -433,8 +433,10 @@ genel `GET` ve `HEAD` isteklerine izin verir. `paths.private` ve
 `paths.shielded` bu iznin dışındadır. Botun adresi sağlayıcının güncel
 yayımlanmış listesi dışında kalıyorsa istek `ai_bots` politikasına
 girer. Kaynak yenilemesi tamamlanamazsa önceki adresler korunur.
-Yayımlanmış bir liste 48 saat boyunca olumsuz doğrulama için güncel
-sayılır. Crawler doğrulaması diğer WAF kurallarını etkilemez.
+Yayımlanmış bir liste 48 saat boyunca doğrulama için güncel sayılır; daha eski
+pozitif veya negatif kayıt tek başına crawler doğrulaması sağlamaz. Challenge
+muafiyeti gereken botlar süresi geçmiş liste yerine DNS doğrulaması veya kota
+yoluna düşer. Crawler doğrulaması diğer WAF kurallarını etkilemez.
 
 Challenge gereken genel sayfalarda, yayımlanmış adresi doğrulanan sosyal
 önizleme botları ve izinli AI arama crawler’ları challenge muafiyeti alır.
