@@ -602,7 +602,7 @@ async fn readiness_snapshot(state: &AdminState) -> Result<CachedReadiness, Respo
     {
         return Ok(cached.clone());
     }
-    let (rate_ready, database, redis) = tokio::join!(
+    let (rate_ready, database, redis, reputation_ready, challenge_ready, shared_ips_ready) = tokio::join!(
         state.limiter.ready(),
         async {
             match state.events.database.as_deref() {
@@ -617,6 +617,39 @@ async fn readiness_snapshot(state: &AdminState) -> Result<CachedReadiness, Respo
                 Some(_) => "degraded",
                 None => "disabled",
             }
+        },
+        async {
+            match state.reputation.as_ref() {
+                Some(reputation) if reputation.ready().await => "ok",
+                Some(_) => "unavailable",
+                None => "disabled",
+            }
+        },
+        async {
+            match state.challenge.as_ref() {
+                Some(challenge) if challenge.ready(None).await => "ok",
+                Some(_) => "unavailable",
+                None => "disabled",
+            }
+        },
+        async {
+            if let Some(module) = &state.ip_share_module {
+                match module.status().await {
+                    Ok(status)
+                        if state.mode != Mode::Block
+                            || status["healthy"].as_bool() == Some(true) =>
+                    {
+                        "ok"
+                    }
+                    Ok(_) | Err(_) => "unavailable",
+                }
+            } else {
+                match state.shared_ips.as_ref() {
+                    Some(lists) if state.mode != Mode::Block || lists.healthy() => "ok",
+                    Some(_) => "unavailable",
+                    None => "disabled",
+                }
+            }
         }
     );
     let rate_degraded = state.limiter.status().fallback;
@@ -626,7 +659,12 @@ async fn readiness_snapshot(state: &AdminState) -> Result<CachedReadiness, Respo
         .maintenance
         .as_ref()
         .map_or("disabled", |store| store.status());
-    let ready = rate_ready && rules_ready && maintenance != "unavailable";
+    let ready = rate_ready
+        && rules_ready
+        && maintenance != "unavailable"
+        && reputation_ready != "unavailable"
+        && challenge_ready != "unavailable"
+        && shared_ips_ready != "unavailable";
     let status = if ready {
         StatusCode::OK
     } else {
@@ -648,6 +686,9 @@ async fn readiness_snapshot(state: &AdminState) -> Result<CachedReadiness, Respo
                 "redis": redis,
                 "maintenance": maintenance,
                 "rate_limit": if rate_degraded { "degraded" } else if rate_ready { "ok" } else { "unavailable" },
+                "reputation": reputation_ready,
+                "challenge": challenge_ready,
+                "ip_share": shared_ips_ready,
             },
             "rules": {"version": rules.version, "digest": rules.digest},
         }),
