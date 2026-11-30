@@ -334,6 +334,39 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                             "identity.enabled requires the identity module",
                         ));
                     }
+                    for (name, enabled, present) in [
+                        (
+                            "maintenance",
+                            config.maintenance.enabled(),
+                            clients.maintenance.is_some(),
+                        ),
+                        (
+                            "challenge",
+                            config.challenge.enabled(),
+                            clients.challenge.is_some(),
+                        ),
+                        (
+                            "crawler",
+                            config.crawler.enabled(),
+                            clients.crawler.is_some(),
+                        ),
+                        (
+                            "reputation",
+                            config.reputation.enabled,
+                            clients.reputation.is_some(),
+                        ),
+                        (
+                            "ip-share",
+                            config.ip_share.enabled(),
+                            clients.ip_share.is_some(),
+                        ),
+                    ] {
+                        if enabled && !present {
+                            return Err(Status::failed_precondition(format!(
+                                "{name} is enabled in proxy config but its module is missing"
+                            )));
+                        }
+                    }
                     if clients.maintenance.is_some() && config.maintenance.enabled() {
                         return Err(Status::unknown(
                             "configure maintenance in the module or the proxy",
