@@ -500,7 +500,8 @@ Giriş ve oturum uçları, statik kaynaklar ile doğrulanmış crawler’ların
 genel okumaları bakım kapısından geçebilir. `maintenance.auth_url`
 tanımlanırsa oturum çerezi introspection servisine
 `WAF_MAINTENANCE_AUTH_TOKEN` ve `WAF_MAINTENANCE_PROXY_TOKEN` ile
-doğrulatılır. Proxy token başlığını `maintenance.proxy_token_header`,
+doğrulatılır. Uzak endpoint HTTPS olmalıdır; HTTP yalnızca loopback
+adreslerinde kabul edilir. Proxy token başlığını `maintenance.proxy_token_header`,
 Origin değerini `maintenance.auth_origin` ile ayarlayabilirsin. Servis
 doğrudan `200` dönmelidir; yönlendirmeler izlenmez. Geçen
 trafik mevcut WAF denetimlerine girer.

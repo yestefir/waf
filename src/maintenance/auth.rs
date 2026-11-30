@@ -205,6 +205,20 @@ impl Authorizer {
         let Some(url) = config.auth_url.as_deref() else {
             return Ok(None);
         };
+        let endpoint = Url::parse(url).map_err(|_| "invalid maintenance.auth_url")?;
+        if endpoint.host().is_none()
+            || !endpoint.username().is_empty()
+            || endpoint.password().is_some()
+            || endpoint.fragment().is_some()
+            || !(endpoint.scheme() == "https"
+                || endpoint.scheme() == "http"
+                    && matches!(
+                        endpoint.host_str(),
+                        Some("127.0.0.1" | "[::1]" | "localhost")
+                    ))
+        {
+            return Err("maintenance.auth_url requires HTTPS or a loopback HTTP endpoint".into());
+        }
         let proxy_token_header = if config.proxy_token_header.is_empty() {
             HeaderName::from_static("x-waf-proxy-token")
         } else {
