@@ -1,8 +1,18 @@
 local key = KEYS[1]
+local result_key = KEYS[2]
 local rate = tonumber(ARGV[1])
 local burst = tonumber(ARGV[2])
 local ban_ms = tonumber(ARGV[3])
 local ttl_ms = tonumber(ARGV[4])
+local result_ttl_ms = tonumber(ARGV[5])
+local previous = redis.call("GET", result_key)
+if previous then
+    local allowed, retry_ms = string.match(previous, "^(%d+):(%d+)$")
+    if not retry_ms then
+        return redis.error_reply("invalid WAF quota result")
+    end
+    return {tonumber(allowed), tonumber(retry_ms)}
+end
 local time = redis.call("TIME")
 local now = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
 local tokens = burst
@@ -32,4 +42,5 @@ else
 end
 
 redis.call("SET", key, string.format("%.17g:%.0f:%.0f", tokens, now, blocked_until), "PX", ttl_ms)
+redis.call("SET", result_key, string.format("%d:%d", allowed, retry_ms), "PX", result_ttl_ms)
 return {allowed, retry_ms}

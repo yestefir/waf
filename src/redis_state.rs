@@ -652,12 +652,22 @@ impl Store {
             return Err(Error::Invalid("Redis quota window exceeds maximum TTL"));
         }
         let ttl_ms = (window_ms as u64).max(ban_seconds * 2000);
+        let mut operation_id = [0; 16];
+        SystemRandom::new()
+            .fill(&mut operation_id)
+            .map_err(|_| Error::Invalid("secure random unavailable"))?;
+        let operation_id = operation_id
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
         let mut call = self.state.quota.prepare_invoke();
         call.key(self.key(&format!("quota:v1:{key}"))?)
+            .key(self.key(&format!("quota-result:v1:{operation_id}"))?)
             .arg(rate)
             .arg(burst)
             .arg(ban_seconds * 1000)
-            .arg(ttl_ms);
+            .arg(ttl_ms)
+            .arg(60_000);
         self.invoke_with_context(&call, Some(context)).await
     }
 
