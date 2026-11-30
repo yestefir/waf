@@ -486,10 +486,12 @@ pub async fn handle(
             Ok(value) => (value.ip, value.trusted_peer),
             Err(error) => return module_unavailable("client-ip", error),
         },
-        None => (
-            state.client_ips.resolve(request.headers(), peer.ip()),
-            state.client_ips.trusts(peer.ip()),
-        ),
+        None => match state.client_ips.resolve(request.headers(), peer.ip()) {
+            Ok(ip) => (ip, state.client_ips.trusts(peer.ip())),
+            Err(_) => {
+                return error(StatusCode::BAD_REQUEST, "invalid forwarding metadata");
+            }
+        },
     };
     let audit = state
         .events

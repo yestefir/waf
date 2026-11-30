@@ -46,7 +46,7 @@
 ## Öncelikli yol haritası
 
 1. **İstek koruması:** body inspection atlatmalarını kapat; multipart ve streaming parser kaynak sınırlarını daralt; response gövdesi inceleme sınırını aşınca kapalı kal; WebSocket frame incelemesini değerlendir.
-2. **Kimlik güveni:** tekrarlı forwarding header'larını tek zincir olarak çöz; yalnızca doğrulanmış CDN peer'inden CDN kimliği kabul et; belirsiz proxy zincirinde IP kontrolünü atlama.
+2. **Kimlik güveni:** tekrarlı forwarding header'larını tek zincir olarak çöz; yalnızca doğrulanmış CDN peer'inden CDN kimliği kabul et; belirsiz proxy zincirinde IP kontrolünü atlama. Güvenilen peer'den bozuk zincir, bozuk/tekrarlı Cloudflare başlığı veya hiçbir doğrulanmış istemci IP'si gelmezse istek reddediliyor; kalan zincir/proxy politikası denetimi açık.
 3. **Kaynak tüketimi:** crawler DNS/cache, RPC girdileri, site/tenant anahtarları, cache'ler ve eşzamanlı işler için bellek/CPU/timeout üst sınırları koy.
 4. **Hata politikası:** reputation, IP paylaşımı, kural motoru ve identity bağımlılıklarında kesinti davranışlarını açıkça tanımla, güvenlik kritik kontrollerde fail-closed uygula; block/monitor davranışını tüm çalışma kiplerinde doğrula.
 5. **İşletim:** yönetim dinleyicisini TLS ve güçlü ayrı sırlarla koru; güvenlik kararlarını metrik/audit'e bağla; config örnekleri, dağıtım ve hazır olma kontrollerini güvenli varsayılanlarla tamamla.

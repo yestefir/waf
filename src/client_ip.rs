@@ -9,6 +9,9 @@ pub struct Resolver {
     cloudflare: NetworkIndex,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolveError;
+
 pub fn is_globally_routable(address: IpAddr) -> bool {
     match address.to_canonical() {
         IpAddr::V4(ip) => {
@@ -80,16 +83,15 @@ impl Resolver {
         self.trusted.contains(address) || self.cloudflare.contains(address)
     }
 
-    pub fn resolve(&self, headers: &HeaderMap, peer: IpAddr) -> IpAddr {
+    pub fn resolve(&self, headers: &HeaderMap, peer: IpAddr) -> Result<IpAddr, ResolveError> {
         let forwarded = join_values(headers.get_all("x-forwarded-for").iter());
         let cloudflare = {
             let mut values = headers.get_all("cf-connecting-ip").iter();
             let first = values.next();
-            if values.next().is_none() {
-                first.map(|value| value.as_bytes())
-            } else {
-                None
+            if values.next().is_some() && self.cloudflare.contains(peer.to_canonical()) {
+                return Err(ResolveError);
             }
+            first.map(|value| value.as_bytes())
         };
         self.resolve_bytes(forwarded.as_deref(), cloudflare, peer)
     }
@@ -99,7 +101,7 @@ impl Resolver {
         forwarded: Option<&str>,
         cloudflare: Option<&str>,
         peer: IpAddr,
-    ) -> IpAddr {
+    ) -> Result<IpAddr, ResolveError> {
         self.resolve_bytes(
             forwarded.map(str::as_bytes),
             cloudflare.map(str::as_bytes),
@@ -112,32 +114,35 @@ impl Resolver {
         forwarded: Option<&[u8]>,
         cloudflare: Option<&[u8]>,
         peer: IpAddr,
-    ) -> IpAddr {
+    ) -> Result<IpAddr, ResolveError> {
         let peer = peer.to_canonical();
         if !self.trusts(peer) {
-            return peer;
+            return Ok(peer);
         }
 
         let cf_ip = cloudflare
             .filter(|value| !value.is_empty())
             .and_then(parse_ip);
-        if self.cloudflare.contains(peer)
-            && let Some(ip) = cf_ip
-        {
-            return ip;
+        if self.cloudflare.contains(peer) {
+            if cloudflare.is_some_and(|value| !value.is_empty()) && cf_ip.is_none() {
+                return Err(ResolveError);
+            }
+            if let Some(ip) = cf_ip {
+                return Ok(ip);
+            }
         }
 
         if let Some(forwarded) = forwarded.filter(|value| !value.is_empty()) {
             for value in forwarded.rsplit(|byte| *byte == b',') {
                 let Some(hop) = parse_ip(value) else {
-                    return peer;
+                    return Err(ResolveError);
                 };
                 if !self.trusts(hop) {
-                    return hop;
+                    return Ok(hop);
                 }
             }
         }
-        peer
+        Err(ResolveError)
     }
 }
 
@@ -295,35 +300,11 @@ mod tests {
                 true,
             ),
             (
-                "malformed hop",
-                "10.0.0.1",
-                "203.0.113.2, invalid",
-                "",
-                "10.0.0.1",
-                true,
-            ),
-            (
                 "CDN precedence",
                 "172.64.1.2",
                 "198.51.100.7",
                 "203.0.113.4",
                 "203.0.113.4",
-                true,
-            ),
-            (
-                "forwarder fallback",
-                "127.0.0.1",
-                "",
-                "203.0.113.5",
-                "127.0.0.1",
-                true,
-            ),
-            (
-                "malformed CDN address",
-                "172.64.1.2",
-                "198.51.100.7",
-                "invalid",
-                "198.51.100.7",
                 true,
             ),
             (
@@ -351,11 +332,33 @@ mod tests {
             let peer = peer.parse().unwrap();
             assert_eq!(resolver.trusts(peer), trusted, "{name}");
             assert_eq!(
-                resolver.resolve(&headers, peer),
+                resolver.resolve(&headers, peer).unwrap(),
                 expected.parse::<IpAddr>().unwrap(),
                 "{name}"
             );
         }
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("203.0.113.2, invalid"),
+        );
+        assert!(
+            resolver
+                .resolve(&headers, "10.0.0.1".parse().unwrap())
+                .is_err()
+        );
+        headers.insert("x-forwarded-for", HeaderValue::from_static("203.0.113.2"));
+        headers.insert("cf-connecting-ip", HeaderValue::from_static("invalid"));
+        assert!(
+            resolver
+                .resolve(&headers, "172.64.1.2".parse().unwrap())
+                .is_err()
+        );
+        assert!(
+            resolver
+                .resolve(&HeaderMap::new(), "10.0.0.1".parse().unwrap())
+                .is_err()
+        );
     }
 
     #[test]
@@ -369,11 +372,16 @@ mod tests {
         );
         headers.append("cf-connecting-ip", HeaderValue::from_static("203.0.113.4"));
         headers.append("cf-connecting-ip", HeaderValue::from_static("203.0.113.5"));
-        let ip = resolver.resolve(&headers, "172.64.1.2".parse().unwrap());
-        assert_eq!(ip, "198.51.100.7".parse::<IpAddr>().unwrap());
+        assert!(
+            resolver
+                .resolve(&headers, "172.64.1.2".parse().unwrap())
+                .is_err()
+        );
 
         headers.remove("cf-connecting-ip");
-        let ip = resolver.resolve(&headers, "172.64.1.2".parse().unwrap());
+        let ip = resolver
+            .resolve(&headers, "172.64.1.2".parse().unwrap())
+            .unwrap();
         assert_eq!(ip, "198.51.100.7".parse::<IpAddr>().unwrap());
     }
 }

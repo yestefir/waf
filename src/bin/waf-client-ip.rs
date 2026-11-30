@@ -166,8 +166,11 @@ fn resolve(resolver: &Resolver, value: Box<RawValue>) -> Result<Resolved, Status
         return Err(too_large());
     }
     let peer = peer_ip(&request.remote_addr).ok_or_else(|| Status::unknown("invalid peer IP"))?;
+    let ip = resolver
+        .resolve_values(forwarded.as_deref(), cloudflare.as_deref(), peer)
+        .map_err(|_| Status::invalid_argument("invalid forwarding metadata"))?;
     Ok(Resolved {
-        ip: resolver.resolve_values(forwarded.as_deref(), cloudflare.as_deref(), peer),
+        ip,
         trusted_peer: resolver.trusts(peer),
     })
 }
