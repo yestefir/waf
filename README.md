@@ -85,8 +85,10 @@ devam eder. Bir istek ve yanıtı aynı kural sürümüyle değerlendirilir.
   beş katlık genişlemesini kapsar; daha geniş eşleşmeler tam tarama ister.
   `multipart/*` parçaları iki iç içe MIME seviyesi ve toplam 128 parça sınırıyla
   taranır. Quoted-printable parçalar çözülür; ZIP üyeleri ve `application/zip`
-  gövdeleri bellek/açılma sınırlarıyla incelenir. En fazla iki arşiv seviyesi
-  desteklenir. Şifreli, çakışan veya desteklenmeyen sıkıştırma reddedilir.
+  gövdeleri bellek/açılma sınırlarıyla incelenir. Akış gövdesinde Content-Type
+  ZIP demese de baştaki ZIP imzası upstream öncesi kontrol edilir; bütçeye
+  sığmayan arşivler reddedilir. En fazla iki arşiv seviyesi desteklenir.
+  Şifreli, çakışan veya desteklenmeyen sıkıştırma reddedilir.
 - Next.js denetimi iç middleware başlıklarını, geliştirme uçlarını,
   GET/HEAD gövdelerini, action boyutunu ve görsel uçlarındaki özel ağ
   hedeflerini kontrol eder. Görsel hedef alan adları 500 ms sınırla çözülür;
@@ -568,13 +570,12 @@ komutuyla çalıştırılabilir. Test benzersiz bir namespace kullanır.
 `cargo test --locked --lib redis_state_is_shared_atomic_and_keeps_counter_expiration -- --ignored`
 durum deposunun atomik güncelleme ve süre davranışını sınar.
 
-## Go → Rust yol haritası
+## Genel koruma yol haritası
 
-Referans, `../waf-old` üretim giriş noktası ve bağımsız modül sözleşmeleridir.
-Her aşama hem Go'daki davranış örnekleriyle hem de gerçek Rust istek veya
-yönetim uçlarıyla doğrulanır. Karşılaştırma, durum kodunu, başlık ve gövde
-şeklini, upstream'e ulaşan trafiği, yan etkileri ve bağımlılık kesintilerini
-kapsar. Bilinçli davranış farkları ilgili aşamada belgelenir.
+Öncelik genel WAF koruması, güvenli hata davranışı, kaynak sınırları,
+gözlemlenebilirlik ve gerçek istek akışlarında doğrulamadır. `../waf-old`
+yalnızca mevcut yetenekleri ve geriye dönük beklentileri anlamak için
+başvurulan tarihsel bir kaynaktır; geliştirme hedefi birebir eşitlik değildir.
 
 | Sıra | Kapsam ve kabul ölçütü | Durum |
 | --- | --- | --- |

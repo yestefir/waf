@@ -1410,12 +1410,83 @@ pub async fn handle(
             }
         }
     }
-    let buffer_body = inspect_body
+    let mut buffer_body = inspect_body
         && (complete_body_buffered
             || archive_body
             || content_length.map_or(structured, |length| length <= limit as u64)
             || multipart_buffered);
-    let stream_body = inspect_body && !buffer_body;
+    let mut stream_body = inspect_body && !buffer_body;
+    let mut _archive_probe_memory = None;
+    if stream_body && boundary.is_none() && !archive_body {
+        let inspection_deadline = tokio::time::Instant::now() + state.inspection_timeout;
+        let deadline = read_deadline.map_or(inspection_deadline, |at| at.min(inspection_deadline));
+        let (prefix, replay, _) =
+            match tokio::time::timeout_at(deadline, upstream::buffer_body_prefix(incoming_body, 4))
+                .await
+            {
+                Ok(Ok(result)) => result,
+                Ok(Err(_)) if body_limit_exceeded.load(std::sync::atomic::Ordering::Acquire) => {
+                    return blocked(&audit, "limit", "body-too-large", body_too_large());
+                }
+                Ok(Err(_)) | Err(_) => {
+                    return error(StatusCode::BAD_REQUEST, "could not read request body");
+                }
+            };
+        incoming_body = replay;
+        if body_inspect::is_zip_candidate(&prefix) {
+            let archive_limit = body_scan_limit.min(body_inspect::MAX_ARCHIVE_INPUT_BYTES);
+            if content_length.is_some_and(|length| length > archive_limit as u64) {
+                return blocked(
+                    &audit,
+                    "limit",
+                    "inspection-body-too-large",
+                    error(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "ZIP archive exceeds inspection limit",
+                    ),
+                );
+            }
+            _archive_probe_memory = match state
+                .inspection_memory
+                .reserve_buffer(body_inspect::MAX_ARCHIVE_INPUT_BYTES)
+            {
+                Ok(permit) => Some(permit),
+                Err(()) => return inspection_memory_unavailable(&audit),
+            };
+            match tokio::time::timeout_at(
+                deadline,
+                upstream::buffer_body_prefix(incoming_body, archive_limit),
+            )
+            .await
+            {
+                Ok(Ok((_, _, true))) => {
+                    if body_limit_exceeded.load(std::sync::atomic::Ordering::Acquire) {
+                        return blocked(&audit, "limit", "body-too-large", body_too_large());
+                    }
+                    return blocked(
+                        &audit,
+                        "limit",
+                        "inspection-body-too-large",
+                        error(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            "ZIP archive exceeds inspection limit",
+                        ),
+                    );
+                }
+                Ok(Ok((bytes, _, false))) => {
+                    incoming_body = Body::from(bytes);
+                    buffer_body = true;
+                    stream_body = false;
+                }
+                Ok(Err(_)) if body_limit_exceeded.load(std::sync::atomic::Ordering::Acquire) => {
+                    return blocked(&audit, "limit", "body-too-large", body_too_large());
+                }
+                Ok(Err(_)) | Err(_) => {
+                    return error(StatusCode::BAD_REQUEST, "could not read request body");
+                }
+            }
+        }
+    }
     let mut body_inspection = modular_inspection.clone();
     if let Some(inspection) = body_inspection.as_mut() {
         inspection.set_rules_version(module_rule_settings.and_then(|(_, _, version)| version));
