@@ -80,7 +80,8 @@ devam eder. Bir istek ve yanıtı aynı kural sürümüyle değerlendirilir.
   iki modda da uygulanır.
 - Sürüm 1 YAML kuralları User-Agent, path, query, başlıklar ve metin
   gövdelerine uygulanır. JSON dizgileri ve XML’in yerleşik/sayısal karakter
-  başvuruları normalleştirilir. İstek taraması geçerli standard ve URL-safe
+  başvuruları normalleştirilir. UTF-16/UTF-32 JSON BOM ve byte-order imzalarıyla
+  tanınır ve tarama metnine dönüştürülür. İstek taraması geçerli standard ve URL-safe
   Base64 içeriklerini (CR/LF satır bölünmeleri dahil) sınırlı pencerelerle
   çözüp mevcut kurallara uygular. SSRF kuralları `file:` URI’lerini engeller;
   `gopher`, `dict`, FTP/SFTP/TFTP, LDAP, SMB ve WebSocket URL’lerini özel hedef
@@ -167,6 +168,8 @@ devam eder. Bir istek ve yanıtı aynı kural sürümüyle değerlendirilir.
   olay kaydedilip aktarılır. İkili yanıtlar içerik türünden dolayı taranmaz.
   Varsayılan olarak yanıt taraması yol ile atlanmaz. Reqwest gzip, Brotli,
   zstd ve deflate yanıtlarını çözer; açılmış gövdeyi yukarıdaki sınırda tarar.
+  ZIP yanıt üyeleri de sınırlı açma/üye bütçesiyle taranır; block kipinde
+  açılamayan arşiv yanıtı istemciye iletilmez.
   Modüler rule-engine yanıt örneği
   sınırı aşılır ve eşleşme genişliği bilinmiyorsa/uzunsa yanıt `502` ile reddedilir.
   Birden fazla `Content-Type` başlığı olan yanıt block kipinde `502` ile

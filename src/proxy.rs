@@ -1389,11 +1389,7 @@ pub async fn handle(
         {
             Ok(Ok((prefix, replay, _))) => {
                 incoming_body = replay;
-                json_candidate = prefix
-                    .iter()
-                    .copied()
-                    .find(|byte| !byte.is_ascii_whitespace())
-                    .is_some_and(|byte| matches!(byte, b'{' | b'[' | b'"'))
+                json_candidate = crate::rules::json_candidate(&prefix)
                     || (!prefix.is_empty() && prefix.iter().all(|byte| byte.is_ascii_whitespace()));
             }
             Ok(Err(_)) if body_limit_exceeded.load(std::sync::atomic::Ordering::Acquire) => {
@@ -2653,6 +2649,90 @@ pub async fn handle(
                     )
                     .await;
                 }
+                if body_inspect::is_zip_candidate(&prefix) {
+                    let Some(_archive_memory) = state
+                        .inspection_memory
+                        .reserve_buffer(body_inspect::MAX_ARCHIVE_EXPANDED_BYTES)
+                        .ok()
+                    else {
+                        return inspection_memory_unavailable(&audit).await;
+                    };
+                    let archive = prefix.clone();
+                    let archive_result =
+                        tokio::task::spawn_blocking(move || body_inspect::zip_members(&archive))
+                            .await;
+                    let members = match archive_result {
+                        Ok(Ok(members)) => members,
+                        _ if state.mode == Mode::Block => {
+                            return blocked(
+                                &audit,
+                                "limit",
+                                "response-archive-uninspectable",
+                                error(
+                                    StatusCode::BAD_GATEWAY,
+                                    "upstream response archive cannot be inspected",
+                                ),
+                            )
+                            .await;
+                        }
+                        _ => {
+                            audit.record(
+                                "limit",
+                                "response-archive-uninspectable",
+                                "high",
+                                "monitored",
+                                "upstream response archive cannot be inspected",
+                            );
+                            Vec::new()
+                        }
+                    };
+                    for member in members {
+                        if body_inspect::is_zip_candidate(&member) {
+                            continue;
+                        }
+                        if let Some(clients) = modules {
+                            let Some(mut inspection) = modular_inspection.clone() else {
+                                return module_unavailable(
+                                    "rule-engine",
+                                    tonic::Status::failed_precondition(
+                                        "missing inspection context",
+                                    ),
+                                );
+                            };
+                            inspection.set_rules_version(None);
+                            let result = clients
+                                .windows(
+                                    &inspection,
+                                    SamplePhase::Response(status, &target_uri, "text/plain"),
+                                    &member,
+                                )
+                                .await;
+                            if let Some(response) = module_gate(
+                                clients,
+                                &audit,
+                                "rule-engine",
+                                state.mode,
+                                result,
+                                true,
+                                false,
+                            )
+                            .await
+                            {
+                                return response;
+                            }
+                        } else if let Some(rule) = rules.response_body_media(
+                            i64::from(status.as_u16()),
+                            &member,
+                            "text/plain",
+                            &scope,
+                        ) && let Some(response) =
+                            Detection::Rule(rule).apply(&audit, state.mode, true).await
+                        {
+                            crate::proxy_metrics::block("rule-engine");
+                            return response;
+                        }
+                    }
+                }
                 if let Some(clients) = modules {
                     let Some(mut response_inspection) = modular_inspection.clone() else {
                         return module_unavailable(
@@ -2690,16 +2770,18 @@ pub async fn handle(
                     {
                         return response;
                     }
-                } else if let Some(rule) = rules.response_body_media(
-                    i64::from(status.as_u16()),
-                    &prefix,
-                    &response_media,
-                    &scope,
-                ) && let Some(response) =
-                    Detection::Rule(rule).apply(&audit, state.mode, true).await
-                {
-                    crate::proxy_metrics::block("rule-engine");
-                    return response;
+                } else {
+                    if let Some(rule) = rules.response_body_media(
+                        i64::from(status.as_u16()),
+                        &prefix,
+                        &response_media,
+                        &scope,
+                    ) && let Some(response) =
+                        Detection::Rule(rule).apply(&audit, state.mode, true).await
+                    {
+                        crate::proxy_metrics::block("rule-engine");
+                        return response;
+                    }
                 }
                 (prefix, remainder)
             }
