@@ -33,7 +33,9 @@ doğruladığı protokol bilgisini güvenli biçimde taşıyacak şekilde ayrıc
 düzenlenmelidir. Redis ve PostgreSQL volume'ları tekil örneklerdir; bu Compose
 dosyası WAF replica ölçeklemesini gösterir, veritabanı yüksek erişilebilirliğini
 sağlamaz. Nginx, Docker DNS'teki WAF replica adreslerini 10 saniyede bir
-yeniler.
+yeniler. Challenge'ı açacaksanız sayfa varlıklarını
+`deploy/pages/challenge/` altına koyun ve `.env` içinde en az 32 baytlık
+`WAF_CHALLENGE_SECRET` belirleyin; klasör replica'lara salt okunur bağlanır.
 
 `--check` yapılandırmayı ve kural dosyalarını dinleyici açmadan doğrular.
 `GET /__waf/health` WAF sürecinin çalıştığını, `GET /__waf/ready`

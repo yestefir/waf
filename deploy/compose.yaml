@@ -47,6 +47,7 @@ services:
       - "host.docker.internal:host-gateway"
     volumes:
       - ./waf.yml:/etc/waf/waf.yml:ro
+      - ./pages/challenge:/opt/waf/pages/challenge:ro
     expose: ["8080"]
     healthcheck:
       test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:8080/__waf/ready", "-H", "Host: example.test"]
