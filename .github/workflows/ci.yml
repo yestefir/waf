@@ -60,6 +60,7 @@ jobs:
                   "rate_limit:\n  redis:\n",
                   "rate_limit:\n  requests_per_second: 1000\n  burst: 1000\n  profiles:\n    - name: replica-smoke\n      path: ^/replica-limit$\n      methods: [GET]\n      requests_per_second: 0.01\n      burst: 1\n      ban_seconds: 1\n  redis:\n",
               ),
+              ("postgres:\n", "reputation:\n  enabled: true\n\npostgres:\n"),
               (
                   "limits:\n  max_connections: 2048\n",
                   "limits:\n  max_connections: 2048\n  max_concurrent_requests: 16\n",
@@ -142,6 +143,52 @@ jobs:
           printf 'replica response status: first=%s second=%s\n' "$first_status" "$second_status"
           test "$first_status" != 429
           test "$second_status" = 429
+          docker compose "${compose[@]}" stop postgres
+          for replica in "${replicas[@]}"; do
+            db_readiness=""
+            for attempt in {1..15}; do
+              db_readiness=$(docker exec "$replica" curl --silent --show-error \
+                --connect-timeout 2 --max-time 5 --output /dev/null --write-out '%{http_code}' \
+                -H 'Host: example.test' http://127.0.0.1:8080/__waf/ready)
+              [[ "$db_readiness" == 503 ]] && break
+              sleep 1
+            done
+            test "$db_readiness" = 503
+          done
+          sleep 2
+          for replica in "${replicas[@]}"; do
+            db_failure_status=$(docker exec "$replica" curl --silent --show-error \
+              --connect-timeout 2 --max-time 5 --output /dev/null --write-out '%{http_code}' \
+              -H 'Host: example.test' http://127.0.0.1:8080/)
+            test "$db_failure_status" = 403
+          done
+          docker compose "${compose[@]}" start postgres
+          postgres_id=$(docker compose "${compose[@]}" ps -q postgres)
+          postgres_healthy=false
+          for attempt in {1..60}; do
+            if [[ $(docker inspect --format '{{.State.Health.Status}}' "$postgres_id") == healthy ]]; then
+              postgres_healthy=true
+              break
+            fi
+            sleep 1
+          done
+          test "$postgres_healthy" = true
+          for replica in "${replicas[@]}"; do
+            recovered_ready=""
+            recovered_request=""
+            for attempt in {1..15}; do
+              recovered_ready=$(docker exec "$replica" curl --silent --show-error \
+                --connect-timeout 2 --max-time 5 --output /dev/null --write-out '%{http_code}' \
+                -H 'Host: example.test' http://127.0.0.1:8080/__waf/ready)
+              recovered_request=$(docker exec "$replica" curl --silent --show-error \
+                --connect-timeout 2 --max-time 5 --output /dev/null --write-out '%{http_code}' \
+                -H 'Host: example.test' http://127.0.0.1:8080/)
+              [[ "$recovered_ready" == 200 && "$recovered_request" == 200 ]] && break
+              sleep 1
+            done
+            test "$recovered_ready" = 200
+            test "$recovered_request" = 200
+          done
           docker compose "${compose[@]}" stop redis
           failure_status=$(docker exec "${replicas[0]}" curl --silent --show-error \
             --connect-timeout 2 --max-time 5 --output /dev/null --write-out '%{http_code}' \
