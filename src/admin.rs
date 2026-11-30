@@ -1,4 +1,10 @@
-use std::{collections::HashMap, fmt::Write, net::IpAddr, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    fmt::Write,
+    net::IpAddr,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use axum::{
     Json, Router,
@@ -41,6 +47,27 @@ struct AdminState {
     callback: Option<IdentityCallback>,
     maintenance: Option<Arc<maintenance::Maintenance>>,
     challenge: Option<Arc<challenge::Challenge>>,
+    readiness: Arc<tokio::sync::Mutex<Option<CachedReadiness>>>,
+}
+
+const READINESS_CACHE_TTL: Duration = Duration::from_secs(1);
+
+#[derive(Clone)]
+struct CachedReadiness {
+    checked_at: Instant,
+    status: StatusCode,
+    public_body: serde_json::Value,
+    details_body: serde_json::Value,
+}
+
+impl CachedReadiness {
+    fn response(&self) -> Response {
+        (self.status, private_json(self.public_body.clone())).into_response()
+    }
+
+    fn details_response(&self) -> Response {
+        (self.status, private_json(self.details_body.clone())).into_response()
+    }
 }
 
 pub struct Services {
@@ -134,6 +161,7 @@ pub fn router(cfg: &Config, services: Services) -> Router {
         callback: cfg.identity_callback.clone(),
         maintenance: services.maintenance,
         challenge: services.challenge,
+        readiness: Arc::new(tokio::sync::Mutex::new(None)),
     };
     Router::new()
         .route("/api/rate-limit", get(rate_limit))
@@ -151,6 +179,7 @@ pub fn router(cfg: &Config, services: Services) -> Router {
         .route("/api/challenge", get(challenge_status))
         .route("/api/challenge/sites", get(challenge_sites))
         .route("/api/defense", get(defense_status))
+        .route("/api/readyz", get(readiness_details))
         .route("/metrics", get(metrics))
         .route("/internal/identity/link", post(link_identity))
         .route("/internal/maintenance", put(set_maintenance))
@@ -545,7 +574,19 @@ async fn event_stats(state: &AdminState) -> Option<crate::events::Stats> {
     }
 }
 
-async fn ready(State(state): State<AdminState>) -> Response {
+async fn readiness_snapshot(state: &AdminState) -> Result<CachedReadiness, Response> {
+    let Ok(mut readiness) = state.readiness.try_lock() else {
+        return Err(api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "readiness check in progress",
+        ));
+    };
+    if let Some(cached) = readiness
+        .as_ref()
+        .filter(|cached| cached.checked_at.elapsed() < READINESS_CACHE_TTL)
+    {
+        return Ok(cached.clone());
+    }
     let (rate_ready, database, redis) = tokio::join!(
         state.limiter.ready(),
         async {
@@ -576,9 +617,14 @@ async fn ready(State(state): State<AdminState>) -> Response {
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     };
-    (
+    let cached = CachedReadiness {
+        checked_at: Instant::now(),
         status,
-        private_json(serde_json::json!({
+        public_body: serde_json::json!({
+            "status": if ready { "ready" } else { "not_ready" },
+            "ready": ready,
+        }),
+        details_body: serde_json::json!({
             "status": if ready { "ready" } else { "not_ready" },
             "ready": ready,
             "checks": {
@@ -589,9 +635,24 @@ async fn ready(State(state): State<AdminState>) -> Response {
                 "rate_limit": if rate_degraded { "degraded" } else if rate_ready { "ok" } else { "unavailable" },
             },
             "rules": {"version": rules.version, "digest": rules.digest},
-        })),
-    )
-        .into_response()
+        }),
+    };
+    *readiness = Some(cached.clone());
+    Ok(cached)
+}
+
+async fn ready(State(state): State<AdminState>) -> Response {
+    match readiness_snapshot(&state).await {
+        Ok(snapshot) => snapshot.response(),
+        Err(response) => response,
+    }
+}
+
+async fn readiness_details(State(state): State<AdminState>) -> Response {
+    match readiness_snapshot(&state).await {
+        Ok(snapshot) => snapshot.details_response(),
+        Err(response) => response,
+    }
 }
 
 async fn metrics(State(state): State<AdminState>) -> Response {

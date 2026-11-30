@@ -316,9 +316,9 @@ data_api:
   ile hız sınırı durumunu döndürür.
 - `GET /api/migrations` uygulanan, bekleyen, checksum’ı değişen ve bu
   sürümün tanımadığı PostgreSQL migrasyonlarını gösterir.
-- `GET /readyz` yönetim dinleyicisinde token gerektirmeden kural, kota
-  ve depolama durumunu verir. PostgreSQL kesintisi `database: degraded`
-  olarak görünür. Proxy trafiği ve yerel JSONL kaydı devam eder.
+- `GET /readyz` yük dengeleyiciler için token gerektirmeden yalnızca hazır
+  durumunu verir; probe sonucu bir saniye cache'lenir. Ayrıntılı kural,
+  PostgreSQL, Redis ve kota bilgisi token isteyen `GET /api/readyz` ucundadır.
 
 `log.file` ayarlandığında olaylar JSONL olarak eklenir. Göreli dosya yolu
 yapılandırma dosyasının dizinine göre çözülür. Olay adreslerindeki sorgu
