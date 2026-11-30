@@ -1310,6 +1310,11 @@ pub async fn handle(
         } else {
             modules.map_or(256 * 1024, |clients| clients.sample_bytes)
         };
+        let bytes = if boundary.is_some() {
+            bytes.saturating_mul(body_inspect::MULTIPART_MEMORY_FACTOR)
+        } else {
+            bytes
+        };
         match state.inspection_memory.reserve(bytes) {
             Ok(permit) => Some(permit),
             Err(()) => return inspection_memory_unavailable(&audit),

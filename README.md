@@ -82,9 +82,10 @@ devam eder. Bir istek ve yanıtı aynı kural sürümüyle değerlendirilir.
   aşarsa WAF 413 döndürür. Modüler rule-engine span bilgisi yoksa da aynı sınır
   uygulanır. Düz gövde pencereleri, iki aşamalı yüzde çözümlemesinin en fazla
   beş katlık genişlemesini kapsar; daha geniş eşleşmeler tam tarama ister.
-  Multipart ZIP parçaları ve `application/zip` gövdeleri çıkarılarak bellek ve açılma sınırlarıyla
-  taranır; en fazla iki arşiv seviyesi desteklenir. Şifreli, çakışan veya
-  desteklenmeyen sıkıştırma kullanan arşivler reddedilir.
+  `multipart/*` parçaları iki iç içe MIME seviyesiyle; ZIP üyeleri ve
+  `application/zip` gövdeleri bellek ve açılma sınırlarıyla taranır. En fazla
+  iki arşiv seviyesi desteklenir. Şifreli, çakışan veya desteklenmeyen
+  sıkıştırma kullanan arşivler reddedilir.
 - Next.js denetimi iç middleware başlıklarını, geliştirme uçlarını,
   GET/HEAD gövdelerini, action boyutunu ve görsel uçlarındaki özel ağ
   hedeflerini kontrol eder. Görsel hedef alan adları 500 ms sınırla çözülür;

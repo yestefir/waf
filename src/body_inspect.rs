@@ -22,6 +22,10 @@ const MAX_ARCHIVE_ENTRIES: usize = 128;
 const MAX_ARCHIVE_ENTRY_BYTES: usize = 1024 * 1024;
 const MAX_ARCHIVE_EXPANDED_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ARCHIVE_RATIO: u64 = 100;
+const MAX_NESTED_MULTIPART_DEPTH: usize = 2;
+const MAX_NESTED_MULTIPART_PARTS: usize = 128;
+const MAX_NESTED_MULTIPART_BYTES: usize = 8 * 1024 * 1024;
+pub const MULTIPART_MEMORY_FACTOR: usize = MAX_NESTED_MULTIPART_DEPTH + 2;
 
 fn zip_candidate(data: &[u8]) -> bool {
     if data.starts_with(b"PK\x03\x04") || data.starts_with(b"PK\x05\x06") {
@@ -191,22 +195,43 @@ pub async fn inspect_buffered_multipart<
     mut inspect: impl FnMut(Bytes) -> F,
     mut inspect_archive: impl FnMut(Bytes) -> G,
 ) -> Result<(), Failure<E>> {
-    let mut parser = Multipart::with_full_window(boundary, body.len().saturating_add(1).max(1));
-    let mut windows = Vec::new();
-    parser
-        .push(&body, true, &mut |sample| {
-            windows.push(Bytes::copy_from_slice(sample));
-            Ok::<_, ()>(())
-        })
-        .map_err(|failure| match failure {
-            Failure::UnsafeXml => Failure::UnsafeXml,
-            Failure::Invalid | Failure::Blocked(()) => Failure::Invalid,
-        })?;
-    for window in windows {
-        inspect(window).await.map_err(Failure::Blocked)?;
-    }
-    for archive in parser.archive_candidates.drain(..) {
-        inspect_archive(archive).await.map_err(Failure::Blocked)?;
+    let max_nested_bytes = body
+        .len()
+        .saturating_mul(MAX_NESTED_MULTIPART_DEPTH)
+        .min(MAX_NESTED_MULTIPART_BYTES);
+    let mut pending = vec![(body, boundary.to_owned(), 0usize)];
+    let mut nested_parts = 0usize;
+    let mut nested_bytes = 0usize;
+    while let Some((body, boundary, depth)) = pending.pop() {
+        let mut parser =
+            Multipart::with_full_window(&boundary, body.len().saturating_add(1).max(1));
+        let mut windows = Vec::new();
+        parser
+            .push(&body, true, &mut |sample| {
+                windows.push(Bytes::copy_from_slice(sample));
+                Ok::<_, ()>(())
+            })
+            .map_err(|failure| match failure {
+                Failure::UnsafeXml => Failure::UnsafeXml,
+                Failure::Invalid | Failure::Blocked(()) => Failure::Invalid,
+            })?;
+        for window in windows {
+            inspect(window).await.map_err(Failure::Blocked)?;
+        }
+        for archive in parser.archive_candidates.drain(..) {
+            inspect_archive(archive).await.map_err(Failure::Blocked)?;
+        }
+        for (nested, boundary) in parser.nested_candidates.drain(..) {
+            nested_parts += 1;
+            nested_bytes = nested_bytes.saturating_add(nested.len());
+            if depth >= MAX_NESTED_MULTIPART_DEPTH
+                || nested_parts > MAX_NESTED_MULTIPART_PARTS
+                || nested_bytes > max_nested_bytes
+            {
+                return Err(Failure::Invalid);
+            }
+            pending.push((nested, boundary, depth + 1));
+        }
     }
     Ok(())
 }
@@ -391,7 +416,9 @@ struct Multipart {
     text: Option<TextPart>,
     full_window_limit: Option<usize>,
     file_data: Option<BytesMut>,
+    nested_boundary: Option<String>,
     archive_candidates: Vec<Bytes>,
+    nested_candidates: Vec<(Bytes, String)>,
 }
 
 #[derive(Default)]
@@ -493,7 +520,9 @@ impl Multipart {
             text: None,
             full_window_limit: None,
             file_data: None,
+            nested_boundary: None,
             archive_candidates: Vec::new(),
+            nested_candidates: Vec::new(),
         }
     }
 
@@ -604,8 +633,9 @@ impl Multipart {
                         return Err(Failure::Invalid);
                     }
                     let raw = self.buffer.split_to(size);
-                    let (name, filename, quoted, structured_media) =
+                    let (name, filename, quoted, structured_media, nested_boundary) =
                         part_headers(&raw, &self.newline).ok_or(Failure::Invalid)?;
+                    self.nested_boundary = nested_boundary;
                     if let Some(filename) = filename {
                         let text = format!("{name}= filename={filename}");
                         inspect(text.as_bytes()).map_err(Failure::Blocked)?;
@@ -670,10 +700,12 @@ impl Multipart {
                                     text.push(&self.buffer[..at], inspect)?;
                                     text.finish(inspect)?;
                                 }
-                                if let Some(part) = self.file_data.take()
-                                    && zip_candidate(&part)
-                                {
-                                    self.archive_candidates.push(part.freeze());
+                                if let Some(part) = self.file_data.take() {
+                                    if let Some(boundary) = self.nested_boundary.take() {
+                                        self.nested_candidates.push((part.freeze(), boundary));
+                                    } else if zip_candidate(&part) {
+                                        self.archive_candidates.push(part.freeze());
+                                    }
                                 }
                                 self.buffer.advance(after);
                                 self.state = PartState::Boundary;
@@ -777,7 +809,13 @@ fn go_boundary_candidate(bytes: &[u8], eof: bool) -> bool {
 fn part_headers(
     raw: &[u8],
     newline: &[u8],
-) -> Option<(String, Option<String>, bool, Option<&'static str>)> {
+) -> Option<(
+    String,
+    Option<String>,
+    bool,
+    Option<&'static str>,
+    Option<String>,
+)> {
     let unfolded = unfold_mime_headers(raw, newline)?;
     let header_count = unfolded
         .split(|byte| *byte == b'\n')
@@ -815,11 +853,15 @@ fn part_headers(
     if content_types.next().is_some() {
         return None;
     }
+    let mut nested_boundary = None;
     let structured_media = if let Some(content_type) = content_type {
         let media = content_type.parse::<mime::Mime>().ok()?;
         let subtype = media.subtype().as_str();
         let suffix = media.suffix().map(|suffix| suffix.as_str());
-        if subtype.eq_ignore_ascii_case("json")
+        if media.type_() == mime::MULTIPART {
+            nested_boundary = Some(multipart_boundary(content_type)?);
+            None
+        } else if subtype.eq_ignore_ascii_case("json")
             || suffix.is_some_and(|suffix| suffix.eq_ignore_ascii_case("json"))
         {
             Some("application/json")
@@ -856,7 +898,7 @@ fn part_headers(
     if structured_media.is_some() && quoted {
         return None;
     }
-    Some((name, filename, quoted, structured_media))
+    Some((name, filename, quoted, structured_media, nested_boundary))
 }
 
 fn unfold_mime_headers(raw: &[u8], newline: &[u8]) -> Option<Vec<u8>> {
