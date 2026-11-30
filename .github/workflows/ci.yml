@@ -160,10 +160,12 @@ jobs:
           done
           first_status=$(docker exec "${replicas[0]}" curl --silent --show-error \
             --output /dev/null --write-out '%{http_code}' \
-            -H 'Host: example.test' http://127.0.0.1:8080/replica-limit)
+            -H 'Host: example.test' -H 'X-Forwarded-For: 198.51.100.123' \
+            http://127.0.0.1:8080/replica-limit)
           second_status=$(docker exec "${replicas[1]}" curl --silent --show-error \
             --output /dev/null --write-out '%{http_code}' \
-            -H 'Host: example.test' http://127.0.0.1:8080/replica-limit)
+            -H 'Host: example.test' -H 'X-Forwarded-For: 198.51.100.123' \
+            http://127.0.0.1:8080/replica-limit)
           printf 'replica response status: first=%s second=%s\n' "$first_status" "$second_status"
           test "$first_status" != 429
           test "$second_status" = 429
@@ -183,7 +185,8 @@ jobs:
           for replica in "${replicas[@]}"; do
             db_failure_status=$(docker exec "$replica" curl --silent --show-error \
               --connect-timeout 2 --max-time 5 --output /dev/null --write-out '%{http_code}' \
-              -H 'Host: example.test' http://127.0.0.1:8080/)
+              -H 'Host: example.test' -H 'X-Forwarded-For: 198.51.100.123' \
+              http://127.0.0.1:8080/)
             test "$db_failure_status" = 403
           done
           docker compose "${compose[@]}" start postgres
@@ -206,7 +209,8 @@ jobs:
                 -H 'Host: example.test' http://127.0.0.1:8080/__waf/ready)
               recovered_request=$(docker exec "$replica" curl --silent --show-error \
                 --connect-timeout 2 --max-time 5 --output /dev/null --write-out '%{http_code}' \
-                -H 'Host: example.test' http://127.0.0.1:8080/)
+                -H 'Host: example.test' -H 'X-Forwarded-For: 198.51.100.123' \
+                http://127.0.0.1:8080/)
               [[ "$recovered_ready" == 200 && "$recovered_request" == 200 ]] && break
               sleep 1
             done
@@ -216,7 +220,8 @@ jobs:
           docker compose "${compose[@]}" stop redis
           failure_status=$(docker exec "${replicas[0]}" curl --silent --show-error \
             --connect-timeout 2 --max-time 5 --output /dev/null --write-out '%{http_code}' \
-            -H 'Host: example.test' http://127.0.0.1:8080/)
+            -H 'Host: example.test' -H 'X-Forwarded-For: 198.51.100.123' \
+            http://127.0.0.1:8080/)
           printf 'Redis failure response status: %s\n' "$failure_status"
           test "$failure_status" = 503
           docker compose "${compose[@]}" start redis
@@ -234,7 +239,8 @@ jobs:
           for attempt in {1..10}; do
             recovered_status=$(docker exec "${replicas[0]}" curl --silent --show-error \
               --connect-timeout 2 --max-time 5 --output /dev/null --write-out '%{http_code}' \
-              -H 'Host: example.test' http://127.0.0.1:8080/replica-limit)
+              -H 'Host: example.test' -H 'X-Forwarded-For: 198.51.100.123' \
+              http://127.0.0.1:8080/replica-limit)
             [[ "$recovered_status" == 429 ]] && break
             sleep 1
           done
