@@ -1433,6 +1433,7 @@ impl Challenge {
                         Relaxed,
                     );
                     self.record_storage_error();
+                    return Err(storage_error());
                 }
                 None => {
                     self.record_storage_error();
