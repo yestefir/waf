@@ -2637,7 +2637,7 @@ impl RuleSet {
             (Target::Path, decode(&decoded_path)),
         ];
         if let Some(query) = query {
-            inputs.push((Target::Query, decode(query)));
+            push_decoded_request_input(&mut inputs, Target::Query, query);
         }
         let mut raw_url_inputs = Vec::new();
         let mut names = headers.keys().collect::<Vec<_>>();
@@ -2654,11 +2654,15 @@ impl RuleSet {
                         .into_iter()
                         .map(|target_value| (Target::Headers, target_value)),
                 );
-                inputs.push((Target::Headers, decode(&format!("{canonical}: {value}"))));
+                push_decoded_request_input(
+                    &mut inputs,
+                    Target::Headers,
+                    &format!("{canonical}: {value}"),
+                );
             }
         }
         if let Some(body) = &body {
-            inputs.push((Target::Body, decode(body)));
+            push_decoded_request_input(&mut inputs, Target::Body, body);
         }
         let base64_inputs = inputs
             .iter()
@@ -2668,7 +2672,15 @@ impl RuleSet {
                     .map(|decoded| (*target, decoded))
             })
             .collect::<Vec<_>>();
+        let base64_url_inputs = base64_inputs
+            .iter()
+            .filter_map(|(target, value)| {
+                let decoded = decode_request_url_layers(value);
+                (decoded != *value).then_some((*target, decoded))
+            })
+            .collect::<Vec<_>>();
         inputs.extend(base64_inputs);
+        inputs.extend(base64_url_inputs);
         let scan_xss = self.requests.iter().any(|rule| {
             rule.category == "xss"
                 && inputs
@@ -3357,12 +3369,27 @@ fn xml_character_reference(value: &str) -> Option<char> {
 }
 
 pub fn decode(input: &str) -> String {
-    let once = percent_decode(input.replace('+', " ").as_bytes())
-        .decode_utf8_lossy()
-        .into_owned();
-    percent_decode(once.replace('+', " ").as_bytes())
+    let once = decode_percent_layer(input);
+    decode_percent_layer(&once)
+}
+
+fn decode_percent_layer(input: &str) -> String {
+    percent_decode(input.replace('+', " ").as_bytes())
         .decode_utf8_lossy()
         .into_owned()
+}
+
+fn decode_request_url_layers(input: &str) -> String {
+    decode_percent_layer(&decode(input))
+}
+
+fn push_decoded_request_input(inputs: &mut Vec<(Target, String)>, target: Target, input: &str) {
+    let decoded = decode(input);
+    let deeper = decode_percent_layer(&decoded);
+    inputs.push((target, decoded.clone()));
+    if deeper != decoded {
+        inputs.push((target, deeper));
+    }
 }
 
 fn base64_targets(input: &str, align_partial_prefix: bool) -> Vec<String> {

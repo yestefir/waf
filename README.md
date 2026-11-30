@@ -116,7 +116,8 @@ devam eder. Bir istek ve yanıtı aynı kural sürümüyle değerlendirilir.
   başvuruları normalleştirilir. UTF-16/UTF-32 JSON BOM ve byte-order imzalarıyla
   tanınır ve tarama metnine dönüştürülür. İstek taraması geçerli standard ve URL-safe
   Base64 içeriklerini (CR/LF satır bölünmeleri dahil) sınırlı pencerelerle
-  çözüp mevcut kurallara uygular. SSRF kuralları `file:` URI’lerini engeller;
+  çözer; Base64 içeriğindeki yüzde kodlamaları da istek kurallarıyla taranır.
+  SSRF kuralları `file:` URI’lerini engeller;
   `gopher`, `dict`, FTP/SFTP/TFTP, LDAP, SMB ve WebSocket URL’lerini özel hedef
   denetimi için normalize eder. PHP `php://filter`/`input`, `phar://` ve `zip://`
   dosya wrapper’ları ile `expect://` komut wrapper’ı da engellenir. DTD ve
@@ -150,7 +151,7 @@ devam eder. Bir istek ve yanıtı aynı kural sürümüyle değerlendirilir.
   geçici dosyada tutulur; denetim bitmeden upstream'e gönderilmez. Uzun veya sınırsız eşleşme
   genişliği olan kurallar tam gövde taraması gerektirir; gövde inceleme bütçesini
   aşarsa WAF 413 döndürür. Modüler rule-engine span bilgisi yoksa da aynı sınır
-  uygulanır. Düz gövde pencereleri, iki aşamalı yüzde çözümlemesinin en fazla
+  uygulanır. Düz gövde pencereleri, üç aşamalı yüzde çözümlemesinin en fazla
   beş katlık genişlemesini kapsar; daha geniş eşleşmeler tam tarama ister.
   Varsayılan SSRF kuralları private ve metadata URL hedeflerini path, query
   yanında JSON/form gövdelerinde de arar; kısa, oktal/hex IPv4, mapped IPv6
