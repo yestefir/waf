@@ -4,6 +4,8 @@ use http::HeaderMap;
 use ipnet::IpNet;
 use serde::{Deserialize, Deserializer, de};
 
+const MAX_FORWARDING_HOPS: usize = 32;
+
 pub struct Resolver {
     trusted: NetworkIndex,
     cloudflare: NetworkIndex,
@@ -133,7 +135,10 @@ impl Resolver {
         }
 
         if let Some(forwarded) = forwarded.filter(|value| !value.is_empty()) {
-            for value in forwarded.rsplit(|byte| *byte == b',') {
+            for (index, value) in forwarded.rsplit(|byte| *byte == b',').enumerate() {
+                if index >= MAX_FORWARDING_HOPS {
+                    return Err(ResolveError);
+                }
                 let Some(hop) = parse_ip(value) else {
                     return Err(ResolveError);
                 };

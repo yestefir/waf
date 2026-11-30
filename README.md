@@ -43,7 +43,9 @@ devam eder. Bir istek ve yanıtı aynı kural sürümüyle değerlendirilir.
   kabul edilir; diğer kodlama zincirleri ve trailer alanları 400 alır.
   Uzunluğu beyan edilmemiş gövdeler 413 alır.
 - `trusted_proxies` içindeki eşlerde tekrarlanan `X-Forwarded-For` alanları
-  tek zincirde birleştirilip sağdan sola çözülür. `cloudflare_proxies` içindeki
+  tek zincirde birleştirilip sağdan sola, en fazla 32 atlama için çözülür;
+  32 atlama içinde istemci adresi bulunamazsa zincir reddedilir.
+  `cloudflare_proxies` içindeki
   doğrudan eşlerde tek ve geçerli bir `CF-Connecting-IP` değeri önceliklidir;
   yinelenen değerler kullanılmaz. Güvenilir ara proxy
   bu başlığı ancak güvenilmeyen istemci adresi zincirden bulunamazsa aktarabilir.
