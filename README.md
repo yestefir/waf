@@ -23,7 +23,10 @@ docker compose --env-file deploy/.env -f deploy/compose.yaml config
 docker compose --env-file deploy/.env -f deploy/compose.yaml up -d --build --scale waf=2
 ```
 
-`deploy/.env` içinde PostgreSQL parolasını değiştirin. `WAF_UPSTREAM`,
+`deploy/.env` içindeki PostgreSQL parolasını yalnızca harf ve rakamlardan
+oluşturun; parola bağlantı URL'sine doğrudan eklenir. Güvenli bir değer üretmek
+için `python -c "import secrets; print(secrets.token_hex(32))"` komutunu
+kullanabilirsiniz. `WAF_UPSTREAM`,
 konteyner içinden erişilebilir uygulamayı göstermelidir. Nginx örneği HTTP
 geliştirme kurulumu içindir. Üretimde bu ingress'e TLS ekleyin veya Nginx'i
 TLS sonlandıran ingress ile değiştirin; WAF'ın `trusted_proxies` listesi ve
