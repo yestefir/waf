@@ -28,6 +28,8 @@ jobs:
           components: rustfmt
       - run: cargo fmt --all -- --check
       - run: cargo check --locked --bins
+      - name: Verify default rule behavior corpus
+        run: cargo test --locked --lib default_rule_corpus_allows_normal_web_flows_and_blocks_attacks
       - name: Verify shared adaptive Redis state
         env:
           WAF_TEST_REDIS_URL: redis://127.0.0.1:6379/
