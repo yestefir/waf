@@ -319,7 +319,8 @@ kimlik doğrulama veya erişim kontrolü yerine geçmez. Redis modülü bağlıy
 Paylaşımlı kota Redis sunucu saati ve atomik token bucket ile tutulur; sabit
 pencere geçişlerinde kota iki katına çıkmaz. `ban_seconds` tüm replikalarda
 uygulanır ve 429 yanıtındaki `Retry-After` ban ile token dolum süresinin
-uzun olanını gösterir.
+uzun olanını gösterir. Redis sonucu kota anahtarı başına en son 16 işlemi
+saklar; bu aralıktan daha eski bir retry yeniden kota tüketebilir.
 
 ### Yönetim API’si
 

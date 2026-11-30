@@ -12,6 +12,7 @@ use std::{
 use http::{HeaderName, Method};
 use percent_encoding::percent_decode_str;
 use regex::bytes::{Regex, RegexBuilder};
+use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Deserializer, Serialize, de::Visitor};
 use serde_json::{Value, json, value::RawValue};
 use tokio::time::MissedTickBehavior;
@@ -641,6 +642,14 @@ impl SharedQuota {
                 "shared rate limit window exceeds Redis TTL",
             ));
         }
+        let mut operation_id = [0; 16];
+        SystemRandom::new()
+            .fill(&mut operation_id)
+            .map_err(|_| Status::internal("secure random unavailable"))?;
+        let operation_id = operation_id
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
         let reply: QuotaDecision = redis
             .call_with_context(
                 context,
@@ -649,7 +658,8 @@ impl SharedQuota {
                     "key": key,
                     "rate": quota.requests_per_second,
                     "burst": quota.burst,
-                    "ban_seconds": quota.ban_seconds
+                    "ban_seconds": quota.ban_seconds,
+                    "operation_id": operation_id
                 }),
             )
             .await?;

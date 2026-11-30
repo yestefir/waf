@@ -14,6 +14,7 @@ use redis::{
     Cmd, FromRedisValue, Script, ScriptInvocation,
     aio::{ConnectionManager, ConnectionManagerConfig},
 };
+use ring::digest::{SHA256, digest};
 use ring::rand::{SecureRandom, SystemRandom};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
@@ -636,6 +637,7 @@ impl Store {
         rate: f64,
         burst: f64,
         ban_seconds: u64,
+        operation_id: &str,
         context: &CallContext,
     ) -> Result<(bool, u64), Error> {
         if !rate.is_finite()
@@ -644,6 +646,10 @@ impl Store {
             || burst < 1.0
             || burst.ceil() >= i64::MAX as f64
             || !(1..=86_400).contains(&ban_seconds)
+            || operation_id.len() != 32
+            || !operation_id
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
         {
             return Err(Error::Invalid("invalid Redis quota"));
         }
@@ -652,22 +658,23 @@ impl Store {
             return Err(Error::Invalid("Redis quota window exceeds maximum TTL"));
         }
         let ttl_ms = (window_ms as u64).max(ban_seconds * 2000);
-        let mut operation_id = [0; 16];
-        SystemRandom::new()
-            .fill(&mut operation_id)
-            .map_err(|_| Error::Invalid("secure random unavailable"))?;
-        let operation_id = operation_id
+        let fingerprint_input = format!("{}:{}:{}:{}:{}", key.len(), key, rate, burst, ban_seconds);
+        let fingerprint = digest(&SHA256, fingerprint_input.as_bytes());
+        let fingerprint = fingerprint
+            .as_ref()
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
         let mut call = self.state.quota.prepare_invoke();
         call.key(self.key(&format!("quota:v1:{key}"))?)
-            .key(self.key(&format!("quota-result:v1:{operation_id}"))?)
+            .key(self.key(&format!("quota-results:v1:{key}"))?)
             .arg(rate)
             .arg(burst)
             .arg(ban_seconds * 1000)
             .arg(ttl_ms)
-            .arg(60_000);
+            .arg(operation_id)
+            .arg(fingerprint)
+            .arg(16);
         self.invoke_with_context(&call, Some(context)).await
     }
 

@@ -4,14 +4,25 @@ local rate = tonumber(ARGV[1])
 local burst = tonumber(ARGV[2])
 local ban_ms = tonumber(ARGV[3])
 local ttl_ms = tonumber(ARGV[4])
-local result_ttl_ms = tonumber(ARGV[5])
+local operation_id = ARGV[5]
+local fingerprint = ARGV[6]
+local max_results = tonumber(ARGV[7])
 local previous = redis.call("GET", result_key)
 if previous then
-    local allowed, retry_ms = string.match(previous, "^(%d+):(%d+)$")
-    if not retry_ms then
-        return redis.error_reply("invalid WAF quota result")
+    local count = 0
+    for entry in string.gmatch(previous, "([^|]+)") do
+        local id, hash, allowed, retry_ms = string.match(entry, "^([%da-f]+):([%da-f]+):(%d+):(%d+)$")
+        if not retry_ms then
+            return redis.error_reply("invalid WAF quota result")
+        end
+        if id == operation_id then
+            if hash ~= fingerprint then
+                return redis.error_reply("WAF quota operation ID reused")
+            end
+            return {tonumber(allowed), tonumber(retry_ms)}
+        end
+        count = count + 1
     end
-    return {tonumber(allowed), tonumber(retry_ms)}
 end
 local time = redis.call("TIME")
 local now = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
@@ -42,5 +53,16 @@ else
 end
 
 redis.call("SET", key, string.format("%.17g:%.0f:%.0f", tokens, now, blocked_until), "PX", ttl_ms)
-redis.call("SET", result_key, string.format("%d:%d", allowed, retry_ms), "PX", result_ttl_ms)
+local results = string.format("%s:%s:%d:%d", operation_id, fingerprint, allowed, retry_ms)
+local count = 1
+if previous then
+    for entry in string.gmatch(previous, "([^|]+)") do
+        if count >= max_results then break end
+        if not string.match(entry, "^" .. operation_id .. ":") then
+            results = results .. "|" .. entry
+            count = count + 1
+        end
+    end
+end
+redis.call("SET", result_key, results, "PX", ttl_ms)
 return {allowed, retry_ms}

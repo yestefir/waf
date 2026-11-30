@@ -33,6 +33,7 @@ struct Request {
     rate: f64,
     burst: f64,
     ban_seconds: u64,
+    operation_id: String,
 }
 
 impl<'de> Deserialize<'de> for Request {
@@ -79,6 +80,8 @@ impl<'de> Deserialize<'de> for Request {
                         decode_f64(map.next_value()?, &mut request.burst)?;
                     } else if waf::module::go_json_field_eq(&key, "ban_seconds") {
                         decode_u64(map.next_value()?, &mut request.ban_seconds)?;
+                    } else if waf::module::go_json_field_eq(&key, "operation_id") {
+                        decode_string(map.next_value()?, &mut request.operation_id)?;
                     } else {
                         map.next_value::<IgnoredAny>()?;
                     }
@@ -234,6 +237,7 @@ async fn dispatch(
                     request.rate,
                     request.burst,
                     request.ban_seconds,
+                    &request.operation_id,
                     &context,
                 )
                 .await
