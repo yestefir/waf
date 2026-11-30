@@ -281,15 +281,19 @@ impl Scope {
     }
 
     fn allows_origin(&self, headers: &HeaderMap) -> bool {
-        if headers
-            .get("sec-fetch-site")
-            .is_some_and(|value| value.as_bytes() == b"cross-site")
+        let mut fetch_sites = headers.get_all("sec-fetch-site").iter();
+        if let Some(fetch_site) = fetch_sites.next()
+            && (fetch_sites.next().is_some() || fetch_site.as_bytes() == b"cross-site")
         {
             return false;
         }
-        let Some(origin) = headers.get(header::ORIGIN) else {
+        let mut origins = headers.get_all(header::ORIGIN).iter();
+        let Some(origin) = origins.next() else {
             return true;
         };
+        if origins.next().is_some() {
+            return false;
+        }
         let Some(origin) = origin.to_str().ok() else {
             return false;
         };

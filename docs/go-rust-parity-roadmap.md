@@ -57,6 +57,7 @@
 - Commitler tek davranış değişikliği veya tek dar metadata düzeltmesi etrafında tutuluyor.
 - Reputation ban cache’i 100.000 etkin IP ile sınırlı; tüm PostgreSQL yazma yolları replikalar arası advisory transaction lock altında kapasiteyi denetliyor. Eski veritabanı kapasiteyi aşarsa aktif listenin bir bölümüyle başlamak yerine servis başlangıcı başarısız oluyor; süresi dolan kayıtlar yenileme/yazım başına en çok 1.000 satır temizleniyor. Canlı PostgreSQL concurrency ve kapasite sınırı doğrulaması açık.
 - Modüler proxy’de yerel IP-share monitor eşleşmeleri de artık istek başına audit kaydına yazılıyor; block ve monitor kararlarının görünürlüğü çalışma kipleri arasında tutarlı.
+- Challenge clearance doğrulamasında yinelenen `Origin` ve `Sec-Fetch-Site` başlıkları belirsiz kabul edilip reddediliyor.
 - Ingress write timeout varsayılanı 60 saniye; yönetim yazma gövdeleri yapılandırılmış süreye bağlı. Rate-limit shard’ı aktif banları tahliye etmiyor ve doluysa yeni anahtarları sınırlıyor. IP-share sync 64 MiB/500.000 IP bütçeli ve atomik yayımlanıyor; GeoIP cache 64 MiB, şehir/organizasyon alanları boyut sınırlı. Cargo build denetimi yapıldı; canlı trafik/yük doğrulaması açık.
 - SDK `Host` normal kontrol akışı (configure/start/stop, event dispatch, readiness ve Serve teardown) Go kaynağıyla statik karşılaştırıldı; bu bölümde somut fark bulunmadı. Runtime client wire ve gerçek subprocess lifecycle doğrulaması açık.
 - Önceki kullanıcı değişiklikleri özellikle `src/ip_share/rpc.rs` dosyasında ayrı tutulmalı ve bu migration commitlerine eklenmemeli.
