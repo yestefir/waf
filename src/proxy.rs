@@ -1227,7 +1227,7 @@ pub async fn handle(
                 "encoded request bodies are not supported",
             );
         }
-        if media == "multipart/form-data" {
+        if media.starts_with("multipart/") {
             let Some(value) = content_type.and_then(body_inspect::multipart_boundary) else {
                 return error(StatusCode::BAD_REQUEST, "multipart boundary required");
             };
