@@ -2419,6 +2419,27 @@ pub async fn handle(
         && !state.paths.skip_response(target_uri.path())
         && (modules.is_some() || rules.has_response_rules(status.as_u16(), &scope));
     let response_has_body = response.content_length() != Some(0);
+    if response_inspection_enabled && response_has_body && status == StatusCode::PARTIAL_CONTENT {
+        if state.mode == Mode::Block {
+            return blocked(
+                &audit,
+                "rule-engine",
+                "partial-response-uninspectable",
+                error(
+                    StatusCode::BAD_GATEWAY,
+                    "partial upstream response cannot be inspected safely",
+                ),
+            )
+            .await;
+        }
+        audit.record(
+            "rule-engine",
+            "partial-response-uninspectable",
+            "high",
+            "monitored",
+            "partial response was scanned independently from other ranges",
+        );
+    }
     let response_media = media_type(&headers);
     let encoded_response = response_has_content_encoding(&headers);
     let ambiguous_response_content_type = headers.get_all(header::CONTENT_TYPE).iter().count() > 1;

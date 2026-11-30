@@ -144,6 +144,9 @@ devam eder. Bir istek ve yanıtı aynı kural sürümüyle değerlendirilir.
   JSON-seq akışları da kayıt bazında taranır. Multipart mixed akışları block
   kipinde 502 alır; monitor kipinde uyarı kaydedilip aktarılır.
   `paths.no_inspect` ile açıkça istisna verilebilir.
+  Yanıt kuralları etkin ve gövdeli upstream yanıtı `206 Partial Content` ise
+  block kipinde `502` döner; böylece hassas eşleşmeler Range parçalarına
+  bölünerek kaçırılamaz. Monitor kipinde olay kaydedilir ve yanıt taranıp iletilir.
   İncelenebilir türdeki
   yanıtlarda desteklenmeyen kodlama block kipinde 502 alır; monitor kipinde
   olay kaydedilip aktarılır. İkili yanıtlar içerik türünden dolayı taranmaz.
