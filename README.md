@@ -740,6 +740,9 @@ başvurulan tarihsel bir kaynaktır; geliştirme hedefi birebir eşitlik değild
 Mevcut farklar arasında kısıtlı sitelerde hatalı yüzde kodlamasının 404 alması
 ve multipart sınırlarında CRLF zorunluluğu var.
 
+Gerçek trafik canary'si, bağımlılık kesintisi ve geri dönüş kabul adımları
+[üretim kabul kontrol listesinde](docs/production-acceptance.md) yer alıyor.
+
 ### Eski `settings.yml` dosyasını dönüştürme
 
 ```text
