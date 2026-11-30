@@ -2745,7 +2745,75 @@ pub fn inspectable_text<'a>(body: &'a [u8], media: &str) -> std::borrow::Cow<'a,
             return parsed.into();
         }
     }
+    if media.contains("xml") {
+        return inspectable_xml(body);
+    }
     String::from_utf8_lossy(body)
+}
+
+fn inspectable_xml<'a>(body: &'a [u8]) -> std::borrow::Cow<'a, str> {
+    let source = String::from_utf8_lossy(body);
+    if !source.contains('&') {
+        return source;
+    }
+    let mut output = String::with_capacity(source.len());
+    let mut position = 0;
+    while position < source.len() {
+        let rest = &source[position..];
+        let terminator = if rest.starts_with("<!--") {
+            Some(("-->", 4))
+        } else if rest.starts_with("<![CDATA[") {
+            Some(("]]>", 9))
+        } else if rest.starts_with("<?") {
+            Some(("?>", 2))
+        } else {
+            None
+        };
+        if let Some((terminator, prefix)) = terminator {
+            let length = rest
+                .find(terminator)
+                .map_or(rest.len(), |end| end + terminator.len());
+            let length = length.max(prefix.min(rest.len()));
+            output.push_str(&rest[..length]);
+            position += length;
+            continue;
+        }
+        if rest.starts_with('&') {
+            if let Some(end) = rest[1..].find(';') {
+                let value = &rest[1..end + 1];
+                let length = end + 2;
+                if let Some(character) = xml_character_reference(value) {
+                    output.push(character);
+                } else {
+                    output.push_str(&rest[..length]);
+                }
+                position += length;
+                continue;
+            }
+        }
+        let character = rest.chars().next().expect("nonempty XML text");
+        output.push(character);
+        position += character.len_utf8();
+    }
+    output.into()
+}
+
+fn xml_character_reference(value: &str) -> Option<char> {
+    let codepoint = match value {
+        "amp" => return Some('&'),
+        "apos" => return Some('\''),
+        "gt" => return Some('>'),
+        "lt" => return Some('<'),
+        "quot" => return Some('"'),
+        value if value.starts_with("#x") || value.starts_with("#X") => {
+            u32::from_str_radix(&value[2..], 16).ok()?
+        }
+        value if value.starts_with('#') => value[1..].parse::<u32>().ok()?,
+        _ => return None,
+    };
+    let valid = matches!(codepoint, 0x9 | 0xA | 0xD)
+        || matches!(codepoint, 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF);
+    valid.then(|| char::from_u32(codepoint)).flatten()
 }
 
 pub fn decode(input: &str) -> String {

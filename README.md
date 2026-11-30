@@ -60,7 +60,8 @@ devam eder. Bir istek ve yanıtı aynı kural sürümüyle değerlendirilir.
   akışı sürdürür. Trafik limitleri, kapalı rotalar ve başarısız Redis kararları
   iki modda da uygulanır.
 - Sürüm 1 YAML kuralları User-Agent, path, query, başlıklar ve metin
-  gövdelerine uygulanır. JSON dizgileri ayrıştırılır. `rules` haritasında bir
+  gövdelerine uygulanır. JSON dizgileri ve XML karakter başvuruları
+  normalleştirilir. `rules` haritasında bir
   kategori `false` ile kapatılabilir. `exclusions` yolu regex ile seçer ve
   isteğe bağlı kural, kategori, HTTP metodu ve hedefle kapsamı daraltır.
   Metot veya hedefle daraltılmış istisnalar yanıt sızıntısı kurallarına
@@ -71,8 +72,8 @@ devam eder. Bir istek ve yanıtı aynı kural sürümüyle değerlendirilir.
   tamponlanır; alan adları, dosya adları ve metin alanları bu gövde sınırı
   içinde taranır. Bütçeyi aşan multipart gövdeleri 413 alır. Dosya baytları
   taranır ve upstream’e değişmeden aktarılır. Quoted-printable içerik çözülerek
-  taranır; JSON türü belirtilmiş parçalar normalleştirilerek taranır. Yinelenen
-  tür başlıkları ve desteklenmeyen parça kodlamaları reddedilir. Büyük düz metin
+  taranır; JSON ve XML türü belirtilmiş parçalar normalleştirilerek taranır.
+  Yinelenen tür başlıkları ve desteklenmeyen parça kodlamaları reddedilir. Büyük düz metin
   gövdeleri de pencerelerle taranır. Upstream erken yanıt verirse WAF, denetim
   bitene kadar yanıtı istemciye iletmez. Büyük bir yükleme sonradan reddedilirse
   upstream yüklemenin bir kısmını almış olabilir. Uzun veya sınırsız eşleşme
