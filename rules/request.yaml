@@ -148,6 +148,12 @@ patterns:
     severity: medium
     description: Hassas işletim sistemi dizinlerini doğrudan hedefleme denemesi.
     pattern: '(?i)(?:^|[/\\])(?:root|home/[^/]+|var/log|var/run)(?:[/\\]|$)'
+  - name: lfi-stream-wrapper
+    category: path_traversal
+    severity: high
+    description: PHP, PHAR veya ZIP stream wrapper ile dosya içeriğine erişme denemesi.
+    targets: [path, query, body]
+    pattern: '(?i)\b(?:php://(?:filter|input)|phar://|zip://)'
 
   - name: cmdi-chained-command
     category: command_injection
@@ -169,6 +175,12 @@ patterns:
     severity: high
     description: Kodlanmış satır sonuyla yeni bir shell komutu başlatma denemesi.
     pattern: '(?i)(?:%0a|%0d|\r|\n)\s*(cat|curl|wget|bash|sh|powershell)\b'
+  - name: cmdi-expect-wrapper
+    category: command_injection
+    severity: high
+    description: Expect stream wrapper ile sistem komutu çalıştırma denemesi.
+    targets: [path, query, body]
+    pattern: '(?i)\bexpect://'
 
   - name: header-crlf-injection
     category: header_injection
@@ -183,6 +195,12 @@ patterns:
     description: SSRF üzerinden localhost veya bulut metadata adreslerini hedefleme denemesi.
     targets: [path, query, body]
     pattern: '(?i)https?://(?:[^/?#@]+@)?(?:localhost\.?|127\.0\.0\.1|0\.0\.0\.0|169\.254\.169\.254\.?|metadata\.google\.internal\.?)(?::\d+)?(?:[/\\?]|$)'
+  - name: ssrf-file-uri
+    category: ssrf
+    severity: high
+    description: Yerel veya uzak dosya sistemi URI şemasıyla dosya erişimi denemesi.
+    targets: [path, query, body]
+    pattern: '(?i)\bfile:(?://|/|\\)'
   - name: ssrf-private-target
     category: ssrf
     severity: high

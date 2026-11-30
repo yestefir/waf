@@ -81,9 +81,12 @@ devam eder. Bir istek ve yanıtı aynı kural sürümüyle değerlendirilir.
 - Sürüm 1 YAML kuralları User-Agent, path, query, başlıklar ve metin
   gövdelerine uygulanır. JSON dizgileri ve XML’in yerleşik/sayısal karakter
   başvuruları normalleştirilir. İstek taraması geçerli standard ve URL-safe
-  Base64 ve CR/LF ile satırlara bölünmüş Base64 içeriklerini sınırlı pencerelerle
-  çözüp mevcut kurallara uygular. DTD
-  ve tanınmayan XML entity’leri block kipinde
+  Base64 içeriklerini (CR/LF satır bölünmeleri dahil) sınırlı pencerelerle
+  çözüp mevcut kurallara uygular. SSRF kuralları `file:` URI’lerini engeller;
+  `gopher`, `dict`, FTP/SFTP/TFTP, LDAP, SMB ve WebSocket URL’lerini özel hedef
+  denetimi için normalize eder. PHP `php://filter`/`input`, `phar://` ve `zip://`
+  dosya wrapper’ları ile `expect://` komut wrapper’ı da engellenir. DTD ve
+  tanınmayan XML entity’leri block kipinde
   reddedilir, monitor kipinde olay kaydedilip aktarılır. `rules` haritasında bir
   kategori `false` ile kapatılabilir. `exclusions` yolu regex ile seçer ve
   isteğe bağlı kural, kategori, HTTP metodu ve hedefle kapsamı daraltır.

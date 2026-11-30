@@ -3376,6 +3376,20 @@ fn ssrf_url_targets(input: &str) -> Vec<String> {
     const MAX_URL_BYTES: usize = 4096;
     const MAX_URLS: usize = 256;
     const PRIVATE_TARGET: &str = "http://10.0.0.1/";
+    const URL_PREFIXES: [&[u8]; 12] = [
+        b"http://",
+        b"https://",
+        b"ws://",
+        b"wss://",
+        b"ftp://",
+        b"sftp://",
+        b"tftp://",
+        b"gopher://",
+        b"dict://",
+        b"ldap://",
+        b"ldaps://",
+        b"smb://",
+    ];
 
     let bytes = input.as_bytes();
     let mut targets = Vec::new();
@@ -3383,13 +3397,13 @@ fn ssrf_url_targets(input: &str) -> Vec<String> {
     let mut urls = 0;
 
     while offset < bytes.len() {
-        let Some(start) = (offset..bytes.len()).find(|index| {
-            bytes
-                .get(*index..index.saturating_add(7))
-                .is_some_and(|value| value.eq_ignore_ascii_case(b"http://"))
-                || bytes
-                    .get(*index..index.saturating_add(8))
-                    .is_some_and(|value| value.eq_ignore_ascii_case(b"https://"))
+        let Some((start, prefix)) = (offset..bytes.len()).find_map(|index| {
+            URL_PREFIXES.iter().find_map(|prefix| {
+                bytes
+                    .get(index..index.saturating_add(prefix.len()))
+                    .is_some_and(|value| value.eq_ignore_ascii_case(prefix))
+                    .then_some((index, *prefix))
+            })
         }) else {
             break;
         };
@@ -3422,17 +3436,22 @@ fn ssrf_url_targets(input: &str) -> Vec<String> {
             break;
         }
         if let Ok(mut url) = url::Url::parse(candidate)
-            && matches!(url.scheme(), "http" | "https")
             && url.host().is_some()
         {
+            let web_scheme = matches!(url.scheme(), "http" | "https");
+            let host = url.host().map(|host| host.to_string());
             let _ = url.set_username("");
             let _ = url.set_password(None);
-            url.set_path("/");
-            url.set_query(None);
-            url.set_fragment(None);
-            targets.push(url.to_string());
+            if web_scheme {
+                url.set_path("/");
+                url.set_query(None);
+                url.set_fragment(None);
+                targets.push(url.to_string());
+            } else if let Some(host) = host {
+                targets.push(format!("http://{host}/"));
+            }
         }
-        offset = end.max(start + 7);
+        offset = end.max(start + prefix.len());
     }
 
     targets
