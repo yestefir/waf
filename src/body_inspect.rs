@@ -396,6 +396,7 @@ struct Multipart {
 struct TextPart {
     window: Window,
     quoted: Option<BytesMut>,
+    json: Option<BytesMut>,
 }
 
 impl TextPart {
@@ -404,6 +405,13 @@ impl TextPart {
         data: &[u8],
         inspect: &mut impl FnMut(&[u8]) -> Result<(), E>,
     ) -> Result<(), Failure<E>> {
+        if let Some(json) = &mut self.json {
+            if json.len().saturating_add(data.len()) > MAX_ARCHIVE_INPUT_BYTES {
+                return Err(Failure::Invalid);
+            }
+            json.extend_from_slice(data);
+            return Ok(());
+        }
         let Some(pending) = &mut self.quoted else {
             return self.window.push(data, inspect);
         };
@@ -439,6 +447,11 @@ impl TextPart {
         &mut self,
         inspect: &mut impl FnMut(&[u8]) -> Result<(), E>,
     ) -> Result<(), Failure<E>> {
+        if let Some(json) = self.json.take() {
+            let text = crate::rules::inspectable_text(&json, "application/json");
+            inspect(text.as_bytes()).map_err(Failure::Blocked)?;
+            return Ok(());
+        }
         let malformed = self
             .quoted
             .as_ref()
@@ -584,7 +597,7 @@ impl Multipart {
                         return Err(Failure::Invalid);
                     }
                     let raw = self.buffer.split_to(size);
-                    let (name, filename, quoted) =
+                    let (name, filename, quoted, json) =
                         part_headers(&raw, &self.newline).ok_or(Failure::Invalid)?;
                     if let Some(filename) = filename {
                         let text = format!("{name}= filename={filename}");
@@ -594,6 +607,7 @@ impl Multipart {
                                 .full_window_limit
                                 .map_or_else(Window::default, Window::complete),
                             quoted: quoted.then(BytesMut::new),
+                            json: json.then(BytesMut::new),
                         });
                         self.file_data = if self.full_window_limit.is_some() {
                             Some(BytesMut::new())
@@ -610,6 +624,7 @@ impl Multipart {
                         self.text = Some(TextPart {
                             window,
                             quoted: quoted.then(BytesMut::new),
+                            json: json.then(BytesMut::new),
                         });
                         self.file_data = self.full_window_limit.map(|_| BytesMut::new());
                     }
@@ -752,7 +767,7 @@ fn go_boundary_candidate(bytes: &[u8], eof: bool) -> bool {
     }
 }
 
-fn part_headers(raw: &[u8], newline: &[u8]) -> Option<(String, Option<String>, bool)> {
+fn part_headers(raw: &[u8], newline: &[u8]) -> Option<(String, Option<String>, bool, bool)> {
     let unfolded = unfold_mime_headers(raw, newline)?;
     let header_count = unfolded
         .split(|byte| *byte == b'\n')
@@ -780,6 +795,25 @@ fn part_headers(raw: &[u8], newline: &[u8]) -> Option<(String, Option<String>, b
     let filename = disposition
         .as_ref()
         .and_then(|(_, parameters)| disposition_parameter(parameters, "filename"));
+    let mut content_types = fields
+        .iter()
+        .filter(|field| field.name.eq_ignore_ascii_case("content-type"));
+    let content_type = content_types
+        .next()
+        .map(|field| std::str::from_utf8(trim_mime_space(field.value)).ok())
+        .flatten();
+    if content_types.next().is_some() {
+        return None;
+    }
+    let json = if let Some(content_type) = content_type {
+        let media = content_type.parse::<mime::Mime>().ok()?;
+        media.subtype().as_str().eq_ignore_ascii_case("json")
+            || media
+                .suffix()
+                .is_some_and(|suffix| suffix.as_str().eq_ignore_ascii_case("json"))
+    } else {
+        false
+    };
     let mut transfers = fields
         .iter()
         .filter(|field| field.name.eq_ignore_ascii_case("content-transfer-encoding"));
@@ -800,7 +834,10 @@ fn part_headers(raw: &[u8], newline: &[u8]) -> Option<(String, Option<String>, b
         Some(value) if value.eq_ignore_ascii_case(b"base64") => return None,
         _ => return None,
     };
-    Some((name, filename, quoted))
+    if json && quoted {
+        return None;
+    }
+    Some((name, filename, quoted, json))
 }
 
 fn unfold_mime_headers(raw: &[u8], newline: &[u8]) -> Option<Vec<u8>> {
