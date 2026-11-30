@@ -40,3 +40,9 @@ patterns:
     description: Yanıtta yaygın bulut, GitHub veya Slack credential formatı bulunduğunu gösterir.
     targets: [body, headers]
     pattern: '(?i)(AKIA[0-9A-Z]{16}|xox[baprs]-[0-9A-Za-z-]{20,}|gh[pousr]_[A-Za-z0-9_]{20,})'
+  - name: leak-stripe-live-secret
+    category: data_leak
+    severity: critical
+    description: Yanıtta Stripe canlı gizli veya kısıtlı erişimli API anahtarı bulunduğunu gösterir.
+    targets: [body, headers]
+    pattern: '(?i)\b(?:sk|rk)_live_[A-Za-z0-9]{20,}\b'
