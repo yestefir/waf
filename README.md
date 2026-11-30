@@ -94,7 +94,8 @@ devam eder. Bir istek ve yanıtı aynı kural sürümüyle değerlendirilir.
   uygulanır. Düz gövde pencereleri, iki aşamalı yüzde çözümlemesinin en fazla
   beş katlık genişlemesini kapsar; daha geniş eşleşmeler tam tarama ister.
   Varsayılan SSRF kuralları private ve metadata URL hedeflerini path, query
-  yanında JSON/form gövdelerinde de arar.
+  yanında JSON/form gövdelerinde de arar; kısa, oktal/hex IPv4 ve mapped IPv6
+  loopback gösterimlerini de tanır.
   `multipart/*` parçaları iki iç içe MIME seviyesi ve toplam 128 parça sınırıyla
   taranır. Quoted-printable parçalar çözülür; ZIP üyeleri ve `application/zip`
   gövdeleri bellek/açılma sınırlarıyla incelenir. Akış gövdesinde Content-Type
