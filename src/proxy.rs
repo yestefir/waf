@@ -2514,14 +2514,6 @@ fn has_request_target_override(headers: &HeaderMap) -> bool {
     .any(|name| headers.contains_key(name))
 }
 
-fn request_inspectable(media: &str) -> bool {
-    media.is_empty()
-        || media.starts_with("text/")
-        || media.contains("json")
-        || media.contains("xml")
-        || media == "application/x-www-form-urlencoded"
-}
-
 fn response_inspectable(headers: &HeaderMap) -> bool {
     !response_has_content_encoding(headers) && response_content_type_inspectable(headers)
 }
@@ -2540,13 +2532,7 @@ fn response_content_type_inspectable(headers: &HeaderMap) -> bool {
     {
         return false;
     }
-    matches!(
-        media.as_str(),
-        "application/javascript"
-            | "application/x-javascript"
-            | "application/ecmascript"
-            | "text/ecmascript"
-    ) || request_inspectable(&media)
+    media != "multipart/x-mixed-replace"
 }
 
 fn response_streaming_content_type(headers: &HeaderMap) -> bool {
