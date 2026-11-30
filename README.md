@@ -167,10 +167,11 @@ döner. Bu ayar HTTP/2 dahil eşzamanlı işlemleri sayar. Go’nun
   sınırlar; ayar verilmezse 60 saniyedir. Yüklemeler `upload_seconds` bütçesini
   kullanır; açıkça ayarlanmış `read_seconds` bu bütçeyi daha da kısaltabilir.
   Akış kesildiğinde upstream, beyan edilen uzunluğun bir kısmını almış olabilir.
-- `write_seconds` ilerleme göstermeyen istemci soketi yazmalarını keser.
+- `write_seconds` ilerleme göstermeyen istemci soketi yazmalarını keser;
+  varsayılan 60 saniyedir.
   Ağda yazılacak veri yokken SSE veya WebSocket için toplam ömür sayacı çalışmaz.
 
-`read_seconds: 0`, `write_seconds`, `response_header_seconds`,
+`read_seconds: 0`, `write_seconds: 0`, `response_header_seconds`,
 `max_in_flight_per_origin` ve `upload_seconds` için sıfır ilgili sınırı
 devre dışı bırakır.
 
@@ -206,7 +207,9 @@ modda replika başına uygulanır.
 
 Redis için tek bir yazılabilir uç nokta kullanılır. Redis Cluster yönlendirmesi
 ve Sentinel keşfi bu sürümün kapsamında değil. Redis'in kota kayıtlarını
-süreleri dolmadan tahliye etmesi ilgili kovayı sıfırlar.
+süreleri dolmadan tahliye etmesi ilgili kovayı sıfırlar. Yerel bucket
+kapasitesi dolduğunda yalnız süresi geçmiş ve boşta kalmış kayıtlar silinir;
+yer açılamazsa yeni anahtar geçici olarak sınırlanır, etkin banlı kayıt korunur.
 `--check` Redis adresini ağ bağlantısı açmadan doğrular.
 
 ### Hız profilleri ve banlar
@@ -369,7 +372,9 @@ operatör veritabanını inceleyip etkin kayıt sayısını sınırın altına i
 modlarda WAF, `WAF_SERVICE_API_KEY` ile saldırgan ve güvenilir IP
 listelerini çeker. İlk eşitleme tam listeyi, sonraki eşitlemeler
 cursor üzerinden değişiklikleri alır. Kesintide son başarıyla alınan
-liste kullanılır. Token korumalı `GET /api/ip-share` liste boyutlarını,
+liste kullanılır. Tek yenileme 64 MiB ve liste başına 500.000 IP ile
+sınırlıdır; delta değişiklikleri tamamlanınca atomik yayımlanır. Kota aşılırsa
+son geçerli liste korunur. Token korumalı `GET /api/ip-share` liste boyutlarını,
 eşleşmeleri ve son yenileme durumunu verir.
 
 Varsayılan servis Go sürümündeki `https://api.yestefir.com` adresidir.
@@ -425,7 +430,8 @@ upstream’e iletir. İstemcinin gönderdiği aynı adlı başlık silinir.
 `geoip.enabled` ve `WAF_SERVICE_API_KEY` ile ülke, şehir, ASN, ağ tipi
 ve varsa koordinatlar imzaya eklenir. Bu kullanımda istemci IP’si
 GeoIP servisine sorgulanır. Yanıtlar IP’ye göre sınırlı süre ve kapasiteyle
-önbelleğe alınır. Bir kesintide `identity.dependency_errors: omit`
+önbelleğe alınır; toplam cache 64 MiB ile, şehir ve organizasyon alanları da
+ayrı boyut sınırlarıyla kısıtlanır. Bir kesintide `identity.dependency_errors: omit`
 IP’yi bilinmeyen ağ bilgisiyle imzalar. `fail` seçeneği 503 döndürür.
 GeoIP kaydı bulunmadığında her iki ayarda da bilinmeyen ağ bilgisi imzalanır.
 

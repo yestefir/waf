@@ -168,7 +168,6 @@ upstream_pool:
 
 timeouts:
   read_header_seconds: 10
-  write_seconds: 0
   request_body_seconds: 10
   idle_seconds: 120
   upstream_seconds: 30

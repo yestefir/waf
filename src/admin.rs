@@ -1,4 +1,4 @@
-use std::{collections::HashMap, fmt::Write, net::IpAddr, sync::Arc};
+use std::{collections::HashMap, fmt::Write, net::IpAddr, sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
@@ -29,6 +29,7 @@ struct AdminState {
     token_digest: Digest,
     read_digest: Option<Digest>,
     callback_digest: Option<Digest>,
+    request_body_timeout: Duration,
     limiter: Arc<RateLimiter>,
     events: Arc<Store>,
     mode: Mode,
@@ -121,6 +122,7 @@ pub fn router(cfg: &Config, services: Services) -> Router {
             .ok()
             .filter(|token| !token.is_empty() && token != &cfg.data_api.token)
             .map(|token| digest(&SHA256, token.as_bytes())),
+        request_body_timeout: Duration::from_secs(cfg.timeouts.request_body_seconds.max(1)),
         limiter: services.limiter,
         events: services.events,
         mode: cfg.mode,
@@ -165,6 +167,13 @@ pub fn router(cfg: &Config, services: Services) -> Router {
         .fallback(|| async { api_error(StatusCode::NOT_FOUND, "not found") })
         .layer(middleware::from_fn(validate_path))
         .with_state(state)
+}
+
+async fn bounded_body(request: Request, limit: usize, timeout: Duration) -> Result<Bytes, ()> {
+    tokio::time::timeout(timeout, to_bytes(request.into_body(), limit))
+        .await
+        .map_err(|_| ())?
+        .map_err(|_| ())
 }
 
 async fn validate_path(request: Request, next: Next) -> Response {
@@ -246,7 +255,7 @@ async fn set_challenge_site(State(state): State<AdminState>, request: Request) -
             "site ve enabled (true, false veya null) gerekli",
         )
     };
-    let Ok(body) = to_bytes(request.into_body(), 4096).await else {
+    let Ok(body) = bounded_body(request, 4096, state.request_body_timeout).await else {
         return invalid();
     };
     let Ok(update) = serde_json::from_slice::<ChallengeSiteUpdate>(&body) else {
@@ -288,7 +297,7 @@ async fn set_maintenance(State(state): State<AdminState>, request: Request) -> R
             "enabled ve pozitif version gerekli",
         )
     };
-    let Ok(body) = to_bytes(request.into_body(), 64 * 1024).await else {
+    let Ok(body) = bounded_body(request, 64 * 1024, state.request_body_timeout).await else {
         return invalid();
     };
     let Ok(next) = serde_json::from_slice::<maintenance::State>(&body) else {
@@ -331,7 +340,7 @@ async fn link_identity(State(state): State<AdminState>, request: Request) -> Res
             "account_ref and new_ip are required",
         )
     };
-    let Ok(body) = to_bytes(request.into_body(), 64 * 1024).await else {
+    let Ok(body) = bounded_body(request, 64 * 1024, state.request_body_timeout).await else {
         return invalid();
     };
     let Ok(link) = serde_json::from_slice::<IdentityLink>(&body) else {
@@ -786,7 +795,7 @@ async fn add_ban(State(state): State<AdminState>, request: Request) -> Response 
     let Some(store) = &state.reputation else {
         return api_error(StatusCode::SERVICE_UNAVAILABLE, "reputation kapalı");
     };
-    let body: Bytes = match to_bytes(request.into_body(), 64 * 1024).await {
+    let body: Bytes = match bounded_body(request, 64 * 1024, state.request_body_timeout).await {
         Ok(body) => body,
         Err(_) => return api_error(StatusCode::BAD_REQUEST, "ip gerekli"),
     };

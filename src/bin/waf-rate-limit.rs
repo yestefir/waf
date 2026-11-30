@@ -146,6 +146,9 @@ impl Limiter {
         let mut buckets = self.shard(key).lock().expect("rate limit shard");
         if buckets.len() >= BUCKETS_PER_SHARD && !buckets.contains_key(key) {
             self.evict(&mut buckets, now);
+            if buckets.len() >= BUCKETS_PER_SHARD {
+                return Some(self.config.ban_seconds as u64);
+            }
         }
         let bucket = buckets.entry(key.into()).or_insert(Bucket {
             tokens: self.config.burst,
@@ -180,12 +183,13 @@ impl Limiter {
             .count();
         if buckets.len() >= BUCKETS_PER_SHARD {
             let _ = buckets
-                .extract_if(|_, bucket| expired(bucket))
+                .extract_if(|_, bucket| {
+                    expired(bucket)
+                        && now.saturating_duration_since(bucket.last_fill)
+                            > Duration::from_secs(120)
+                })
                 .take(11)
                 .count();
-        }
-        if buckets.len() >= BUCKETS_PER_SHARD {
-            buckets.extract_if(|_, _| true).next();
         }
     }
 

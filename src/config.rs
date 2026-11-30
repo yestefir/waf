@@ -425,7 +425,7 @@ impl Default for Timeouts {
             request_body_seconds: 10,
             read_header_seconds: 10,
             read_seconds: None,
-            write_seconds: 0,
+            write_seconds: 60,
             idle_seconds: 120,
             upstream_seconds: 30,
             upload_seconds: 900,

@@ -23,6 +23,9 @@ pub mod rpc;
 const PAGE_SIZE: usize = 1000;
 const MAX_PAGES: usize = 500;
 const MAX_BODY: usize = 8 << 20;
+const MAX_SYNC_BYTES: usize = 64 << 20;
+const MAX_SYNC_OPERATIONS: usize = PAGE_SIZE * MAX_PAGES * 2;
+const MAX_SNAPSHOT_ENTRIES: usize = PAGE_SIZE * MAX_PAGES;
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -302,36 +305,55 @@ impl Lists {
         let previous = list.load_full();
         let mut cursor = previous.cursor;
         let full = cursor == 0;
-        let mut staging = full.then(Snapshot::default);
+        let mut staging = Some(if full {
+            Snapshot::default()
+        } else {
+            (*previous).clone()
+        });
+        let mut sync_bytes = 0usize;
+        let mut sync_operations = 0usize;
         for _ in 0..MAX_PAGES {
-            let page = self.fetch(name, cursor).await?;
-            if full {
-                let next = staging.as_mut().expect("full sync has staging snapshot");
-                next.ips.extend(addresses(page.add));
-                next.cursor = page.cursor;
-            } else {
-                let mut next = (*list.load_full()).clone();
-                next.ips.extend(addresses(page.add));
+            let (page, page_bytes) = self.fetch(name, cursor).await?;
+            sync_bytes = sync_bytes
+                .checked_add(page_bytes)
+                .filter(|bytes| *bytes <= MAX_SYNC_BYTES)
+                .ok_or_else(|| "IP share synchronization byte budget exceeded".to_owned())?;
+            let page_operations = page
+                .add
+                .as_ref()
+                .map_or(0, Vec::len)
+                .saturating_add(page.remove.as_ref().map_or(0, Vec::len));
+            if page_operations > PAGE_SIZE * 2 {
+                return Err("IP share page contains too many entries".into());
+            }
+            sync_operations = sync_operations
+                .checked_add(page_operations)
+                .filter(|entries| *entries <= MAX_SYNC_OPERATIONS)
+                .ok_or_else(|| "IP share synchronization entry budget exceeded".to_owned())?;
+            let next = staging.as_mut().expect("refresh has a staging snapshot");
+            next.ips.extend(addresses(page.add));
+            if !full {
                 for ip in addresses(page.remove) {
                     next.ips.remove(&ip);
                 }
-                next.cursor = page.cursor;
-                list.store(Arc::new(next));
             }
+            if next.ips.len() > MAX_SNAPSHOT_ENTRIES {
+                return Err("IP share list entry budget exceeded".into());
+            }
+            next.cursor = page.cursor;
             cursor = page.cursor;
             if !page.more {
-                if let Some(next) = staging {
-                    let count = next.ips.len();
-                    list.store(Arc::new(next));
-                    tracing::info!("ip-share: {name} list synchronised ({count} entries)");
-                }
+                let next = staging.take().expect("refresh has a staging snapshot");
+                let count = next.ips.len();
+                list.store(Arc::new(next));
+                tracing::info!("ip-share: {name} list synchronised ({count} entries)");
                 return Ok(());
             }
         }
         Err(format!("ip-share: {name} list exceeds {MAX_PAGES} pages"))
     }
 
-    async fn fetch(&self, name: &str, cursor: i64) -> Result<Page, &'static str> {
+    async fn fetch(&self, name: &str, cursor: i64) -> Result<(Page, usize), &'static str> {
         let (status, bytes) = self
             .response(
                 self.request(reqwest::Method::GET, &format!("/v1/lists/{name}"))
@@ -344,9 +366,11 @@ impl Lists {
         let raw: Box<RawValue> =
             serde_json::from_slice(&bytes).map_err(|_| "invalid shared list response")?;
         if raw.get().trim() == "null" {
-            Ok(Page::default())
+            Ok((Page::default(), bytes.len()))
         } else {
-            serde_json::from_str(raw.get()).map_err(|_| "invalid shared list response")
+            serde_json::from_str(raw.get())
+                .map(|page| (page, bytes.len()))
+                .map_err(|_| "invalid shared list response")
         }
     }
 

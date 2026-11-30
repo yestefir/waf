@@ -13,6 +13,9 @@ use serde::{
 use tokio::sync::watch;
 
 const MAX_BODY: usize = 65_536;
+const MAX_CACHE_BYTES: usize = 64 << 20;
+const MAX_CITY_BYTES: usize = 256;
+const MAX_ORGANIZATION_BYTES: usize = 512;
 
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -276,11 +279,13 @@ pub struct Resolver {
 
 struct CacheState {
     entries: HashMap<IpAddr, CacheEntry>,
+    bytes: usize,
     head: Option<IpAddr>,
     tail: Option<IpAddr>,
     in_flight: HashMap<IpAddr, watch::Sender<Option<Result<Arc<Info>, &'static str>>>>,
     retry_at: Option<Instant>,
     capacity: usize,
+    capacity_bytes: usize,
 }
 
 struct CacheEntry {
@@ -288,11 +293,13 @@ struct CacheEntry {
     expires_at: Instant,
     prev: Option<IpAddr>,
     next: Option<IpAddr>,
+    weight: usize,
 }
 
 impl CacheState {
     fn remove(&mut self, ip: IpAddr) -> Option<CacheEntry> {
         let entry = self.entries.remove(&ip)?;
+        self.bytes = self.bytes.saturating_sub(entry.weight);
         if let Some(prev) = entry.prev {
             self.entries.get_mut(&prev).expect("cache prev entry").next = entry.next;
         } else {
@@ -307,6 +314,7 @@ impl CacheState {
     }
 
     fn insert_front(&mut self, ip: IpAddr, mut entry: CacheEntry) {
+        self.bytes = self.bytes.saturating_add(entry.weight);
         entry.prev = None;
         entry.next = self.head;
         if let Some(head) = self.head {
@@ -328,9 +336,15 @@ impl CacheState {
     }
 
     fn insert(&mut self, ip: IpAddr, info: Arc<Info>, ttl: Duration) {
+        let weight = info_weight(&info);
+        if weight > self.capacity_bytes {
+            return;
+        }
         if self.entries.contains_key(&ip) {
             self.remove(ip);
-        } else if self.entries.len() >= self.capacity
+        }
+        while (self.entries.len() >= self.capacity
+            || self.bytes.saturating_add(weight) > self.capacity_bytes)
             && let Some(tail) = self.tail
         {
             self.remove(tail);
@@ -342,9 +356,17 @@ impl CacheState {
                 expires_at: Instant::now() + ttl,
                 prev: None,
                 next: None,
+                weight,
             },
         );
     }
+}
+
+fn info_weight(info: &Info) -> usize {
+    128usize
+        .saturating_add(info.country.as_ref().map_or(0, String::len))
+        .saturating_add(info.city.as_ref().map_or(0, String::len))
+        .saturating_add(info.organization.as_ref().map_or(0, String::len))
 }
 
 struct FlightLeader<'a> {
@@ -422,11 +444,13 @@ impl Resolver {
             key,
             cache: Mutex::new(CacheState {
                 entries: HashMap::new(),
+                bytes: 0,
                 head: None,
                 tail: None,
                 in_flight: HashMap::new(),
                 retry_at: None,
                 capacity: config.cache_entries as usize,
+                capacity_bytes: MAX_CACHE_BYTES,
             }),
             ttl: cache_ttl,
         }))
@@ -540,6 +564,17 @@ fn parse(ip: IpAddr, data: &[u8]) -> Result<Info, &'static str> {
         .is_some_and(|code| code.len() != 2 || !code.bytes().all(|byte| byte.is_ascii_uppercase()))
     {
         return Err("invalid GeoIP country code");
+    }
+    if wire
+        .city
+        .as_ref()
+        .is_some_and(|city| city.len() > MAX_CITY_BYTES)
+        || wire
+            .organization
+            .as_ref()
+            .is_some_and(|organization| organization.len() > MAX_ORGANIZATION_BYTES)
+    {
+        return Err("GeoIP response field too large");
     }
     let location = match (wire.location.latitude, wire.location.longitude) {
         (None, None) => None,
