@@ -3981,6 +3981,7 @@ mod tests {
                 r#"{"text":"The template displays {{customerName}}; the arithmetic result is 7 * 7."}"#,
                 "application/json",
             ),
+            ("GET", "/search", "q=foo%20%27bar%27", "", ""),
             ("GET", "/assets/app.js", "v=2026.11.30", "", ""),
         ];
         for (method, path, query, body, media) in benign_requests {
@@ -3996,6 +3997,13 @@ mod tests {
         }
 
         let attacks = [
+            (
+                "/search",
+                Some("q=1%20%3D%201%20OR%201"),
+                "",
+                "",
+                "sqli-union-select",
+            ),
             (
                 "/search",
                 Some("q=1%27%20UNION%20SELECT%20password%20FROM%20users"),
