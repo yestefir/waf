@@ -9,3 +9,4 @@ response_header_timeout: 30s
 upload_timeout: 15m
 max_buffered_body_bytes: 1048576
 admin_token_env: WAF_MODULE_ADMIN_TOKEN
+metrics_listen: "127.0.0.1:9100"
