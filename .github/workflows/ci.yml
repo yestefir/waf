@@ -32,6 +32,10 @@ jobs:
         env:
           WAF_TEST_REDIS_URL: redis://127.0.0.1:6379/
         run: cargo test --locked --bin waf redis_state::tests::adaptive_state_is_shared_bounded_and_evaluates_atomically -- --ignored
+      - name: Verify challenge replay across replicas
+        env:
+          WAF_TEST_REDIS_URL: redis://127.0.0.1:6379/
+        run: cargo test --locked --bin waf challenge::tests::challenge_replay_is_shared_between_instances -- --ignored
 
   container:
     runs-on: ubuntu-latest
