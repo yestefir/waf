@@ -1,0 +1,31 @@
+sites:
+  - name: example
+    listen: "0.0.0.0:8080"
+    hosts: ["example.test"]
+    upstream: "${WAF_UPSTREAM}"
+
+rules_dir: "${WAF_RULES_DIR}"
+mode: block
+trusted_proxies: ["172.30.0.2/32"]
+
+postgres:
+  url: "${WAF_POSTGRES_URL}"
+  migrations_run: true
+
+redis:
+  url: "${WAF_REDIS_URL}"
+
+rate_limit:
+  redis:
+    url: "${WAF_REDIS_URL}"
+    namespace: "waf-quota"
+    on_failure: unavailable
+
+challenge:
+  enabled: false
+  allow_local_replay_storage: false
+  pages_dir: /opt/waf/pages/challenge
+  site_overrides_file: /var/lib/waf/site-overrides.json
+
+limits:
+  max_connections: 2048

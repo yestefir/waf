@@ -10,6 +10,31 @@ cargo run --locked -- --check waf.yml
 cargo run --locked --release -- waf.yml
 ```
 
+## Docker ile iki replica
+
+`deploy/compose.yaml`, iki WAF replica'sını aynı Redis kota deposu ve
+PostgreSQL'e bağlar; Nginx istekleri replica'lara dağıtır. Örneği hazırlayıp
+başlatın:
+
+```powershell
+Copy-Item deploy/.env.example deploy/.env
+Copy-Item deploy/waf.yml.example deploy/waf.yml
+docker compose --env-file deploy/.env -f deploy/compose.yaml config
+docker compose --env-file deploy/.env -f deploy/compose.yaml up -d --build --scale waf=2
+```
+
+`deploy/.env` içinde PostgreSQL parolasını değiştirin. `WAF_UPSTREAM`,
+konteyner içinden erişilebilir uygulamayı göstermelidir. Nginx örneği HTTP
+geliştirme kurulumu içindir. Üretimde bu ingress'e TLS ekleyin veya Nginx'i
+TLS sonlandıran ingress ile değiştirin; WAF'ın `trusted_proxies` listesi ve
+forwarding başlıkları doğrudan WAF'a bağlanan proxy zincirini yansıtmalıdır.
+TLS, örnek Nginx'in önünde sonlandırılırsa `nginx.conf` dış proxy'nin
+doğruladığı protokol bilgisini güvenli biçimde taşıyacak şekilde ayrıca
+düzenlenmelidir. Redis ve PostgreSQL volume'ları tekil örneklerdir; bu Compose
+dosyası WAF replica ölçeklemesini gösterir, veritabanı yüksek erişilebilirliğini
+sağlamaz. Nginx, Docker DNS'teki WAF replica adreslerini 10 saniyede bir
+yeniler.
+
 `--check` yapılandırmayı ve kural dosyalarını dinleyici açmadan doğrular.
 `GET /__waf/health` WAF sürecinin çalıştığını, `GET /__waf/ready`
 ise etkin koruma RPC'lerinin, bakım durumunun ve hız sınırı kararlarının

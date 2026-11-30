@@ -4,3 +4,5 @@
 /modules/*/config.yml
 /modules/*.exe
 /modules/*.module
+/deploy/.env
+/deploy/waf.yml
