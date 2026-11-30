@@ -92,7 +92,8 @@ devam eder. Bir istek ve yanıtı aynı kural sürümüyle değerlendirilir.
   nedeniyle ağ çıkış kısıtları da kullanılmalıdır. Bu kontroller `nextjs`
   kategorisine bağlıdır.
 - `paths.shielded` ile seçilen yollar çapraz site isteğini, güvenilmeyen
-  Origin/Referer değerlerini ve ikisini de içermeyen POST’u denetler.
+  Origin/Referer değerlerini ve ikisi de bulunmayan güvenli olmayan HTTP
+  yöntemlerini denetler.
   `trusted_domains`, yalnız listelenen tam alan adından gelen origin/referer
   değerini o alanın altındaki korunan hostlarda kabul eder; kardeş alt alanlar
   güvenilir sayılmaz. Tarayıcı clearance gereksinimi challenge aşamasına bağlıdır.

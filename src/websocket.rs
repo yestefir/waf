@@ -132,6 +132,9 @@ impl Inspector {
                 return Some(true);
             }
         };
+        let normalized =
+            response.then(|| crate::rules::inspectable_text(message, "application/json"));
+        let message = normalized.as_ref().map_or(message, |text| text.as_bytes());
         if let Some(modules) = &self.modules {
             return match modules
                 .inspect_websocket(

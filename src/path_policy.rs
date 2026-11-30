@@ -134,7 +134,7 @@ impl InspectionPaths {
             {
                 return Some(ShieldViolation::ForeignReferer);
             }
-        } else if method == Method::POST
+        } else if !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
             && headers
                 .get(header::ORIGIN)
                 .is_none_or(|value| value.is_empty())
