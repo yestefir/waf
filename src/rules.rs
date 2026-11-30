@@ -2303,8 +2303,12 @@ impl RuleSet {
         (self.requests.len(), self.responses.len())
     }
 
-    pub fn inspection_rule_count(&self) -> usize {
-        self.requests.len() + self.responses.len()
+    pub fn enabled_inspection_rule_count(&self, categories: &HashMap<String, bool>) -> usize {
+        self.requests
+            .iter()
+            .chain(&self.responses)
+            .filter(|rule| categories.get(&rule.category).copied().unwrap_or(true))
+            .count()
     }
 
     pub fn extend(

@@ -19,9 +19,10 @@ yinelenen kural adı veya derlenemeyen regex başlangıcı durdurur.
 Siteye `rules_overlay_dir` verilirse o site ek kurallar yükler. Overlay
 dosyaları `disable: [kural-adı]` ile kural kapatabilir. Yinelenen kural adı ve
 `disable` içindeki bilinmeyen ad geçersizdir. Overlay yolları da ayar
-dosyasına görelidir. Varsayılan olarak en az bir kural yüklenmesi gerekir;
-boş kural setiyle bilinçli çalıştırma için `allow_empty_rules: true` ayarlayın.
-Bu ayar kapalıyken reload tüm kuralları silerse son geçerli set korunur.
+dosyasına görelidir. Varsayılan olarak her site için en az bir etkin request
+veya response kuralı gerekir; boş ya da tüm kategorileri kapatılmış bir siteyle
+bilinçli çalıştırma için `allow_empty_rules: true` ayarlayın. Bu ayar kapalıyken
+reload bir sitenin tüm etkin kurallarını silerse son geçerli set korunur.
 
 `rule_reload_interval_seconds` varsayılan olarak 30 saniyedir ve sıfırla
 kapatılır. Değişen dosyalar tüm siteler için doğrulanır ve yeni set tek

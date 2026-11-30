@@ -42,13 +42,9 @@ impl RuleSnapshot {
         self.sites.get(name).unwrap_or(&self.core)
     }
 
-    fn rule_count(&self) -> usize {
-        self.core.inspection_rule_count()
-            + self
-                .sites
-                .values()
-                .map(RuleSet::inspection_rule_count)
-                .sum::<usize>()
+    fn enabled_rule_count(&self, site: &str, categories: &HashMap<String, bool>) -> usize {
+        self.for_site(site)
+            .enabled_inspection_rule_count(categories)
     }
 
     fn stored(&self) -> StoredRules {
@@ -88,6 +84,7 @@ impl RuleSnapshot {
 pub struct RuleBank {
     core: Option<PathBuf>,
     overlays: BTreeMap<String, PathBuf>,
+    sites: Vec<String>,
     allow_empty: bool,
     categories: HashMap<String, bool>,
     source_digest: RwLock<String>,
@@ -127,12 +124,25 @@ impl RuleBank {
             .collect();
         let sources = RuleSources::read(core.as_deref(), &overlays)?;
         let snapshot = sources.compile(core.as_deref(), &overlays)?;
-        if !cfg.allow_empty_rules && snapshot.rule_count() == 0 {
-            return Err("no request or response rules loaded; set allow_empty_rules: true to run without them".into());
+        let sites = cfg
+            .sites
+            .iter()
+            .map(|site| site.name.clone())
+            .collect::<Vec<_>>();
+        if !cfg.allow_empty_rules {
+            for site in &sites {
+                if snapshot.enabled_rule_count(site, &cfg.rules) == 0 {
+                    return Err(format!(
+                        "site {site} has no enabled request or response rules; set allow_empty_rules: true to run without them"
+                    )
+                    .into());
+                }
+            }
         }
         Ok(Self {
             core,
             overlays,
+            sites,
             allow_empty: cfg.allow_empty_rules,
             categories: cfg.rules.clone(),
             source_digest: RwLock::new(snapshot.digest.clone()),
@@ -196,8 +206,15 @@ impl RuleBank {
             return Ok(None);
         }
         let candidate = sources.compile(self.core.as_deref(), &self.overlays)?;
-        if !self.allow_empty && candidate.rule_count() == 0 {
-            return Err("rule reload would remove all request and response rules".into());
+        if !self.allow_empty {
+            for site in &self.sites {
+                if candidate.enabled_rule_count(site, &self.categories) == 0 {
+                    return Err(format!(
+                        "rule reload would remove all enabled request and response rules for site {site}"
+                    )
+                    .into());
+                }
+            }
         }
         *self
             .source_digest
