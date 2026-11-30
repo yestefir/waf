@@ -949,6 +949,7 @@ impl Clients {
                 "client_ip": inspect.client_ip,
                 "method": inspect.method,
                 "uri": inspect.uri,
+                "header": inspect.header,
             }),
             self.timeout,
         )

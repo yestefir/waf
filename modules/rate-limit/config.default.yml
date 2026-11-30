@@ -1,3 +1,9 @@
 requests_per_second: 100
 burst: 300
 ban_seconds: 5
+profiles: []
+skip_paths:
+  - '^/_next/static/'
+  - '^/__nextjs'
+  - '^/favicon\.ico$'
+  - '\.(?:js|mjs|css|woff2?|ttf|otf|eot|png|jpe?g|gif|svg|webp|avif|ico|bmp)$'

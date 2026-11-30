@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt,
     net::IpAddr,
     sync::{
@@ -9,6 +9,9 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use http::{HeaderName, Method};
+use percent_encoding::percent_decode_str;
+use regex::bytes::{Regex, RegexBuilder};
 use serde::{Deserialize, Deserializer, Serialize, de::Visitor};
 use serde_json::{Value, json, value::RawValue};
 use tokio::time::MissedTickBehavior;
@@ -28,20 +31,100 @@ struct Config {
     burst: f64,
     #[serde(deserialize_with = "null_i64_default")]
     ban_seconds: i64,
+    #[serde(default)]
+    profiles: Vec<ProfileConfig>,
+    #[serde(default = "default_skip_paths")]
+    skip_paths: Vec<String>,
 }
 
 impl Config {
     fn validate(&self) -> Result<(), &'static str> {
-        if !self.requests_per_second.is_finite()
-            || self.requests_per_second <= 0.0
-            || !self.burst.is_finite()
-            || self.burst < 1.0
+        if !Quota::new(
+            self.requests_per_second,
+            self.burst,
+            self.ban_seconds as u64,
+        )
+        .valid()
+            || !Quota::new(
+                self.requests_per_second * 4.0,
+                self.burst * 4.0,
+                self.ban_seconds as u64,
+            )
+            .valid()
             || !(1..=86400).contains(&self.ban_seconds)
+            || self.profiles.len() > 64
+            || self.skip_paths.len() > 128
         {
             return Err("invalid rate-limit settings");
         }
         Ok(())
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProfileConfig {
+    name: String,
+    path: String,
+    #[serde(default)]
+    methods: Vec<String>,
+    #[serde(default)]
+    header: String,
+    #[serde(default)]
+    navigation_only: bool,
+    requests_per_second: f64,
+    burst: f64,
+    ban_seconds: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Quota {
+    requests_per_second: f64,
+    burst: f64,
+    ban_seconds: u64,
+}
+
+impl Quota {
+    fn new(requests_per_second: f64, burst: f64, ban_seconds: u64) -> Self {
+        Self {
+            requests_per_second,
+            burst,
+            ban_seconds,
+        }
+    }
+
+    fn valid(self) -> bool {
+        if !self.requests_per_second.is_finite()
+            || self.requests_per_second <= 0.0
+            || !self.burst.is_finite()
+            || self.burst < 1.0
+            || self.burst.ceil() >= i64::MAX as f64
+        {
+            return false;
+        }
+        let window = (self.burst / self.requests_per_second).ceil().max(1.0);
+        window.is_finite() && window * 2000.0 <= REDIS_MAX_TTL_MS as f64
+    }
+
+    fn window_seconds(self) -> u64 {
+        (self.burst / self.requests_per_second).ceil().max(1.0) as u64
+    }
+
+    fn limit(self) -> i64 {
+        self.burst.ceil() as i64
+    }
+}
+
+fn default_skip_paths() -> Vec<String> {
+    [
+        r"^/_next/static/",
+        r"^/__nextjs",
+        r"^/favicon\.ico$",
+        r"\.(?:js|mjs|css|woff2?|ttf|otf|eot|png|jpe?g|gif|svg|webp|avif|ico|bmp)$",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
 }
 
 fn null_f64_default<'de, D>(deserializer: D) -> Result<f64, D::Error>
@@ -98,21 +181,127 @@ struct Bucket {
     tokens: f64,
     last_fill: Instant,
     last_ban: Option<Instant>,
+    ban: Duration,
 }
 
 impl Bucket {
-    fn ban_until(&self, ban: Duration) -> Option<Instant> {
-        self.last_ban.map(|start| start + ban)
+    fn ban_until(&self) -> Option<Instant> {
+        self.last_ban.map(|start| start + self.ban)
     }
 }
 
 type Shard = Mutex<HashMap<String, Bucket>>;
 
+struct Profile {
+    name: String,
+    path: Regex,
+    methods: Vec<String>,
+    header: Option<String>,
+    navigation_only: bool,
+    quota: Quota,
+}
+
+impl Profile {
+    fn compile(config: ProfileConfig) -> Result<Self, String> {
+        if config.name.is_empty()
+            || config.name.len() > 64
+            || !config
+                .name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+            || matches!(config.name.as_str(), "default" | "static")
+            || config.path.is_empty()
+            || config.path.len() > 512
+            || config.methods.len() > 16
+        {
+            return Err(format!("invalid rate-limit profile {:?}", config.name));
+        }
+        let quota = Quota::new(config.requests_per_second, config.burst, config.ban_seconds);
+        if !(1..=86400).contains(&config.ban_seconds) || !quota.valid() {
+            return Err(format!("invalid rate-limit profile {:?}", config.name));
+        }
+        let path = RegexBuilder::new(&config.path)
+            .unicode(false)
+            .size_limit(1 << 20)
+            .build()
+            .map_err(|error| format!("rate-limit profile {:?} path: {error}", config.name))?;
+        let methods = config
+            .methods
+            .iter()
+            .map(|method| {
+                let method = method.trim().to_ascii_uppercase();
+                Method::from_bytes(method.as_bytes()).map_err(|error| {
+                    format!("invalid method in profile {:?}: {error}", config.name)
+                })?;
+                Ok(method)
+            })
+            .collect::<Result<_, String>>()?;
+        let header = if config.header.trim().is_empty() {
+            None
+        } else {
+            Some(
+                HeaderName::from_bytes(config.header.trim().as_bytes())
+                    .map_err(|error| {
+                        format!("invalid header in profile {:?}: {error}", config.name)
+                    })?
+                    .as_str()
+                    .to_owned(),
+            )
+        };
+        Ok(Self {
+            name: config.name,
+            path,
+            methods,
+            header,
+            navigation_only: config.navigation_only,
+            quota,
+        })
+    }
+
+    fn matches(&self, path: &[u8], request: &Request) -> bool {
+        if !self.path.is_match(path)
+            || (!self.methods.is_empty()
+                && !self
+                    .methods
+                    .iter()
+                    .any(|method| method.eq_ignore_ascii_case(&request.method)))
+        {
+            return false;
+        }
+        if self.header.as_deref().is_some_and(|header| {
+            !request.header.iter().any(|(name, values)| {
+                name.eq_ignore_ascii_case(header) && values.as_ref().is_some_and(|v| !v.is_empty())
+            })
+        }) {
+            return false;
+        }
+        !self.navigation_only || is_navigation(request)
+    }
+}
+
+fn is_navigation(request: &Request) -> bool {
+    request.header.iter().any(|(name, values)| {
+        let Some(values) = values else {
+            return false;
+        };
+        if name.eq_ignore_ascii_case("sec-fetch-dest") {
+            return values
+                .iter()
+                .any(|value| value.eq_ignore_ascii_case("document"));
+        }
+        name.eq_ignore_ascii_case("accept")
+            && values
+                .iter()
+                .any(|value| value.to_ascii_lowercase().contains("text/html"))
+    })
+}
+
 struct Limiter {
-    config: Config,
+    default: Quota,
+    profiles: Vec<Profile>,
+    skip_paths: Vec<Regex>,
+    skip_path_patterns: Vec<String>,
     shards: [Shard; SHARDS],
-    ban: Duration,
-    shared: SharedWindow,
     redis: OnceLock<Client>,
     redis_errors: AtomicU64,
     last_warning: Mutex<Option<Instant>>,
@@ -120,17 +309,48 @@ struct Limiter {
 }
 
 impl Limiter {
-    fn new(config: Config) -> Self {
-        Self {
+    fn new(config: Config) -> Result<Self, String> {
+        let default = Quota::new(
+            config.requests_per_second,
+            config.burst,
+            config.ban_seconds as u64,
+        );
+        let mut names = HashSet::from(["default".to_owned(), "static".to_owned()]);
+        let profiles = config
+            .profiles
+            .into_iter()
+            .map(|profile| {
+                if !names.insert(profile.name.clone()) {
+                    return Err(format!("duplicate rate-limit profile {:?}", profile.name));
+                }
+                Profile::compile(profile)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let skip_path_patterns = config.skip_paths;
+        let skip_paths = skip_path_patterns
+            .iter()
+            .map(|pattern| {
+                if pattern.len() > 512 {
+                    return Err("rate-limit skip path exceeds 512 bytes".to_owned());
+                }
+                RegexBuilder::new(pattern)
+                    .unicode(false)
+                    .size_limit(1 << 20)
+                    .build()
+                    .map_err(|error| format!("rate-limit skip path {pattern:?}: {error}"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self {
             shards: std::array::from_fn(|_| Mutex::default()),
-            ban: Duration::from_secs(config.ban_seconds as u64),
-            shared: SharedWindow::new(&config),
+            default,
+            profiles,
+            skip_paths,
+            skip_path_patterns,
             redis: OnceLock::new(),
             redis_errors: AtomicU64::new(0),
             last_warning: Mutex::new(None),
             janitor: Mutex::new(None),
-            config,
-        }
+        })
     }
 
     fn shard(&self, key: &str) -> &Shard {
@@ -142,38 +362,38 @@ impl Limiter {
         &self.shards[hash as usize % SHARDS]
     }
 
-    fn local_retry_after(&self, key: &str, now: Instant) -> Option<u64> {
+    fn local_retry_after(&self, key: &str, quota: Quota, now: Instant) -> Option<u64> {
         let mut buckets = self.shard(key).lock().expect("rate limit shard");
         if buckets.len() >= BUCKETS_PER_SHARD && !buckets.contains_key(key) {
             self.evict(&mut buckets, now);
             if buckets.len() >= BUCKETS_PER_SHARD {
-                return Some(self.config.ban_seconds as u64);
+                return Some(quota.ban_seconds);
             }
         }
         let bucket = buckets.entry(key.into()).or_insert(Bucket {
-            tokens: self.config.burst,
+            tokens: quota.burst,
             last_fill: now,
             last_ban: None,
+            ban: Duration::from_secs(quota.ban_seconds),
         });
         let now = now.max(bucket.last_fill);
-        if let Some(until) = bucket.ban_until(self.ban).filter(|until| now < *until) {
+        if let Some(until) = bucket.ban_until().filter(|until| now < *until) {
             let remaining = until - now;
             return Some(remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0));
         }
         let elapsed = (now - bucket.last_fill).as_secs_f64();
-        bucket.tokens =
-            (bucket.tokens + elapsed * self.config.requests_per_second).min(self.config.burst);
+        bucket.tokens = (bucket.tokens + elapsed * quota.requests_per_second).min(quota.burst);
         bucket.last_fill = now;
         if bucket.tokens >= 1.0 {
             bucket.tokens -= 1.0;
             return None;
         }
         bucket.last_ban = Some(now);
-        Some(self.config.ban_seconds as u64)
+        Some(quota.ban_seconds)
     }
 
     fn evict(&self, buckets: &mut HashMap<String, Bucket>, now: Instant) {
-        let expired = |bucket: &Bucket| bucket.ban_until(self.ban).is_none_or(|until| now > until);
+        let expired = |bucket: &Bucket| bucket.ban_until().is_none_or(|until| now > until);
         let _ = buckets
             .extract_if(|_, bucket| {
                 expired(bucket)
@@ -197,7 +417,7 @@ impl Limiter {
         for shard in &self.shards {
             shard.lock().expect("rate limit shard").retain(|_, bucket| {
                 now.saturating_duration_since(bucket.last_fill) <= Duration::from_secs(300)
-                    || bucket.ban_until(self.ban).is_some_and(|until| now <= until)
+                    || bucket.ban_until().is_some_and(|until| now <= until)
                     || bucket.last_ban.is_some_and(|start| {
                         now.saturating_duration_since(start) <= Duration::from_secs(3600)
                     })
@@ -235,22 +455,45 @@ impl Limiter {
         if request.site.is_empty() {
             return Err(Status::unknown("site and client_ip required"));
         }
-        let key = format!(
-            "{}/{}",
-            request.site,
-            waf::client_ip::rate_limit_key(client_ip)
-        );
-        if let Some(retry) = self.local_retry_after(&key, Instant::now()) {
+        let path = request.uri.split('?').next().unwrap_or("/");
+        let path = percent_decode_str(path).decode_utf8_lossy();
+        let (profile, quota) = if let Some(profile) = self
+            .profiles
+            .iter()
+            .find(|profile| profile.matches(path.as_bytes(), &request))
+        {
+            (profile.name.as_str(), profile.quota)
+        } else if matches!(request.method.to_ascii_uppercase().as_str(), "GET" | "HEAD")
+            && self
+                .skip_paths
+                .iter()
+                .any(|pattern| pattern.is_match(path.as_bytes()))
+        {
+            (
+                "static",
+                Quota::new(
+                    self.default.requests_per_second * 4.0,
+                    self.default.burst * 4.0,
+                    self.default.ban_seconds,
+                ),
+            )
+        } else {
+            ("default", self.default)
+        };
+        let site = request.site.to_ascii_lowercase();
+        let ip_key = waf::client_ip::rate_limit_key(client_ip);
+        let key = format!("{}:{profile}:{}:{site}:{ip_key}", profile.len(), site.len());
+        if let Some(retry) = self.local_retry_after(&key, quota, Instant::now()) {
             return Ok(Decision::limited(retry));
         }
         if let Some(redis) = self.redis.get() {
-            match self.shared.exceeded(redis, &key, &context).await {
+            match SharedWindow::exceeded(redis, &key, quota, &context).await {
                 Ok(true) => {
                     let mut buckets = self.shard(&key).lock().expect("rate limit shard");
                     if let Some(bucket) = buckets.get_mut(&key) {
                         bucket.last_ban = Some(Instant::now());
                     }
-                    return Ok(Decision::limited(self.config.ban_seconds as u64));
+                    return Ok(Decision::limited(quota.ban_seconds));
                 }
                 Ok(false) => {}
                 Err(error) => self.record_redis_failure(error.code()),
@@ -277,54 +520,67 @@ impl Limiter {
     fn status(&self) -> Value {
         let shared = self.redis.get().is_some();
         let failures = self.redis_errors.load(Ordering::Relaxed);
+        let mut profiles = vec![
+            json!({
+                "name": "default", "path": "", "methods": [], "navigation_only": false,
+                "requests_per_second": self.default.requests_per_second,
+                "burst": self.default.burst,
+                "ban_seconds": self.default.ban_seconds,
+            }),
+            json!({
+                "name": "static", "path": "",
+                "methods": ["GET", "HEAD"], "navigation_only": false,
+                "requests_per_second": self.default.requests_per_second * 4.0,
+                "burst": self.default.burst * 4.0,
+                "ban_seconds": self.default.ban_seconds,
+            }),
+        ];
+        profiles.extend(self.profiles.iter().map(|profile| {
+            json!({
+                "name": profile.name,
+                "path": profile.path.as_str(),
+                "methods": profile.methods,
+                "header": profile.header,
+                "navigation_only": profile.navigation_only,
+                "requests_per_second": profile.quota.requests_per_second,
+                "burst": profile.quota.burst,
+                "ban_seconds": profile.quota.ban_seconds,
+            })
+        }));
         json!({
             "enabled": true,
             "configurable": true,
             "backend": if shared { "redis" } else { "memory" },
             "fallback": shared && failures > 0,
             "redis_errors": failures,
-            "profiles": [{
-                "name": "default", "path": "", "methods": [], "navigation_only": false,
-                "requests_per_second": self.config.requests_per_second,
-                "burst": self.config.burst,
-                "ban_seconds": self.config.ban_seconds,
-            }],
-            "skip_paths": [],
+            "profiles": profiles,
+            "skip_paths": self.skip_path_patterns,
             "active_bans": [],
             "ban_scope": "observed_on_this_instance",
         })
     }
 }
 
-struct SharedWindow {
-    seconds: u64,
-    limit: i64,
-}
+struct SharedWindow;
 
 impl SharedWindow {
-    fn new(config: &Config) -> Self {
-        Self {
-            seconds: (config.burst / config.requests_per_second).ceil().max(1.0) as u64,
-            limit: config.burst.ceil() as i64,
-        }
-    }
-
     async fn exceeded(
-        &self,
         redis: &Client,
         key: &str,
+        quota: Quota,
         context: &CallContext,
     ) -> Result<bool, Status> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| Status::internal("invalid system clock"))?;
-        let ttl_ms = self.seconds.saturating_mul(2000);
+        let seconds = quota.window_seconds();
+        let ttl_ms = seconds.saturating_mul(2000);
         if ttl_ms > REDIS_MAX_TTL_MS {
             return Err(Status::invalid_argument(
                 "shared rate limit window exceeds Redis TTL",
             ));
         }
-        let slot = now.as_secs() / self.seconds;
+        let slot = now.as_secs() / seconds;
         let reply: Increment = redis
             .call_with_context(
                 context,
@@ -332,7 +588,7 @@ impl SharedWindow {
                 json!({"key": format!("ratelimit/{key}/{slot}"), "delta": 1, "ttl_ms": ttl_ms}),
             )
             .await?;
-        Ok(reply.value > self.limit)
+        Ok(reply.value > quota.limit())
     }
 }
 
@@ -386,7 +642,7 @@ async fn main() -> std::process::ExitCode {
     module::run_and_exit(module::run(manifest, |host| {
         let config: Config = module::load_config(host.directory())?;
         config.validate()?;
-        let limiter = Arc::new(Limiter::new(config));
+        let limiter = Arc::new(Limiter::new(config)?);
         let inspection = limiter.clone();
         host.handle_raw_with_context_presence(
             "request.inspect",
@@ -457,20 +713,26 @@ mod tests {
             requests_per_second: 1.0,
             burst: 2.0,
             ban_seconds: 5,
-        });
+            ..Config::default()
+        })
+        .unwrap();
         let key = "web/192.0.2.1";
+        let quota = Quota::new(1.0, 2.0, 5);
         let now = Instant::now();
-        assert_eq!(limiter.local_retry_after(key, now), None);
-        assert_eq!(limiter.local_retry_after(key, now), None);
-        assert_eq!(limiter.local_retry_after(key, now), Some(5));
+        assert_eq!(limiter.local_retry_after(key, quota, now), None);
+        assert_eq!(limiter.local_retry_after(key, quota, now), None);
+        assert_eq!(limiter.local_retry_after(key, quota, now), Some(5));
         assert_eq!(
-            limiter.local_retry_after(key, now + Duration::from_millis(4001)),
+            limiter.local_retry_after(key, quota, now + Duration::from_millis(4001)),
             Some(1)
         );
-        assert_eq!(limiter.local_retry_after("other/192.0.2.1", now), None);
-        assert_eq!(limiter.local_retry_after("web/192.0.2.2", now), None);
         assert_eq!(
-            limiter.local_retry_after(key, now + Duration::from_secs(5)),
+            limiter.local_retry_after("other/192.0.2.1", quota, now),
+            None
+        );
+        assert_eq!(limiter.local_retry_after("web/192.0.2.2", quota, now), None);
+        assert_eq!(
+            limiter.local_retry_after(key, quota, now + Duration::from_secs(5)),
             None
         );
     }
