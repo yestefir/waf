@@ -400,7 +400,9 @@ liste kullanılır. Tek yenileme 64 MiB ve liste başına 500.000 IP ile
 sınırlıdır; delta değişiklikleri tamamlanınca atomik yayımlanır. Kota aşılırsa
 son geçerli liste korunur. Token korumalı `GET /api/ip-share` liste boyutlarını,
 eşleşmeleri ve son yenileme durumunu verir. Mod açıkken anahtar yoksa WAF
-başlangıçta hata verir; koruma sessizce devre dışı bırakılmaz.
+başlangıçta hata verir; koruma sessizce devre dışı bırakılmaz. `block` kipinde
+hem saldırgan hem güvenilir listelerin ilk eşitlemesi tamamlanmadan proxy
+trafik kabul etmez; eşitleme başarısızsa başlangıç durur.
 
 Varsayılan servis Go sürümündeki `https://api.yestefir.com` adresidir.
 `ip_share.api_url` özel HTTPS servisi veya yerel test için loopback

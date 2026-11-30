@@ -254,6 +254,27 @@ impl Lists {
         })
     }
 
+    pub async fn initialize_block_lists(&self) -> Result<(), std::io::Error> {
+        if self.mode != ShareMode::Block {
+            return Ok(());
+        }
+        let sync = async {
+            self.refresh("attackers", &self.attackers).await?;
+            self.refresh("trusted", &self.trusted).await
+        };
+        match tokio::time::timeout(Duration::from_secs(120), sync).await {
+            Ok(Ok(())) => {
+                self.last_ok.store(
+                    time::OffsetDateTime::now_utc().unix_timestamp() as u64,
+                    Relaxed,
+                );
+                Ok(())
+            }
+            Ok(Err(error)) => Err(std::io::Error::other(error)),
+            Err(_) => Err(std::io::Error::other("initial IP share sync timed out")),
+        }
+    }
+
     pub async fn run(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
         let mut tick = tokio::time::interval(self.interval);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

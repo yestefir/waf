@@ -140,6 +140,9 @@ async fn serve(
         info!(config = %path, "configuration and rules verified");
         return Ok(());
     }
+    if let Some(lists) = &shared_ips {
+        lists.initialize_block_lists().await?;
+    }
     let (database, mut database_writer) = database_options
         .map(|options| postgres::Database::start(options, &cfg.postgres))
         .unzip();

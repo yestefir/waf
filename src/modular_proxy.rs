@@ -724,6 +724,41 @@ impl Clients {
                 return Err(Status::unknown(format!("{id} not ready")));
             }
         }
+        if let Some(ip_share) = &ip_share {
+            let stop = host.context();
+            let deadline = Instant::now() + Duration::from_secs(120);
+            loop {
+                let status: Value = ip_share
+                    .call_with_timeout("ipshare.status", (), timeout)
+                    .await?;
+                if status["mode"].as_str() != Some("block") {
+                    break;
+                }
+                if status["enabled"].as_bool() != Some(true) {
+                    return Err(Status::failed_precondition(
+                        "ip-share block mode requires the list service and API key",
+                    ));
+                }
+                if status["pull"]["last_ok"]
+                    .as_u64()
+                    .is_some_and(|last_ok| last_ok > 0)
+                {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    return Err(Status::unavailable(
+                        "IP share block lists did not synchronize",
+                    ));
+                }
+                tokio::select! {
+                    biased;
+                    () = stop.cancelled() => {
+                        return Err(Status::unavailable("proxy stopping"));
+                    }
+                    () = tokio::time::sleep(Duration::from_millis(250)) => {}
+                }
+            }
+        }
         let settings: RuleSettings = rules
             .call_with_timeout("rules.settings", (), timeout)
             .await?;
