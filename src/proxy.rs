@@ -1272,9 +1272,34 @@ pub async fn handle(
         }
     }
     let limit = state.limits.request_inspection_bytes;
-    let structured = media.contains("json")
+    let declared_structured = media.contains("json")
         || media.contains("xml")
         || media == "application/x-www-form-urlencoded";
+    let mut json_candidate = false;
+    if inspect_body && !declared_structured && boundary.is_none() && !archive_body {
+        let inspection_deadline = tokio::time::Instant::now() + state.inspection_timeout;
+        let deadline = read_deadline.map_or(inspection_deadline, |at| at.min(inspection_deadline));
+        match tokio::time::timeout_at(deadline, upstream::buffer_body_prefix(incoming_body, 4096))
+            .await
+        {
+            Ok(Ok((prefix, replay, _))) => {
+                incoming_body = replay;
+                json_candidate = prefix
+                    .iter()
+                    .copied()
+                    .find(|byte| !byte.is_ascii_whitespace())
+                    .is_some_and(|byte| matches!(byte, b'{' | b'[' | b'"'))
+                    || (!prefix.is_empty() && prefix.iter().all(|byte| byte.is_ascii_whitespace()));
+            }
+            Ok(Err(_)) if body_limit_exceeded.load(std::sync::atomic::Ordering::Acquire) => {
+                return blocked(&audit, "limit", "body-too-large", body_too_large());
+            }
+            Ok(Err(_)) | Err(_) => {
+                return error(StatusCode::BAD_REQUEST, "could not read request body");
+            }
+        }
+    }
+    let structured = declared_structured || json_candidate;
     let requires_full_body_scan = if inspect_body {
         if let Some(clients) = modules {
             let stream_threshold = limit.min(clients.sample_bytes) as u64;

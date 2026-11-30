@@ -2763,7 +2763,12 @@ impl RuleSet {
 }
 
 pub fn inspectable_text<'a>(body: &'a [u8], media: &str) -> std::borrow::Cow<'a, str> {
-    if media.contains("json") {
+    let json_like = body
+        .iter()
+        .copied()
+        .find(|byte| !byte.is_ascii_whitespace())
+        .is_some_and(|byte| matches!(byte, b'{' | b'[' | b'"'));
+    if media.contains("json") || json_like {
         let normalized_json_seq;
         let json_body = if media.trim() == "application/json-seq" {
             normalized_json_seq = body
