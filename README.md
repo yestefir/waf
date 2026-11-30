@@ -14,7 +14,8 @@ cargo run --locked --release -- waf.yml
 `GET /__waf/health` WAF sürecinin çalıştığını, `GET /__waf/ready`
 ise etkin koruma RPC'lerinin, bakım durumunun ve hız sınırı kararlarının
 kullanılabilir olduğunu gösterir; yerel itibar koruması etkinse PostgreSQL
-sağlığını da denetler. `rules_dir` yolu
+sağlığını, challenge etkinse Redis challenge depolamasını da denetler.
+`rules_dir` yolu
 yapılandırma dosyasına göre çözülür. Örnek ayar, WAF ile gelen
 `rules/` dizinini kullanır. Kurallar başlangıçta derlenir. Geçersiz dosya,
 yinelenen kural adı veya derlenemeyen regex başlangıcı durdurur.

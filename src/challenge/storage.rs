@@ -20,6 +20,42 @@ impl Storage {
         matches!(self, Self::Direct(_))
     }
 
+    pub async fn ready(&self, context: Option<&CallContext>) -> bool {
+        match self {
+            Self::Direct(store) => tokio::time::timeout(Duration::from_millis(500), store.ping())
+                .await
+                .is_ok_and(|result| result.is_ok()),
+            Self::Module(client) => {
+                #[derive(Deserialize)]
+                struct Reply {
+                    ready: bool,
+                }
+                let result = match context {
+                    Some(context) => {
+                        client
+                            .call_with_context_timeout::<_, Reply>(
+                                context,
+                                "redis.status",
+                                (),
+                                Duration::from_millis(500),
+                            )
+                            .await
+                    }
+                    None => {
+                        client
+                            .call_with_timeout::<_, Reply>(
+                                "redis.status",
+                                (),
+                                Duration::from_millis(500),
+                            )
+                            .await
+                    }
+                };
+                result.is_ok_and(|reply| reply.ready)
+            }
+        }
+    }
+
     pub async fn get(&self, key: &str) -> Result<Option<String>, StorageError> {
         match self {
             Self::Direct(store) => Ok(store.get(key).await?),

@@ -738,6 +738,13 @@ impl Challenge {
         self.enabled_for_with_context(site, None).await
     }
 
+    pub async fn ready(&self, context: Option<&CallContext>) -> bool {
+        match &self.redis {
+            Some(redis) => redis.ready(context).await,
+            None => true,
+        }
+    }
+
     pub async fn enabled_for_with_context(
         &self,
         site: &str,

@@ -663,7 +663,11 @@ impl Service {
         payload_present: bool,
     ) -> Result<Value, Status> {
         match operation {
-            "challenge.status" => return Ok(self.challenge.stats()),
+            "challenge.status" => {
+                let mut status = self.challenge.stats();
+                status["ready"] = json!(self.challenge.ready(Some(context)).await);
+                return Ok(status);
+            }
             "challenge.sites" => {
                 let requested = decode_raw::<Option<Sites>>(
                     raw.as_ref(),

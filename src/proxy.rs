@@ -427,6 +427,14 @@ pub async fn ready(State(state): State<Arc<AppState>>) -> (StatusCode, &'static 
             "reputation service unavailable\n",
         );
     }
+    if let Some(challenge) = &state.challenge
+        && !challenge.ready(None).await
+    {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "challenge service unavailable\n",
+        );
+    }
     if state
         .maintenance
         .as_ref()
