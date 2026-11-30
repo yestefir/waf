@@ -40,12 +40,24 @@ pub fn is_globally_routable(address: IpAddr) -> bool {
                 && !ip.is_unspecified()
                 && !ip.is_multicast()
                 && segments[0] & 0xe000 == 0x2000
-                && !(segments[0] == 0x2001 && segments[1] < 0x0200)
+                && !(segments[0] == 0x2001
+                    && segments[1] < 0x0200
+                    && !globally_routable_2001(segments))
                 && !(segments[0] == 0x2001 && segments[1] == 0x0db8)
                 && segments[0] != 0x2002
                 && !(segments[0] == 0x3fff && segments[1] <= 0x0fff)
         }
     }
+}
+
+fn globally_routable_2001(segments: [u16; 8]) -> bool {
+    segments[0] == 0x2001
+        && ((segments[1] == 1
+            && segments[2..7].iter().all(|segment| *segment == 0)
+            && matches!(segments[7], 1..=3))
+            || segments[1] == 3
+            || (segments[1] == 4 && segments[2] == 0x0112)
+            || matches!(segments[1] & 0xfff0, 0x0020 | 0x0030))
 }
 
 pub fn rate_limit_key(ip: IpAddr) -> IpAddr {
