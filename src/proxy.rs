@@ -1226,7 +1226,7 @@ pub async fn handle(
         && body_present
         && (modules.is_some() || rules.has_request_body_rules(&scope) || media.contains("xml"));
     let mut boundary = None;
-    let mut gzip_body = false;
+    let mut content_encoding = None;
     let archive_body = matches!(
         media.as_str(),
         "application/zip" | "application/x-zip-compressed"
@@ -1259,13 +1259,14 @@ pub async fn handle(
             .get(header::CONTENT_ENCODING)
             .map(|value| String::from_utf8_lossy(value.as_bytes()).trim().to_owned())
             .unwrap_or_default();
-        if encoding.eq_ignore_ascii_case("gzip") {
-            gzip_body = true;
-        } else if !encoding.is_empty() && !encoding.eq_ignore_ascii_case("identity") {
-            return error(
-                StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                "encoded request bodies are not supported",
-            );
+        if !encoding.is_empty() && !encoding.eq_ignore_ascii_case("identity") {
+            content_encoding = crate::request_spool::ContentEncoding::parse(&encoding);
+            if content_encoding.is_none() {
+                return error(
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "encoded request bodies are not supported",
+                );
+            }
         }
         if media.starts_with("multipart/") {
             let Some(value) = content_type.and_then(body_inspect::multipart_boundary) else {
@@ -1364,11 +1365,11 @@ pub async fn handle(
     let request_inspection_memory = if inspect_body {
         let buffers_body = boundary.is_some()
             || archive_body
-            || gzip_body
+            || content_encoding.is_some()
             || requires_full_body_scan
             || content_length.is_some_and(|length| length <= body_scan_limit as u64)
             || (content_length.is_none() && structured);
-        let bytes = if gzip_body {
+        let bytes = if content_encoding.is_some() {
             body_scan_limit
         } else if buffers_body {
             content_length
@@ -1445,12 +1446,12 @@ pub async fn handle(
         }
     }
     let mut buffer_body = inspect_body
-        && !gzip_body
+        && content_encoding.is_none()
         && (complete_body_buffered
             || archive_body
             || content_length.map_or(structured, |length| length <= limit as u64)
             || multipart_buffered);
-    let mut stream_body = inspect_body && (gzip_body || !buffer_body);
+    let mut stream_body = inspect_body && (content_encoding.is_some() || !buffer_body);
     let mut _archive_probe_memory = None;
     if stream_body && boundary.is_none() && !archive_body {
         let inspection_deadline = tokio::time::Instant::now() + state.inspection_timeout;
@@ -1721,7 +1722,7 @@ pub async fn handle(
         let sample_limit = modules.map_or(256 * 1024, |clients| clients.sample_bytes);
         let inspection_deadline = tokio::time::Instant::now() + state.inspection_timeout;
         let deadline = read_deadline.map_or(inspection_deadline, |at| at.min(inspection_deadline));
-        if gzip_body {
+        if let Some(encoding) = content_encoding {
             let drain = async {
                 let mut input = scan_body.into_data_stream();
                 let mut received = 0u64;
@@ -1765,12 +1766,20 @@ pub async fn handle(
                 Ok(body) => body,
                 Err(_) => return request_spool_unavailable(&audit),
             };
-            let decoded = match tokio::time::timeout_at(
-                deadline,
-                crate::request_spool::decode_gzip(compressed, body_scan_limit),
-            )
-            .await
+            let decoder_memory = match state
+                .inspection_memory
+                .reserve(encoding.decoder_memory_bytes())
             {
+                Ok(permit) => permit,
+                Err(()) => return inspection_memory_unavailable(&audit),
+            };
+            let decoded_result = tokio::time::timeout_at(
+                deadline,
+                crate::request_spool::decode_body(compressed, encoding, body_scan_limit),
+            )
+            .await;
+            drop(decoder_memory);
+            let decoded = match decoded_result {
                 Ok(Ok(bytes)) => bytes,
                 Ok(Err(io_error)) if io_error.kind() == std::io::ErrorKind::FileTooLarge => {
                     return blocked(
@@ -1784,7 +1793,7 @@ pub async fn handle(
                     );
                 }
                 Ok(Err(_)) => {
-                    return error(StatusCode::BAD_REQUEST, "invalid gzip request body");
+                    return error(StatusCode::BAD_REQUEST, "invalid compressed request body");
                 }
                 Err(_) if upload => {
                     return error(StatusCode::GATEWAY_TIMEOUT, "upstream timed out");

@@ -73,8 +73,9 @@ devam eder. Bir istek ve yanıtı aynı kural sürümüyle değerlendirilir.
   uygulanmaz. JSON, XML ve URL kodlu formlar `request_inspection_bytes`
   bütçesi içinde tamamen denetlenir. Gzip kodlu gövdeler açılmış veri bütçesi
   içinde taranır ve temizse özgün sıkıştırılmış baytlar upstream'e aktarılır;
-  bozuk gzip 400, açılmış gövde bütçesini aşan içerik 413 alır. Deflate, Brotli
-  ve zstd gibi desteklenmeyen istek kodlamaları 415 alır.
+  bozuk gzip, deflate, Brotli veya zstd 400, açılmış gövde bütçesini aşan
+  içerik 413 alır. Bu kodlamaların dışındakiler 415 alır. Açıcı çalışma belleği
+  de süreç genelindeki inspection bellek kotasına dahildir.
 - İncelenen multipart gövdeleri upstream’e iletilmeden önce tamamen
   tamponlanır; alan adları, dosya adları ve metin alanları bu gövde sınırı
   içinde taranır. Bütçeyi aşan multipart gövdeleri 413 alır. Dosya baytları

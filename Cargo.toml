@@ -7,7 +7,7 @@ default-run = "waf"
 [dependencies]
 arc-swap = "1"
 axum = { version = "0.8", features = ["http1", "http2", "tokio"] }
-async-compression = { version = "0.4", features = ["tokio", "gzip"] }
+async-compression = { version = "0.4", features = ["brotli", "gzip", "tokio", "zlib", "zstd"] }
 base64 = "0.22"
 bytes = "1"
 futures-util = "0.3"

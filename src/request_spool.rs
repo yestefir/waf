@@ -92,6 +92,38 @@ pub(crate) struct Spool {
 
 pub(crate) type SharedSpool = Arc<Mutex<Spool>>;
 
+#[derive(Clone, Copy)]
+pub(crate) enum ContentEncoding {
+    Gzip,
+    Deflate,
+    Brotli,
+    Zstd,
+}
+
+impl ContentEncoding {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        if value.eq_ignore_ascii_case("gzip") || value.eq_ignore_ascii_case("x-gzip") {
+            Some(Self::Gzip)
+        } else if value.eq_ignore_ascii_case("deflate") {
+            Some(Self::Deflate)
+        } else if value.eq_ignore_ascii_case("br") {
+            Some(Self::Brotli)
+        } else if value.eq_ignore_ascii_case("zstd") {
+            Some(Self::Zstd)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn decoder_memory_bytes(self) -> usize {
+        match self {
+            Self::Gzip | Self::Deflate => 64 * 1024,
+            Self::Brotli => 16 * 1024 * 1024 + 64 * 1024,
+            Self::Zstd => 8 * 1024 * 1024 + 64 * 1024,
+        }
+    }
+}
+
 pub(crate) fn writer(
     body: Body,
     budget: &Budget,
@@ -157,15 +189,50 @@ pub(crate) async fn reader(spool: SharedSpool) -> io::Result<Body> {
     Ok(Body::from_stream(stream))
 }
 
-pub(crate) async fn decode_gzip(body: Body, limit: usize) -> io::Result<Bytes> {
+pub(crate) async fn decode_body(
+    body: Body,
+    encoding: ContentEncoding,
+    limit: usize,
+) -> io::Result<Bytes> {
     let input = body.into_data_stream().map_err(io::Error::other);
     let reader = tokio_util::io::StreamReader::new(input);
-    let mut decoder = async_compression::tokio::bufread::GzipDecoder::new(BufReader::new(reader));
-    decoder.multiple_members(true);
+    match encoding {
+        ContentEncoding::Gzip => {
+            let mut decoder =
+                async_compression::tokio::bufread::GzipDecoder::new(BufReader::new(reader));
+            decoder.multiple_members(true);
+            read_decoded(&mut decoder, limit).await
+        }
+        ContentEncoding::Deflate => {
+            let mut decoder =
+                async_compression::tokio::bufread::ZlibDecoder::new(BufReader::new(reader));
+            decoder.multiple_members(true);
+            read_decoded(&mut decoder, limit).await
+        }
+        ContentEncoding::Brotli => {
+            let mut decoder =
+                async_compression::tokio::bufread::BrotliDecoder::new(BufReader::new(reader));
+            decoder.multiple_members(true);
+            read_decoded(&mut decoder, limit).await
+        }
+        ContentEncoding::Zstd => {
+            let mut decoder = async_compression::tokio::bufread::ZstdDecoder::new_for_http(
+                BufReader::new(reader),
+            );
+            decoder.multiple_members(true);
+            read_decoded(&mut decoder, limit).await
+        }
+    }
+}
+
+async fn read_decoded<R>(reader: &mut R, limit: usize) -> io::Result<Bytes>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
     let mut decoded = bytes::BytesMut::with_capacity(limit);
     let mut chunk = [0; 64 * 1024];
     loop {
-        let read = tokio::io::AsyncReadExt::read(&mut decoder, &mut chunk).await?;
+        let read = tokio::io::AsyncReadExt::read(reader, &mut chunk).await?;
         if read == 0 {
             return Ok(decoded.freeze());
         }
