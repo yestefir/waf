@@ -1516,4 +1516,92 @@ mod tests {
             assert_eq!(first.get(key).await.unwrap(), None);
         }
     }
+
+    #[tokio::test]
+    #[ignore = "requires a writable Redis endpoint in WAF_TEST_REDIS_URL"]
+    async fn adaptive_state_is_shared_bounded_and_evaluates_atomically() {
+        let endpoint = std::env::var("WAF_TEST_REDIS_URL").expect("set WAF_TEST_REDIS_URL");
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let namespace = format!("waf-adaptive-test:{}:{stamp}:", std::process::id());
+        let first = Store::new(&endpoint, &namespace, Duration::from_secs(2)).unwrap();
+        let second = Store::new(&endpoint, &namespace, Duration::from_secs(2)).unwrap();
+        let context = CallContext::with_timeout(Duration::from_secs(60));
+
+        assert_eq!(
+            first
+                .adaptive_observe_with_context("shared", 100, 20, true, Some("192.0.2.1"), &context)
+                .await
+                .unwrap(),
+            (1, 1, 1)
+        );
+        assert_eq!(
+            second
+                .adaptive_observe_with_context(
+                    "shared",
+                    100,
+                    20,
+                    false,
+                    Some("192.0.2.1"),
+                    &context
+                )
+                .await
+                .unwrap(),
+            (2, 1, 1)
+        );
+        assert_eq!(
+            first
+                .adaptive_snapshot_with_context("shared", 100, 20, &context)
+                .await
+                .unwrap(),
+            (2, 1, 1)
+        );
+
+        let evaluation = second
+            .adaptive_evaluate_with_context(
+                "shared",
+                100,
+                20,
+                1,
+                [1, 3, 5],
+                [1, 10, 20],
+                [0.9, 0.95, 0.99],
+                [100.0, 100.0, 100.0],
+                10_000.0,
+                &context,
+            )
+            .await
+            .unwrap();
+        assert_eq!((evaluation.0, evaluation.1, evaluation.2), (2, 1, 1));
+        assert_eq!(evaluation.5, 1);
+
+        for index in 1..=1_025 {
+            let ip = format!("2001:db8::{index:x}");
+            first
+                .adaptive_observe_with_context("bounded", 200, 20, true, Some(&ip), &context)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            second
+                .adaptive_snapshot_with_context("bounded", 200, 20, &context)
+                .await
+                .unwrap(),
+            (1_025, 1_025, 1_024)
+        );
+
+        first
+            .adaptive_observe_with_context("rolling", 300, 1, true, Some("192.0.2.2"), &context)
+            .await
+            .unwrap();
+        assert_eq!(
+            second
+                .adaptive_snapshot_with_context("rolling", 301, 1, &context)
+                .await
+                .unwrap(),
+            (0, 0, 0)
+        );
+    }
 }
