@@ -42,6 +42,15 @@ impl RuleSnapshot {
         self.sites.get(name).unwrap_or(&self.core)
     }
 
+    fn rule_count(&self) -> usize {
+        self.core.inspection_rule_count()
+            + self
+                .sites
+                .values()
+                .map(RuleSet::inspection_rule_count)
+                .sum::<usize>()
+    }
+
     fn stored(&self) -> StoredRules {
         StoredRules {
             directory: self.directory.clone(),
@@ -79,6 +88,7 @@ impl RuleSnapshot {
 pub struct RuleBank {
     core: Option<PathBuf>,
     overlays: BTreeMap<String, PathBuf>,
+    allow_empty: bool,
     categories: HashMap<String, bool>,
     source_digest: RwLock<String>,
     active: ArcSwap<RuleSnapshot>,
@@ -117,9 +127,13 @@ impl RuleBank {
             .collect();
         let sources = RuleSources::read(core.as_deref(), &overlays)?;
         let snapshot = sources.compile(core.as_deref(), &overlays)?;
+        if !cfg.allow_empty_rules && snapshot.rule_count() == 0 {
+            return Err("no request or response rules loaded; set allow_empty_rules: true to run without them".into());
+        }
         Ok(Self {
             core,
             overlays,
+            allow_empty: cfg.allow_empty_rules,
             categories: cfg.rules.clone(),
             source_digest: RwLock::new(snapshot.digest.clone()),
             active: ArcSwap::from_pointee(snapshot),
@@ -182,6 +196,9 @@ impl RuleBank {
             return Ok(None);
         }
         let candidate = sources.compile(self.core.as_deref(), &self.overlays)?;
+        if !self.allow_empty && candidate.rule_count() == 0 {
+            return Err("rule reload would remove all request and response rules".into());
+        }
         *self
             .source_digest
             .write()

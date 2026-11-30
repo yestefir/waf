@@ -12,6 +12,7 @@ sites:
     #     strip_prefix: /proxy
 
 rules_dir: rules
+allow_empty_rules: false
 rule_reload_interval_seconds: 30
 mode: block
 rules: {}

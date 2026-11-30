@@ -2303,6 +2303,10 @@ impl RuleSet {
         (self.requests.len(), self.responses.len())
     }
 
+    pub fn inspection_rule_count(&self) -> usize {
+        self.requests.len() + self.responses.len()
+    }
+
     pub fn extend(
         &mut self,
         files: &[(PathBuf, Vec<u8>)],

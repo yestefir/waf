@@ -1,7 +1,8 @@
 # WAF Rust
 
-Go sürümünün davranış referansı `../waf-old` dizinidir. Bu Rust sürümü HTTP
-isteklerini site ve host bazında yönlendirir ve seçilen upstream'e aktarır.
+Rust WAF, HTTP isteklerini site ve host bazında yönlendirirken saldırı trafiği,
+kötüye kullanım ve kaynak tüketimine karşı genel koruma sağlar. `../waf-old`
+mevcut yetenekleri anlamak için tarihsel bir referanstır.
 
 ```powershell
 Copy-Item waf.yml.example waf.yml
@@ -12,14 +13,15 @@ cargo run --locked --release -- waf.yml
 `--check` yapılandırmayı ve kural dosyalarını dinleyici açmadan doğrular.
 `GET /__waf/health` WAF sürecinin çalıştığını, `GET /__waf/ready`
 ise varsa Redis hız sınırı kararının alınabildiğini gösterir. `rules_dir` yolu
-yapılandırma dosyasına göre çözülür. Örnek ayar, Go sürümünden alınan
+yapılandırma dosyasına göre çözülür. Örnek ayar, WAF ile gelen
 `rules/` dizinini kullanır. Kurallar başlangıçta derlenir. Geçersiz dosya,
 yinelenen kural adı veya derlenemeyen regex başlangıcı durdurur.
 Siteye `rules_overlay_dir` verilirse o site ek kurallar yükler. Overlay
 dosyaları `disable: [kural-adı]` ile kural kapatabilir. Yinelenen kural adı ve
 `disable` içindeki bilinmeyen ad geçersizdir. Overlay yolları da ayar
-dosyasına görelidir. Her iki kaynak da belirtilmezse YAML kural denetimi
-devre dışıdır.
+dosyasına görelidir. Varsayılan olarak en az bir kural yüklenmesi gerekir;
+boş kural setiyle bilinçli çalıştırma için `allow_empty_rules: true` ayarlayın.
+Bu ayar kapalıyken reload tüm kuralları silerse son geçerli set korunur.
 
 `rule_reload_interval_seconds` varsayılan olarak 30 saniyedir ve sıfırla
 kapatılır. Değişen dosyalar tüm siteler için doğrulanır ve yeni set tek
@@ -119,8 +121,9 @@ devam eder. Bir istek ve yanıtı aynı kural sürümüyle değerlendirilir.
   İncelenebilir türdeki
   yanıtlarda desteklenmeyen kodlama block kipinde 502 alır; monitor kipinde
   olay kaydedilip aktarılır. İkili yanıtlar içerik türünden dolayı taranmaz.
-  Varsayılan olarak yanıt taraması yol ile atlanmaz. Reqwest gzip yanıtlarını
-  çözer ve açılmış gövdeyi yukarıdaki sınırda tarar. Modüler rule-engine yanıt örneği
+  Varsayılan olarak yanıt taraması yol ile atlanmaz. Reqwest gzip, Brotli,
+  zstd ve deflate yanıtlarını çözer; açılmış gövdeyi yukarıdaki sınırda tarar.
+  Modüler rule-engine yanıt örneği
   sınırı aşılır ve eşleşme genişliği bilinmiyorsa/uzunsa yanıt `502` ile reddedilir.
   Birden fazla `Content-Type` başlığı olan yanıt block kipinde `502` ile
   reddedilir; monitor kipinde olay kaydedilir ve belirsiz tür nedeniyle gövde taranmaz.

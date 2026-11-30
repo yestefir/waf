@@ -18,6 +18,8 @@ use crate::{
 pub struct Config {
     pub sites: Vec<Site>,
     pub rules_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub allow_empty_rules: bool,
     #[serde(default = "default_rule_reload_interval")]
     pub rule_reload_interval_seconds: u64,
     #[serde(default)]
