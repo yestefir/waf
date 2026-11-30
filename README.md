@@ -160,10 +160,11 @@ Göreli yollar yapılandırma dosyasının dizininden çözülür. `--check` ser
 ve anahtarın yüklenebildiğini ve eşleştiğini doğrular. WAF HTTP/2 ve HTTP/1.1
 duyurur. WebSocket tüneli HTTP/1.1 Upgrade kullanır.
 
-`limits.max_connections` her proxy dinleyicisindeki açık bağlantı sayısını
-sınırlar; varsayılanı 2048'dir. Dolu dinleyici yeni bağlantı kabul etmez.
-`limits.max_concurrent_requests` dinleyici başına çalışan istek ve yanıt
-sayısını da sınırlar; kapasite dolduğunda yeni istek 503 ve `Retry-After` alır.
+`limits.max_connections` tüm WAF dinleyicilerindeki açık bağlantıların toplamını
+sınırlar; varsayılanı 2048'dir. Bütçe dolduğunda dinleyiciler yeni bağlantı
+kabul etmez. `limits.max_concurrent_requests` tüm dinleyicilerde çalışan istek
+ve yanıtların toplamını sınırlar; kapasite dolduğunda yeni istek 503 ve
+`Retry-After` alır.
 Gövde ve yanıt incelemeleri süreç genelinde `limits.max_inspection_memory_bytes`
 kotası paylaşır; varsayılan 64 MiB'dir ve kapasite dolduğunda tarama 503 alır.
 Akış gövdelerini upstream öncesi taramak için kullanılan geçici dosyalar

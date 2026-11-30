@@ -402,6 +402,7 @@ impl Service {
             };
             if expiry.is_some_and(|expiry| expiry < now) {
                 bans.bans.remove(ip);
+                bans.validated_at.remove(ip);
                 return false;
             }
             if bans

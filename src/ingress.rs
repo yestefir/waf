@@ -48,8 +48,8 @@ pub struct ConnectionPolicy {
     header_timeout: Option<Duration>,
     idle_timeout: Option<Duration>,
     write_timeout: Option<Duration>,
-    max_connections: usize,
-    max_concurrent_requests: usize,
+    connection_permits: Arc<tokio::sync::Semaphore>,
+    request_permits: Arc<tokio::sync::Semaphore>,
     max_header_bytes: u32,
 }
 
@@ -65,8 +65,10 @@ impl ConnectionPolicy {
             header_timeout,
             idle_timeout: idle_timeout.or_else(|| duration(cfg.timeouts.idle_seconds)),
             write_timeout: duration(cfg.timeouts.write_seconds),
-            max_connections: cfg.limits.max_connections,
-            max_concurrent_requests: cfg.limits.max_concurrent_requests,
+            connection_permits: Arc::new(tokio::sync::Semaphore::new(cfg.limits.max_connections)),
+            request_permits: Arc::new(tokio::sync::Semaphore::new(
+                cfg.limits.max_concurrent_requests,
+            )),
             max_header_bytes: u32::try_from(cfg.limits.max_header_bytes).unwrap_or(u32::MAX),
         }
     }
@@ -93,8 +95,8 @@ pub async fn serve(
         .max_header_list_size(policy.max_header_bytes);
     let builder = Arc::new(builder);
     let connections = TaskTracker::new();
-    let connection_permits = Arc::new(tokio::sync::Semaphore::new(policy.max_connections));
-    let request_permits = Arc::new(tokio::sync::Semaphore::new(policy.max_concurrent_requests));
+    let connection_permits = policy.connection_permits.clone();
+    let request_permits = policy.request_permits.clone();
     loop {
         let permit = tokio::select! {
             biased;

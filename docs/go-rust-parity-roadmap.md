@@ -6,7 +6,7 @@
 
 1. **İstek gövdesi kapsamı:** Multipart, ZIP ve akış gövdeleri upstream öncesi taranıyor; JSON, Content-Type eksik veya yanlış olsa da başlangıç imzasından tanınıp inceleme bütçesi içinde tamamen taranıyor (`4a97b36`). Gzip, deflate, Brotli ve zstd gövdeleri ham baytları koruyarak açılmış veri bütçesi içinde taranıyor. Diğer istek kodlamaları `415` alıyor.
 2. **Bağımlılık hata davranışı:** Modüler readiness etkin ip-share/identity RPC'lerini, strict identity için GeoIP/PostgreSQL'i ve challenge için Redis'i denetliyor; yerel itibar cache miss'lerinde PostgreSQL sonucu doğrulanıyor ve DB hatası engelleme kararı üretiyor. GeoIP servis hataları artık `identity.dependency_errors` politikasına aktarılıyor ve kısa aralıklı aktif probe ile ölçülüyor. Yerel itibar DB'si hazır değilse proxy readiness 503 dönüyor. Engelleme kipindeki paylaşılan IP listeleri, 120 saniyelik yenileme sınırı ve iki çekme aralığı aşıldığında trafiği fail-closed tutuyor. Redis/PostgreSQL/DNS kesinti-gecikme davranışlarını deployment koşullarında doğrulama hâlâ açık.
-3. **Kural kapsamı ve işletilebilirlik:** SSRF private/metadata hedefleri request body’lerinde de taranıyor; kısa, oktal/hex private ve loopback IPv4, mapped/expanded loopback IPv6 biçimleri kapsanıyor. Etkin site kural sayıları ve boş etkin kural kümesine karşı başlangıç/reload koruması mevcut. Sonraki iyileştirmeler genel koruma etkisi ve yanlış pozitif ölçümüyle seçilmeli; yalnızca Go davranış eşitliği için iş açılmamalı.
+3. **Kaynak sınırları ve işletilebilirlik:** SSRF private/metadata hedefleri request body’lerinde de taranıyor; kısa, oktal/hex private ve loopback IPv4, mapped/expanded loopback IPv6 biçimleri kapsanıyor. Site kural sayıları ve boş etkin kural kümesine karşı başlangıç/reload koruması mevcut. Listener bağlantı/istek kotaları artık süreç genelinde paylaşılıyor; modüler reputation cache süresi dolan IP'lerin doğrulama kayıtlarını da siliyor. Sonraki iyileştirmeler genel koruma etkisi ve yanlış pozitif ölçümüyle seçilmeli; yalnızca Go davranış eşitliği için iş açılmamalı.
 
 ## Modül sırası ve durumu
 
@@ -261,6 +261,6 @@
 - Upstream'e yeniden çerçevelemeden önce yinelenen Content-Length ve Content-Length/Transfer-Encoding çakışmaları reddediliyor.
 - Response kuralı etkin ve upstream yanıtı kodlanmışsa block kipinde içerik incelemeden geçirilmez; monitor kipinde atlanan tarama kaydedilir.
 - CONNECT tüneli, TRACE/TRACK yöntemleri ve origin’in WAF denetlediği hedefi değiştirebilecek method/path override başlıkları varsayılan olarak engellenir; monitor kipinde olay kaydedilir.
-- Proxy ingress, bağlantı ve çalışan istek/yanıt sayılarını dinleyici başına sınırlar; idle timeout ilk isteği bekleyen HTTP/2 bağlantılarını da kapsar.
+- Proxy ingress, bağlantı ve çalışan istek/yanıt sayılarını süreç genelinde sınırlar; idle timeout ilk isteği bekleyen HTTP/2 bağlantılarını da kapsar.
 - Path allowlist ve shield korumaları çift decode ile farklı route’a dönüşebilecek iç içe yüzde kodlamalarını ve traversal yollarını reddeder.
 - Gövde regex'lerinin azami eşleşme genişliği hesaplanır; uzun/sınırsız veya modülde bilinmeyen genişlik tek örnek olarak taranır, inceleme bütçesini aşan gövde reddedilir ve modül rule snapshot değişimi pencere taramasını fail-closed durdurur.
