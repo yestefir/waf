@@ -30,6 +30,9 @@ struct Request {
     expected: Option<String>,
     delta: i64,
     ttl_ms: i64,
+    rate: f64,
+    burst: f64,
+    ban_seconds: u64,
 }
 
 impl<'de> Deserialize<'de> for Request {
@@ -70,6 +73,12 @@ impl<'de> Deserialize<'de> for Request {
                         decode_i64(map.next_value()?, &mut request.delta)?;
                     } else if waf::module::go_json_field_eq(&key, "ttl_ms") {
                         decode_i64(map.next_value()?, &mut request.ttl_ms)?;
+                    } else if waf::module::go_json_field_eq(&key, "rate") {
+                        decode_f64(map.next_value()?, &mut request.rate)?;
+                    } else if waf::module::go_json_field_eq(&key, "burst") {
+                        decode_f64(map.next_value()?, &mut request.burst)?;
+                    } else if waf::module::go_json_field_eq(&key, "ban_seconds") {
+                        decode_u64(map.next_value()?, &mut request.ban_seconds)?;
                     } else {
                         map.next_value::<IgnoredAny>()?;
                     }
@@ -110,11 +119,32 @@ where
     Ok(())
 }
 
-const OPERATIONS: [&str; 6] = [
+fn decode_f64<E>(raw: Box<serde_json::value::RawValue>, value: &mut f64) -> Result<(), E>
+where
+    E: serde::de::Error,
+{
+    if raw.get().trim() != "null" {
+        *value = serde_json::from_str(raw.get()).map_err(E::custom)?;
+    }
+    Ok(())
+}
+
+fn decode_u64<E>(raw: Box<serde_json::value::RawValue>, value: &mut u64) -> Result<(), E>
+where
+    E: serde::de::Error,
+{
+    if raw.get().trim() != "null" {
+        *value = serde_json::from_str(raw.get()).map_err(E::custom)?;
+    }
+    Ok(())
+}
+
+const OPERATIONS: [&str; 7] = [
     "redis.get",
     "redis.set",
     "redis.delete",
     "redis.increment",
+    "redis.quota.take",
     "redis.compare-set",
     "redis.status",
 ];
@@ -126,6 +156,8 @@ fn status(error: Error) -> Status {
             "Redis state TTL must be 1ms..30d" => "TTL must be 1ms..30d",
             "Redis state value exceeds 256 KiB" => "value too large",
             "Redis counter delta must be 0..1000000" => "counter delta must be 0..1000000",
+            "invalid Redis quota" => "invalid quota rate, burst, or ban duration",
+            "Redis quota window exceeds maximum TTL" => "quota window exceeds maximum TTL",
             message => message,
         }),
         Error::ContextCancelled => Status::cancelled("context canceled"),
@@ -194,6 +226,19 @@ async fn dispatch(
                 .await
                 .map_err(|error| status_with_context(error, &context))?;
             Ok(json!({"value": value}))
+        }
+        "redis.quota.take" => {
+            let (allowed, retry_after_ms) = store
+                .take_quota_with_context(
+                    key,
+                    request.rate,
+                    request.burst,
+                    request.ban_seconds,
+                    &context,
+                )
+                .await
+                .map_err(|error| status_with_context(error, &context))?;
+            Ok(json!({"allowed": allowed, "retry_after_ms": retry_after_ms}))
         }
         "redis.compare-set" => {
             let updated = store

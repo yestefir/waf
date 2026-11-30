@@ -316,6 +316,10 @@ eşleştirmesi için proxy’den rate-limit servisine aktarılır; bu seçim
 kimlik doğrulama veya erişim kontrolü yerine geçmez. Redis modülü bağlıysa
 `redis_on_failure: unavailable` varsayılanı kota isteğini 503 ile kapatır;
 `local` seçeneği yerel kotaya geçer. Redis modülü yoksa yerel kota kullanılır.
+Paylaşımlı kota Redis sunucu saati ve atomik token bucket ile tutulur; sabit
+pencere geçişlerinde kota iki katına çıkmaz. `ban_seconds` tüm replikalarda
+uygulanır ve 429 yanıtındaki `Retry-After` ban ile token dolum süresinin
+uzun olanını gösterir.
 
 ### Yönetim API’si
 
@@ -676,7 +680,7 @@ başvurulan tarihsel bir kaynaktır; geliştirme hedefi birebir eşitlik değild
 | 1 | **İstemci IP’si.** Güvenilir proxy ve Cloudflare önceliği, birden çok forwarding alanı, hatalı zincir, IPv6 ve eşin güven sınırı. IP filtresi, kota ve upstream aynı adresi kullanır. | Tamamlandı |
 | 2 | **Proxy uyumluluğu.** Siteye özel `allowed_paths`, WebSocket route/upstream ve prefix davranışı, giriş TLS’i, bağlantı havuzu, okuma/yazma ve yükleme zaman aşımı. Kabulde SSE/WebSocket ve yükleme akışlarıyla eşzamanlılık sınırı korunur. | Uygulandı. Havuz, HTTP/1.1 boşta bekleme ve yazma davranışı farkları yukarıda belgeli. |
 | 3 | **Rota, kural ve gövde politikaları.** Private/shielded/static/no-inspect sınıfları, monitor/block, kategori ve hedef istisnaları, Next.js, site kural ekleri, geçersiz değişiklikte önceki seti koruyan canlı yenileme, JSON ve multipart akış denetimi. Kabulde erken upstream yanıtı, gövde sınırında bölünen metin ve büyük dosya belleği sınanır. | Monitor/block, istisnalar, no-inspect, site kural ekleri, canlı yenileme, Next.js, shield başlık denetimi, gövde, multipart ve doğrudan yüklenen ZIP taraması, JS/CSS/RSC yanıt taraması, SSE/NDJSON/JSON-seq kayıt taraması uygulandı. Clearance sürekli challenge politikasında shield erişimine bağlandı. Private/static sınıflarının kalan kullanım yerleri incelenecek. |
-| 4 | **Hız sınırı uyumluluğu.** Path/metot/başlık profilleri, statik okuma kotası, kademeli ban ve ban görünümü. Redis ve bellek kotaları ile belgelenen kesinti politikası iki replikada doğrulanır. | Monolitik ve modüler rate-limit servislerinde profiller ve statik kota; monolitik serviste kademeli ban; iki serviste yapılandırılabilir Redis kesinti politikası uygulandı. İki replika kabul doğrulaması açık. |
+| 4 | **Hız sınırı ve kötüye kullanım koruması.** Path/metot/başlık profilleri, statik okuma kotası, paylaşımlı atomik kota, kademeli ban ve ban görünümü. Redis ve bellek kotaları ile belgelenen kesinti politikası iki replikada doğrulanır. | Monolitik ve modüler servislerde profiller ve statik kota; monolitikte kademeli ban; modüler Redis kotasında atomik token bucket ve iki serviste yapılandırılabilir kesinti politikası uygulandı. İki replika kabul doğrulaması açık. |
 | 5 | **Olaylar ve kalıcı durum.** Olay/audit şeması, PostgreSQL migrasyonları, saklama ve geçmiş sorguları, Redis durum sözleşmeleri, readiness ve Prometheus. Kabulde gerçek veritabanı, yeniden başlatma ve iki replika üzerinde olay görünürlüğü doğrulanır. | Olaylar, JSONL, PostgreSQL geçmişi ve saklama, paylaşılan sayaçlar, kalıcı kural sürümü, Redis durum deposu, bağımlılık readiness’i ve Prometheus uygulandı. |
 | 6 | **Güven ve ziyaretçi kimliği.** IP itibarı ve otomatik/manuel ban, paylaşılan IP listeleri, doğrulanmış crawler, GeoIP, imzalı istemci beyanı ve doğrulama callback’i. Kabulde sahte kimlik reddi ve kesinti sonrası tutarlılık doğrulanır. | PostgreSQL banları, paylaşılan listeler, yerel ban/olay geçmişi kanıtı, crawler doğrulaması, GeoIP, modüler ip-filter ülke engeli, imzalı başlık, ilk görülme kaydı, kimlik callback’i ve kimlik veya temiz ziyaretçi geçmişine dayanan challenge muafiyeti eklendi. |
 | 7 | **Bakım, challenge ve adaptif savunma.** Harici sayfalar, bakım erişim akışı, proof/clearance, Redis nonce ve güven durumu, kalıcı ziyaretçi geçmişi. Kabulde tekrar kullanımın reddi, replika değişimi ve yetkisiz/izinli oturum davranışı sınanır. | Bakım erişimi, siteye özel politika, proof/clearance, paylaşılan tekrar denetimi, adaptif seviyeler, kalıcı ziyaretçi geçmişi, istemci riskine göre proof seçimi ve paylaşılan crawler kotaları eklendi. |
@@ -725,13 +729,14 @@ başlatmada SDK, `config.yml` yoksa şablonu kopyalar.
   modülün verdiği eşzamanlı istek kotasını uygular.
 - `ipfilter.inspect` IP ve CIDR listelerini, User-Agent desenlerini ve
   boş User-Agent politikasını değerlendirir. İzin listesinin önceliği vardır.
-- `rate-limit` site ve istemci IP’si başına kota uygular. `redis` etkinse Go
-  ile aynı paylaşımlı sayaçları kullanır. Redis çağrısı başarısız olduğunda
-  yerel kota devrede kalır ve `rate-limit.status` hataları sayar.
-- `redis` anahtar okuma, yazma, silme, TTL’li atomik sayaç ve koşullu yazma
-  RPC’lerini sağlar. TCP bağlantısını `WAF_REDIS_URL` ortam değişkeninden
-  alır. Aynı kotayı paylaşacak replikalarda Redis adresi, namespace ve kota
-  ayarları aynı olmalıdır.
+- `rate-limit` site ve istemci IP’si başına kota uygular. `redis` etkinse
+  replikalar arasında atomik token bucket kullanır. Redis çağrısı başarısız
+  olduğunda yapılandırılmış kesinti politikası uygulanır ve
+  `rate-limit.status` hataları sayar.
+- `redis` anahtar okuma, yazma, silme, TTL’li atomik sayaç, koşullu yazma ve
+  token bucket kota RPC’lerini sağlar. TCP bağlantısını `WAF_REDIS_URL`
+  ortam değişkeninden alır. Aynı kotayı paylaşacak replikalarda Redis adresi,
+  namespace ve kota ayarları aynı olmalıdır.
 - `rule-engine` istek metadatasını ve sınırlı istek/yanıt gövde örneklerini
   denetler. Modülün `rules_dir` ayarı kendi dizinine göredir.
   `max_inspect_bytes` 32 KiB ile 256 KiB arasında olmalıdır; alt sınır küçük

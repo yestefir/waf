@@ -103,6 +103,7 @@ struct State {
     increment: Script,
     compare_set: Script,
     rate_limit: Script,
+    quota: Script,
 }
 
 struct ConnectionSlot {
@@ -429,6 +430,7 @@ impl Store {
                 increment: Script::new(INCREMENT),
                 compare_set: Script::new(COMPARE_SET),
                 rate_limit: Script::new(include_str!("rate_limit.lua")),
+                quota: Script::new(include_str!("rate_quota.lua")),
             }),
         })
     }
@@ -626,6 +628,37 @@ impl Store {
             .arg(60_000);
         let (retry, _, _, _): (u64, u64, bool, u64) = self.invoke(&call).await?;
         Ok(retry == 0)
+    }
+
+    pub async fn take_quota_with_context(
+        &self,
+        key: &str,
+        rate: f64,
+        burst: f64,
+        ban_seconds: u64,
+        context: &CallContext,
+    ) -> Result<(bool, u64), Error> {
+        if !rate.is_finite()
+            || rate <= 0.0
+            || !burst.is_finite()
+            || burst < 1.0
+            || burst.ceil() >= i64::MAX as f64
+            || !(1..=86_400).contains(&ban_seconds)
+        {
+            return Err(Error::Invalid("invalid Redis quota"));
+        }
+        let window_ms = (burst / rate).ceil().max(1.0) * 2000.0;
+        if !window_ms.is_finite() || window_ms > MAX_TTL.as_millis() as f64 {
+            return Err(Error::Invalid("Redis quota window exceeds maximum TTL"));
+        }
+        let ttl_ms = (window_ms as u64).max(ban_seconds * 2000);
+        let mut call = self.state.quota.prepare_invoke();
+        call.key(self.key(&format!("quota:v1:{key}"))?)
+            .arg(rate)
+            .arg(burst)
+            .arg(ban_seconds * 1000)
+            .arg(ttl_ms);
+        self.invoke_with_context(&call, Some(context)).await
     }
 
     fn key(&self, key: &str) -> Result<String, Error> {
