@@ -248,17 +248,19 @@ jobs:
             sleep 1
           done
           test "$redis_healthy" = true
-          recovered_status=""
-          for attempt in {1..10}; do
-            recovered_status=$(docker exec "${replicas[0]}" curl --silent --show-error \
-              --connect-timeout 2 --max-time 5 --output /dev/null --write-out '%{http_code}' \
-              -H 'Host: example.test' -H 'X-Forwarded-For: 198.51.100.123' \
-              http://127.0.0.1:8080/replica-limit)
-            [[ "$recovered_status" == 429 ]] && break
-            sleep 1
+          for replica in "${replicas[@]}"; do
+            recovered_status=""
+            for attempt in {1..10}; do
+              recovered_status=$(docker exec "$replica" curl --silent --show-error \
+                --connect-timeout 2 --max-time 5 --output /dev/null --write-out '%{http_code}' \
+                -H 'Host: example.test' -H 'X-Forwarded-For: 198.51.100.123' \
+                http://127.0.0.1:8080/replica-limit)
+              [[ "$recovered_status" == 429 ]] && break
+              sleep 1
+            done
+            printf 'Redis recovery response status: replica=%s status=%s\n' "$replica" "$recovered_status"
+            test "$recovered_status" = 429
           done
-          printf 'Redis recovery response status: %s\n' "$recovered_status"
-          test "$recovered_status" = 429
           ingress_ready=""
           for attempt in {1..10}; do
             ingress_ready=$(curl --silent --show-error --max-time 5 \
