@@ -182,10 +182,7 @@ impl Lists {
         let raw_key = std::env::var("WAF_SERVICE_API_KEY").unwrap_or_default();
         let raw_key = raw_key.trim();
         if raw_key.is_empty() {
-            if cfg.push.enabled {
-                return Err("ip_share.push.enabled requires WAF_SERVICE_API_KEY".into());
-            }
-            return Ok(None);
+            return Err("ip_share.mode requires WAF_SERVICE_API_KEY".into());
         }
         let base = Url::parse(&cfg.api_url).map_err(|_| "invalid ip_share.api_url")?;
         if base.host().is_none()
