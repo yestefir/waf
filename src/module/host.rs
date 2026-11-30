@@ -30,8 +30,8 @@ use tonic::{
 
 use super::{
     Bootstrap, CallContext, CancelCallContextOnDrop, Client, Configuration, Envelope, Event,
-    MAX_MESSAGE, Manifest, ModuleStatus, PROTOCOL_VERSION, Peer, bearer, compatible,
-    go_json_to_raw_value, go_json_to_vec, local_address, resources,
+    MAX_CONCURRENT_CALLS_PER_CONNECTION, MAX_MESSAGE, Manifest, ModuleStatus, PROTOCOL_VERSION,
+    Peer, bearer, compatible, go_json_to_raw_value, go_json_to_vec, local_address, resources,
     wire::runtime_server::{Runtime, RuntimeServer},
 };
 
@@ -708,6 +708,8 @@ impl Host {
             .max_encoding_message_size(MAX_MESSAGE);
         let mut server = Box::pin(
             Server::builder()
+                .concurrency_limit_per_connection(MAX_CONCURRENT_CALLS_PER_CONNECTION)
+                .load_shed(true)
                 .add_service(InterceptedService::new(service, authenticate))
                 .serve_with_incoming(TcpListenerStream::new(listener)),
         );

@@ -93,6 +93,7 @@ mod wire {
 
 pub const PROTOCOL_VERSION: i64 = 1;
 pub const MAX_MESSAGE: usize = 1 << 20;
+pub const MAX_CONCURRENT_CALLS_PER_CONNECTION: usize = 64;
 
 pub fn deserialize_go_string_vec<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
 where
