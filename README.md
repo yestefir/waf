@@ -47,6 +47,8 @@ devam eder. Bir istek ve yanıtı aynı kural sürümüyle değerlendirilir.
   doğrudan eşlerde tek ve geçerli bir `CF-Connecting-IP` değeri önceliklidir;
   yinelenen değerler kullanılmaz. Güvenilir ara proxy
   bu başlığı ancak güvenilmeyen istemci adresi zincirden bulunamazsa aktarabilir.
+  Proxy ağları IPv4 veya IPv6 adres uzayının tamamını kapsayamaz; böyle bir yapılandırma
+  istemcilerin forwarding başlıklarını taklit etmesine yol açabileceğinden reddedilir.
   Bu eşler, istemciden gelen forwarding başlıklarını temizleyip yeniden üretmelidir.
   `X-Forwarded-Proto` da güvenilen eşten tek bir `http` veya `https` değeri
   olarak gelmelidir; yinelenen, liste biçimindeki veya geçersiz değerler 400 alır.

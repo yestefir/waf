@@ -511,6 +511,13 @@ impl Config {
         if self.sites.is_empty() {
             return Err("configuration must define at least one site".into());
         }
+        if proxy_networks_cover_family(
+            self.trusted_proxies
+                .iter()
+                .chain(self.cloudflare_proxies.iter()),
+        ) {
+            return Err("trusted proxy ranges must not cover all IPv4 or IPv6 addresses".into());
+        }
         let mut names = std::collections::HashSet::new();
         let mut listens = std::collections::HashMap::<String, Vec<&str>>::new();
         for site in &mut self.sites {
@@ -712,6 +719,40 @@ impl Config {
         }
         Ok(())
     }
+}
+
+fn proxy_networks_cover_family<'a>(networks: impl Iterator<Item = &'a IpNet>) -> bool {
+    let mut ipv4 = Vec::new();
+    let mut ipv6 = Vec::new();
+    for network in networks {
+        match network {
+            IpNet::V4(network) => ipv4.push((
+                u128::from(u32::from(network.network())),
+                u128::from(u32::from(network.broadcast())),
+            )),
+            IpNet::V6(network) => ipv6.push((
+                u128::from(network.network()),
+                u128::from(network.broadcast()),
+            )),
+        }
+    }
+    covers_entire_range(&mut ipv4, u128::from(u32::MAX))
+        || covers_entire_range(&mut ipv6, u128::MAX)
+}
+
+fn covers_entire_range(ranges: &mut [(u128, u128)], max: u128) -> bool {
+    ranges.sort_unstable_by_key(|range| range.0);
+    let mut next = 0;
+    for (start, end) in ranges.iter().copied() {
+        if start > next {
+            return false;
+        }
+        if end >= max {
+            return true;
+        }
+        next = next.max(end + 1);
+    }
+    false
 }
 pub fn normalize_host(host: &str) -> String {
     let host = if let Some(bracketed) = host.strip_prefix('[') {
