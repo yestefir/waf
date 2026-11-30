@@ -21,6 +21,7 @@ trusted_domains: []
 paths:
   no_inspect: ['^/_next/static/', '^/_next/image']
   shielded: []
+  xml_body: []
 
 # Only list actual reverse proxies directly in front of this listener.
 trusted_proxies: []

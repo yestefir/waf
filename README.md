@@ -89,6 +89,10 @@ devam eder. Bir istek ve yanıtı aynı kural sürümüyle değerlendirilir.
   bozuk gzip, deflate, Brotli veya zstd 400, açılmış gövde bütçesini aşan
   içerik 413 alır. Bu kodlamaların dışındakiler 415 alır. Açıcı çalışma belleği
   de süreç genelindeki inspection bellek kotasına dahildir.
+  Uygulama XML’i Content-Type yerine rotaya göre ayrıştırıyorsa bu yolları
+  `paths.xml_body` altında belirtin. WAF gövdeyi başlıktan bağımsız XML olarak
+  denetler; multipart ve ZIP içeriklerini bu rotalarda reddeder. İstek başlığı
+  upstream’e değiştirilmeden iletilir.
 - İncelenen multipart gövdeleri upstream’e iletilmeden önce tamamen
   tamponlanır; alan adları, dosya adları ve metin alanları bu gövde sınırı
   içinde taranır. Bütçeyi aşan multipart gövdeleri 413 alır. Dosya baytları

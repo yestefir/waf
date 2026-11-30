@@ -16,6 +16,7 @@ pub struct InspectionPaths {
     static_paths: AllowedPaths,
     no_inspect: AllowedPaths,
     shielded: AllowedPaths,
+    xml_body: AllowedPaths,
     pub(crate) trusted_domains: Vec<String>,
 }
 
@@ -28,6 +29,7 @@ impl Default for InspectionPaths {
             no_inspect: AllowedPaths::default(),
             static_paths: AllowedPaths::patterns([r"^/_next/static/", r"^/favicon\.ico$"]),
             shielded: AllowedPaths::default(),
+            xml_body: AllowedPaths::default(),
             trusted_domains: Vec::new(),
         }
     }
@@ -40,6 +42,10 @@ impl InspectionPaths {
 
     pub fn is_shielded(&self, path: &str) -> bool {
         self.shielded.matches_decoded(path)
+    }
+
+    pub fn is_xml_body(&self, path: &str) -> bool {
+        self.xml_body.matches_decoded(path)
     }
 
     pub fn seo_readable(&self, path: &str, method: &Method) -> bool {

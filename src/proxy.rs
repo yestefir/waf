@@ -689,6 +689,12 @@ pub async fn handle(
             &media,
         ),
     };
+    let xml_body_route = state.paths.is_xml_body(target_uri.path());
+    let inspection_media = if xml_body_route {
+        "application/xml"
+    } else {
+        media.as_str()
+    };
     let upload = upload_body || is_upload_operation(request.method(), target_uri.path());
     let upload_deadline = if upload {
         state
@@ -1310,7 +1316,10 @@ pub async fn handle(
 
     let inspect_body = inspect_requests
         && body_present
-        && (modules.is_some() || rules.has_request_body_rules(&scope) || media.contains("xml"));
+        && (modules.is_some()
+            || rules.has_request_body_rules(&scope)
+            || media.contains("xml")
+            || xml_body_route);
     let mut boundary = None;
     let mut content_encoding = None;
     let archive_body = matches!(
@@ -1361,10 +1370,16 @@ pub async fn handle(
             boundary = Some(value);
         }
     }
+    if xml_body_route && (boundary.is_some() || archive_body) {
+        return error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "XML body route does not accept multipart or archive content",
+        );
+    }
     let limit = state.limits.request_inspection_bytes;
-    let declared_structured = media.contains("json")
-        || media.contains("xml")
-        || media == "application/x-www-form-urlencoded";
+    let declared_structured = inspection_media.contains("json")
+        || inspection_media.contains("xml")
+        || inspection_media == "application/x-www-form-urlencoded";
     let mut json_candidate = false;
     if inspect_body && !declared_structured && boundary.is_none() && !archive_body {
         let inspection_deadline = tokio::time::Instant::now() + state.inspection_timeout;
@@ -1416,8 +1431,8 @@ pub async fn handle(
     } else {
         false
     };
-    let requires_full_body_scan =
-        requires_full_body_scan || (inspect_body && (boundary.is_some() || archive_body));
+    let requires_full_body_scan = requires_full_body_scan
+        || (inspect_body && (boundary.is_some() || archive_body || xml_body_route));
     let body_scan_limit = if requires_full_body_scan {
         modules.map_or(limit, |clients| limit.min(clients.sample_bytes))
     } else {
@@ -1559,6 +1574,12 @@ pub async fn handle(
             };
         incoming_body = replay;
         if body_inspect::is_zip_candidate(&prefix) {
+            if xml_body_route {
+                return error(
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "XML body route does not accept archive content",
+                );
+            }
             let archive_limit = body_scan_limit.min(body_inspect::MAX_ARCHIVE_INPUT_BYTES);
             if content_length.is_some_and(|length| length > archive_limit as u64) {
                 return blocked(
@@ -1743,13 +1764,21 @@ pub async fn handle(
                     return error(StatusCode::BAD_REQUEST, "could not read request body");
                 }
             };
-        if media.contains("xml") && crate::rules::xml_contains_unsupported_entities(&bytes) {
+        if (xml_body_route || media.contains("xml"))
+            && crate::rules::xml_contains_unsupported_entities(&bytes)
+        {
             if let Some(response) = Detection::UnsafeXml.apply(&audit, state.mode, false).await {
                 return response;
             }
         }
         let zip_body =
             archive_body || (boundary.is_none() && body_inspect::is_zip_candidate(&bytes));
+        if xml_body_route && zip_body {
+            return error(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "XML body route does not accept archive content",
+            );
+        }
         if zip_body && let Err(response) = inspect_archive(bytes.clone()).await {
             return *response;
         }
@@ -1785,16 +1814,16 @@ pub async fn handle(
             }
         } else if let (Some(clients), Some(inspection)) = (modules, inspect) {
             let result = if structured && bytes.len() <= clients.sample_bytes {
-                let content_type = if media.contains("json") {
+                let content_type = if inspection_media.contains("json") {
                     Some("application/json")
-                } else if media.contains("xml") {
+                } else if inspection_media.contains("xml") {
                     Some("application/xml")
                 } else {
                     None
                 };
                 clients.inspect(inspection, &bytes, content_type).await
             } else {
-                let text = crate::rules::inspectable_text(&bytes, &media);
+                let text = crate::rules::inspectable_text(&bytes, inspection_media);
                 clients
                     .windows(inspection, SamplePhase::Body, text.as_bytes())
                     .await
@@ -1804,7 +1833,7 @@ pub async fn handle(
             {
                 return response;
             }
-        } else if let Some(rule) = rules.request_body(&bytes, &media, &scope)
+        } else if let Some(rule) = rules.request_body(&bytes, inspection_media, &scope)
             && let Some(response) = Detection::Rule(rule).apply(&audit, state.mode, false).await
         {
             return response;
@@ -1923,7 +1952,7 @@ pub async fn handle(
                     Err(failure) => return inspection_failure(failure),
                 }
             } else {
-                if media.contains("xml")
+                if (xml_body_route || media.contains("xml"))
                     && crate::rules::xml_contains_unsupported_entities(&decoded)
                     && let Some(response) =
                         Detection::UnsafeXml.apply(&audit, state.mode, false).await
@@ -1931,6 +1960,12 @@ pub async fn handle(
                     return response;
                 }
                 let zip_body = archive_body || body_inspect::is_zip_candidate(&decoded);
+                if xml_body_route && zip_body {
+                    return error(
+                        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                        "XML body route does not accept archive content",
+                    );
+                }
                 if zip_body {
                     match tokio::time::timeout_at(
                         deadline,
@@ -1950,9 +1985,9 @@ pub async fn handle(
                 }
                 if let (Some(clients), Some(inspection)) = (modules, inspect) {
                     let result = if structured && decoded.len() <= clients.sample_bytes {
-                        let content_type = if media.contains("json") {
+                        let content_type = if inspection_media.contains("json") {
                             Some("application/json")
-                        } else if media.contains("xml") {
+                        } else if inspection_media.contains("xml") {
                             Some("application/xml")
                         } else {
                             None
@@ -1972,7 +2007,7 @@ pub async fn handle(
                             }
                         }
                     } else {
-                        let text = crate::rules::inspectable_text(&decoded, &media);
+                        let text = crate::rules::inspectable_text(&decoded, inspection_media);
                         match tokio::time::timeout_at(
                             deadline,
                             clients.windows(inspection, SamplePhase::Body, text.as_bytes()),
@@ -2003,7 +2038,7 @@ pub async fn handle(
                             );
                         }
                     }
-                } else if let Some(rule) = rules.request_body(&decoded, &media, &scope)
+                } else if let Some(rule) = rules.request_body(&decoded, inspection_media, &scope)
                     && let Some(response) =
                         Detection::Rule(rule).apply(&audit, state.mode, false).await
                 {
