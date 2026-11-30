@@ -23,7 +23,7 @@ const MAX_ARCHIVE_ENTRY_BYTES: usize = 1024 * 1024;
 const MAX_ARCHIVE_EXPANDED_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ARCHIVE_RATIO: u64 = 100;
 const MAX_NESTED_MULTIPART_DEPTH: usize = 2;
-const MAX_NESTED_MULTIPART_PARTS: usize = 128;
+const MAX_MULTIPART_PARTS: usize = 128;
 const MAX_NESTED_MULTIPART_BYTES: usize = 8 * 1024 * 1024;
 pub const MULTIPART_MEMORY_FACTOR: usize = MAX_NESTED_MULTIPART_DEPTH + 2;
 
@@ -200,11 +200,14 @@ pub async fn inspect_buffered_multipart<
         .saturating_mul(MAX_NESTED_MULTIPART_DEPTH)
         .min(MAX_NESTED_MULTIPART_BYTES);
     let mut pending = vec![(body, boundary.to_owned(), 0usize)];
-    let mut nested_parts = 0usize;
+    let mut parts_remaining = MAX_MULTIPART_PARTS;
     let mut nested_bytes = 0usize;
     while let Some((body, boundary, depth)) = pending.pop() {
-        let mut parser =
-            Multipart::with_full_window(&boundary, body.len().saturating_add(1).max(1));
+        let mut parser = Multipart::with_full_window(
+            &boundary,
+            body.len().saturating_add(1).max(1),
+            parts_remaining,
+        );
         let mut windows = Vec::new();
         parser
             .push(&body, true, &mut |sample| {
@@ -221,13 +224,10 @@ pub async fn inspect_buffered_multipart<
         for archive in parser.archive_candidates.drain(..) {
             inspect_archive(archive).await.map_err(Failure::Blocked)?;
         }
+        parts_remaining = parts_remaining.saturating_sub(parser.part_count);
         for (nested, boundary) in parser.nested_candidates.drain(..) {
-            nested_parts += 1;
             nested_bytes = nested_bytes.saturating_add(nested.len());
-            if depth >= MAX_NESTED_MULTIPART_DEPTH
-                || nested_parts > MAX_NESTED_MULTIPART_PARTS
-                || nested_bytes > max_nested_bytes
-            {
+            if depth >= MAX_NESTED_MULTIPART_DEPTH || nested_bytes > max_nested_bytes {
                 return Err(Failure::Invalid);
             }
             pending.push((nested, boundary, depth + 1));
@@ -417,6 +417,9 @@ struct Multipart {
     full_window_limit: Option<usize>,
     file_data: Option<BytesMut>,
     nested_boundary: Option<String>,
+    part_quoted: bool,
+    max_parts: usize,
+    part_count: usize,
     archive_candidates: Vec<Bytes>,
     nested_candidates: Vec<(Bytes, String)>,
 }
@@ -521,14 +524,18 @@ impl Multipart {
             full_window_limit: None,
             file_data: None,
             nested_boundary: None,
+            part_quoted: false,
+            max_parts: MAX_MULTIPART_PARTS,
+            part_count: 0,
             archive_candidates: Vec::new(),
             nested_candidates: Vec::new(),
         }
     }
 
-    fn with_full_window(boundary: &str, limit: usize) -> Self {
+    fn with_full_window(boundary: &str, limit: usize, max_parts: usize) -> Self {
         let mut parser = Self::new(boundary);
         parser.full_window_limit = Some(limit);
+        parser.max_parts = max_parts;
         parser
     }
 
@@ -632,10 +639,15 @@ impl Multipart {
                     if size > HEADER_LIMIT {
                         return Err(Failure::Invalid);
                     }
+                    self.part_count += 1;
+                    if self.part_count > self.max_parts {
+                        return Err(Failure::Invalid);
+                    }
                     let raw = self.buffer.split_to(size);
                     let (name, filename, quoted, structured_media, nested_boundary) =
                         part_headers(&raw, &self.newline).ok_or(Failure::Invalid)?;
                     self.nested_boundary = nested_boundary;
+                    self.part_quoted = quoted;
                     if let Some(filename) = filename {
                         let text = format!("{name}= filename={filename}");
                         inspect(text.as_bytes()).map_err(Failure::Blocked)?;
@@ -701,10 +713,18 @@ impl Multipart {
                                     text.finish(inspect)?;
                                 }
                                 if let Some(part) = self.file_data.take() {
+                                    let part = if self.part_quoted {
+                                        Bytes::from(
+                                            decode_quoted_printable(&part)
+                                                .ok_or(Failure::Invalid)?,
+                                        )
+                                    } else {
+                                        part.freeze()
+                                    };
                                     if let Some(boundary) = self.nested_boundary.take() {
-                                        self.nested_candidates.push((part.freeze(), boundary));
+                                        self.nested_candidates.push((part, boundary));
                                     } else if zip_candidate(&part) {
-                                        self.archive_candidates.push(part.freeze());
+                                        self.archive_candidates.push(part);
                                     }
                                 }
                                 self.buffer.advance(after);
@@ -895,10 +915,34 @@ fn part_headers(
         Some(value) if value.eq_ignore_ascii_case(b"base64") => return None,
         _ => return None,
     };
-    if structured_media.is_some() && quoted {
+    if (structured_media.is_some() || nested_boundary.is_some()) && quoted {
         return None;
     }
     Some((name, filename, quoted, structured_media, nested_boundary))
+}
+
+fn decode_quoted_printable(input: &[u8]) -> Option<Vec<u8>> {
+    let mut decoded = Vec::with_capacity(input.len());
+    let mut position = 0;
+    while position < input.len() {
+        if input[position] != b'=' {
+            decoded.push(input[position]);
+            position += 1;
+        } else if input[position + 1..].starts_with(b"\r\n") {
+            position += 3;
+        } else if input[position + 1..].starts_with(b"\n") {
+            position += 2;
+        } else {
+            if input.len() - position < 3 {
+                return None;
+            }
+            let high = char::from(input[position + 1]).to_digit(16)?;
+            let low = char::from(input[position + 2]).to_digit(16)?;
+            decoded.push((high * 16 + low) as u8);
+            position += 3;
+        }
+    }
+    Some(decoded)
 }
 
 fn unfold_mime_headers(raw: &[u8], newline: &[u8]) -> Option<Vec<u8>> {
