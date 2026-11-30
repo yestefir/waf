@@ -1047,9 +1047,12 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
         let loopback = address_host
             .parse::<std::net::IpAddr>()
             .is_ok_and(|ip| ip.is_loopback());
+        let private_network = address_host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(is_private_network_address);
         if !loopback
             && config.tls_cert.as_os_str().is_empty()
-            && !config.allow_plaintext_network
+            && !(config.allow_plaintext_network && private_network)
         {
             return Err("non-loopback REST listeners require TLS (or allow_plaintext_network on a private network)".into());
         }
@@ -1472,6 +1475,15 @@ fn listen_host(address: &str) -> Option<&str> {
     }
     let (host, port) = address.rsplit_once(':')?;
     (!host.contains(':') && !port.contains(':')).then_some(host)
+}
+
+fn is_private_network_address(address: std::net::IpAddr) -> bool {
+    match address {
+        std::net::IpAddr::V4(address) => address.is_private(),
+        std::net::IpAddr::V6(address) => address
+            .to_ipv4_mapped()
+            .map_or_else(|| address.is_unique_local(), |mapped| mapped.is_private()),
+    }
 }
 
 async fn serve_http(

@@ -49,7 +49,7 @@
 2. **Kimlik güveni:** tekrarlı forwarding header'larını tek zincir olarak çöz; yalnızca doğrulanmış CDN peer'inden CDN kimliği kabul et; belirsiz proxy zincirinde IP kontrolünü atlama. Güvenilen peer'den bozuk zincir, bozuk/tekrarlı Cloudflare başlığı veya hiçbir doğrulanmış istemci IP'si gelmezse istek reddediliyor; kalan zincir/proxy politikası denetimi açık.
 3. **Kaynak tüketimi:** crawler DNS/cache, RPC girdileri, site/tenant anahtarları, cache'ler ve eşzamanlı işler için bellek/CPU/timeout üst sınırları koy.
 4. **Hata politikası:** reputation, IP paylaşımı, kural motoru ve identity bağımlılıklarında kesinti davranışlarını açıkça tanımla, güvenlik kritik kontrollerde fail-closed uygula; block/monitor davranışını tüm çalışma kiplerinde doğrula. Direct challenge blocked-risk kayıtları, 64 eşzamanlı yazım sınırında düşürülmek yerine paylaşılan depoya sınırlı yazım izniyle tamamlanana kadar bekliyor; gerçek Redis kesintisi ve çoklu replica davranışı canlı ortamda doğrulanmalı.
-5. **İşletim:** yönetim dinleyicisini TLS ve güçlü ayrı sırlarla koru; güvenlik kararlarını metrik/audit'e bağla; config örnekleri, dağıtım ve hazır olma kontrollerini güvenli varsayılanlarla tamamla.
+5. **İşletim:** yönetim dinleyicisini TLS ve güçlü ayrı sırlarla koru; güvenlik kararlarını metrik/audit'e bağla; config örnekleri, dağıtım ve hazır olma kontrollerini güvenli varsayılanlarla tamamla. REST API'de TLS'siz network erişimine izin veren istisna artık yalnızca sayısal RFC1918/ULA bind adreslerinde geçerli; public/unspecified bind ve hostname reddediliyor.
 6. Her aşamayı derleme ve hedefli entegrasyon doğrulamasıyla kapat; eski Go envanterini yalnızca faydalı koruma özelliği ya da uyumluluk ihtiyacı varsa geçir.
 
 ## Çalışma notları
