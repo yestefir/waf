@@ -115,6 +115,12 @@ patterns:
     description: Sunucu şablon motoru ifadeleriyle nesne veya komut erişimi elde etme denemesi.
     targets: [query, body]
     pattern: '(?i)(?:\{\{|\$\{|<%)[\s\S]{0,160}(?:__class__|__mro__|__subclasses__|constructor|freemarker|ognl|jndi:)'
+  - name: log4shell-nested-jndi
+    category: template_injection
+    severity: high
+    description: İç içe şablon lookup ifadeleriyle JNDI protokolünü gizleme denemesi.
+    targets: [path, query, headers, body]
+    pattern: '(?i)\$\{(?:\$\{[^{}]{1,16}\}[a-z0-9]{0,4}){1,8}:\s*(?:ldap|ldaps|rmi|dns|iiop|corba|nis):'
   - name: prototype-pollution-key
     category: prototype_pollution
     severity: high
