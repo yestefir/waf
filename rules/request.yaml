@@ -6,61 +6,61 @@ patterns:
     category: sql_injection
     severity: high
     description: Birleşik SELECT sorgusuyla SQL enjeksiyonu denemesi.
-    targets: [query, body]
+    targets: [path, query, body]
     pattern: '(?i)\bunion\b[\s/*+()]+(?:(?:all|distinct)[\s/*+()]+)?\bselect\b'
   - name: sqli-quote-or-eq
     category: sql_injection
     severity: high
     description: Tırnak ve mantıksal karşılaştırma kullanarak SQL koşulunu manipüle etme denemesi.
-    targets: [query, body]
+    targets: [path, query, body]
     pattern: '(?i)[''\"]\s*(?:or|and)\s+[''\"]?[\w@]+[''\"]?\s*(?:=|<|>|like|ilike)\s*[''\"]?[\w@%_]+'
   - name: sqli-time-based
     category: sql_injection
     severity: high
     description: Veritabanı gecikme fonksiyonlarıyla zaman tabanlı SQL enjeksiyonu denemesi.
-    targets: [query, body]
+    targets: [path, query, body]
     pattern: '(?i)\b(sleep|benchmark|pg_sleep)\s*\(|\bwaitfor\s+delay\b'
   - name: sqli-stacked-query
     category: sql_injection
     severity: high
     description: İkinci bir SQL komutunu zincirleyerek sorgu akışını değiştirme denemesi.
-    targets: [query, body]
+    targets: [path, query, body]
     pattern: '(?i);\s*(select|insert|update|delete|drop|truncate|alter|create)\b'
   - name: sqli-comment-terminator
     category: sql_injection
     severity: medium
     description: SQL yorum veya komut sonlandırıcısıyla sorgunun kalanını devre dışı bırakma denemesi.
-    targets: [query, body]
+    targets: [path, query, body]
     pattern: '(?i)(?:\b\w+[''\"]\s*(?:--|#)|['']\s*--)'
   - name: sqli-information-schema
     category: sql_injection
     severity: high
     description: Veritabanı sistem kataloglarını keşfetmeye yönelik SQL enjeksiyonu.
-    targets: [query, body]
+    targets: [path, query, body]
     pattern: '(?i)\binformation_schema\b|\bsysobjects\b|\bpg_catalog\b'
   - name: sqli-exec-sp
     category: sql_injection
     severity: high
     description: Veritabanı saklı yordamlarını veya genişletilmiş komutlarını çalıştırma denemesi.
-    targets: [query, body]
+    targets: [path, query, body]
     pattern: '(?i)\b(exec|execute)\s+(xp|sp)_\w+'
   - name: sqli-database-version
     category: sql_injection
     severity: medium
     description: Veritabanı sürümünü sorgu çıktısından keşfetme denemesi.
-    targets: [query, body]
+    targets: [path, query, body]
     pattern: '(?i)@@version\b|\b(version|database)\s*\(\s*\)'
   - name: sqli-document-operator
     category: sql_injection
     severity: high
     description: Doküman veritabanı operatörlerini enjekte ederek sorgu filtresini değiştirme denemesi.
-    targets: [query, body]
+    targets: [path, query, body]
     pattern: '(?i)[\"''?]?\$(where|regex|gt|gte|lt|lte|ne|in|nin|exists)[\"''?]?\s*:'
   - name: sqli-file-io
     category: sql_injection
     severity: high
     description: SQL üzerinden dosya okuma veya dosyaya yazma denemesi.
-    targets: [query, body]
+    targets: [path, query, body]
     pattern: '(?i)\bload_file\s*\(|\binto\s+(?:out|dump)file\b'
 
   - name: xss-script-tag
@@ -182,37 +182,37 @@ patterns:
     severity: high
     description: SSRF üzerinden localhost veya bulut metadata adreslerini hedefleme denemesi.
     targets: [path, query, body]
-    pattern: '(?i)https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|::1|169\.254\.169\.254|metadata\.google\.internal)(?::\d+)?(?:[/\\?]|$)'
+    pattern: '(?i)https?://(?:[^/?#@]+@)?(?:localhost\.?|127\.0\.0\.1|0\.0\.0\.0|169\.254\.169\.254\.?|metadata\.google\.internal\.?)(?::\d+)?(?:[/\\?]|$)'
   - name: ssrf-private-target
     category: ssrf
     severity: high
     description: SSRF üzerinden özel ağ veya carrier-grade NAT adreslerini, kısa IPv4 gösterimleri dahil, hedefleme denemesi.
     targets: [path, query, body]
-    pattern: '(?i)https?://(?:10(?:\.\d{1,3}){1,3}|192\.168(?:\.\d{1,3}){1,2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){1,2}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])(?:\.\d{1,3}){1,2})\.?(?::\d+)?(?:[/\\?]|$)'
+    pattern: '(?i)https?://(?:[^/?#@]+@)?(?:10(?:\.\d{1,3}){1,3}|192\.168(?:\.\d{1,3}){1,2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){1,2}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])(?:\.\d{1,3}){1,2})\.?(?::\d+)?(?:[/\\?]|$)'
   - name: ssrf-private-obfuscated-target
     category: ssrf
     severity: high
     description: SSRF üzerinden özel ağ adresini sekizlik veya onaltılık IPv4 bileşenleriyle hedefleme denemesi.
     targets: [path, query, body]
-    pattern: '(?i)https?://(?:(?:10|0+12|0x0*a)(?:\.(?:0x[0-9a-f]+|0[0-7]*|[1-9]\d*)){1,3}|(?:192|0+300|0xc0)\.(?:168|0+250|0xa8)(?:\.(?:0x[0-9a-f]+|0[0-7]*|[1-9]\d*)){1,2}|(?:172|0+254|0x0*ac)\.(?:1[6-9]|2\d|3[01]|0+(?:2[0-7]|3[0-7])|0x0*1[0-9a-f])(?:\.(?:0x[0-9a-f]+|0[0-7]*|[1-9]\d*)){1,2}|(?:100|0+144|0x0*64)\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7]|0+1[0-7][0-7]|0x0*[4-7][0-9a-f])(?:\.(?:0x[0-9a-f]+|0[0-7]*|[1-9]\d*)){1,2})\.?(?::\d+)?(?:[/\\?]|$)'
+    pattern: '(?i)https?://(?:[^/?#@]+@)?(?:(?:10|0+12|0x0*a)(?:\.(?:0x[0-9a-f]+|0[0-7]*|[1-9]\d*)){1,3}|(?:192|0+300|0xc0)\.(?:168|0+250|0xa8)(?:\.(?:0x[0-9a-f]+|0[0-7]*|[1-9]\d*)){1,2}|(?:172|0+254|0x0*ac)\.(?:1[6-9]|2\d|3[01]|0+(?:2[0-7]|3[0-7])|0x0*1[0-9a-f])(?:\.(?:0x[0-9a-f]+|0[0-7]*|[1-9]\d*)){1,2}|(?:100|0+144|0x0*64)\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7]|0+1[0-7][0-7]|0x0*[4-7][0-9a-f])(?:\.(?:0x[0-9a-f]+|0[0-7]*|[1-9]\d*)){1,2})\.?(?::\d+)?(?:[/\\?]|$)'
   - name: ssrf-ipv6-private-target
     category: ssrf
     severity: high
     description: SSRF üzerinden yerel, özel veya link-local IPv6 adreslerini hedefleme denemesi.
     targets: [path, query, body]
-    pattern: '(?i)https?://\[(?:::1|0:0:0:0:0:0:0:0{0,3}1|::ffff:(?:127(?:\.\d{1,3}){3}|7f00:0{0,3}1)|0:0:0:0:0:ffff:(?:127(?:\.\d{1,3}){3}|7f00:0{0,3}1)|fc[0-9a-f]{2}:|fd[0-9a-f]{2}:|fe80:)[^\]]*\]'
+    pattern: '(?i)https?://(?:[^/?#@]+@)?\[(?:::1|0:0:0:0:0:0:0:0{0,3}1|::ffff:(?:127(?:\.\d{1,3}){3}|10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])(?:\.\d{1,3}){2}|169\.254(?:\.\d{1,3}){2}|7f[0-9a-f]{2}:[0-9a-f]{1,4}|0a[0-9a-f]{2}:[0-9a-f]{1,4}|c0a8:[0-9a-f]{1,4}|ac1[0-9a-f]:[0-9a-f]{1,4}|64[4-7][0-9a-f]:[0-9a-f]{1,4}|a9fe:[0-9a-f]{1,4})|0:0:0:0:0:ffff:(?:127(?:\.\d{1,3}){3}|10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])(?:\.\d{1,3}){2}|169\.254(?:\.\d{1,3}){2}|7f[0-9a-f]{2}:[0-9a-f]{1,4}|0a[0-9a-f]{2}:[0-9a-f]{1,4}|c0a8:[0-9a-f]{1,4}|ac1[0-9a-f]:[0-9a-f]{1,4}|64[4-7][0-9a-f]:[0-9a-f]{1,4}|a9fe:[0-9a-f]{1,4})|fc[0-9a-f]{2}:|fd[0-9a-f]{2}:|fe80:)[^\]]*\]'
   - name: ssrf-obfuscated-local-target
     category: ssrf
     severity: high
     description: Kısa, sayısal, sekizlik veya onaltılık gösterimle gizlenmiş localhost adresini hedefleme denemesi.
     targets: [path, query, body]
-    pattern: '(?i)https?://(?:0x7f000001|2130706433|017700000001|127\.\d{1,3}(?:\.\d{1,3}){0,2}|0x7f\.\d{1,3}(?:\.\d{1,3}){0,2}|0177\.\d{1,3}(?:\.\d{1,3}){0,2})(?::\d+)?(?:[/\\?]|$)'
+    pattern: '(?i)https?://(?:[^/?#@]+@)?(?:0x7f000001|2130706433|017700000001|127\.\d{1,3}(?:\.\d{1,3}){0,2}|0x7f\.\d{1,3}(?:\.\d{1,3}){0,2}|0177\.\d{1,3}(?:\.\d{1,3}){0,2})(?:\.?)(?::\d+)?(?:[/\\?]|$)'
   - name: ssrf-cloud-metadata-alias
     category: ssrf
     severity: high
     description: Bulut sağlayıcı metadata servislerinin alternatif adreslerini hedefleme denemesi.
     targets: [path, query, body]
-    pattern: '(?i)https?://(?:169\.254\.170\.2|100\.100\.100\.200|metadata\.google\.internal)(?::\d+)?(?:[/\\?]|$)'
+    pattern: '(?i)https?://(?:[^/?#@]+@)?(?:169\.254\.170\.2\.?|100\.100\.100\.200\.?|metadata\.google\.internal\.?)(?::\d+)?(?:[/\\?]|$)'
   - name: ssrf-aws-imds-v2
     category: ssrf
     severity: high

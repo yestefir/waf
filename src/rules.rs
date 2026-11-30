@@ -2614,6 +2614,7 @@ impl RuleSet {
         if let Some(query) = query {
             inputs.push((Target::Query, decode(query)));
         }
+        let mut raw_url_inputs = Vec::new();
         let mut names = headers.keys().collect::<Vec<_>>();
         names.sort_unstable_by_key(|name| name.as_str());
         for name in names {
@@ -2623,20 +2624,60 @@ impl RuleSet {
                 if value.is_empty() {
                     continue;
                 }
+                raw_url_inputs.extend(
+                    ssrf_url_targets(&value)
+                        .into_iter()
+                        .map(|target_value| (Target::Headers, target_value)),
+                );
                 inputs.push((Target::Headers, decode(&format!("{canonical}: {value}"))));
             }
         }
         if let Some(body) = &body {
             inputs.push((Target::Body, decode(body)));
         }
+        let mut url_inputs = Vec::new();
+        url_inputs.extend(raw_url_inputs);
+        for (target, value) in &inputs {
+            url_inputs.extend(
+                ssrf_url_targets(value)
+                    .into_iter()
+                    .map(|target_value| (*target, target_value)),
+            );
+        }
+        url_inputs.extend(
+            ssrf_url_targets(raw_path)
+                .into_iter()
+                .map(|value| (Target::Path, value)),
+        );
+        if let Some(query) = query {
+            url_inputs.extend(
+                ssrf_url_targets(query)
+                    .into_iter()
+                    .map(|value| (Target::Query, value)),
+            );
+        }
+        if let Some(body) = &body {
+            url_inputs.extend(
+                ssrf_url_targets(body)
+                    .into_iter()
+                    .map(|value| (Target::Body, value)),
+            );
+        }
         self.requests
             .iter()
             .find(|rule| {
-                inputs.iter().any(|(target, value)| {
+                let matches_input = inputs.iter().any(|(target, value)| {
                     rule.targets(*target)
                         && scope.permits(rule, Some(*target))
                         && rule.matches_nonempty(value)
-                })
+                });
+                matches_input
+                    || (rule.category == "ssrf"
+                        && url_inputs.iter().any(|(target, value)| {
+                            rule.targets(*target)
+                                && scope.permits(rule, Some(*target))
+                                && rule.matches_nonempty(value)
+                        }))
             })
             .or_else(|| {
                 body.as_deref()
@@ -2720,12 +2761,16 @@ impl RuleSet {
     pub fn request_body(&self, body: &[u8], media: &str, scope: &Scope<'_>) -> Option<&Rule> {
         let text = inspectable_text(body, media);
         let decoded = decode(&text);
+        let mut url_inputs = ssrf_url_targets(&text);
+        url_inputs.extend(ssrf_url_targets(&decoded));
         self.requests
             .iter()
             .find(|rule| {
                 rule.targets(Target::Body)
                     && scope.permits(rule, Some(Target::Body))
-                    && rule.matches_nonempty(&decoded)
+                    && (rule.matches_nonempty(&decoded)
+                        || (rule.category == "ssrf"
+                            && url_inputs.iter().any(|url| rule.matches_nonempty(url))))
             })
             .or_else(|| self.stored_leak(&text, scope))
     }
@@ -2999,6 +3044,72 @@ pub fn decode(input: &str) -> String {
     percent_decode(once.replace('+', " ").as_bytes())
         .decode_utf8_lossy()
         .into_owned()
+}
+
+fn ssrf_url_targets(input: &str) -> Vec<String> {
+    const MAX_URL_BYTES: usize = 4096;
+    const MAX_URLS: usize = 256;
+    const PRIVATE_TARGET: &str = "http://10.0.0.1/";
+
+    let bytes = input.as_bytes();
+    let mut targets = Vec::new();
+    let mut offset = 0;
+    let mut urls = 0;
+
+    while offset < bytes.len() {
+        let Some(start) = (offset..bytes.len()).find(|index| {
+            bytes
+                .get(*index..index.saturating_add(7))
+                .is_some_and(|value| value.eq_ignore_ascii_case(b"http://"))
+                || bytes
+                    .get(*index..index.saturating_add(8))
+                    .is_some_and(|value| value.eq_ignore_ascii_case(b"https://"))
+        }) else {
+            break;
+        };
+        let end = input[start..]
+            .char_indices()
+            .find(|(_, ch)| {
+                ch.is_ascii_whitespace()
+                    || matches!(
+                        ch,
+                        '"' | '\''
+                            | '<'
+                            | '>'
+                            | '`'
+                            | '('
+                            | ')'
+                            | '['
+                            | ']'
+                            | '{'
+                            | '}'
+                            | ','
+                            | ';'
+                            | '\\'
+                    )
+            })
+            .map_or(input.len(), |(relative, _)| start + relative);
+        let candidate = &input[start..end];
+        urls += 1;
+        if urls > MAX_URLS || candidate.len() > MAX_URL_BYTES {
+            targets.push(PRIVATE_TARGET.to_owned());
+            break;
+        }
+        if let Ok(mut url) = url::Url::parse(candidate)
+            && matches!(url.scheme(), "http" | "https")
+            && url.host().is_some()
+        {
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
+            url.set_path("/");
+            url.set_query(None);
+            url.set_fragment(None);
+            targets.push(url.to_string());
+        }
+        offset = end.max(start + 7);
+    }
+
+    targets
 }
 
 fn json_text(raw: &str) -> Result<String, serde_json::Error> {
