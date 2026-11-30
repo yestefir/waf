@@ -214,6 +214,7 @@ impl Authorizer {
         Ok(Some(Self {
             client: Client::builder()
                 .timeout(Duration::from_millis(800))
+                .redirect(reqwest::redirect::Policy::none())
                 .build()?,
             endpoint: url.to_owned(),
             token: auth_token.to_owned(),

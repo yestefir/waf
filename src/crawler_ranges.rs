@@ -145,7 +145,7 @@ impl Registry {
         }
         let client = Client::builder()
             .timeout(Duration::from_secs(15))
-            .redirect(reqwest::redirect::Policy::limited(10))
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent("waf-botranges/1.0")
             .build()?;
         Ok(Self {

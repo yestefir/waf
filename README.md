@@ -433,6 +433,8 @@ genel `GET` ve `HEAD` isteklerine izin verir. `paths.private` ve
 `paths.shielded` bu iznin dışındadır. Botun adresi sağlayıcının güncel
 yayımlanmış listesi dışında kalıyorsa istek `ai_bots` politikasına
 girer. Kaynak yenilemesi tamamlanamazsa önceki adresler korunur.
+Kaynaklar doğrudan `200` yanıtı vermelidir; başka URL'lere yönlendirme
+izlenmez.
 Yayımlanmış bir liste 48 saat boyunca doğrulama için güncel sayılır; daha eski
 pozitif veya negatif kayıt tek başına crawler doğrulaması sağlamaz. Challenge
 muafiyeti gereken botlar süresi geçmiş liste yerine DNS doğrulaması veya kota
@@ -499,7 +501,8 @@ genel okumaları bakım kapısından geçebilir. `maintenance.auth_url`
 tanımlanırsa oturum çerezi introspection servisine
 `WAF_MAINTENANCE_AUTH_TOKEN` ve `WAF_MAINTENANCE_PROXY_TOKEN` ile
 doğrulatılır. Proxy token başlığını `maintenance.proxy_token_header`,
-Origin değerini `maintenance.auth_origin` ile ayarlayabilirsin. Geçen
+Origin değerini `maintenance.auth_origin` ile ayarlayabilirsin. Servis
+doğrudan `200` dönmelidir; yönlendirmeler izlenmez. Geçen
 trafik mevcut WAF denetimlerine girer.
 
 HTML için yapılandırma dosyasına göre çözümlenen `maintenance.pages_dir`
