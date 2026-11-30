@@ -34,6 +34,16 @@ struct Request {
     burst: f64,
     ban_seconds: u64,
     operation_id: String,
+    epoch: i64,
+    window_buckets: i64,
+    blocked: bool,
+    cooldown_seconds: i64,
+    blocked_thresholds: Option<[u64; 3]>,
+    offender_thresholds: Option<[usize; 3]>,
+    blocked_ratio: Option<[f64; 3]>,
+    rps_multipliers: Option<[f64; 3]>,
+    min_baseline_rps: f64,
+    client_ip: Option<String>,
 }
 
 impl<'de> Deserialize<'de> for Request {
@@ -82,6 +92,26 @@ impl<'de> Deserialize<'de> for Request {
                         decode_u64(map.next_value()?, &mut request.ban_seconds)?;
                     } else if waf::module::go_json_field_eq(&key, "operation_id") {
                         decode_string(map.next_value()?, &mut request.operation_id)?;
+                    } else if waf::module::go_json_field_eq(&key, "epoch") {
+                        decode_i64(map.next_value()?, &mut request.epoch)?;
+                    } else if waf::module::go_json_field_eq(&key, "window_buckets") {
+                        decode_i64(map.next_value()?, &mut request.window_buckets)?;
+                    } else if waf::module::go_json_field_eq(&key, "blocked") {
+                        decode_bool(map.next_value()?, &mut request.blocked)?;
+                    } else if waf::module::go_json_field_eq(&key, "cooldown_seconds") {
+                        decode_i64(map.next_value()?, &mut request.cooldown_seconds)?;
+                    } else if waf::module::go_json_field_eq(&key, "blocked_thresholds") {
+                        request.blocked_thresholds = decode_array(map.next_value()?)?;
+                    } else if waf::module::go_json_field_eq(&key, "offender_thresholds") {
+                        request.offender_thresholds = decode_array(map.next_value()?)?;
+                    } else if waf::module::go_json_field_eq(&key, "blocked_ratio") {
+                        request.blocked_ratio = decode_array(map.next_value()?)?;
+                    } else if waf::module::go_json_field_eq(&key, "rps_multipliers") {
+                        request.rps_multipliers = decode_array(map.next_value()?)?;
+                    } else if waf::module::go_json_field_eq(&key, "min_baseline_rps") {
+                        decode_f64(map.next_value()?, &mut request.min_baseline_rps)?;
+                    } else if waf::module::go_json_field_eq(&key, "client_ip") {
+                        request.client_ip = decode_array(map.next_value()?)?;
                     } else {
                         map.next_value::<IgnoredAny>()?;
                     }
@@ -142,13 +172,38 @@ where
     Ok(())
 }
 
-const OPERATIONS: [&str; 7] = [
+fn decode_bool<E>(raw: Box<serde_json::value::RawValue>, value: &mut bool) -> Result<(), E>
+where
+    E: serde::de::Error,
+{
+    if raw.get().trim() != "null" {
+        *value = serde_json::from_str(raw.get()).map_err(E::custom)?;
+    }
+    Ok(())
+}
+
+fn decode_array<E, T>(raw: Box<serde_json::value::RawValue>) -> Result<Option<T>, E>
+where
+    E: serde::de::Error,
+    T: DeserializeOwned,
+{
+    if raw.get().trim() == "null" {
+        Ok(None)
+    } else {
+        serde_json::from_str(raw.get()).map(Some).map_err(E::custom)
+    }
+}
+
+const OPERATIONS: [&str; 10] = [
     "redis.get",
     "redis.set",
     "redis.delete",
     "redis.increment",
     "redis.quota.take",
     "redis.compare-set",
+    "redis.adaptive.observe",
+    "redis.adaptive.snapshot",
+    "redis.adaptive.evaluate",
     "redis.status",
 ];
 
@@ -159,6 +214,9 @@ fn status(error: Error) -> Status {
             "Redis state TTL must be 1ms..30d" => "TTL must be 1ms..30d",
             "Redis state value exceeds 256 KiB" => "value too large",
             "Redis counter delta must be 0..1000000" => "counter delta must be 0..1000000",
+            "invalid adaptive Redis window" => "invalid adaptive Redis window",
+            "invalid adaptive evaluation parameters" => "invalid adaptive evaluation parameters",
+            "invalid adaptive client IP" => "invalid adaptive client IP",
             "invalid Redis quota" => "invalid quota rate, burst, or ban duration",
             "Redis quota window exceeds maximum TTL" => "quota window exceeds maximum TTL",
             message => message,
@@ -257,6 +315,62 @@ async fn dispatch(
                 .map_err(|error| status_with_context(error, &context))?;
             Ok(json!({"updated": updated}))
         }
+        "redis.adaptive.observe" => {
+            let (total, blocked, offenders) = store
+                .adaptive_observe_with_context(
+                    key,
+                    request.epoch,
+                    request.window_buckets,
+                    request.blocked,
+                    request.client_ip.as_deref(),
+                    &context,
+                )
+                .await
+                .map_err(|error| status_with_context(error, &context))?;
+            Ok(json!({"total": total, "blocked": blocked, "offenders": offenders}))
+        }
+        "redis.adaptive.snapshot" => {
+            let (total, blocked, offenders) = store
+                .adaptive_snapshot_with_context(
+                    key,
+                    request.epoch,
+                    request.window_buckets,
+                    &context,
+                )
+                .await
+                .map_err(|error| status_with_context(error, &context))?;
+            Ok(json!({"total": total, "blocked": blocked, "offenders": offenders}))
+        }
+        "redis.adaptive.evaluate" => {
+            let (total, blocked, offenders, rps, baseline, gear, attack_start, escalations) = store
+                .adaptive_evaluate_with_context(
+                    key,
+                    request.epoch,
+                    request.window_buckets,
+                    request.cooldown_seconds,
+                    request
+                        .blocked_thresholds
+                        .ok_or(Status::unknown("invalid adaptive evaluation parameters"))?,
+                    request
+                        .offender_thresholds
+                        .ok_or(Status::unknown("invalid adaptive evaluation parameters"))?,
+                    request
+                        .blocked_ratio
+                        .ok_or(Status::unknown("invalid adaptive evaluation parameters"))?,
+                    request
+                        .rps_multipliers
+                        .ok_or(Status::unknown("invalid adaptive evaluation parameters"))?,
+                    request.min_baseline_rps,
+                    &context,
+                )
+                .await
+                .map_err(|error| status_with_context(error, &context))?;
+            Ok(
+                json!({"total": total, "blocked": blocked, "offenders": offenders, "rps": rps,
+                "baseline": baseline, "gear": gear, "attack_start": attack_start,
+                "escalations": escalations}),
+            )
+        }
         "redis.status" => {
             store
                 .ping_with_context(&context)
@@ -270,7 +384,7 @@ async fn dispatch(
 
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
-    let mut manifest = Manifest::new("redis", "1.0.0");
+    let mut manifest = Manifest::new("redis", "1.1.0");
     manifest.capabilities = vec!["storage.redis".into()];
     manifest.requirements = Some(json!({
         "module": "redis",
@@ -278,7 +392,7 @@ async fn main() -> std::process::ExitCode {
         "description": "Cluster-wide key-value caching, atomic counters and pub/sub broker",
         "provides": manifest.capabilities,
         "dependencies": [],
-        "consumers": ["rate-limit", "challenge", "maintenance", "reputation", "rest-api"],
+        "consumers": ["rate-limit", "challenge", "challenge-agear", "maintenance", "reputation", "rest-api"],
     }));
     module::run_and_exit(module::run(manifest, |host| {
         let config: Config = module::load_config(host.directory())?;

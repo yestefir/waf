@@ -41,6 +41,9 @@ const COMPARE_SET: &str = "
     return 1
 ";
 
+const ADAPTIVE_WINDOW: &str = include_str!("adaptive_window.lua");
+const ADAPTIVE_EVALUATE: &str = include_str!("adaptive_evaluate.lua");
+
 #[derive(Debug)]
 pub enum Error {
     Invalid(&'static str),
@@ -105,6 +108,8 @@ struct State {
     compare_set: Script,
     rate_limit: Script,
     quota: Script,
+    adaptive_window: Script,
+    adaptive_evaluate: Script,
 }
 
 struct ConnectionSlot {
@@ -432,6 +437,8 @@ impl Store {
                 compare_set: Script::new(COMPARE_SET),
                 rate_limit: Script::new(include_str!("rate_limit.lua")),
                 quota: Script::new(include_str!("rate_quota.lua")),
+                adaptive_window: Script::new(ADAPTIVE_WINDOW),
+                adaptive_evaluate: Script::new(ADAPTIVE_EVALUATE),
             }),
         })
     }
@@ -562,6 +569,139 @@ impl Store {
         let mut call = self.state.increment.prepare_invoke();
         call.key(key).arg(delta).arg(ttl);
         self.invoke_with_context(&call, context).await
+    }
+
+    pub async fn adaptive_observe_with_context(
+        &self,
+        key: &str,
+        epoch: i64,
+        window_buckets: i64,
+        blocked: bool,
+        client_ip: Option<&str>,
+        context: &CallContext,
+    ) -> Result<(u64, u64, u64), Error> {
+        let fingerprint = adaptive_fingerprint(client_ip)?;
+        self.adaptive_window(
+            key,
+            epoch,
+            window_buckets,
+            Some(blocked),
+            fingerprint.as_deref(),
+            Some(context),
+        )
+        .await
+    }
+
+    pub async fn adaptive_snapshot_with_context(
+        &self,
+        key: &str,
+        epoch: i64,
+        window_buckets: i64,
+        context: &CallContext,
+    ) -> Result<(u64, u64, u64), Error> {
+        self.adaptive_window(key, epoch, window_buckets, None, None, Some(context))
+            .await
+    }
+
+    pub async fn adaptive_evaluate_with_context(
+        &self,
+        key: &str,
+        epoch: i64,
+        window_buckets: i64,
+        cooldown_seconds: i64,
+        blocked_thresholds: [u64; 3],
+        offender_thresholds: [usize; 3],
+        blocked_ratio: [f64; 3],
+        rps_multipliers: [f64; 3],
+        min_baseline_rps: f64,
+        context: &CallContext,
+    ) -> Result<(u64, u64, u64, f64, f64, u64, i64, u64), Error> {
+        if !(1..=721).contains(&window_buckets)
+            || epoch < 0
+            || !(1..=2_592_000).contains(&cooldown_seconds)
+            || blocked_thresholds.contains(&0)
+            || blocked_thresholds
+                .iter()
+                .any(|value| *value > i64::MAX as u64)
+            || offender_thresholds.contains(&0)
+            || offender_thresholds
+                .iter()
+                .any(|value| *value > i64::MAX as usize)
+            || blocked_ratio
+                .iter()
+                .any(|ratio| !ratio.is_finite() || !(f64::MIN_POSITIVE..=1.0).contains(ratio))
+            || rps_multipliers
+                .iter()
+                .any(|multiplier| !multiplier.is_finite() || *multiplier <= 0.0)
+            || !min_baseline_rps.is_finite()
+            || min_baseline_rps <= 0.0
+        {
+            return Err(Error::Invalid("invalid adaptive evaluation parameters"));
+        }
+        let offender_thresholds = [
+            i64::try_from(offender_thresholds[0])
+                .map_err(|_| Error::Invalid("invalid adaptive evaluation parameters"))?,
+            i64::try_from(offender_thresholds[1])
+                .map_err(|_| Error::Invalid("invalid adaptive evaluation parameters"))?,
+            i64::try_from(offender_thresholds[2])
+                .map_err(|_| Error::Invalid("invalid adaptive evaluation parameters"))?,
+        ];
+        let ttl_ms = window_buckets
+            .checked_mul(5_000)
+            .and_then(|ttl| ttl.checked_add(15_000))
+            .ok_or(Error::Invalid("invalid adaptive Redis window"))?;
+        let mut call = self.state.adaptive_evaluate.prepare_invoke();
+        call.key(self.key(&format!("adaptive:v1:{key}"))?)
+            .arg(epoch)
+            .arg(window_buckets)
+            .arg(cooldown_seconds)
+            .arg(blocked_thresholds[0] as i64)
+            .arg(blocked_thresholds[1] as i64)
+            .arg(blocked_thresholds[2] as i64)
+            .arg(offender_thresholds[0])
+            .arg(offender_thresholds[1])
+            .arg(offender_thresholds[2])
+            .arg(blocked_ratio[0])
+            .arg(blocked_ratio[1])
+            .arg(blocked_ratio[2])
+            .arg(rps_multipliers[0])
+            .arg(rps_multipliers[1])
+            .arg(rps_multipliers[2])
+            .arg(min_baseline_rps)
+            .arg(ttl_ms);
+        self.invoke_with_context(&call, Some(context)).await
+    }
+
+    async fn adaptive_window(
+        &self,
+        key: &str,
+        epoch: i64,
+        window_buckets: i64,
+        blocked: Option<bool>,
+        fingerprint: Option<&str>,
+        context: Option<&CallContext>,
+    ) -> Result<(u64, u64, u64), Error> {
+        if !(1..=721).contains(&window_buckets) || epoch < 0 {
+            return Err(Error::Invalid("invalid adaptive Redis window"));
+        }
+        let ttl_ms = window_buckets
+            .checked_mul(5_000)
+            .and_then(|ttl| ttl.checked_add(15_000))
+            .ok_or(Error::Invalid("invalid adaptive Redis window"))?;
+        let mut call = self.state.adaptive_window.prepare_invoke();
+        call.key(self.key(&format!("adaptive:v1:{key}"))?)
+            .arg(epoch)
+            .arg(window_buckets)
+            .arg(blocked.map_or(-1, i64::from))
+            .arg(ttl_ms);
+        call.arg(fingerprint.unwrap_or_default());
+        let (total, blocked, offenders): (i64, i64, i64) =
+            self.invoke_with_context(&call, context).await?;
+        Ok((
+            total.max(0) as u64,
+            blocked.max(0) as u64,
+            offenders.max(0) as u64,
+        ))
     }
 
     pub async fn compare_and_swap(
@@ -1239,6 +1379,24 @@ fn validate_value(value: &str) -> Result<(), Error> {
         return Err(Error::Invalid("Redis state value exceeds 256 KiB"));
     }
     Ok(())
+}
+
+fn adaptive_fingerprint(client_ip: Option<&str>) -> Result<Option<String>, Error> {
+    let Some(client_ip) = client_ip.filter(|ip| !ip.is_empty()) else {
+        return Ok(None);
+    };
+    let ip = client_ip
+        .parse::<std::net::IpAddr>()
+        .map_err(|_| Error::Invalid("invalid adaptive client IP"))?
+        .to_canonical()
+        .to_string();
+    let fingerprint = digest(&SHA256, ip.as_bytes());
+    let mut encoded = String::with_capacity(64);
+    for byte in fingerprint.as_ref() {
+        encoded.push(char::from(b"0123456789abcdef"[(byte >> 4) as usize]));
+        encoded.push(char::from(b"0123456789abcdef"[(byte & 0x0f) as usize]));
+    }
+    Ok(Some(encoded))
 }
 
 #[cfg(test)]

@@ -987,9 +987,10 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
     manifest.description =
         "Scoped browser proof, proxy gate and externally supplied challenge page".into();
     manifest.capabilities = OPERATIONS.map(str::to_owned).into();
-    for id in ["challenge-agear", "redis"] {
-        manifest.optional.insert(id.into(), "^1.0.0".into());
-    }
+    manifest
+        .optional
+        .insert("challenge-agear".into(), "^1.2.0".into());
+    manifest.optional.insert("redis".into(), "^1.0.0".into());
     manifest.requirements = Some(json!({
         "module": "challenge",
         "name": "Browser Challenge",
@@ -1000,7 +1001,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
             "challenge.clearance"
         ],
         "dependencies": [
-            {"module": "challenge-agear", "required": false, "version": "^1.0.0",
+            {"module": "challenge-agear", "required": false, "version": "^1.2.0",
              "active_when_missing": true, "fallback_behavior": "static_difficulty",
              "capabilities_used": ["challenge.gear", "challenge.observe"],
              "description": "Optional adaptive gear. When missing, difficulty is fixed from config.yml without visitor reputation exemption."},

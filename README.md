@@ -668,11 +668,15 @@ ve `WAF_CHALLENGE_REPUTATION_TOKEN` eski uygulamayla aynı amaçla kullanılır.
 Servis kesintisinde `fail_mode: challenge` istemciyi `unknown` olarak
 değerlendirir. `fail_mode: allow` yerel risk sinyallerini kullanmaya devam eder.
 
-`challenge.adaptive.enabled` açıldığında her replika site bazında hareketli
-trafik penceresini izler. Engelleme sayısı, farklı istemci sayısı, engelleme
-oranı ve öğrenilen istek hızı seviyeyi belirler. Trafik sakinleştiğinde
-seviye `cooldown_seconds` aralığıyla bir kademe düşer. `GET /api/defense`
-geçerli seviyeyi, proof zorluğunu ve sayaçları gösterir.
+`challenge.adaptive.enabled` açıldığında site bazında hareketli trafik
+penceresi izlenir. Redis modülü yapılandırılmışsa istek ve engelleme toplamları
+ve adaptive gear kararı replikalar arasında ortak tutulur; Redis yoksa her
+replika kendi penceresini kullanır. Ortak kipte engellenen farklı istemci sayısı
+da sınırlı bir fingerprint kümesiyle paylaşılır. Trafik sakinleştiğinde seviye
+`cooldown_seconds` aralığıyla bir kademe düşer. `GET /api/defense` geçerli
+seviyeyi, proof zorluğunu ve sayaçları gösterir. Ortak pencere Redis kesilirse
+adaptive gear kararı hata verir; istek challenge denetimini tamamlayamadığı için
+upstream'e aktarılmaz.
 
 Ziyaretçi muafiyeti temiz istek sayısı, farklı beş dakikalık etkinlik
 aralıkları, ilk görülme zamanı ve yakın tarihli engellerle belirlenir.
