@@ -291,7 +291,8 @@ data_api:
   ilişkili IP’leri listeler. `hours` pencereyi, `limit` sonuç sayısını belirler.
 - `GET /api/rules` kategori ayarlarını verir. `GET /api/rules/status`
   etkin ve yerel dosyalardaki kural özeti, geçmiş derinliği ve kalıcı
-  sürüm bilgisini verir.
+  sürüm bilgisini verir. `site_rules` her site için yüklenmiş ve etkin request
+  ile response kurallarının sayısını ayrı gösterir.
 - `GET /api/runtime/status` çalışma modu, etkin kategoriler ve challenge
   ile hız sınırı durumunu döndürür.
 - `GET /api/migrations` uygulanan, bekleyen, checksum’ı değişen ve bu

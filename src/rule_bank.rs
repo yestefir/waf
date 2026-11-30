@@ -95,12 +95,21 @@ pub struct RuleBank {
 }
 
 #[derive(Serialize)]
+pub struct SiteRuleStatus {
+    pub request_rules: usize,
+    pub response_rules: usize,
+    pub enabled_request_rules: usize,
+    pub enabled_response_rules: usize,
+}
+
+#[derive(Serialize)]
 pub struct RuleStatus {
     pub version: u64,
     directory: String,
     loaded_at: String,
     pub request_rules: usize,
     pub response_rules: usize,
+    pub site_rules: BTreeMap<String, SiteRuleStatus>,
     pub digest: String,
     source_digest: String,
     source_changed: bool,
@@ -160,6 +169,25 @@ impl RuleBank {
     pub fn status(&self) -> RuleStatus {
         let snapshot = self.active.load();
         let (request_rules, response_rules) = snapshot.core.counts();
+        let site_rules = self
+            .sites
+            .iter()
+            .map(|site| {
+                let rules = snapshot.for_site(site);
+                let (request_rules, response_rules) = rules.counts();
+                let (enabled_request_rules, enabled_response_rules) =
+                    rules.enabled_inspection_counts(&self.categories);
+                (
+                    site.clone(),
+                    SiteRuleStatus {
+                        request_rules,
+                        response_rules,
+                        enabled_request_rules,
+                        enabled_response_rules,
+                    },
+                )
+            })
+            .collect();
         let source_digest = self
             .source_digest
             .read()
@@ -181,6 +209,7 @@ impl RuleBank {
             loaded_at: snapshot.loaded_at.clone(),
             request_rules,
             response_rules,
+            site_rules,
             digest: snapshot.digest.clone(),
             source_changed: source_digest != snapshot.digest,
             source_digest,

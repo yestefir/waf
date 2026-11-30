@@ -2304,11 +2304,16 @@ impl RuleSet {
     }
 
     pub fn enabled_inspection_rule_count(&self, categories: &HashMap<String, bool>) -> usize {
-        self.requests
-            .iter()
-            .chain(&self.responses)
-            .filter(|rule| categories.get(&rule.category).copied().unwrap_or(true))
-            .count()
+        let (requests, responses) = self.enabled_inspection_counts(categories);
+        requests + responses
+    }
+
+    pub fn enabled_inspection_counts(&self, categories: &HashMap<String, bool>) -> (usize, usize) {
+        let enabled = |rule: &&Rule| categories.get(&rule.category).copied().unwrap_or(true);
+        (
+            self.requests.iter().filter(enabled).count(),
+            self.responses.iter().filter(enabled).count(),
+        )
     }
 
     pub fn extend(
