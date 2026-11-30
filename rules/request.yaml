@@ -127,6 +127,12 @@ patterns:
     description: Sunucu şablon motoru ifadeleriyle nesne veya komut erişimi elde etme denemesi.
     targets: [query, body]
     pattern: '(?i)(?:\{\{|\$\{|<%)[\s\S]{0,160}(?:__class__|__mro__|__subclasses__|constructor|freemarker|ognl|jndi:)'
+  - name: template-injection-expression
+    category: template_injection
+    severity: high
+    description: Sunucu şablon sözdiziminde aritmetik ifade değerlendirterek SSTI sınama denemesi.
+    targets: [query, body]
+    pattern: '(?i)(?:\{\{\s*\d+\s*[*+]\s*\d+\s*\}\}|#\{\s*\d+\s*[*+]\s*\d+\s*\}|\$\{\s*\d+\s*[*+]\s*\d+\s*\}|<%=?\s*\d+\s*[*+]\s*\d+\s*%>)'
   - name: log4shell-nested-jndi
     category: template_injection
     severity: high

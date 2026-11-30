@@ -3948,6 +3948,13 @@ mod tests {
                 r#"{"text":"Node.js JSON serialization handles ordinary nested objects."}"#,
                 "application/json",
             ),
+            (
+                "POST",
+                "/api/comments",
+                "",
+                r#"{"text":"The template displays {{customerName}}; the arithmetic result is 7 * 7."}"#,
+                "application/json",
+            ),
             ("GET", "/assets/app.js", "v=2026.11.30", "", ""),
         ];
         for (method, path, query, body, media) in benign_requests {
@@ -4018,6 +4025,13 @@ mod tests {
                 r#"{"payload":"XyQkTkRfRlVOQyQkXw=="}"#,
                 "application/json",
                 "deserialization-nodejs-function",
+            ),
+            (
+                "/api/render",
+                None,
+                r#"{"template":"{{7*7}}"}"#,
+                "application/json",
+                "template-injection-expression",
             ),
             (
                 "/api/comments",
