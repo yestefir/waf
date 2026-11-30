@@ -6,6 +6,10 @@ use std::{
     sync::LazyLock,
 };
 
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD},
+};
 use http::{HeaderMap, Method, Uri};
 use percent_encoding::{percent_decode, percent_decode_str};
 use regex::{Regex, RegexBuilder};
@@ -2655,6 +2659,15 @@ impl RuleSet {
         if let Some(body) = &body {
             inputs.push((Target::Body, decode(body)));
         }
+        let base64_inputs = inputs
+            .iter()
+            .flat_map(|(target, value)| {
+                base64_targets(value)
+                    .into_iter()
+                    .map(|decoded| (*target, decoded))
+            })
+            .collect::<Vec<_>>();
+        inputs.extend(base64_inputs);
         let scan_xss = self.requests.iter().any(|rule| {
             rule.category == "xss"
                 && inputs
@@ -2818,23 +2831,32 @@ impl RuleSet {
     pub fn request_body(&self, body: &[u8], media: &str, scope: &Scope<'_>) -> Option<&Rule> {
         let text = inspectable_text(body, media);
         let decoded = decode(&text);
+        let mut body_inputs = vec![decoded.clone()];
+        body_inputs.extend(base64_targets(&text));
+        body_inputs.extend(base64_targets(&decoded));
         let xss_inputs = if self.requests.iter().any(|rule| {
             rule.category == "xss"
                 && rule.targets(Target::Body)
                 && scope.permits(rule, Some(Target::Body))
         }) {
-            xss_entity_targets(&decoded)
+            body_inputs
+                .iter()
+                .flat_map(|input| xss_entity_targets(input))
+                .collect::<Vec<_>>()
         } else {
             Vec::new()
         };
         let mut url_inputs = ssrf_url_targets(&text);
         url_inputs.extend(ssrf_url_targets(&decoded));
+        for input in &body_inputs {
+            url_inputs.extend(ssrf_url_targets(input));
+        }
         self.requests
             .iter()
             .find(|rule| {
                 rule.targets(Target::Body)
                     && scope.permits(rule, Some(Target::Body))
-                    && (rule.matches_nonempty(&decoded)
+                    && (body_inputs.iter().any(|input| rule.matches_nonempty(input))
                         || (rule.category == "xss"
                             && xss_inputs.iter().any(|input| rule.matches_nonempty(input)))
                         || (rule.category == "ssrf"
@@ -3158,6 +3180,78 @@ pub fn decode(input: &str) -> String {
     percent_decode(once.replace('+', " ").as_bytes())
         .decode_utf8_lossy()
         .into_owned()
+}
+
+fn base64_targets(input: &str) -> Vec<String> {
+    const MIN_TOKEN_BYTES: usize = 16;
+    const TOKEN_WINDOW_BYTES: usize = 64 * 1024;
+    const TOKEN_OVERLAP_BYTES: usize = MAX_RULE_PATTERN_BYTES.div_ceil(3) * 4;
+
+    let bytes = input.as_bytes();
+    let mut targets = Vec::new();
+    let mut cursor = 0;
+    while cursor < bytes.len() {
+        while cursor < bytes.len() && !is_base64_byte(bytes[cursor]) {
+            cursor += 1;
+        }
+        let mut token = Vec::new();
+        while cursor < bytes.len() {
+            if is_base64_byte(bytes[cursor]) {
+                token.push(bytes[cursor]);
+                cursor += 1;
+                continue;
+            }
+            if matches!(bytes[cursor], b'\r' | b'\n') {
+                let line_break = cursor;
+                while cursor < bytes.len() && matches!(bytes[cursor], b'\r' | b'\n') {
+                    cursor += 1;
+                }
+                if !token.is_empty() && cursor < bytes.len() && is_base64_byte(bytes[cursor]) {
+                    continue;
+                }
+                cursor = line_break;
+            }
+            break;
+        }
+        if token.len() < MIN_TOKEN_BYTES {
+            continue;
+        }
+        let Ok(token) = std::str::from_utf8(&token) else {
+            continue;
+        };
+        if token.len() <= TOKEN_WINDOW_BYTES {
+            if let Some(decoded) = decode_base64(token) {
+                targets.push(decoded);
+            }
+            continue;
+        }
+        let mut start = 0;
+        while start < token.len() {
+            let end = (start + TOKEN_WINDOW_BYTES).min(token.len());
+            if let Some(decoded) = decode_base64(&token[start..end]) {
+                targets.push(decoded);
+            }
+            if end == token.len() {
+                break;
+            }
+            start = end - TOKEN_OVERLAP_BYTES;
+        }
+    }
+    targets
+}
+
+fn decode_base64(input: &str) -> Option<String> {
+    STANDARD
+        .decode(input)
+        .or_else(|_| STANDARD_NO_PAD.decode(input))
+        .or_else(|_| URL_SAFE.decode(input))
+        .or_else(|_| URL_SAFE_NO_PAD.decode(input))
+        .ok()
+        .map(|decoded| String::from_utf8_lossy(&decoded).into_owned())
+}
+
+fn is_base64_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'-' | b'_' | b'=')
 }
 
 fn xss_entity_targets(input: &str) -> Vec<String> {
