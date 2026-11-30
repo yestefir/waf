@@ -198,9 +198,9 @@ patterns:
   - name: ssrf-local-target
     category: ssrf
     severity: high
-    description: SSRF üzerinden localhost veya bulut metadata adreslerini hedefleme denemesi.
+    description: SSRF üzerinden localhost alt alan adları veya bulut metadata adreslerini hedefleme denemesi.
     targets: [path, query, body]
-    pattern: '(?i)https?://(?:[^/?#@]+@)?(?:localhost\.?|127\.0\.0\.1|0\.0\.0\.0|169\.254\.169\.254\.?|metadata\.google\.internal\.?)(?::\d+)?(?:[/\\?]|$)'
+    pattern: '(?i)https?://(?:[^/?#@]+@)?(?:(?:[a-z0-9-]+\.)*localhost\.?|127\.0\.0\.1|0\.0\.0\.0|169\.254\.169\.254\.?|metadata\.google\.internal\.?)(?::\d+)?(?:[/\\?]|$)'
   - name: ssrf-file-uri
     category: ssrf
     severity: high
