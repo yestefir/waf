@@ -218,7 +218,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                     },
                     None => true,
                 };
-                Ok(json!({"ready": ready}))
+                Ok(json!({"ready": ready, "enabled": service.resolver.is_some()}))
             }
         })?;
         Ok(Hooks::default())

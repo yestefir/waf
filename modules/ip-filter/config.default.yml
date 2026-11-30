@@ -1,4 +1,7 @@
 allow: []
 block: []
+blocked_countries: []
+blocked_asns: []
+block_hosting: false
 blocked_user_agents: []
 block_empty_user_agent: false
