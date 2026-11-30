@@ -60,6 +60,7 @@
 - Challenge clearance doğrulamasında yinelenen `Origin` ve `Sec-Fetch-Site` başlıkları belirsiz kabul edilip reddediliyor.
 - `ip_share.mode` etkinse `WAF_SERVICE_API_KEY` eksikliği başlangıcı durduruyor; `block` kipinde iki listenin ilk eşitlemesi tamamlanmadan trafik kabul edilmiyor.
 - Crawler yayın aralıklarının eski pozitif kayıtları challenge ve maintenance muafiyeti vermiyor; 48 saatten sonra DNS doğrulaması veya kota gerekiyor.
+- DNS doğrulama cache’i ve eşzamanlı doğrulama IP ile eşleşen crawler kuralını birlikte anahtarlıyor; bir sağlayıcının doğrulaması başka kuralın domain politikasına taşınamıyor.
 - Maintenance introspection HTTPS/loopback HTTP ile sınırlandırıldı; introspection ve crawler range istemcileri yönlendirme izlemediğinden özel tokenlar taşınmıyor ve feed kaynaklı SSRF engelleniyor.
 - Ingress write timeout varsayılanı 60 saniye; yönetim yazma gövdeleri yapılandırılmış süreye bağlı. Rate-limit shard’ı aktif banları tahliye etmiyor ve doluysa yeni anahtarları sınırlıyor. IP-share sync 64 MiB/500.000 IP bütçeli ve atomik yayımlanıyor; GeoIP cache 64 MiB, şehir/organizasyon alanları boyut sınırlı. Cargo build denetimi yapıldı; canlı trafik/yük doğrulaması açık.
 - SDK `Host` normal kontrol akışı (configure/start/stop, event dispatch, readiness ve Serve teardown) Go kaynağıyla statik karşılaştırıldı; bu bölümde somut fark bulunmadı. Runtime client wire ve gerçek subprocess lifecycle doğrulaması açık.

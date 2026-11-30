@@ -160,7 +160,7 @@ pub struct Verifier {
     pub allow_ai_crawlers: bool,
 }
 
-type CacheKey = IpAddr;
+type CacheKey = (IpAddr, usize);
 type CacheShard = Mutex<CachedShard>;
 
 #[derive(Default)]
@@ -324,13 +324,14 @@ impl Verifier {
                 inconclusive: true,
             };
         }
-        let Some(rule) = self.rules.iter().find(|rule| rule.ua.is_match(ua)) else {
+        let Some(rule_index) = self.rules.iter().position(|rule| rule.ua.is_match(ua)) else {
             return Claim::Unverified {
                 fresh: false,
                 inconclusive: false,
             };
         };
-        let key = ip;
+        let rule = &self.rules[rule_index];
+        let key = (ip, rule_index);
         let (leader, mut receiver) = {
             let mut cache = self.cache.lock().expect("crawler cache");
             if let Some(hit) = cache
