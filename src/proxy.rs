@@ -230,13 +230,16 @@ impl AppState {
                     audit.record("verified_crawler", &name, "medium", "allowed", "");
                 }
                 crawler::Claim::Mismatch { .. } => {
-                    if let Some(response) = self.crawler_denial(
-                        audit,
-                        crawler::FAKE,
-                        "fake-search-bot-spoof",
-                        "impersonation: IP failed reverse DNS verification",
-                        "fake search crawler rejected",
-                    ) {
+                    if let Some(response) = self
+                        .crawler_denial(
+                            audit,
+                            crawler::FAKE,
+                            "fake-search-bot-spoof",
+                            "impersonation: IP failed reverse DNS verification",
+                            "fake search crawler rejected",
+                        )
+                        .await
+                    {
                         return Some(response);
                     }
                 }
@@ -257,29 +260,33 @@ impl AppState {
             } else {
                 format!("bot={bot}")
             };
-            return self.crawler_denial(
-                audit,
-                crawler::AI,
-                "ai-crawler-blocked",
-                &detail,
-                "ai crawlers are not permitted",
-            );
+            return self
+                .crawler_denial(
+                    audit,
+                    crawler::AI,
+                    "ai-crawler-blocked",
+                    &detail,
+                    "ai crawlers are not permitted",
+                )
+                .await;
         }
         if path != "/health"
             && let Some(scraper) = crawler::scraper(ua)
         {
-            return self.crawler_denial(
-                audit,
-                crawler::AI,
-                "automated-scraper-blocked",
-                &format!("scraper={scraper}"),
-                "automated scrapers are not permitted",
-            );
+            return self
+                .crawler_denial(
+                    audit,
+                    crawler::AI,
+                    "automated-scraper-blocked",
+                    &format!("scraper={scraper}"),
+                    "automated scrapers are not permitted",
+                )
+                .await;
         }
         None
     }
 
-    fn crawler_denial(
+    async fn crawler_denial(
         &self,
         audit: &Audit<'_>,
         category: &str,
@@ -289,7 +296,13 @@ impl AppState {
     ) -> Option<Response<Body>> {
         let blocking = self.mode == Mode::Block;
         let action = if blocking { "blocked" } else { "monitored" };
-        let ray = audit.record(category, rule, "medium", action, detail);
+        let ray = if blocking {
+            audit
+                .record_and_persist(category, rule, "medium", action, detail)
+                .await
+        } else {
+            audit.record(category, rule, "medium", action, detail)
+        };
         blocking.then(|| {
             with_ray(
                 (
@@ -302,7 +315,7 @@ impl AppState {
         })
     }
 
-    fn shield_response(
+    async fn shield_response(
         &self,
         audit: &Audit<'_>,
         target: &axum::http::Uri,
@@ -311,8 +324,13 @@ impl AppState {
         authority: Option<&HeaderValue>,
         scheme: &str,
     ) -> Option<Response<Body>> {
-        self.shield_violation(target, method, headers, authority, scheme)
-            .and_then(|violation| Detection::Shield(violation).apply(audit, self.mode, false))
+        if let Some(violation) = self.shield_violation(target, method, headers, authority, scheme) {
+            Detection::Shield(violation)
+                .apply(audit, self.mode, false)
+                .await
+        } else {
+            None
+        }
     }
 
     fn shield_violation(
@@ -499,12 +517,16 @@ pub async fn handle(
         .with_challenge(state.challenge.as_deref());
     if (request.method() == Method::CONNECT
         || matches!(request.method().as_str(), "TRACE" | "TRACK"))
-        && let Some(response) = Detection::UnsupportedMethod.apply(&audit, state.mode, false)
+        && let Some(response) = Detection::UnsupportedMethod
+            .apply(&audit, state.mode, false)
+            .await
     {
         return response;
     }
     if has_request_target_override(request.headers())
-        && let Some(response) = Detection::RequestTargetOverride.apply(&audit, state.mode, false)
+        && let Some(response) = Detection::RequestTargetOverride
+            .apply(&audit, state.mode, false)
+            .await
     {
         return response;
     }
@@ -517,7 +539,8 @@ pub async fn handle(
                 StatusCode::URI_TOO_LONG,
                 "request URL exceeds configured limit",
             ),
-        );
+        )
+        .await;
     }
     let header_size: usize = request
         .headers()
@@ -533,7 +556,8 @@ pub async fn handle(
                 StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
                 "request headers exceed configured limit",
             ),
-        );
+        )
+        .await;
     }
     let (upstream, target_uri) = match websocket::route(&site.site, request.uri()) {
         Ok(route) => route,
@@ -561,7 +585,8 @@ pub async fn handle(
                 r#"{"error":"not found"}"#,
             )
                 .into_response(),
-        );
+        )
+        .await;
     }
     if let Some(clients) = modules {
         clients.record_request().await;
@@ -673,7 +698,7 @@ pub async fn handle(
         };
     }
     if content_length.is_some_and(|length| length > body_limit) {
-        return blocked(&audit, "limit", "body-too-large", body_too_large());
+        return blocked(&audit, "limit", "body-too-large", body_too_large()).await;
     }
     let admission = match &policy {
         Some(policy) => Admission::acquire(&site.modular_active, policy.max_concurrent_requests)
@@ -695,7 +720,7 @@ pub async fn handle(
                 .headers_mut()
                 .insert(header::RETRY_AFTER, HeaderValue::from_static("2"));
         }
-        return blocked(&audit, "limit", "concurrency-limit", response);
+        return blocked(&audit, "limit", "concurrency-limit", response).await;
     };
     let modular_inspection =
         modules.map(|_| Inspection::new(&site.site.name, client_ip, &request, &target_uri));
@@ -970,7 +995,7 @@ pub async fn handle(
             if mode == Mode::Block {
                 break 'checks Some(Detection::SharedIp);
             }
-            Detection::SharedIp.apply(&audit, mode, false);
+            Detection::SharedIp.apply(&audit, mode, false).await;
         }
         let original_scope = (&target_uri != request.uri()).then(|| {
             Scope::new(
@@ -989,7 +1014,7 @@ pub async fn handle(
     let inspect_requests = !allowed_ip && (detection.is_none() || state.mode == Mode::Monitor);
     let has_detection = detection.is_some();
     if let Some(detection) = detection
-        && let Some(response) = detection.apply(&audit, state.mode, false)
+        && let Some(response) = detection.apply(&audit, state.mode, false).await
     {
         return response;
     }
@@ -1008,8 +1033,9 @@ pub async fn handle(
             Err(status) => return module_unavailable("crawler", status),
         };
         if let Some(denial) = &verdict.denial
-            && let Some(response) =
-                state.crawler_denial(&audit, denial.category, denial.rule, "", denial.message)
+            && let Some(response) = state
+                .crawler_denial(&audit, denial.category, denial.rule, "", denial.message)
+                .await
         {
             crate::proxy_metrics::block("crawler");
             record_module_blocked(
@@ -1040,7 +1066,10 @@ pub async fn handle(
         )
     {
         let (rule, _) = violation.decision();
-        if let Some(response) = Detection::Shield(violation).apply(&audit, state.mode, false) {
+        if let Some(response) = Detection::Shield(violation)
+            .apply(&audit, state.mode, false)
+            .await
+        {
             crate::proxy_metrics::block("rule-engine");
             record_module_blocked(
                 clients,
@@ -1157,13 +1186,15 @@ pub async fn handle(
                     .get("x-waf-challenge-failure")
                     .and_then(|v| v.to_str().ok());
                 if let Some(reason @ ("automation" | "interaction" | "solution")) = reason {
-                    audit.record(
-                        "js_challenge",
-                        "proof-rejected",
-                        "medium",
-                        "blocked",
-                        reason,
-                    );
+                    audit
+                        .record_and_persist(
+                            "js_challenge",
+                            "proof-rejected",
+                            "medium",
+                            "blocked",
+                            reason,
+                        )
+                        .await;
                 } else {
                     audit.observe(challenge::Observation::Challenged);
                 }
@@ -1328,7 +1359,7 @@ pub async fn handle(
                     || (!prefix.is_empty() && prefix.iter().all(|byte| byte.is_ascii_whitespace()));
             }
             Ok(Err(_)) if body_limit_exceeded.load(std::sync::atomic::Ordering::Acquire) => {
-                return blocked(&audit, "limit", "body-too-large", body_too_large());
+                return blocked(&audit, "limit", "body-too-large", body_too_large()).await;
             }
             Ok(Err(_)) | Err(_) => {
                 return error(StatusCode::BAD_REQUEST, "could not read request body");
@@ -1378,7 +1409,8 @@ pub async fn handle(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "structured body exceeds inspection limit",
             ),
-        );
+        )
+        .await;
     }
     if inspect_body
         && requires_full_body_scan
@@ -1392,7 +1424,8 @@ pub async fn handle(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "body exceeds complete inspection limit",
             ),
-        );
+        )
+        .await;
     }
     let request_inspection_memory = if inspect_body {
         let buffers_body = boundary.is_some()
@@ -1418,7 +1451,7 @@ pub async fn handle(
         };
         match state.inspection_memory.reserve(bytes) {
             Ok(permit) => Some(permit),
-            Err(()) => return inspection_memory_unavailable(&audit),
+            Err(()) => return inspection_memory_unavailable(&audit).await,
         }
     } else {
         None
@@ -1433,7 +1466,7 @@ pub async fn handle(
             .reserve(state.limits.response_inspection_bytes)
         {
             Ok(permit) => Some(permit),
-            Err(()) => return inspection_memory_unavailable(&audit),
+            Err(()) => return inspection_memory_unavailable(&audit).await,
         }
     } else {
         None
@@ -1460,7 +1493,8 @@ pub async fn handle(
                                 StatusCode::PAYLOAD_TOO_LARGE,
                                 "body exceeds complete inspection limit",
                             ),
-                        );
+                        )
+                        .await;
                     }
                     incoming_body = replay;
                 } else {
@@ -1470,7 +1504,7 @@ pub async fn handle(
                 }
             }
             Ok(Err(_)) if body_limit_exceeded.load(std::sync::atomic::Ordering::Acquire) => {
-                return blocked(&audit, "limit", "body-too-large", body_too_large());
+                return blocked(&audit, "limit", "body-too-large", body_too_large()).await;
             }
             Ok(Err(_)) | Err(_) => {
                 return error(StatusCode::BAD_REQUEST, "could not read request body");
@@ -1494,7 +1528,7 @@ pub async fn handle(
             {
                 Ok(Ok(result)) => result,
                 Ok(Err(_)) if body_limit_exceeded.load(std::sync::atomic::Ordering::Acquire) => {
-                    return blocked(&audit, "limit", "body-too-large", body_too_large());
+                    return blocked(&audit, "limit", "body-too-large", body_too_large()).await;
                 }
                 Ok(Err(_)) | Err(_) => {
                     return error(StatusCode::BAD_REQUEST, "could not read request body");
@@ -1512,14 +1546,15 @@ pub async fn handle(
                         StatusCode::PAYLOAD_TOO_LARGE,
                         "ZIP archive exceeds inspection limit",
                     ),
-                );
+                )
+                .await;
             }
             _archive_probe_memory = match state
                 .inspection_memory
                 .reserve_buffer(body_inspect::MAX_ARCHIVE_INPUT_BYTES)
             {
                 Ok(permit) => Some(permit),
-                Err(()) => return inspection_memory_unavailable(&audit),
+                Err(()) => return inspection_memory_unavailable(&audit).await,
             };
             match tokio::time::timeout_at(
                 deadline,
@@ -1529,7 +1564,7 @@ pub async fn handle(
             {
                 Ok(Ok((_, _, true))) => {
                     if body_limit_exceeded.load(std::sync::atomic::Ordering::Acquire) {
-                        return blocked(&audit, "limit", "body-too-large", body_too_large());
+                        return blocked(&audit, "limit", "body-too-large", body_too_large()).await;
                     }
                     return blocked(
                         &audit,
@@ -1539,7 +1574,8 @@ pub async fn handle(
                             StatusCode::PAYLOAD_TOO_LARGE,
                             "ZIP archive exceeds inspection limit",
                         ),
-                    );
+                    )
+                    .await;
                 }
                 Ok(Ok((bytes, _, false))) => {
                     incoming_body = Body::from(bytes);
@@ -1547,7 +1583,7 @@ pub async fn handle(
                     stream_body = false;
                 }
                 Ok(Err(_)) if body_limit_exceeded.load(std::sync::atomic::Ordering::Acquire) => {
-                    return blocked(&audit, "limit", "body-too-large", body_too_large());
+                    return blocked(&audit, "limit", "body-too-large", body_too_large()).await;
                 }
                 Ok(Err(_)) | Err(_) => {
                     return error(StatusCode::BAD_REQUEST, "could not read request body");
@@ -1564,17 +1600,22 @@ pub async fn handle(
     let mode = state.mode;
     let audit_ref = &audit;
     let mut inspect_window = |bytes: Bytes| {
-        let mut local = Ok(());
-        if modules.is_none()
+        let local_rule = if modules.is_none()
             && !observed
             && let Some(rule) = rules.request_body(&bytes, "text/plain", &scope)
         {
             observed = true;
-            if let Some(response) = Detection::Rule(rule).apply(&audit, state.mode, false) {
+            Some(rule)
+        } else {
+            None
+        };
+        async move {
+            let mut local = Ok(());
+            if let Some(rule) = local_rule
+                && let Some(response) = Detection::Rule(rule).apply(audit_ref, mode, false).await
+            {
                 local = Err(Box::new(response));
             }
-        }
-        async move {
             if let (Some(clients), Some(inspection)) = (modules, inspect) {
                 let result = clients.windows(inspection, SamplePhase::Body, &bytes).await;
                 if let Some(response) =
@@ -1633,7 +1674,8 @@ pub async fn handle(
                     })?;
             for member in members {
                 if let Some(rule) = rules.request_body(&member, "text/plain", scope_ref)
-                    && let Some(response) = Detection::Rule(rule).apply(audit_ref, mode, false)
+                    && let Some(response) =
+                        Detection::Rule(rule).apply(audit_ref, mode, false).await
                 {
                     return Err(Box::new(response));
                 }
@@ -1660,7 +1702,7 @@ pub async fn handle(
             {
                 Ok(Ok(bytes)) => bytes,
                 Ok(Err(_)) if body_limit_exceeded.load(std::sync::atomic::Ordering::Acquire) => {
-                    return blocked(&audit, "limit", "body-too-large", body_too_large());
+                    return blocked(&audit, "limit", "body-too-large", body_too_large()).await;
                 }
                 Ok(Err(_)) if content_length.is_none() && structured => {
                     return blocked(
@@ -1671,14 +1713,15 @@ pub async fn handle(
                             StatusCode::PAYLOAD_TOO_LARGE,
                             "structured body exceeds inspection limit",
                         ),
-                    );
+                    )
+                    .await;
                 }
                 Ok(Err(_)) | Err(_) => {
                     return error(StatusCode::BAD_REQUEST, "could not read request body");
                 }
             };
         if media.contains("xml") && crate::rules::xml_contains_unsupported_entities(&bytes) {
-            if let Some(response) = Detection::UnsafeXml.apply(&audit, state.mode, false) {
+            if let Some(response) = Detection::UnsafeXml.apply(&audit, state.mode, false).await {
                 return response;
             }
         }
@@ -1709,7 +1752,9 @@ pub async fn handle(
             match inspection {
                 Ok(()) => {}
                 Err(body_inspect::Failure::UnsafeXml) => {
-                    if let Some(response) = Detection::UnsafeXml.apply(&audit, state.mode, false) {
+                    if let Some(response) =
+                        Detection::UnsafeXml.apply(&audit, state.mode, false).await
+                    {
                         return response;
                     }
                 }
@@ -1737,7 +1782,7 @@ pub async fn handle(
                 return response;
             }
         } else if let Some(rule) = rules.request_body(&bytes, &media, &scope)
-            && let Some(response) = Detection::Rule(rule).apply(&audit, state.mode, false)
+            && let Some(response) = Detection::Rule(rule).apply(&audit, state.mode, false).await
         {
             return response;
         }
@@ -1749,7 +1794,7 @@ pub async fn handle(
         let (scan_body, spool, quota_exceeded) =
             match crate::request_spool::writer(outgoing_body, &state.request_spool) {
                 Ok(spool) => spool,
-                Err(_) => return request_spool_unavailable(&audit),
+                Err(_) => return request_spool_unavailable(&audit).await,
             };
         let sample_limit = modules.map_or(256 * 1024, |clients| clients.sample_bytes);
         let inspection_deadline = tokio::time::Instant::now() + state.inspection_timeout;
@@ -1775,10 +1820,10 @@ pub async fn handle(
             match tokio::time::timeout_at(deadline, drain).await {
                 Ok(Ok(())) => {}
                 Ok(Err(_)) if quota_exceeded.load(std::sync::atomic::Ordering::Acquire) => {
-                    return request_spool_unavailable(&audit);
+                    return request_spool_unavailable(&audit).await;
                 }
                 Ok(Err(_)) if body_limit_exceeded.load(std::sync::atomic::Ordering::Acquire) => {
-                    return blocked(&audit, "limit", "body-too-large", body_too_large());
+                    return blocked(&audit, "limit", "body-too-large", body_too_large()).await;
                 }
                 Ok(Err(_)) => return error(StatusCode::BAD_REQUEST, "could not read request body"),
                 Err(_) if upload => {
@@ -1789,21 +1834,21 @@ pub async fn handle(
                 }
             }
             if quota_exceeded.load(std::sync::atomic::Ordering::Acquire) {
-                return request_spool_unavailable(&audit);
+                return request_spool_unavailable(&audit).await;
             }
             if body_limit_exceeded.load(std::sync::atomic::Ordering::Acquire) {
-                return blocked(&audit, "limit", "body-too-large", body_too_large());
+                return blocked(&audit, "limit", "body-too-large", body_too_large()).await;
             }
             let compressed = match crate::request_spool::reader(spool.clone()).await {
                 Ok(body) => body,
-                Err(_) => return request_spool_unavailable(&audit),
+                Err(_) => return request_spool_unavailable(&audit).await,
             };
             let decoder_memory = match state
                 .inspection_memory
                 .reserve(encoding.decoder_memory_bytes())
             {
                 Ok(permit) => permit,
-                Err(()) => return inspection_memory_unavailable(&audit),
+                Err(()) => return inspection_memory_unavailable(&audit).await,
             };
             let decoded_result = tokio::time::timeout_at(
                 deadline,
@@ -1822,7 +1867,8 @@ pub async fn handle(
                             StatusCode::PAYLOAD_TOO_LARGE,
                             "decoded body exceeds inspection limit",
                         ),
-                    );
+                    )
+                    .await;
                 }
                 Ok(Err(_)) => {
                     return error(StatusCode::BAD_REQUEST, "invalid compressed request body");
@@ -1846,7 +1892,7 @@ pub async fn handle(
                     Ok(()) => {}
                     Err(body_inspect::Failure::UnsafeXml) => {
                         if let Some(response) =
-                            Detection::UnsafeXml.apply(&audit, state.mode, false)
+                            Detection::UnsafeXml.apply(&audit, state.mode, false).await
                         {
                             return response;
                         }
@@ -1856,7 +1902,8 @@ pub async fn handle(
             } else {
                 if media.contains("xml")
                     && crate::rules::xml_contains_unsupported_entities(&decoded)
-                    && let Some(response) = Detection::UnsafeXml.apply(&audit, state.mode, false)
+                    && let Some(response) =
+                        Detection::UnsafeXml.apply(&audit, state.mode, false).await
                 {
                     return response;
                 }
@@ -1934,14 +1981,15 @@ pub async fn handle(
                         }
                     }
                 } else if let Some(rule) = rules.request_body(&decoded, &media, &scope)
-                    && let Some(response) = Detection::Rule(rule).apply(&audit, state.mode, false)
+                    && let Some(response) =
+                        Detection::Rule(rule).apply(&audit, state.mode, false).await
                 {
                     return response;
                 }
             }
             outgoing_body = match crate::request_spool::reader(spool).await {
                 Ok(body) => body,
-                Err(_) => return request_spool_unavailable(&audit),
+                Err(_) => return request_spool_unavailable(&audit).await,
             };
             stream_body = false;
             read_deadline = None;
@@ -1957,10 +2005,10 @@ pub async fn handle(
             match tokio::time::timeout_at(deadline, scan).await {
                 Ok(Ok(())) => {}
                 Ok(Err(_)) if quota_exceeded.load(std::sync::atomic::Ordering::Acquire) => {
-                    return request_spool_unavailable(&audit);
+                    return request_spool_unavailable(&audit).await;
                 }
                 Ok(Err(_)) if body_limit_exceeded.load(std::sync::atomic::Ordering::Acquire) => {
-                    return blocked(&audit, "limit", "body-too-large", body_too_large());
+                    return blocked(&audit, "limit", "body-too-large", body_too_large()).await;
                 }
                 Ok(Err(body_inspect::Failure::Blocked(response))) => return *response,
                 Ok(Err(failure)) => return inspection_failure(failure),
@@ -1973,7 +2021,7 @@ pub async fn handle(
             }
             outgoing_body = match crate::request_spool::reader(spool).await {
                 Ok(body) => body,
-                Err(_) => return request_spool_unavailable(&audit),
+                Err(_) => return request_spool_unavailable(&audit).await,
             };
             stream_body = false;
             read_deadline = None;
@@ -1982,14 +2030,16 @@ pub async fn handle(
     let original_host = original_authority(&parts.uri, &parts.headers);
     if modules.is_none()
         && scope.category_enabled("path_shield")
-        && let Some(response) = state.shield_response(
-            &audit,
-            &target_uri,
-            &method,
-            &parts.headers,
-            original_host.as_ref(),
-            forwarded_proto.to_str().unwrap_or("http"),
-        )
+        && let Some(response) = state
+            .shield_response(
+                &audit,
+                &target_uri,
+                &method,
+                &parts.headers,
+                original_host.as_ref(),
+                forwarded_proto.to_str().unwrap_or("http"),
+            )
+            .await
     {
         return response;
     }
@@ -2041,7 +2091,7 @@ pub async fn handle(
             modules.map_or(websocket::MAX_MESSAGE_SIZE, |clients| clients.sample_bytes);
         match state.inspection_memory.reserve_buffer(max_message) {
             Ok(permit) => Some(permit),
-            Err(()) => return inspection_memory_unavailable(&audit),
+            Err(()) => return inspection_memory_unavailable(&audit).await,
         }
     } else {
         None
@@ -2121,18 +2171,21 @@ pub async fn handle(
     let started = tokio::time::Instant::now();
     let header_timeout = state.upstreams.header_timeout(upload);
     let result = if let Some((body, sender, skip)) = inspection {
-        let complete_scan = |result| match result {
-            Err(_) if body_limit_exceeded.load(std::sync::atomic::Ordering::Acquire) => {
-                Err(blocked(&audit, "limit", "body-too-large", body_too_large()))
+        let complete_scan = |result| async {
+            match result {
+                Err(_) if body_limit_exceeded.load(std::sync::atomic::Ordering::Acquire) => {
+                    Err(blocked(&audit, "limit", "body-too-large", body_too_large()).await)
+                }
+                Err(body_inspect::Failure::UnsafeXml) => Detection::UnsafeXml
+                    .apply(&audit, state.mode, false)
+                    .await
+                    .map_or(Ok(()), Err),
+                Err(body_inspect::Failure::Invalid) => {
+                    Err(error(StatusCode::BAD_GATEWAY, "upstream unavailable"))
+                }
+                Err(failure) => Err(inspection_failure(failure)),
+                Ok(()) => Ok(()),
             }
-            Err(body_inspect::Failure::UnsafeXml) => Detection::UnsafeXml
-                .apply(&audit, state.mode, false)
-                .map_or(Ok(()), Err),
-            Err(body_inspect::Failure::Invalid) => {
-                Err(error(StatusCode::BAD_GATEWAY, "upstream unavailable"))
-            }
-            Err(failure) => Err(inspection_failure(failure)),
-            Ok(()) => Ok(()),
         };
         let scanning = async {
             let sample_limit = modules.map_or(256 * 1024, |clients| clients.sample_bytes);
@@ -2146,7 +2199,7 @@ pub async fn handle(
             );
             match read_deadline {
                 Some(deadline) => match tokio::time::timeout_at(deadline, scan).await {
-                    Ok(result) => complete_scan(result),
+                    Ok(result) => complete_scan(result).await,
                     Err(_) if upload => {
                         Err(error(StatusCode::GATEWAY_TIMEOUT, "upstream timed out"))
                     }
@@ -2155,7 +2208,7 @@ pub async fn handle(
                         "request body read timed out",
                     )),
                 },
-                None => complete_scan(scan.await),
+                None => complete_scan(scan.await).await,
             }
         };
         let sending = upstream::send(request, complete, None, header_timeout);
@@ -2196,7 +2249,7 @@ pub async fn handle(
         Err(SendError::Upstream(_))
             if body_limit_exceeded.load(std::sync::atomic::Ordering::Acquire) =>
         {
-            return blocked(&audit, "limit", "body-too-large", body_too_large());
+            return blocked(&audit, "limit", "body-too-large", body_too_large()).await;
         }
         Err(SendError::Upstream(err)) => {
             let timed_out = err.is_timeout();
@@ -2217,7 +2270,7 @@ pub async fn handle(
         }
         Err(SendError::Body) => {
             if body_limit_exceeded.load(std::sync::atomic::Ordering::Acquire) {
-                return blocked(&audit, "limit", "body-too-large", body_too_large());
+                return blocked(&audit, "limit", "body-too-large", body_too_large()).await;
             }
             return error(StatusCode::BAD_REQUEST, "request body could not be read");
         }
@@ -2323,7 +2376,8 @@ pub async fn handle(
                     StatusCode::BAD_GATEWAY,
                     "upstream response has ambiguous content type",
                 ),
-            );
+            )
+            .await;
         }
         audit.record(
             "rule-engine",
@@ -2351,7 +2405,8 @@ pub async fn handle(
                     StatusCode::BAD_GATEWAY,
                     "streaming upstream response cannot be inspected",
                 ),
-            );
+            )
+            .await;
         }
         audit.record(
             "rule-engine",
@@ -2375,7 +2430,8 @@ pub async fn handle(
                     StatusCode::BAD_GATEWAY,
                     "upstream response encoding cannot be inspected",
                 ),
-            );
+            )
+            .await;
         }
         audit.record(
             "rule-engine",
@@ -2416,7 +2472,8 @@ pub async fn handle(
                         StatusCode::BAD_GATEWAY,
                         "response stream rules cannot be inspected safely",
                     ),
-                );
+                )
+                .await;
             }
             audit.record(
                 "rule-engine",
@@ -2447,7 +2504,8 @@ pub async fn handle(
                 StatusCode::BAD_GATEWAY,
                 "upstream response exceeds inspection limit",
             ),
-        );
+        )
+        .await;
     }
     if !inspect_response && !inspect_stream_response {
         drop(permits.3.take());
@@ -2474,7 +2532,8 @@ pub async fn handle(
                             StatusCode::BAD_GATEWAY,
                             "upstream response exceeds inspection limit",
                         ),
-                    );
+                    )
+                    .await;
                 }
                 if let Some(clients) = modules {
                     let Some(mut response_inspection) = modular_inspection.clone() else {
@@ -2499,7 +2558,8 @@ pub async fn handle(
                                     StatusCode::BAD_GATEWAY,
                                     "response cannot be fully inspected within module limits",
                                 ),
-                            );
+                            )
+                            .await;
                         }
                     }
                     let result = clients
@@ -2520,7 +2580,7 @@ pub async fn handle(
                     &response_media,
                     &scope,
                 ) && let Some(response) =
-                    Detection::Rule(rule).apply(&audit, state.mode, true)
+                    Detection::Rule(rule).apply(&audit, state.mode, true).await
                 {
                     crate::proxy_metrics::block("rule-engine");
                     return response;
@@ -2699,7 +2759,9 @@ async fn module_rejection(
     crate::proxy_metrics::block(stage);
     let reason = decision.reason.as_deref().unwrap_or("rejected");
     let (category, rule) = reason.split_once(':').unwrap_or((stage, reason));
-    let ray = audit.record(category, rule, "medium", "blocked", "");
+    let ray = audit
+        .record_and_persist(category, rule, "medium", "blocked", "")
+        .await;
     if let Some(clients) = clients {
         let emit = !response_body;
         record_module_blocked(clients, audit, stage, category, rule, reason, emit).await;
@@ -2840,7 +2902,7 @@ fn request_framing_supported(headers: &HeaderMap, version: Version) -> bool {
     !headers.contains_key("trailer")
 }
 
-fn inspection_memory_unavailable(audit: &Audit<'_>) -> Response<Body> {
+async fn inspection_memory_unavailable(audit: &Audit<'_>) -> Response<Body> {
     let mut response = error(
         StatusCode::SERVICE_UNAVAILABLE,
         "WAF inspection capacity exhausted",
@@ -2848,10 +2910,10 @@ fn inspection_memory_unavailable(audit: &Audit<'_>) -> Response<Body> {
     response
         .headers_mut()
         .insert(header::RETRY_AFTER, HeaderValue::from_static("2"));
-    blocked(audit, "limit", "inspection-memory-limit", response)
+    blocked(audit, "limit", "inspection-memory-limit", response).await
 }
 
-fn request_spool_unavailable(audit: &Audit<'_>) -> Response<Body> {
+async fn request_spool_unavailable(audit: &Audit<'_>) -> Response<Body> {
     let mut response = error(
         StatusCode::SERVICE_UNAVAILABLE,
         "WAF request inspection storage exhausted",
@@ -2859,7 +2921,7 @@ fn request_spool_unavailable(audit: &Audit<'_>) -> Response<Body> {
     response
         .headers_mut()
         .insert(header::RETRY_AFTER, HeaderValue::from_static("2"));
-    blocked(audit, "limit", "request-spool-limit", response)
+    blocked(audit, "limit", "request-spool-limit", response).await
 }
 
 fn body_limit(
@@ -3022,7 +3084,7 @@ struct ResponseRecordScanner {
 }
 
 impl ResponseRecordScanner {
-    fn event(&mut self, category: &str, rule: &str, severity: &str, action: &str) {
+    async fn event(&mut self, category: &str, rule: &str, severity: &str, action: &str) {
         self.events.record_response_stream_rule(
             &self.site,
             self.client_ip,
@@ -3043,6 +3105,7 @@ impl ResponseRecordScanner {
                 challenge::Observation::Blocked,
                 self.database.as_deref(),
             );
+            challenge.persist_blocked_risk(self.client_ip).await;
         }
         self.matched = true;
     }
@@ -3087,7 +3150,7 @@ impl ResponseRecordScanner {
             } else {
                 "monitored"
             };
-            self.event(&category, &name, &severity, action);
+            self.event(&category, &name, &severity, action).await;
             if self.mode == Mode::Block {
                 return Err(std::io::Error::other("response stream rule matched"));
             }
@@ -3133,7 +3196,7 @@ impl ResponseRecordScanner {
                     } else {
                         "monitored"
                     };
-                    self.event(category, rule, "high", action);
+                    self.event(category, rule, "high", action).await;
                     if self.mode == Mode::Block {
                         return Err(std::io::Error::other("response stream rule matched"));
                     }
@@ -3149,7 +3212,8 @@ impl ResponseRecordScanner {
                         "stream-inspection-unavailable",
                         "high",
                         action,
-                    );
+                    )
+                    .await;
                     if self.mode == Mode::Block {
                         return Err(std::io::Error::other(status));
                     }
@@ -3203,7 +3267,9 @@ fn inspect_response_records(
         loop {
             if let Some(end) = response_record_end(scanner.kind, &scanner.pending) {
                 if end > scanner.max_record_bytes {
-                    scanner.event("limit", "response-record-too-large", "high", "blocked");
+                    scanner
+                        .event("limit", "response-record-too-large", "high", "blocked")
+                        .await;
                     scanner.finished = true;
                     return Some((
                         Err(std::io::Error::other(
@@ -3220,7 +3286,9 @@ fn inspect_response_records(
                 return Some((Ok(record), scanner));
             }
             if scanner.pending.len() > scanner.max_record_bytes {
-                scanner.event("limit", "response-record-too-large", "high", "blocked");
+                scanner
+                    .event("limit", "response-record-too-large", "high", "blocked")
+                    .await;
                 scanner.finished = true;
                 return Some((
                     Err(std::io::Error::other(
@@ -3328,7 +3396,7 @@ enum Detection<'a> {
 }
 
 impl Detection<'_> {
-    fn apply(self, audit: &Audit<'_>, mode: Mode, response: bool) -> Option<Response<Body>> {
+    async fn apply(self, audit: &Audit<'_>, mode: Mode, response: bool) -> Option<Response<Body>> {
         let (rule, category, severity) = match &self {
             Self::Rule(rule) => (
                 rule.name.as_str(),
@@ -3367,7 +3435,13 @@ impl Detection<'_> {
             _ if response => "response body pattern matched".into(),
             _ => String::new(),
         };
-        let ray = audit.record(category, rule, severity, action, &detail);
+        let ray = if action == "blocked" {
+            audit
+                .record_and_persist(category, rule, severity, action, &detail)
+                .await
+        } else {
+            audit.record(category, rule, severity, action, &detail)
+        };
         if let Self::Rate(violation) = &self {
             warn!(site = %audit.site, rule, category, action, ?ray, profile = %violation.profile, level = violation.level, "WAF rate limit matched");
         } else {
@@ -3410,7 +3484,7 @@ impl Detection<'_> {
     }
 }
 
-fn blocked(
+async fn blocked(
     audit: &Audit<'_>,
     category: &str,
     rule: &str,
@@ -3418,7 +3492,9 @@ fn blocked(
 ) -> Response<Body> {
     with_ray(
         response,
-        audit.record(category, rule, "medium", "blocked", ""),
+        audit
+            .record_and_persist(category, rule, "medium", "blocked", "")
+            .await,
     )
 }
 

@@ -776,18 +776,8 @@ impl Challenge {
     pub fn observe(&self, site: &str, ip: IpAddr, kind: Observation, database: Option<&Database>) {
         let now = now_ms();
         if matches!(kind, Observation::Blocked) {
-            let ttl = self.risk_retention();
             let ip_key = ip.to_string();
             self.record_risk(&ip_key, now);
-            if let Some(store) = self.redis.clone()
-                && let Ok(permit) = self.pending_risk.clone().try_acquire_owned()
-            {
-                let prefix = self.prefix.clone();
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    let _ = grants::mark_shared_risk_in(&store, &prefix, &ip_key, now, ttl).await;
-                });
-            }
         }
         if let Some(adaptive) = &self.adaptive {
             adaptive.observe(site, ip, kind);
@@ -798,6 +788,28 @@ impl Challenge {
                     .visitors
                     .observe(ip, now, matches!(kind, Observation::Blocked));
             }
+        }
+    }
+
+    pub async fn persist_blocked_risk(&self, ip: IpAddr) {
+        if self.redis.is_none() {
+            return;
+        }
+        let Some(_permit) = self.pending_risk.clone().acquire_owned().await.ok() else {
+            self.record_storage_error();
+            return;
+        };
+        if grants::mark_shared_risk_with_context(
+            self,
+            &ip.to_string(),
+            now_ms(),
+            self.risk_retention(),
+            None,
+        )
+        .await
+        .is_err()
+        {
+            self.record_storage_error();
         }
     }
 

@@ -392,16 +392,6 @@ pub(super) async fn mark_shared_risk_with_context(
     mark_shared_risk_in_with_context(store, &challenge.prefix, raw_ip, now, ttl, context).await
 }
 
-pub(super) async fn mark_shared_risk_in(
-    store: &super::Storage,
-    prefix: &str,
-    raw_ip: &str,
-    now: i64,
-    ttl: Duration,
-) -> Result<(), ()> {
-    mark_shared_risk_in_with_context(store, prefix, raw_ip, now, ttl, None).await
-}
-
 pub(super) async fn mark_shared_risk_in_with_context(
     store: &super::Storage,
     prefix: &str,

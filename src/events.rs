@@ -551,6 +551,24 @@ impl<'a> Audit<'a> {
         });
         ray
     }
+
+    pub async fn record_and_persist(
+        &self,
+        category: &str,
+        rule: &str,
+        severity: &str,
+        action: &'static str,
+        detail: &str,
+    ) -> Option<String> {
+        let ray = self.record(category, rule, severity, action, detail);
+        if action == "blocked"
+            && rule != "shield-clearance-required"
+            && let Some(challenge) = self.challenge
+        {
+            challenge.persist_blocked_risk(self.ip).await;
+        }
+        ray
+    }
 }
 
 pub(crate) fn ray_id() -> String {
