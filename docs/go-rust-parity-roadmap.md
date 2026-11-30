@@ -269,3 +269,4 @@
 - Path allowlist ve shield korumaları çift decode ile farklı route’a dönüşebilecek iç içe yüzde kodlamalarını ve traversal yollarını reddeder.
 - Gövde regex'lerinin azami eşleşme genişliği hesaplanır; uzun/sınırsız veya modülde bilinmeyen genişlik tek örnek olarak taranır, inceleme bütçesini aşan gövde reddedilir ve modül rule snapshot değişimi pencere taramasını fail-closed durdurur.
 - SSRF URL çıkarımı `//host/path` şema-göreli adreslerini HTTP hedefi olarak normalize edip mevcut özel ağ kurallarına veriyor; yanıt sızıntı kuralları 4xx+ JavaScript/TypeScript stack frame satırlarını da kapsıyor.
+- ZIP içerik incelemesi sınırlandırılmış üye adlarını request ve response kurallarından geçiriyor; kök dışına çıkan `..`, mutlak, UNC, sürücü yolları ve symlink girdileri block/monitor kararını `path_traversal` olarak alıyor. Windows'ta sondaki nokta/boşlukla `..` görünümü de kapsanıyor. Arşiv adı belleği giriş ve genişletilmiş veri bütçelerine dahil.

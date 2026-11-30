@@ -1735,21 +1735,38 @@ pub async fn handle(
                         Box::new(error(status, message))
                     })?;
             for member in members {
-                if let Some(rule) = rules.request_body(&member, "text/plain", scope_ref)
-                    && let Some(response) =
-                        Detection::Rule(rule).apply(audit_ref, mode, false).await
+                if member.unsafe_entry
+                    && let Some(response) = Detection::ArchiveExtractionRisk
+                        .apply(audit_ref, mode, false)
+                        .await
                 {
                     return Err(Box::new(response));
                 }
-                if let (Some(clients), Some(inspection)) = (modules, inspect) {
-                    let result = clients
-                        .windows(inspection, SamplePhase::Body, &member)
-                        .await;
-                    if let Some(response) =
-                        module_gate(clients, audit_ref, "rule-engine", mode, result, false, true)
-                            .await
+                for data in [
+                    Bytes::copy_from_slice(member.name.as_bytes()),
+                    member.content,
+                ] {
+                    if let Some(rule) = rules.request_body(&data, "text/plain", scope_ref)
+                        && let Some(response) =
+                            Detection::Rule(rule).apply(audit_ref, mode, false).await
                     {
                         return Err(Box::new(response));
+                    }
+                    if let (Some(clients), Some(inspection)) = (modules, inspect) {
+                        let result = clients.windows(inspection, SamplePhase::Body, &data).await;
+                        if let Some(response) = module_gate(
+                            clients,
+                            audit_ref,
+                            "rule-engine",
+                            mode,
+                            result,
+                            false,
+                            true,
+                        )
+                        .await
+                        {
+                            return Err(Box::new(response));
+                        }
                     }
                 }
             }
@@ -2721,9 +2738,59 @@ pub async fn handle(
                         }
                     };
                     for member in members {
-                        if body_inspect::is_zip_candidate(&member) {
+                        if member.unsafe_entry
+                            && let Some(response) = Detection::ArchiveExtractionRisk
+                                .apply(&audit, state.mode, true)
+                                .await
+                        {
+                            return response;
+                        }
+                        let name = Bytes::copy_from_slice(member.name.as_bytes());
+                        if let Some(clients) = modules {
+                            let Some(mut inspection) = modular_inspection.clone() else {
+                                return module_unavailable(
+                                    "rule-engine",
+                                    tonic::Status::failed_precondition(
+                                        "missing inspection context",
+                                    ),
+                                );
+                            };
+                            inspection.set_rules_version(None);
+                            let result = clients
+                                .windows(
+                                    &inspection,
+                                    SamplePhase::Response(status, &target_uri, "text/plain"),
+                                    &name,
+                                )
+                                .await;
+                            if let Some(response) = module_gate(
+                                clients,
+                                &audit,
+                                "rule-engine",
+                                state.mode,
+                                result,
+                                true,
+                                false,
+                            )
+                            .await
+                            {
+                                return response;
+                            }
+                        } else if let Some(rule) = rules.response_body_media(
+                            i64::from(status.as_u16()),
+                            &name,
+                            "text/plain",
+                            &scope,
+                        ) && let Some(response) =
+                            Detection::Rule(rule).apply(&audit, state.mode, true).await
+                        {
+                            crate::proxy_metrics::block("rule-engine");
+                            return response;
+                        }
+                        if body_inspect::is_zip_candidate(&member.content) {
                             continue;
                         }
+                        let member = member.content;
                         if let Some(clients) = modules {
                             let Some(mut inspection) = modular_inspection.clone() else {
                                 return module_unavailable(
@@ -3804,6 +3871,7 @@ enum Detection<'a> {
     MissingUserAgent,
     UnsupportedMethod,
     RequestTargetOverride,
+    ArchiveExtractionRisk,
     UnsafeXml,
     Rate(Limit<'a>),
 }
@@ -3824,6 +3892,7 @@ impl Detection<'_> {
             Self::MissingUserAgent => ("empty-user-agent", "bad_user_agent", "medium"),
             Self::UnsupportedMethod => ("unsupported-http-method", "protocol", "medium"),
             Self::RequestTargetOverride => ("request-target-override", "protocol", "medium"),
+            Self::ArchiveExtractionRisk => ("archive-extraction-risk", "path_traversal", "high"),
             Self::UnsafeXml => ("xml-entity-not-supported", "protocol", "high"),
             Self::Rate(violation) => (
                 if violation.banned {
@@ -3845,6 +3914,9 @@ impl Detection<'_> {
                 format!("profile={} level={}", violation.profile, violation.level)
             }
             Self::Shield(violation) => violation.decision().1.into(),
+            Self::ArchiveExtractionRisk => {
+                "archive entry path or link may escape its extraction root".into()
+            }
             _ if response => "response rule matched".into(),
             _ => String::new(),
         };
@@ -3872,6 +3944,11 @@ impl Detection<'_> {
             Self::RequestTargetOverride => error(
                 StatusCode::FORBIDDEN,
                 "request target override is not permitted",
+            ),
+            Self::ArchiveExtractionRisk if response => withheld_response(),
+            Self::ArchiveExtractionRisk => error(
+                StatusCode::FORBIDDEN,
+                "archive path escapes extraction root",
             ),
             Self::Rate(violation) => {
                 let mut response = error(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
