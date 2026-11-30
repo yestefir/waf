@@ -3913,6 +3913,13 @@ mod tests {
                 r#"{"text":"I compared union plans and chose the annual option."}"#,
                 "application/json",
             ),
+            (
+                "POST",
+                "/api/comments",
+                "",
+                r#"{"text":"The extractvalue and updatexml functions process XML data."}"#,
+                "application/json",
+            ),
             ("GET", "/assets/app.js", "v=2026.11.30", "", ""),
         ];
         for (method, path, query, body, media) in benign_requests {
@@ -3934,6 +3941,13 @@ mod tests {
                 "",
                 "",
                 "sqli-union-select",
+            ),
+            (
+                "/api/search",
+                None,
+                r#"{"filter":"extractvalue(1,concat(0x7e,version()))"}"#,
+                "application/json",
+                "sqli-error-based-xml",
             ),
             (
                 "/api/comments",

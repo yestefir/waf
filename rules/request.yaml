@@ -26,6 +26,12 @@ patterns:
     description: Veritabanı gecikme fonksiyonlarıyla zaman tabanlı SQL enjeksiyonu denemesi.
     targets: [path, query, body]
     pattern: '(?i)\b(sleep|benchmark|pg_sleep)\s*\(|\bwaitfor\s+delay\b'
+  - name: sqli-error-based-xml
+    category: sql_injection
+    severity: high
+    description: XML hata fonksiyonları üzerinden veritabanı çıktısı sızdırma denemesi.
+    targets: [path, query, body]
+    pattern: '(?i)\b(?:extractvalue|updatexml)\s*\([^,]{1,128},\s*concat\s*\('
   - name: sqli-stacked-query
     category: sql_injection
     severity: high
