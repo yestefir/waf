@@ -238,6 +238,13 @@ patterns:
     targets: [path, query, body]
     pattern: '(?i)/latest/api/token|/latest/user-data|/latest/dynamic/instance-identity'
 
+  - name: xxe-external-entity
+    category: xxe
+    severity: high
+    description: Harici DTD veya entity bildirimiyle XML ayrıştırıcısından dosya ya da ağ kaynağı yükletme denemesi.
+    targets: [body]
+    pattern: '(?is)<!DOCTYPE\b[^>]{0,1000}\b(?:SYSTEM|PUBLIC)\b|<!ENTITY\s+[^>]{0,1000}\b(?:SYSTEM|PUBLIC)\b'
+
   - name: recon-source-map
     category: reconnaissance
     severity: medium
