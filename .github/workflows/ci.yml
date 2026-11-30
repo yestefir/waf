@@ -269,7 +269,10 @@ jobs:
           done
           printf 'Ingress readiness after Redis recovery: %s\n' "$ingress_ready"
           test "$ingress_ready" = 200
-          benign_request=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
+          benign_response_headers=$(mktemp)
+          benign_response_body=$(mktemp)
+          benign_request=$(curl --silent --show-error --dump-header "$benign_response_headers" \
+            --output "$benign_response_body" --write-out '%{http_code}' \
             -H 'Host: example.test' \
             'http://127.0.0.1:8080/search?q=choose+your+plan&sort=updated_at')
           sqli_request=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
@@ -295,9 +298,16 @@ jobs:
           printf 'Default rules through ingress: benign_get=%s sqli_get=%s benign_json=%s xss_json=%s ssrf_json=%s leaked_response=%s\n' \
             "$benign_request" "$sqli_request" "$benign_body" "$xss_body" "$ssrf_body" "$leaked_response"
           if [[ "$benign_request" != 200 ]]; then
+            printf 'Benign GET response headers:\n'
+            cat "$benign_response_headers"
+            printf 'Benign GET response body:\n'
+            cat "$benign_response_body"
+            docker exec "${replicas[0]}" curl --fail --silent --show-error \
+              http://127.0.0.1:9100/metrics | grep -E 'waf_ingress_(request_admission_rejected_total|responses_total)' || true
             curl --silent --show-error --include -H 'Host: example.test' \
               'http://127.0.0.1:8080/search?q=choose+your+plan&sort=updated_at'
           fi
+          rm -f "$benign_response_headers" "$benign_response_body"
           test "$benign_request" = 200
           test "$sqli_request" = 403
           test "$benign_body" = 200
