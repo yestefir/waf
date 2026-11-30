@@ -1,11 +1,14 @@
-use std::{borrow::Cow, net::IpAddr, time::Duration};
+use std::{borrow::Cow, net::IpAddr, sync::OnceLock, time::Duration};
 
 use http::{HeaderMap, Method, Uri};
+use tokio::sync::Semaphore;
 use url::{Host, Url};
 
 use crate::rules::{Scope, decode};
 
 pub const CATEGORY: &str = "nextjs";
+const MAX_IMAGE_DNS_LOOKUPS: usize = 64;
+static IMAGE_DNS_LOOKUPS: OnceLock<Semaphore> = OnceLock::new();
 
 pub fn path(uri: &Uri) -> Cow<'_, str> {
     let raw = uri.path();
@@ -89,6 +92,10 @@ pub async fn image_target_dns_denied(query: &str, timeout: Duration) -> bool {
         return false;
     };
     let Some(port) = target.port_or_known_default() else {
+        return true;
+    };
+    let lookup_budget = IMAGE_DNS_LOOKUPS.get_or_init(|| Semaphore::new(MAX_IMAGE_DNS_LOOKUPS));
+    let Ok(_permit) = lookup_budget.try_acquire() else {
         return true;
     };
     let resolved = tokio::time::timeout(timeout, tokio::net::lookup_host((host, port))).await;
