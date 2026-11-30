@@ -2851,37 +2851,81 @@ impl RuleSet {
     ) -> Option<&Rule> {
         let text = inspectable_text(body, media);
         let decoded = decode(&text);
-        let mut body_inputs = vec![decoded.clone()];
-        body_inputs.extend(base64_targets(&text, align_partial_prefix));
-        body_inputs.extend(base64_targets(&decoded, align_partial_prefix));
-        let xss_inputs = if self.requests.iter().any(|rule| {
-            rule.category == "xss"
-                && rule.targets(Target::Body)
-                && scope.permits(rule, Some(Target::Body))
-        }) {
-            body_inputs
-                .iter()
-                .flat_map(|input| xss_entity_targets(input))
-                .collect::<Vec<_>>()
+        let body_rules = self
+            .requests
+            .iter()
+            .enumerate()
+            .filter(|(_, rule)| {
+                rule.targets(Target::Body) && scope.permits(rule, Some(Target::Body))
+            })
+            .collect::<Vec<_>>();
+        if body_rules.is_empty() {
+            return self.stored_leak(&text, scope);
+        }
+        let scan_xss = body_rules.iter().any(|(_, rule)| rule.category == "xss");
+        let scan_ssrf = body_rules.iter().any(|(_, rule)| rule.category == "ssrf");
+        let xss_inputs = if scan_xss {
+            xss_entity_targets(&decoded)
         } else {
             Vec::new()
         };
-        let mut url_inputs = ssrf_url_targets(&text);
-        url_inputs.extend(ssrf_url_targets(&decoded));
-        for input in &body_inputs {
-            url_inputs.extend(ssrf_url_targets(input));
+        let mut url_inputs = if scan_ssrf {
+            let mut inputs = ssrf_url_targets(&text);
+            inputs.extend(ssrf_url_targets(&decoded));
+            inputs
+        } else {
+            Vec::new()
+        };
+        if scan_ssrf {
+            url_inputs.extend(ssrf_url_targets(&decoded));
         }
-        self.requests
-            .iter()
-            .find(|rule| {
-                rule.targets(Target::Body)
-                    && scope.permits(rule, Some(Target::Body))
-                    && (body_inputs.iter().any(|input| rule.matches_nonempty(input))
+        let mut matched = body_rules.iter().find_map(|(index, rule)| {
+            (rule.matches_nonempty(&decoded)
+                || (rule.category == "xss"
+                    && xss_inputs.iter().any(|input| rule.matches_nonempty(input)))
+                || (rule.category == "ssrf"
+                    && url_inputs.iter().any(|url| rule.matches_nonempty(url))))
+            .then_some(*index)
+        });
+        if matched == Some(0) {
+            return matched.map(|index| &self.requests[index]);
+        }
+        for input in [&*text, decoded.as_str()] {
+            visit_base64_targets(input, align_partial_prefix, |candidate| {
+                let xss_inputs = if scan_xss {
+                    xss_entity_targets(candidate)
+                } else {
+                    Vec::new()
+                };
+                let url_inputs = if scan_ssrf {
+                    ssrf_url_targets(candidate)
+                } else {
+                    Vec::new()
+                };
+                for (index, rule) in &body_rules {
+                    if matched.is_some_and(|matched| *index >= matched) {
+                        continue;
+                    }
+                    if rule.matches_nonempty(candidate)
                         || (rule.category == "xss"
                             && xss_inputs.iter().any(|input| rule.matches_nonempty(input)))
                         || (rule.category == "ssrf"
-                            && url_inputs.iter().any(|url| rule.matches_nonempty(url))))
-            })
+                            && url_inputs.iter().any(|url| rule.matches_nonempty(url)))
+                    {
+                        matched = Some(*index);
+                        if matched == Some(0) {
+                            return false;
+                        }
+                    }
+                }
+                true
+            });
+            if matched == Some(0) {
+                break;
+            }
+        }
+        matched
+            .map(|index| &self.requests[index])
             .or_else(|| self.stored_leak(&text, scope))
     }
 

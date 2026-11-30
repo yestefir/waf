@@ -247,6 +247,7 @@
 - İncelenen multipart yüklemelerinde dosya adı yanında dosya içeriği de kurallarla taranıyor; quoted-printable çözülüyor, yinelenen/desteklenmeyen parça kodlamaları reddediliyor ve gövde inspection bütçesini aşarsa upload engelleniyor.
 - Eşzamanlı istek ve yanıt incelemeleri süreç genelindeki `max_inspection_memory_bytes` kotasından ağırlıklı izin alıyor; kapasite dolunca yeni tarama 503 ile hızlı reddediliyor.
 - `max_inspect_bytes` en az 32 KiB; daha küçük örnek sınırları, tek taşıma parçasında çok sayıda minik inspection/RPC oluşturarak CPU ve bellek tüketimini büyütebildiğinden reddediliyor.
+- Büyük request gövdelerinde Base64 adayları tümüyle bellekte biriktirilmeden uygun body kurallarıyla sırayla eşleştiriliyor.
 - IP çözümlemesi tekrarlı X-Forwarded-For alanlarını sırayla birleştiriyor; çoklu `CF-Connecting-IP` belirsiz sayılıyor ve bu başlık yalnızca yapılandırılmış Cloudflare peer'inden güveniliyor. XFF zincirinde güvenilmeyen hop bulunmazsa istemci IP'si doğrudan peer kabul ediliyor.
 - Crawler doğrulamasında cache 100.000 kayıt, eşzamanlı miss 256 istek, sistem reverse-DNS işi 64 çağrı ve cache TTL 24 saat ile sınırlandırıldı.
 - Shielded yollarda Origin ve Referer ayrı ayrı doğrulanıyor; yinelenen/geçersiz başlıklar reddediliyor. Modüler proxy block/monitor modunu rate-limit, IP-filter ve rule-engine kararlarına uyguluyor; koruma RPC kesintileri her iki modda da kapalı kalıyor.
