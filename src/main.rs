@@ -21,6 +21,7 @@ mod proxy;
 mod proxy_metrics;
 mod rate_limit;
 mod reputation;
+mod request_spool;
 mod rest_api;
 mod rule_bank;
 mod server_auth;

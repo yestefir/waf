@@ -293,6 +293,7 @@ pub struct Limits {
     pub max_concurrent_requests: usize,
     pub request_inspection_bytes: usize,
     pub max_inspection_memory_bytes: usize,
+    pub max_request_spool_bytes: u64,
     pub response_inspection_bytes: usize,
 }
 impl Default for Limits {
@@ -309,6 +310,7 @@ impl Default for Limits {
             max_concurrent_requests: 1024,
             request_inspection_bytes: 1024 * 1024,
             max_inspection_memory_bytes: 64 * 1024 * 1024,
+            max_request_spool_bytes: 2 * 1024 * 1024 * 1024,
             response_inspection_bytes: 512 * 1024,
         }
     }
@@ -627,6 +629,7 @@ impl Config {
             || self.limits.max_action_bytes == 0
             || self.limits.max_concurrent_requests == 0
             || self.limits.max_concurrent_requests > tokio::sync::Semaphore::MAX_PERMITS
+            || self.limits.max_request_spool_bytes == 0
             || self.limits.max_inspection_memory_bytes < crate::inspection_memory::UNIT_BYTES
             || self
                 .limits

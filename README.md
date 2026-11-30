@@ -76,9 +76,8 @@ devam eder. Bir istek ve yanıtı aynı kural sürümüyle değerlendirilir.
   taranır ve upstream’e değişmeden aktarılır. Quoted-printable içerik çözülerek
   taranır; JSON ve XML türü belirtilmiş parçalar normalleştirilerek taranır.
   Yinelenen tür başlıkları ve desteklenmeyen parça kodlamaları reddedilir. Büyük düz metin
-  gövdeleri de pencerelerle taranır. Upstream erken yanıt verirse WAF, denetim
-  bitene kadar yanıtı istemciye iletmez. Büyük bir yükleme sonradan reddedilirse
-  upstream yüklemenin bir kısmını almış olabilir. Uzun veya sınırsız eşleşme
+  gövdeleri de pencerelerle taranır. Akış gövdeleri tarama tamamlanana kadar
+  geçici dosyada tutulur; denetim bitmeden upstream'e gönderilmez. Uzun veya sınırsız eşleşme
   genişliği olan kurallar tam gövde taraması gerektirir; gövde inceleme bütçesini
   aşarsa WAF 413 döndürür. Modüler rule-engine span bilgisi yoksa da aynı sınır
   uygulanır. Düz gövde pencereleri, iki aşamalı yüzde çözümlemesinin en fazla
@@ -140,6 +139,9 @@ sınırlar; varsayılanı 2048'dir. Dolu dinleyici yeni bağlantı kabul etmez.
 sayısını da sınırlar; kapasite dolduğunda yeni istek 503 ve `Retry-After` alır.
 Gövde ve yanıt incelemeleri süreç genelinde `limits.max_inspection_memory_bytes`
 kotası paylaşır; varsayılan 64 MiB'dir ve kapasite dolduğunda tarama 503 alır.
+Akış gövdelerini upstream öncesi taramak için kullanılan geçici dosyalar
+`limits.max_request_spool_bytes` ortak kotasına bağlıdır; varsayılan 2 GiB'dir.
+Kota dolduğunda yeni istek 503 alır; dosyalar istek tamamlanınca silinir.
 `timeouts.idle_seconds`, ilk HTTP isteği gelmeden açık kalan HTTP/2
 bağlantılarına da uygulanır.
 

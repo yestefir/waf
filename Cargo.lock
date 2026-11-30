@@ -3215,6 +3215,7 @@ dependencies = [
  "sha1_smol",
  "sqlx",
  "subtle",
+ "tempfile",
  "time",
  "tokio",
  "tokio-rustls",

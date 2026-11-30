@@ -68,11 +68,11 @@ ip_share:
 crawler:
   enabled: false
   verify_dns: true
-  dns_timeout_ms: 1500
-  cache_ttl_seconds: 3600
+  dns_timeout: {secs: 1, nanos: 500000000}
+  cache_ttl: {secs: 3600, nanos: 0}
   allow_ai_crawlers: false
   refresh_ranges: true
-  refresh_interval_seconds: 21600
+  refresh_interval: {secs: 21600, nanos: 0}
 
 geoip:
   enabled: false
@@ -142,6 +142,7 @@ limits:
   chunk_paths: ["upload/chunk", "chunked/chunk"]
   max_concurrent_requests: 1024
   request_inspection_bytes: 1048576
+  max_request_spool_bytes: 2147483648
   response_inspection_bytes: 524288
 
 rate_limit:

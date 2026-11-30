@@ -1,0 +1,157 @@
+use std::{
+    io,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+};
+
+use axum::body::{Body, Bytes};
+use futures_util::{StreamExt, stream};
+use tokio::{
+    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
+    sync::Mutex,
+};
+
+struct SharedBudget {
+    limit: u64,
+    used: AtomicU64,
+}
+
+#[derive(Clone)]
+pub(crate) struct Budget {
+    shared: Arc<SharedBudget>,
+}
+
+impl Budget {
+    pub(crate) fn new(limit: u64) -> Self {
+        Self {
+            shared: Arc::new(SharedBudget {
+                limit,
+                used: AtomicU64::new(0),
+            }),
+        }
+    }
+
+    fn lease(&self) -> Lease {
+        Lease {
+            shared: self.shared.clone(),
+            reserved: 0,
+        }
+    }
+}
+
+struct Lease {
+    shared: Arc<SharedBudget>,
+    reserved: u64,
+}
+
+impl Lease {
+    fn grow(&mut self, bytes: usize) -> bool {
+        let Ok(bytes) = u64::try_from(bytes) else {
+            return false;
+        };
+        let Some(next_reserved) = self.reserved.checked_add(bytes) else {
+            return false;
+        };
+        let mut used = self.shared.used.load(Ordering::Acquire);
+        loop {
+            let Some(next_used) = used.checked_add(bytes) else {
+                return false;
+            };
+            if next_used > self.shared.limit {
+                return false;
+            }
+            match self.shared.used.compare_exchange_weak(
+                used,
+                next_used,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    self.reserved = next_reserved;
+                    return true;
+                }
+                Err(current) => used = current,
+            }
+        }
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.shared.used.fetch_sub(self.reserved, Ordering::AcqRel);
+    }
+}
+
+pub(crate) struct Spool {
+    file: tokio::fs::File,
+    lease: Lease,
+}
+
+pub(crate) type SharedSpool = Arc<Mutex<Spool>>;
+
+pub(crate) fn writer(
+    body: Body,
+    budget: &Budget,
+) -> io::Result<(Body, SharedSpool, Arc<AtomicBool>)> {
+    let file = tempfile::tempfile()?;
+    let spool = Arc::new(Mutex::new(Spool {
+        file: tokio::fs::File::from_std(file),
+        lease: budget.lease(),
+    }));
+    let quota_exceeded = Arc::new(AtomicBool::new(false));
+    let stream = stream::unfold(
+        (
+            body.into_data_stream(),
+            spool.clone(),
+            quota_exceeded.clone(),
+        ),
+        |(mut input, spool, quota_exceeded)| async move {
+            let item = input.next().await?;
+            let result = match item {
+                Ok(bytes) => {
+                    let mut state = spool.lock().await;
+                    if !state.lease.grow(bytes.len()) {
+                        quota_exceeded.store(true, Ordering::Release);
+                        return Some((
+                            Err(io::Error::other("request spool capacity exhausted")),
+                            (input, spool.clone(), quota_exceeded),
+                        ));
+                    }
+                    match state.file.write_all(&bytes).await {
+                        Ok(()) => Ok(bytes),
+                        Err(error) => {
+                            quota_exceeded.store(true, Ordering::Release);
+                            Err(error)
+                        }
+                    }
+                }
+                Err(error) => Err(io::Error::other(error)),
+            };
+            Some((result, (input, spool, quota_exceeded)))
+        },
+    );
+    Ok((Body::from_stream(stream), spool, quota_exceeded))
+}
+
+pub(crate) async fn reader(spool: SharedSpool) -> io::Result<Body> {
+    spool.lock().await.file.seek(io::SeekFrom::Start(0)).await?;
+    let stream = stream::unfold(Some(spool), |spool| async move {
+        let spool = spool?;
+        let mut buffer = vec![0; 64 * 1024];
+        let result = {
+            let mut state = spool.lock().await;
+            state.file.read(&mut buffer).await.map(|read| {
+                buffer.truncate(read);
+                Bytes::from(buffer)
+            })
+        };
+        match result {
+            Ok(bytes) if bytes.is_empty() => None,
+            Ok(bytes) => Some((Ok(bytes), Some(spool))),
+            Err(error) => Some((Err(error), None)),
+        }
+    });
+    Ok(Body::from_stream(stream))
+}

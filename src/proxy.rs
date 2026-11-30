@@ -36,6 +36,7 @@ use crate::{
     path_policy::{InspectionPaths, ShieldViolation},
     rate_limit::{Limit, RateDecision, RateLimiter},
     reputation,
+    request_spool::Budget as RequestSpoolBudget,
     rule_bank::RuleBank,
     rules::{Exclusion, Rule, RuleSet, Scope},
     upstream::{self, SendError, Upstreams},
@@ -58,6 +59,7 @@ pub struct AppState {
     limits: Limits,
     inspection_timeout: Duration,
     inspection_memory: InspectionMemory,
+    request_spool: RequestSpoolBudget,
     upstream_timeout: Duration,
     read_seconds: Option<u64>,
     ingress_tls: bool,
@@ -111,6 +113,7 @@ impl AppState {
             limits: cfg.limits.clone(),
             inspection_timeout: Duration::from_secs(cfg.timeouts.request_body_seconds.max(1)),
             inspection_memory: InspectionMemory::new(cfg.limits.max_inspection_memory_bytes),
+            request_spool: RequestSpoolBudget::new(cfg.limits.max_request_spool_bytes),
             upstream_timeout: Duration::from_secs(cfg.timeouts.upstream_seconds.max(1)),
             read_seconds: cfg.timeouts.read_seconds,
             ingress_tls: cfg.tls.enabled,
@@ -1584,7 +1587,7 @@ pub async fn handle(
             Ok(())
         }
     };
-    let outgoing_body = if buffer_body {
+    let mut outgoing_body = if buffer_body {
         let inspection_deadline = tokio::time::Instant::now() + state.inspection_timeout;
         let deadline = read_deadline.map_or(inspection_deadline, |at| at.min(inspection_deadline));
         let bytes =
@@ -1677,6 +1680,47 @@ pub async fn handle(
     } else {
         incoming_body
     };
+    if stream_body {
+        let (scan_body, spool, quota_exceeded) =
+            match crate::request_spool::writer(outgoing_body, &state.request_spool) {
+                Ok(spool) => spool,
+                Err(_) => return request_spool_unavailable(&audit),
+            };
+        let sample_limit = modules.map_or(256 * 1024, |clients| clients.sample_bytes);
+        let inspection_deadline = tokio::time::Instant::now() + state.inspection_timeout;
+        let deadline = read_deadline.map_or(inspection_deadline, |at| at.min(inspection_deadline));
+        let scan = body_inspect::inspect_stream_async_with_length_and_sample_limit(
+            scan_body,
+            content_length,
+            None,
+            None,
+            sample_limit,
+            &mut inspect_window,
+        );
+        match tokio::time::timeout_at(deadline, scan).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) if quota_exceeded.load(std::sync::atomic::Ordering::Acquire) => {
+                return request_spool_unavailable(&audit);
+            }
+            Ok(Err(_)) if body_limit_exceeded.load(std::sync::atomic::Ordering::Acquire) => {
+                return blocked(&audit, "limit", "body-too-large", body_too_large());
+            }
+            Ok(Err(body_inspect::Failure::Blocked(response))) => return *response,
+            Ok(Err(failure)) => return inspection_failure(failure),
+            Err(_) if upload => {
+                return error(StatusCode::GATEWAY_TIMEOUT, "upstream timed out");
+            }
+            Err(_) => {
+                return error(StatusCode::REQUEST_TIMEOUT, "request body read timed out");
+            }
+        }
+        outgoing_body = match crate::request_spool::reader(spool).await {
+            Ok(body) => body,
+            Err(_) => return request_spool_unavailable(&audit),
+        };
+        stream_body = false;
+        read_deadline = None;
+    }
     let original_host = original_authority(&parts.uri, &parts.headers);
     if modules.is_none()
         && scope.category_enabled("path_shield")
@@ -2547,6 +2591,17 @@ fn inspection_memory_unavailable(audit: &Audit<'_>) -> Response<Body> {
         .headers_mut()
         .insert(header::RETRY_AFTER, HeaderValue::from_static("2"));
     blocked(audit, "limit", "inspection-memory-limit", response)
+}
+
+fn request_spool_unavailable(audit: &Audit<'_>) -> Response<Body> {
+    let mut response = error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "WAF request inspection storage exhausted",
+    );
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("2"));
+    blocked(audit, "limit", "request-spool-limit", response)
 }
 
 fn body_limit(
