@@ -1,6 +1,7 @@
 requests_per_second: 100
 burst: 300
 ban_seconds: 5
+redis_on_failure: unavailable
 profiles: []
 skip_paths:
   - '^/_next/static/'

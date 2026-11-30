@@ -4,7 +4,7 @@ use std::{
     net::IpAddr,
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -35,6 +35,16 @@ struct Config {
     profiles: Vec<ProfileConfig>,
     #[serde(default = "default_skip_paths")]
     skip_paths: Vec<String>,
+    #[serde(default)]
+    redis_on_failure: RedisFailure,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum RedisFailure {
+    Local,
+    #[default]
+    Unavailable,
 }
 
 impl Config {
@@ -301,8 +311,10 @@ struct Limiter {
     profiles: Vec<Profile>,
     skip_paths: Vec<Regex>,
     skip_path_patterns: Vec<String>,
+    redis_on_failure: RedisFailure,
     shards: [Shard; SHARDS],
     redis: OnceLock<Client>,
+    redis_ready: AtomicBool,
     redis_errors: AtomicU64,
     last_warning: Mutex<Option<Instant>>,
     janitor: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -327,6 +339,7 @@ impl Limiter {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let skip_path_patterns = config.skip_paths;
+        let redis_on_failure = config.redis_on_failure;
         let skip_paths = skip_path_patterns
             .iter()
             .map(|pattern| {
@@ -346,7 +359,9 @@ impl Limiter {
             profiles,
             skip_paths,
             skip_path_patterns,
+            redis_on_failure,
             redis: OnceLock::new(),
+            redis_ready: AtomicBool::new(false),
             redis_errors: AtomicU64::new(0),
             last_warning: Mutex::new(None),
             janitor: Mutex::new(None),
@@ -483,20 +498,37 @@ impl Limiter {
         let site = request.site.to_ascii_lowercase();
         let ip_key = waf::client_ip::rate_limit_key(client_ip);
         let key = format!("{}:{profile}:{}:{site}:{ip_key}", profile.len(), site.len());
-        if let Some(retry) = self.local_retry_after(&key, quota, Instant::now()) {
+        let shared = self.redis.get();
+        let local_policy = shared.is_none() || self.redis_on_failure == RedisFailure::Local;
+        if local_policy && let Some(retry) = self.local_retry_after(&key, quota, Instant::now()) {
             return Ok(Decision::limited(retry));
         }
-        if let Some(redis) = self.redis.get() {
+        if let Some(redis) = shared {
             match SharedWindow::exceeded(redis, &key, quota, &context).await {
                 Ok(true) => {
+                    self.redis_ready.store(true, Ordering::Relaxed);
                     let mut buckets = self.shard(&key).lock().expect("rate limit shard");
                     if let Some(bucket) = buckets.get_mut(&key) {
                         bucket.last_ban = Some(Instant::now());
                     }
                     return Ok(Decision::limited(quota.ban_seconds));
                 }
-                Ok(false) => {}
-                Err(error) => self.record_redis_failure(error.code()),
+                Ok(false) => self.redis_ready.store(true, Ordering::Relaxed),
+                Err(error)
+                    if matches!(
+                        error.code(),
+                        tonic::Code::Cancelled | tonic::Code::DeadlineExceeded
+                    ) =>
+                {
+                    return Err(error);
+                }
+                Err(error) => {
+                    self.redis_ready.store(false, Ordering::Relaxed);
+                    self.record_redis_failure(error.code());
+                    if self.redis_on_failure == RedisFailure::Unavailable {
+                        return Err(Status::unavailable("shared rate-limit backend unavailable"));
+                    }
+                }
             }
         }
         Ok(Decision {
@@ -511,15 +543,46 @@ impl Limiter {
         let mut last = self.last_warning.lock().expect("rate limit warning");
         if last.is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_secs(60)) {
             *last = Some(now);
+            let action = match self.redis_on_failure {
+                RedisFailure::Local => "using local limits",
+                RedisFailure::Unavailable => "rejecting requests",
+            };
             eprintln!(
-                "rate-limit: shared counter unavailable, using local limits ({failures} failures, {code})"
+                "rate-limit: shared counter unavailable, {action} ({failures} failures, {code})"
             );
+        }
+    }
+
+    async fn probe_redis(&self) {
+        let Some(redis) = self.redis.get() else {
+            return;
+        };
+        match redis
+            .call_with_timeout::<_, Value>("redis.status", (), Duration::from_millis(500))
+            .await
+        {
+            Ok(status) if status["ready"] == true => {
+                if !self.redis_ready.swap(true, Ordering::Relaxed) {
+                    eprintln!("rate-limit: shared Redis counter restored");
+                }
+            }
+            Ok(_) => {
+                self.redis_ready.store(false, Ordering::Relaxed);
+                self.record_redis_failure(tonic::Code::Unavailable);
+            }
+            Err(error) => {
+                self.redis_ready.store(false, Ordering::Relaxed);
+                self.record_redis_failure(error.code());
+            }
         }
     }
 
     fn status(&self) -> Value {
         let shared = self.redis.get().is_some();
         let failures = self.redis_errors.load(Ordering::Relaxed);
+        let redis_ready = self.redis_ready.load(Ordering::Relaxed);
+        let fallback = shared && !redis_ready && self.redis_on_failure == RedisFailure::Local;
+        let ready = !shared || redis_ready || self.redis_on_failure == RedisFailure::Local;
         let mut profiles = vec![
             json!({
                 "name": "default", "path": "", "methods": [], "navigation_only": false,
@@ -551,8 +614,13 @@ impl Limiter {
             "enabled": true,
             "configurable": true,
             "backend": if shared { "redis" } else { "memory" },
-            "fallback": shared && failures > 0,
+            "fallback": fallback,
             "redis_errors": failures,
+            "ready": ready,
+            "redis_on_failure": match self.redis_on_failure {
+                RedisFailure::Local => "local",
+                RedisFailure::Unavailable => "unavailable",
+            },
             "profiles": profiles,
             "skip_paths": self.skip_path_patterns,
             "active_bans": [],
@@ -629,12 +697,12 @@ async fn main() -> std::process::ExitCode {
     manifest.requirements = Some(json!({
         "module": "rate-limit",
         "name": "Rate Limiter",
-        "description": "Per-site and per-IP token-bucket rate limiting with optional shared Redis counters",
+        "description": "Per-site, per-IP and profile rate limiting with optional shared Redis counters",
         "provides": ["request.inspect"],
         "dependencies": [{
             "module": "redis", "required": false, "version": "^1.0.0", "active_when_missing": true,
-            "fallback_behavior": "in_memory_token_buckets", "capabilities_used": ["storage.redis"],
-            "description": "Optional Redis state. When missing, token buckets are maintained in local memory.",
+            "fallback_behavior": "configurable_local_or_unavailable", "capabilities_used": ["storage.redis"],
+            "description": "Optional Redis state. Redis failures use redis_on_failure; absent Redis uses local token buckets.",
         }],
         "subscribes": ["request.blocked"],
         "consumers": ["proxy"],
@@ -668,6 +736,7 @@ async fn main() -> std::process::ExitCode {
                             .set(redis)
                             .map_err(|_| Status::internal("rate limiter already configured"))?;
                     }
+                    limiter.probe_redis().await;
                     let cancel = host.context();
                     let task_limiter = limiter.clone();
                     let task = tokio::spawn(async move {
@@ -678,7 +747,10 @@ async fn main() -> std::process::ExitCode {
                         loop {
                             tokio::select! {
                                 _ = cancel.cancelled() => break,
-                                _ = ticker.tick() => task_limiter.prune(Instant::now()),
+                                _ = ticker.tick() => {
+                                    task_limiter.prune(Instant::now());
+                                    task_limiter.probe_redis().await;
+                                },
                             }
                         }
                     });
