@@ -2,6 +2,7 @@ pub mod body_inspect;
 pub mod client_ip;
 pub mod geoip;
 pub mod identity;
+pub(crate) mod libinjection;
 pub mod modruntime;
 pub mod module;
 pub mod nextjs;

@@ -2687,6 +2687,18 @@ impl RuleSet {
                     .iter()
                     .any(|(target, _)| rule.targets(*target) && scope.permits(rule, Some(*target)))
         });
+        let sqli_targets = inputs
+            .iter()
+            .filter_map(|(target, value)| {
+                let enabled = self.requests.iter().any(|rule| {
+                    rule.category == "sql_injection"
+                        && rule.targets(*target)
+                        && scope.permits(rule, Some(*target))
+                });
+                (enabled && crate::libinjection::is_sqli(value.as_bytes()).unwrap_or(false))
+                    .then_some(*target)
+            })
+            .collect::<Vec<_>>();
         let xss_inputs = if scan_xss {
             inputs
                 .iter()
@@ -2736,6 +2748,10 @@ impl RuleSet {
                         && rule.matches_nonempty(value)
                 });
                 matches_input
+                    || (rule.category == "sql_injection"
+                        && sqli_targets.iter().any(|target| {
+                            rule.targets(*target) && scope.permits(rule, Some(*target))
+                        }))
                     || (rule.category == "xss"
                         && xss_inputs.iter().any(|(target, value)| {
                             rule.targets(*target)
@@ -2876,6 +2892,9 @@ impl RuleSet {
         }
         let scan_xss = body_rules.iter().any(|(_, rule)| rule.category == "xss");
         let scan_ssrf = body_rules.iter().any(|(_, rule)| rule.category == "ssrf");
+        let scan_sqli = body_rules
+            .iter()
+            .any(|(_, rule)| rule.category == "sql_injection");
         let xss_inputs = if scan_xss {
             xss_entity_targets(&decoded)
         } else {
@@ -2891,8 +2910,12 @@ impl RuleSet {
         if scan_ssrf {
             url_inputs.extend(ssrf_url_targets(&decoded));
         }
+        let sqli_match = scan_sqli
+            && (crate::libinjection::is_sqli(text.as_bytes()).unwrap_or(false)
+                || crate::libinjection::is_sqli(decoded.as_bytes()).unwrap_or(false));
         let mut matched = body_rules.iter().find_map(|(index, rule)| {
             (rule.matches_nonempty(&decoded)
+                || (rule.category == "sql_injection" && sqli_match)
                 || (rule.category == "xss"
                     && xss_inputs.iter().any(|input| rule.matches_nonempty(input)))
                 || (rule.category == "ssrf"
@@ -2914,11 +2937,14 @@ impl RuleSet {
                 } else {
                     Vec::new()
                 };
+                let sqli_match = scan_sqli
+                    && crate::libinjection::is_sqli(candidate.as_bytes()).unwrap_or(false);
                 for (index, rule) in &body_rules {
                     if matched.is_some_and(|matched| *index >= matched) {
                         continue;
                     }
                     if rule.matches_nonempty(candidate)
+                        || (rule.category == "sql_injection" && sqli_match)
                         || (rule.category == "xss"
                             && xss_inputs.iter().any(|input| rule.matches_nonempty(input)))
                         || (rule.category == "ssrf"
