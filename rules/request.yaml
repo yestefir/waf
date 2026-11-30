@@ -199,6 +199,12 @@ patterns:
     description: Expect stream wrapper ile sistem komutu çalıştırma denemesi.
     targets: [path, query, body]
     pattern: '(?i)\bexpect://'
+  - name: cmdi-shell-interpreter
+    category: command_injection
+    severity: high
+    description: Kabuk yorumlayıcısını doğrudan komut veya kod çalıştırma bayrağıyla çağırma denemesi.
+    targets: [path, query, body]
+    pattern: '(?i)\b(?:sh|bash|dash|zsh|cmd(?:\.exe)?|powershell(?:\.exe)?|pwsh)\s+(?:-c(?:ommand)?|/c|-enc(?:odedcommand)?)\b'
 
   - name: header-crlf-injection
     category: header_injection

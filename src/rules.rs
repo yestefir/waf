@@ -3920,6 +3920,13 @@ mod tests {
                 r#"{"text":"The extractvalue and updatexml functions process XML data."}"#,
                 "application/json",
             ),
+            (
+                "POST",
+                "/api/comments",
+                "",
+                r#"{"text":"Command documentation lists bash, -c, and powershell flags."}"#,
+                "application/json",
+            ),
             ("GET", "/assets/app.js", "v=2026.11.30", "", ""),
         ];
         for (method, path, query, body, media) in benign_requests {
@@ -3948,6 +3955,13 @@ mod tests {
                 r#"{"filter":"extractvalue(1,concat(0x7e,version()))"}"#,
                 "application/json",
                 "sqli-error-based-xml",
+            ),
+            (
+                "/api/tools",
+                None,
+                r#"{"cmd":"powershell -EncodedCommand YwBhAGwAYwA="}"#,
+                "application/json",
+                "cmdi-shell-interpreter",
             ),
             (
                 "/api/comments",
