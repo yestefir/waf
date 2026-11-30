@@ -225,6 +225,12 @@ patterns:
     description: SSRF üzerinden yerel, özel veya link-local IPv6 adreslerini hedefleme denemesi.
     targets: [path, query, body]
     pattern: '(?i)https?://(?:[^/?#@]+@)?\[(?:::1|0:0:0:0:0:0:0:0{0,3}1|::ffff:(?:127(?:\.\d{1,3}){3}|10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])(?:\.\d{1,3}){2}|169\.254(?:\.\d{1,3}){2}|7f[0-9a-f]{2}:[0-9a-f]{1,4}|0a[0-9a-f]{2}:[0-9a-f]{1,4}|c0a8:[0-9a-f]{1,4}|ac1[0-9a-f]:[0-9a-f]{1,4}|64[4-7][0-9a-f]:[0-9a-f]{1,4}|a9fe:[0-9a-f]{1,4})|0:0:0:0:0:ffff:(?:127(?:\.\d{1,3}){3}|10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])(?:\.\d{1,3}){2}|169\.254(?:\.\d{1,3}){2}|7f[0-9a-f]{2}:[0-9a-f]{1,4}|0a[0-9a-f]{2}:[0-9a-f]{1,4}|c0a8:[0-9a-f]{1,4}|ac1[0-9a-f]:[0-9a-f]{1,4}|64[4-7][0-9a-f]:[0-9a-f]{1,4}|a9fe:[0-9a-f]{1,4})|fc[0-9a-f]{2}:|fd[0-9a-f]{2}:|fe80:)[^\]]*\]'
+  - name: ssrf-nat64-private-target
+    category: ssrf
+    severity: high
+    description: Well-known NAT64 adresiyle IPv4 loopback, özel, CGNAT veya link-local hedefini gizleme denemesi.
+    targets: [path, query, body]
+    pattern: '(?i)https?://(?:[^/?#@]+@)?\[64:ff9b::(?:0a[0-9a-f]{2}|c0a8|ac1[0-9a-f]|a9fe|7f[0-9a-f]{2}|64[4-7][0-9a-f]):[0-9a-f]{1,4}\](?::\d+)?(?:[/\\?]|$)'
   - name: ssrf-obfuscated-local-target
     category: ssrf
     severity: high
