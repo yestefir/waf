@@ -115,7 +115,7 @@ pub fn zip_members(data: &[u8]) -> Result<Vec<Bytes>, ArchiveError> {
             }
             expanded += content.len();
             let member = Bytes::from(content);
-            let nested = member.starts_with(b"PK\x03\x04") || member.starts_with(b"PK\x05\x06");
+            let nested = zip_candidate(&member);
             if nested {
                 if depth >= 1 {
                     return Err(ArchiveError::Limit);
