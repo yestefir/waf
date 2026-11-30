@@ -139,30 +139,35 @@ pub(crate) fn writer(
             body.into_data_stream(),
             spool.clone(),
             quota_exceeded.clone(),
+            false,
         ),
-        |(mut input, spool, quota_exceeded)| async move {
+        |(mut input, spool, quota_exceeded, terminated)| async move {
+            if terminated {
+                return None;
+            }
             let item = input.next().await?;
-            let result = match item {
+            let (result, terminated) = match item {
                 Ok(bytes) => {
                     let mut state = spool.lock().await;
                     if !state.lease.grow(bytes.len()) {
                         quota_exceeded.store(true, Ordering::Release);
-                        return Some((
+                        (
                             Err(io::Error::other("request spool capacity exhausted")),
-                            (input, spool.clone(), quota_exceeded),
-                        ));
-                    }
-                    match state.file.write_all(&bytes).await {
-                        Ok(()) => Ok(bytes),
-                        Err(error) => {
-                            quota_exceeded.store(true, Ordering::Release);
-                            Err(error)
+                            true,
+                        )
+                    } else {
+                        match state.file.write_all(&bytes).await {
+                            Ok(()) => (Ok(bytes), false),
+                            Err(error) => {
+                                quota_exceeded.store(true, Ordering::Release);
+                                (Err(error), true)
+                            }
                         }
                     }
                 }
-                Err(error) => Err(io::Error::other(error)),
+                Err(error) => (Err(io::Error::other(error)), true),
             };
-            Some((result, (input, spool, quota_exceeded)))
+            Some((result, (input, spool, quota_exceeded, terminated)))
         },
     );
     Ok((Body::from_stream(stream), spool, quota_exceeded))
