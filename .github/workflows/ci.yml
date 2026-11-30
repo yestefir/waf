@@ -55,17 +55,51 @@ jobs:
 
           path = Path("deploy/waf.yml")
           config = path.read_text()
-          section = "rate_limit:\n  redis:\n"
-          if config.count(section) != 1:
-              raise SystemExit("example config must contain one rate_limit Redis section")
-          path.write_text(config.replace(
-              section,
-              "rate_limit:\n  requests_per_second: 0.01\n  burst: 1\n  redis:\n",
-              1,
-          ))
+          replacements = [
+              (
+                  "rate_limit:\n  redis:\n",
+                  "rate_limit:\n  requests_per_second: 1000\n  burst: 1000\n  profiles:\n    - name: replica-smoke\n      path: ^/replica-limit$\n      methods: [GET]\n      requests_per_second: 0.01\n      burst: 1\n      ban_seconds: 1\n  redis:\n",
+              ),
+              (
+                  "limits:\n  max_connections: 2048\n",
+                  "limits:\n  max_connections: 2048\n  max_concurrent_requests: 16\n",
+              ),
+          ]
+          for original, replacement in replacements:
+              if config.count(original) != 1:
+                  raise SystemExit(f"example config must contain one section: {original.splitlines()[0]}")
+              config = config.replace(original, replacement, 1)
+          path.write_text(config)
           PY
+          python - <<'PY' &
+          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+          from time import sleep
+
+          class Handler(BaseHTTPRequestHandler):
+              def do_GET(self):
+                  sleep(0.05)
+                  self.send_response(200)
+                  self.send_header("Content-Length", "2")
+                  self.end_headers()
+                  self.wfile.write(b"ok")
+
+              def log_message(self, *_):
+                  pass
+
+          ThreadingHTTPServer(("0.0.0.0", 3000), Handler).serve_forever()
+          PY
+          upstream_pid=$!
           compose=(--project-name waf-ci --env-file deploy/.env -f deploy/compose.yaml)
-          trap 'docker compose "${compose[@]}" down --volumes --remove-orphans; rm -f deploy/.env deploy/waf.yml' EXIT
+          trap 'kill "$upstream_pid" 2>/dev/null || true; docker compose "${compose[@]}" down --volumes --remove-orphans; rm -f deploy/.env deploy/waf.yml' EXIT
+          upstream_ready=false
+          for attempt in {1..30}; do
+            if curl --fail --silent http://127.0.0.1:3000/ >/dev/null; then
+              upstream_ready=true
+              break
+            fi
+            sleep 1
+          done
+          test "$upstream_ready" = true
           if ! docker compose "${compose[@]}" up -d --scale waf=2; then
             docker compose "${compose[@]}" ps
             docker compose "${compose[@]}" logs --no-color
@@ -101,10 +135,10 @@ jobs:
           done
           first_status=$(docker exec "${replicas[0]}" curl --silent --show-error \
             --output /dev/null --write-out '%{http_code}' \
-            -H 'Host: example.test' http://127.0.0.1:8080/)
+            -H 'Host: example.test' http://127.0.0.1:8080/replica-limit)
           second_status=$(docker exec "${replicas[1]}" curl --silent --show-error \
             --output /dev/null --write-out '%{http_code}' \
-            -H 'Host: example.test' http://127.0.0.1:8080/)
+            -H 'Host: example.test' http://127.0.0.1:8080/replica-limit)
           printf 'replica response status: first=%s second=%s\n' "$first_status" "$second_status"
           test "$first_status" != 429
           test "$second_status" = 429
@@ -129,7 +163,7 @@ jobs:
           for attempt in {1..10}; do
             recovered_status=$(docker exec "${replicas[0]}" curl --silent --show-error \
               --connect-timeout 2 --max-time 5 --output /dev/null --write-out '%{http_code}' \
-              -H 'Host: example.test' http://127.0.0.1:8080/)
+              -H 'Host: example.test' http://127.0.0.1:8080/replica-limit)
             [[ "$recovered_status" == 429 ]] && break
             sleep 1
           done
@@ -145,5 +179,49 @@ jobs:
           done
           printf 'Ingress readiness after Redis recovery: %s\n' "$ingress_ready"
           test "$ingress_ready" = 200
+          python - <<'PY'
+          from concurrent.futures import ThreadPoolExecutor, as_completed
+          from time import perf_counter
+          from urllib.error import HTTPError
+          from urllib.request import Request, urlopen
+
+          url = "http://127.0.0.1:8080/load-test"
+          def request(_):
+              started = perf_counter()
+              try:
+                  with urlopen(Request(url, headers={"Host": "example.test"}), timeout=10) as response:
+                      status = response.status
+                      response.read()
+              except HTTPError as response:
+                  status = response.code
+                  response.read()
+              return status, perf_counter() - started
+
+          started = perf_counter()
+          with ThreadPoolExecutor(max_workers=64) as pool:
+              results = list(as_completed(pool.submit(request, index) for index in range(256)))
+              results = [future.result() for future in results]
+          elapsed = perf_counter() - started
+          statuses = {status: sum(item[0] == status for item in results) for status in {200, 503}}
+          durations = sorted(item[1] for item in results)
+          p95 = durations[int(len(durations) * 0.95) - 1]
+          print(f"load results: requests={len(results)} throughput={len(results) / elapsed:.1f}/s p95={p95:.3f}s status_200={statuses[200]} status_503={statuses[503]}")
+          assert len(results) == 256
+          assert statuses[200] > 0 and statuses[503] > 0
+          assert p95 < 5
+          PY
+          metrics=""
+          for replica in "${replicas[@]}"; do
+            sample=$(docker exec "$replica" curl --fail --silent --show-error http://127.0.0.1:9100/metrics)
+            grep -q '^waf_ingress_request_duration_seconds_count ' <<< "$sample"
+            grep -q '^waf_ingress_active_connections ' <<< "$sample"
+            grep -Fq 'waf_ingress_limit{resource="requests"} 16' <<< "$sample"
+            metrics+="$sample"$'\n'
+          done
+          saturated=$(awk '/^waf_ingress_request_admission_rejected_total\{reason="request_limit"\}/ { total += $NF } END { print total + 0 }' <<< "$metrics")
+          test "$saturated" -gt 0
+          server_errors=$(awk '/^waf_ingress_responses_total\{status_class="5xx"\}/ { total += $NF } END { print total + 0 }' <<< "$metrics")
+          test "$server_errors" -ge "$saturated"
+          printf 'metrics admission rejections across replicas: %s\n' "$saturated"
       - name: Validate Nginx configuration
         run: docker run --rm -v "$PWD/deploy/nginx.conf:/etc/nginx/conf.d/default.conf:ro" nginx:stable-alpine nginx -t

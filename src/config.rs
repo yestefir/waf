@@ -74,6 +74,8 @@ pub struct Config {
     pub tls: Tls,
     #[serde(default)]
     pub data_api: DataApi,
+    #[serde(default)]
+    pub metrics_listen: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -482,6 +484,9 @@ impl Config {
         Ok(cfg)
     }
     pub(crate) fn validate(&mut self, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+        if let Some(address) = &self.metrics_listen {
+            validate_metrics_listen(address)?;
+        }
         self.trusted_domains.append(&mut self.paths.trusted_domains);
         self.postgres.url = self.postgres.url.trim().to_owned();
         self.identity_callback = crate::admin::callback_options(self)?;
@@ -718,6 +723,37 @@ impl Config {
             self.tls.key_file = config_dir.join(&self.tls.key_file);
         }
         Ok(())
+    }
+}
+
+fn validate_metrics_listen(address: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let (host, port) = if let Some(value) = address.strip_prefix('[') {
+        let (host, suffix) = value
+            .split_once(']')
+            .ok_or("metrics_listen: invalid address")?;
+        let port = suffix
+            .strip_prefix(':')
+            .ok_or("metrics_listen: invalid address")?;
+        (host, port)
+    } else {
+        let (host, port) = address
+            .rsplit_once(':')
+            .ok_or("metrics_listen: invalid address")?;
+        if host.contains(':') {
+            return Err("metrics_listen: IPv6 addresses must be bracketed".into());
+        }
+        (host, port)
+    };
+    port.parse::<u16>()
+        .map_err(|_| "metrics_listen: invalid port")?;
+    if host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
+    {
+        Ok(())
+    } else {
+        Err("metrics_listen must be a loopback address".into())
     }
 }
 

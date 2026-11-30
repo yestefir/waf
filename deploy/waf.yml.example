@@ -7,6 +7,7 @@ sites:
 rules_dir: "${WAF_RULES_DIR}"
 mode: block
 trusted_proxies: ["172.30.0.254/32"]
+metrics_listen: "127.0.0.1:9100"
 
 postgres:
   url: "${WAF_POSTGRES_URL}"

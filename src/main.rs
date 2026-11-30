@@ -115,6 +115,11 @@ async fn serve(
     check: Option<String>,
     modular: Option<modular_proxy::Serving>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let metrics_listen = modular
+        .as_ref()
+        .and_then(|runtime| runtime.metrics_listen.as_deref())
+        .map(str::to_owned)
+        .or_else(|| cfg.metrics_listen.clone());
     let maintenance = maintenance::Maintenance::open(&cfg.maintenance)?;
     let identity =
         waf::identity::Service::open(&cfg.identity, waf::geoip::Resolver::open(&cfg.geoip)?)?
@@ -253,10 +258,7 @@ async fn serve(
         );
         listeners.push((listener, app, tls.clone(), None));
     }
-    if let Some(addr) = modular
-        .as_ref()
-        .and_then(|runtime| runtime.metrics_listen.as_deref())
-    {
+    if let Some(addr) = metrics_listen.as_deref() {
         let listener = TcpListener::bind(addr).await?;
         let app = Router::new()
             .route("/metrics", get(proxy_metrics))

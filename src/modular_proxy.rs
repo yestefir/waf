@@ -55,7 +55,6 @@ struct ModuleConfig {
     max_buffered_body_bytes: Option<i64>,
     response_scan_bytes: Option<i64>,
     admin_token_env: Option<String>,
-    metrics_listen: Option<String>,
     #[serde(flatten)]
     config: Config,
 }
@@ -194,45 +193,11 @@ impl ModuleConfig {
             self.config.limits.response_inspection_bytes = usize::try_from(bytes.max(0))?;
         }
         self.config.validate(&directory.join("config.yml"))?;
-        if let Some(address) = &self.metrics_listen {
-            validate_metrics_listen(address)?;
-        }
         let timeout = self.inspect_timeout.as_deref().map_or(
             Ok::<Duration, Box<dyn Error>>(Duration::from_secs(1)),
             |input| parse_duration(input).ok_or_else(|| "invalid inspect_timeout".into()),
         )?;
         Ok((timeout, timeouts))
-    }
-}
-
-fn validate_metrics_listen(address: &str) -> Result<(), Box<dyn Error>> {
-    let (host, port) = if let Some(value) = address.strip_prefix('[') {
-        let (host, suffix) = value
-            .split_once(']')
-            .ok_or("metrics_listen: invalid address")?;
-        let port = suffix
-            .strip_prefix(':')
-            .ok_or("metrics_listen: invalid address")?;
-        (host, port)
-    } else {
-        let (host, port) = address
-            .rsplit_once(':')
-            .ok_or("metrics_listen: invalid address")?;
-        if host.contains(':') {
-            return Err("metrics_listen: IPv6 addresses must be bracketed".into());
-        }
-        (host, port)
-    };
-    port.parse::<u16>()
-        .map_err(|_| "metrics_listen: invalid port")?;
-    if host.eq_ignore_ascii_case("localhost")
-        || host
-            .parse::<IpAddr>()
-            .is_ok_and(|address| address.is_loopback())
-    {
-        Ok(())
-    } else {
-        Err("metrics_listen must be a loopback address".into())
     }
 }
 
@@ -344,7 +309,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
             .as_deref()
             .and_then(|name| std::env::var(name).ok())
             .filter(|token| !token.is_empty());
-        let metrics_listen = config.metrics_listen.clone();
+        let metrics_listen = config.config.metrics_listen.clone();
         let config = Arc::new(Mutex::new(Some(config.config)));
         let task = Arc::new(Mutex::new(None::<tokio::task::JoinHandle<()>>));
         let start_task = task.clone();

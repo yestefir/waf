@@ -402,8 +402,9 @@ data_api:
   ile response kurallarının sayısını ayrı gösterir.
 - `GET /api/runtime/status` çalışma modu, etkin kategoriler ve challenge
   ile hız sınırı durumunu döndürür.
-- Proxy modülünün `metrics_listen` endpointi, koruma aşaması metriklerine ek
-  olarak yanıt durum sınıfını, yanıt başlığına kadar geçen süreyi, etkin istek/
+- WAF veya proxy modülünün `metrics_listen` endpointi, koruma aşaması
+  metriklerine ek olarak yanıt durum sınıfını, yanıt başlığına kadar geçen
+  süreyi, etkin istek/
   bağlantıları, yapılandırılmış sınırları ve eşzamanlılık nedeniyle reddedilen
   istekleri sunar. Varsayılan dinleyici `127.0.0.1:9100` adresindedir.
 - `GET /api/migrations` uygulanan, bekleyen, checksum’ı değişen ve bu
