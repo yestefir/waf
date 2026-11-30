@@ -372,9 +372,11 @@ dışına bağlamak için TLS zorunludur.
 ve `WAF_CALLBACK_TOKEN` değerleri de en az 32 bayt ve birbirinden ayrı olmalı;
 `data_api.token` ile paylaşılmamalıdır. `data_api.token` okuma ve ban yazma yetkisi
 verir. `WAF_READ_TOKEN` yalnızca Bearer ile okuma yetkisi verir. Bakım ve kimlik
-callback’leri `WAF_CALLBACK_TOKEN` ile çalışır. Challenge ayarları da aynı
-callback tokenını kullanabilir. `WAF_CHALLENGE_WRITE_TOKEN` tanımlanırsa
-challenge yazma yetkisi bu ayrı tokena verilir. Tanınmayan kimlik bilgisi
+callback’leri `WAF_CALLBACK_TOKEN` ile çalışır. `WAF_CHALLENGE_WRITE_TOKEN`
+tanımlanmadıysa challenge yazma yetkisi callback tokenına da verilir. Ayrı
+challenge tokenı tanımlandığında en az 32 bayt olmalı ve `data_api.token`,
+`WAF_READ_TOKEN` ve `WAF_CALLBACK_TOKEN` değerlerinden farklı olmalıdır.
+Tanınmayan kimlik bilgisi
 `401`, tanınan fakat yetkisiz kimlik bilgisi `403` alır.
 
 ```yaml

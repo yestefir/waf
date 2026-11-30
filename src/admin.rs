@@ -108,6 +108,21 @@ pub(crate) fn callback_options(cfg: &Config) -> Result<Option<IdentityCallback>,
         }) {
             return Err("WAF_CALLBACK_TOKEN must be a separate token of at least 32 bytes");
         }
+        if cfg.challenge.enabled() {
+            let challenge_write = std::env::var("WAF_CHALLENGE_WRITE_TOKEN")
+                .ok()
+                .filter(|token| !token.is_empty());
+            if challenge_write.as_deref().is_some_and(|token| {
+                !valid_admin_token(token)
+                    || token == cfg.data_api.token
+                    || read.as_deref() == Some(token)
+                    || callback.as_deref() == Some(token)
+            }) {
+                return Err(
+                    "WAF_CHALLENGE_WRITE_TOKEN must be a separate token of at least 32 bytes",
+                );
+            }
+        }
     }
     let hours = cfg.identity.link_trust_hours;
     if hours == 0 {
