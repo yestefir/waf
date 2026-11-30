@@ -746,10 +746,7 @@ impl Clients {
                         "ip-share block mode requires the list service and API key",
                     ));
                 }
-                if status["pull"]["last_ok"]
-                    .as_u64()
-                    .is_some_and(|last_ok| last_ok > 0)
-                {
+                if status["healthy"].as_bool() == Some(true) {
                     break;
                 }
                 if Instant::now() >= deadline {
@@ -1107,7 +1104,7 @@ impl Clients {
         ))
     }
 
-    pub async fn ready(&self) -> bool {
+    pub async fn ready(&self, mode: crate::config::Mode) -> bool {
         if let Some(reputation) = &self.reputation
             && !reputation.ready().await
         {
@@ -1129,6 +1126,18 @@ impl Clients {
                 .await;
             if !result.is_ok_and(|status| status.ready) {
                 return false;
+            }
+            if mode == crate::config::Mode::Block {
+                let status = ip_share
+                    .call_with_timeout::<_, Value>("ipshare.status", (), self.timeout)
+                    .await;
+                if !status.is_ok_and(|status| {
+                    status["healthy"]
+                        .as_bool()
+                        .unwrap_or_else(|| status["enabled"].as_bool() == Some(false))
+                }) {
+                    return false;
+                }
             }
         }
         if let Some(identity) = &self.identity {

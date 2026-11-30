@@ -2,10 +2,10 @@ use std::{
     collections::HashSet,
     net::IpAddr,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicU64, Ordering::Relaxed},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use arc_swap::ArcSwap;
@@ -26,6 +26,16 @@ const MAX_BODY: usize = 8 << 20;
 const MAX_SYNC_BYTES: usize = 64 << 20;
 const MAX_SYNC_OPERATIONS: usize = PAGE_SIZE * MAX_PAGES * 2;
 const MAX_SNAPSHOT_ENTRIES: usize = PAGE_SIZE * MAX_PAGES;
+const REFRESH_TIMEOUT: Duration = Duration::from_secs(120);
+static MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+fn monotonic_seconds() -> u64 {
+    MONOTONIC_EPOCH
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_secs()
+        .saturating_add(1)
+}
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -70,11 +80,14 @@ pub struct Lists {
     base: Url,
     key: HeaderValue,
     interval: Duration,
+    max_stale: Duration,
     attackers: ArcSwap<Snapshot>,
     trusted: ArcSwap<Snapshot>,
     matched: AtomicU64,
     blocked: AtomicU64,
+    stale_blocks: AtomicU64,
     last_ok: AtomicU64,
+    last_ok_tick: AtomicU64,
     last_error: AtomicU64,
     failures: AtomicU64,
     push: push::Config,
@@ -218,11 +231,14 @@ impl Lists {
             base,
             key,
             interval: pull_interval,
+            max_stale: REFRESH_TIMEOUT.saturating_add(pull_interval.saturating_mul(2)),
             attackers: ArcSwap::default(),
             trusted: ArcSwap::default(),
             matched: AtomicU64::new(0),
             blocked: AtomicU64::new(0),
+            stale_blocks: AtomicU64::new(0),
             last_ok: AtomicU64::new(0),
+            last_ok_tick: AtomicU64::new(0),
             last_error: AtomicU64::new(0),
             failures: AtomicU64::new(0),
             push: cfg.push.clone(),
@@ -231,6 +247,10 @@ impl Lists {
     }
 
     pub fn attacker(&self, ip: IpAddr, waf_mode: Mode) -> Option<Mode> {
+        if self.mode == ShareMode::Block && waf_mode == Mode::Block && !self.healthy() {
+            self.stale_blocks.fetch_add(1, Relaxed);
+            return Some(Mode::Block);
+        }
         if !self.attackers.load().ips.contains(&ip) {
             return None;
         }
@@ -245,13 +265,33 @@ impl Lists {
 
     pub fn status(&self) -> serde_json::Value {
         serde_json::json!({
-            "enabled": true, "mode": self.mode,
+            "enabled": true, "mode": self.mode, "healthy": self.healthy(),
             "attackers": self.attackers.load().ips.len(), "trusted": self.trusted.load().ips.len(),
             "matched": self.matched.load(Relaxed), "blocked": self.blocked.load(Relaxed),
+            "stale_blocks": self.stale_blocks.load(Relaxed),
             "pull": {"last_ok": self.last_ok.load(Relaxed), "last_error": self.last_error.load(Relaxed),
                      "failures": self.failures.load(Relaxed)},
             "push": self.push_status.json(self.push.enabled),
         })
+    }
+
+    pub fn healthy(&self) -> bool {
+        if self.mode != ShareMode::Block {
+            return true;
+        }
+        let last_ok = self.last_ok_tick.load(Relaxed);
+        if last_ok == 0 {
+            return false;
+        }
+        monotonic_seconds().saturating_sub(last_ok) <= self.max_stale.as_secs()
+    }
+
+    fn mark_ok(&self) {
+        self.last_ok.store(
+            time::OffsetDateTime::now_utc().unix_timestamp().max(0) as u64,
+            Relaxed,
+        );
+        self.last_ok_tick.store(monotonic_seconds(), Relaxed);
     }
 
     pub async fn initialize_block_lists(&self) -> Result<(), std::io::Error> {
@@ -262,12 +302,9 @@ impl Lists {
             self.refresh("attackers", &self.attackers).await?;
             self.refresh("trusted", &self.trusted).await
         };
-        match tokio::time::timeout(Duration::from_secs(120), sync).await {
+        match tokio::time::timeout(REFRESH_TIMEOUT, sync).await {
             Ok(Ok(())) => {
-                self.last_ok.store(
-                    time::OffsetDateTime::now_utc().unix_timestamp() as u64,
-                    Relaxed,
-                );
+                self.mark_ok();
                 Ok(())
             }
             Ok(Err(error)) => Err(std::io::Error::other(error)),
@@ -286,7 +323,7 @@ impl Lists {
                 _ = tick.tick() => {}
             }
             let refresh = async {
-                let result = tokio::time::timeout(Duration::from_secs(120), async {
+                let result = tokio::time::timeout(REFRESH_TIMEOUT, async {
                     let attackers = self.refresh("attackers", &self.attackers).await;
                     let trusted = self.refresh("trusted", &self.trusted).await;
                     attackers.and(trusted)
@@ -304,7 +341,7 @@ impl Lists {
                         last_warning = Some(tokio::time::Instant::now());
                     }
                 } else {
-                    self.last_ok.store(now, Relaxed);
+                    self.mark_ok();
                 }
             };
             tokio::select! {

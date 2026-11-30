@@ -435,11 +435,22 @@ pub async fn modules_status(
 
 pub async fn ready(State(state): State<Arc<AppState>>) -> (StatusCode, &'static str) {
     if let Some(modules) = &state.modules
-        && !modules.ready().await
+        && !modules.ready(state.mode).await
     {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             "protection module unavailable\n",
+        );
+    }
+    if state.mode == Mode::Block
+        && state
+            .shared_ips
+            .as_ref()
+            .is_some_and(|lists| !lists.healthy())
+    {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "shared IP protection unavailable\n",
         );
     }
     if let Some(reputation) = &state.reputation

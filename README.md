@@ -401,7 +401,12 @@ operatör veritabanını inceleyip etkin kayıt sayısını sınırın altına i
 modlarda WAF, `WAF_SERVICE_API_KEY` ile saldırgan ve güvenilir IP
 listelerini çeker. İlk eşitleme tam listeyi, sonraki eşitlemeler
 cursor üzerinden değişiklikleri alır. Kesintide son başarıyla alınan
-liste kullanılır. Tek yenileme 64 MiB ve liste başına 500.000 IP ile
+liste kullanılır. `block` kipinde son başarılı yenileme, 120 saniyelik
+yenileme sınırı ve iki çekme aralığı boyunca geçerlidir; bu eşik aşılırsa
+paylaşılan IP denetimi izin listesinde olmayan istekleri engeller ve readiness
+başarısız olur.
+`monitor` kipinde son liste izleme için kullanılmaya devam eder. Tek yenileme
+64 MiB ve liste başına 500.000 IP ile
 sınırlıdır; delta değişiklikleri tamamlanınca atomik yayımlanır. Kota aşılırsa
 son geçerli liste korunur. Token korumalı `GET /api/ip-share` liste boyutlarını,
 eşleşmeleri ve son yenileme durumunu verir. Mod açıkken anahtar yoksa WAF
