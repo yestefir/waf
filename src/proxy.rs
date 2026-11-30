@@ -679,6 +679,7 @@ pub async fn handle(
     } else {
         None
     };
+    let multipart_body_route = state.paths.is_multipart_body(target_uri.path());
     let (body_limit, upload_body) = match &policy {
         Some(policy) => (policy.max_body_bytes, policy.upload),
         None => body_limit(
@@ -687,6 +688,7 @@ pub async fn handle(
             request.headers(),
             target_uri.path(),
             &media,
+            multipart_body_route,
         ),
     };
     let xml_body_route = state.paths.is_xml_body(target_uri.path());
@@ -1319,7 +1321,8 @@ pub async fn handle(
         && (modules.is_some()
             || rules.has_request_body_rules(&scope)
             || media.contains("xml")
-            || xml_body_route);
+            || xml_body_route
+            || multipart_body_route);
     let mut boundary = None;
     let mut content_encoding = None;
     let archive_body = matches!(
@@ -1364,10 +1367,10 @@ pub async fn handle(
             }
         }
         if media.starts_with("multipart/") {
-            let Some(value) = content_type.and_then(body_inspect::multipart_boundary) else {
+            boundary = content_type.and_then(body_inspect::multipart_boundary);
+            if boundary.is_none() && !multipart_body_route {
                 return error(StatusCode::BAD_REQUEST, "multipart boundary required");
-            };
-            boundary = Some(value);
+            }
         }
     }
     if xml_body_route && (boundary.is_some() || archive_body) {
@@ -1381,7 +1384,12 @@ pub async fn handle(
         || inspection_media.contains("xml")
         || inspection_media == "application/x-www-form-urlencoded";
     let mut json_candidate = false;
-    if inspect_body && !declared_structured && boundary.is_none() && !archive_body {
+    if inspect_body
+        && !declared_structured
+        && boundary.is_none()
+        && !archive_body
+        && !multipart_body_route
+    {
         let inspection_deadline = tokio::time::Instant::now() + state.inspection_timeout;
         let deadline = read_deadline.map_or(inspection_deadline, |at| at.min(inspection_deadline));
         match tokio::time::timeout_at(deadline, upstream::buffer_body_prefix(incoming_body, 4096))
@@ -1428,7 +1436,8 @@ pub async fn handle(
         false
     };
     let requires_full_body_scan = requires_full_body_scan
-        || (inspect_body && (boundary.is_some() || archive_body || xml_body_route));
+        || (inspect_body
+            && (boundary.is_some() || archive_body || xml_body_route || multipart_body_route));
     let body_scan_limit = if requires_full_body_scan {
         modules.map_or(limit, |clients| limit.min(clients.sample_bytes))
     } else {
@@ -1478,7 +1487,7 @@ pub async fn handle(
         } else {
             modules.map_or(256 * 1024, |clients| clients.sample_bytes)
         };
-        let bytes = if boundary.is_some() {
+        let bytes = if boundary.is_some() || multipart_body_route {
             bytes.saturating_mul(body_inspect::MULTIPART_MEMORY_FACTOR)
         } else {
             bytes
@@ -1765,6 +1774,12 @@ pub async fn handle(
                     return error(StatusCode::BAD_REQUEST, "could not read request body");
                 }
             };
+        if multipart_body_route && boundary.is_none() {
+            boundary = body_inspect::sniff_multipart_boundary(&bytes);
+            if boundary.is_none() {
+                return error(StatusCode::BAD_REQUEST, "invalid multipart request body");
+            }
+        }
         if (xml_body_route || media.contains("xml"))
             && crate::rules::xml_contains_unsupported_entities(&bytes)
         {
@@ -1933,6 +1948,12 @@ pub async fn handle(
                     return error(StatusCode::REQUEST_TIMEOUT, "request body read timed out");
                 }
             };
+            if multipart_body_route && boundary.is_none() {
+                boundary = body_inspect::sniff_multipart_boundary(&decoded);
+                if boundary.is_none() {
+                    return error(StatusCode::BAD_REQUEST, "invalid multipart request body");
+                }
+            }
             if let Some(boundary) = boundary.as_deref() {
                 match body_inspect::inspect_buffered_multipart(
                     decoded.clone(),
@@ -3180,12 +3201,13 @@ fn body_limit(
     headers: &HeaderMap,
     path: &str,
     media: &str,
+    multipart_route: bool,
 ) -> (u64, bool) {
     let mut limit = site.max_body_bytes.unwrap_or(limits.max_body_bytes);
     if headers.contains_key("next-action") {
         limit = site.max_action_bytes.unwrap_or(limits.max_action_bytes);
     }
-    let multipart = media.starts_with("multipart/");
+    let multipart = media.starts_with("multipart/") || multipart_route;
     let upload = site.max_upload_bytes.unwrap_or(limits.max_upload_bytes);
     let is_multipart_upload = multipart && upload > 0;
     if is_multipart_upload {

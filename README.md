@@ -102,6 +102,11 @@ devam eder. Bir istek ve yanıtı aynı kural sürümüyle değerlendirilir.
   `paths.xml_body` altında belirtin. WAF gövdeyi başlıktan bağımsız XML olarak
   denetler; multipart ve ZIP içeriklerini bu rotalarda reddeder. İstek başlığı
   upstream’e değiştirilmeden iletilir.
+  Yalnızca multipart kabul eden rotalar `paths.multipart_body` altında
+  belirtilebilir. Bu rotalarda WAF, eksik veya multipart olmayan Content-Type
+  durumunda standart ilk sınır satırını gövdeden bulup içeriği tam tarar;
+  sınır bulunamazsa isteği reddeder. Karma içerik kabul eden rotaları bu listeye
+  eklemeyin.
 - İncelenen multipart gövdeleri upstream’e iletilmeden önce tamamen
   tamponlanır; alan adları, dosya adları ve metin alanları bu gövde sınırı
   içinde taranır. Bütçeyi aşan multipart gövdeleri 413 alır. Dosya baytları

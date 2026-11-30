@@ -309,6 +309,43 @@ pub fn multipart_boundary(content_type: &str) -> Option<String> {
     (!boundary.is_empty()).then_some(boundary)
 }
 
+pub fn sniff_multipart_boundary(body: &[u8]) -> Option<String> {
+    const PREFIX_BYTES: usize = 4096;
+    const MAX_BOUNDARY_BYTES: usize = 70;
+
+    let prefix = &body[..body.len().min(PREFIX_BYTES)];
+    let line_end = prefix
+        .iter()
+        .position(|byte| matches!(byte, b'\r' | b'\n'))?;
+    let line = prefix[..line_end].strip_prefix(b"--")?;
+    let boundary = line.trim_ascii_end();
+    if boundary.is_empty()
+        || boundary.len() > MAX_BOUNDARY_BYTES
+        || boundary.last() == Some(&b' ')
+        || !boundary.iter().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b' ' | b'\''
+                        | b'('
+                        | b')'
+                        | b'+'
+                        | b'_'
+                        | b','
+                        | b'-'
+                        | b'.'
+                        | b'/'
+                        | b':'
+                        | b'='
+                        | b'?'
+                )
+        })
+    {
+        return None;
+    }
+    String::from_utf8(boundary.to_vec()).ok()
+}
+
 enum Scanner {
     Text(Window),
     Multipart(Multipart),
