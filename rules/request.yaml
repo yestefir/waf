@@ -14,6 +14,12 @@ patterns:
     description: Tırnak ve mantıksal karşılaştırma kullanarak SQL koşulunu manipüle etme denemesi.
     targets: [path, query, body]
     pattern: '(?i)[''\"]\s*(?:or|and)\s+[''\"]?[\w@]+[''\"]?\s*(?:=|<|>|like|ilike)\s*[''\"]?[\w@%_]+'
+  - name: sqli-boolean-tautology
+    category: sql_injection
+    severity: high
+    description: Sayısal doğru koşul ekleyerek SQL sorgusunu koşulsuz doğruya çevirme denemesi.
+    targets: [path, query, body]
+    pattern: '(?i)\b(?:or|and)(?:\s|/\*[\s\S]{0,64}?\*/)+\d+(?:\s|/\*[\s\S]{0,64}?\*/)*=(?:\s|/\*[\s\S]{0,64}?\*/)*\d+'
   - name: sqli-time-based
     category: sql_injection
     severity: high
