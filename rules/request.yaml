@@ -145,6 +145,12 @@ patterns:
     description: Bilinen serileştirme formatı veya gadget zinciriyle nesne yükleme denemesi.
     targets: [query, body]
     pattern: '(?i)rO0AB|aced0005|O:\d+:"(?:php|stdClass)"|java\.lang\.(?:Runtime|ProcessBuilder|ObjectInputStream)'
+  - name: deserialization-python-pickle
+    category: deserialization
+    severity: high
+    description: Python pickle GLOBAL opcode ile komut veya kod çalıştırma denemesi.
+    targets: [query, body]
+    pattern: '(?s)c(?:os|posix)\r?\n(?:system|popen|execl|execv)\r?\n|csubprocess\r?\nPopen\r?\n|c(?:builtins|__builtin__)\r?\n(?:exec|eval)\r?\n'
 
   - name: traversal-dotdot
     category: path_traversal

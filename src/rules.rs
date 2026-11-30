@@ -3927,6 +3927,13 @@ mod tests {
                 r#"{"text":"Command documentation lists bash, -c, and powershell flags."}"#,
                 "application/json",
             ),
+            (
+                "POST",
+                "/api/comments",
+                "",
+                r#"{"text":"Pickle GLOBAL opcodes can refer to Python modules and functions."}"#,
+                "application/json",
+            ),
             ("GET", "/assets/app.js", "v=2026.11.30", "", ""),
         ];
         for (method, path, query, body, media) in benign_requests {
@@ -3962,6 +3969,13 @@ mod tests {
                 r#"{"cmd":"powershell -EncodedCommand YwBhAGwAYwA="}"#,
                 "application/json",
                 "cmdi-shell-interpreter",
+            ),
+            (
+                "/api/import",
+                None,
+                r#"{"payload":"cos\nsystem\n(S'id'\ntR."}"#,
+                "application/json",
+                "deserialization-python-pickle",
             ),
             (
                 "/api/comments",
