@@ -181,37 +181,37 @@ patterns:
     category: ssrf
     severity: high
     description: SSRF üzerinden localhost veya bulut metadata adreslerini hedefleme denemesi.
-    targets: [path, query]
+    targets: [path, query, body]
     pattern: '(?i)https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|::1|169\.254\.169\.254|metadata\.google\.internal)(?::\d+)?(?:[/\\?]|$)'
   - name: ssrf-private-target
     category: ssrf
     severity: high
     description: SSRF üzerinden özel ağ veya carrier-grade NAT adreslerini hedefleme denemesi.
-    targets: [path, query]
+    targets: [path, query, body]
     pattern: '(?i)https?://(?:10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])(?:\.\d{1,3}){2})(?::\d+)?(?:[/\\?]|$)'
   - name: ssrf-ipv6-private-target
     category: ssrf
     severity: high
     description: SSRF üzerinden yerel, özel veya link-local IPv6 adreslerini hedefleme denemesi.
-    targets: [path, query]
+    targets: [path, query, body]
     pattern: '(?i)https?://\[(?:::1|fc[0-9a-f]{2}:|fd[0-9a-f]{2}:|fe80:)[^\]]*\]'
   - name: ssrf-obfuscated-local-target
     category: ssrf
     severity: high
     description: Sayısal veya sekizlik gösterimle gizlenmiş localhost adresini hedefleme denemesi.
-    targets: [path, query]
+    targets: [path, query, body]
     pattern: '(?i)https?://(?:0x7f000001|2130706433|017700000001)(?::\d+)?(?:[/\\?]|$)'
   - name: ssrf-cloud-metadata-alias
     category: ssrf
     severity: high
     description: Bulut sağlayıcı metadata servislerinin alternatif adreslerini hedefleme denemesi.
-    targets: [path, query]
+    targets: [path, query, body]
     pattern: '(?i)https?://(?:169\.254\.170\.2|100\.100\.100\.200|metadata\.google\.internal)(?::\d+)?(?:[/\\?]|$)'
   - name: ssrf-aws-imds-v2
     category: ssrf
     severity: high
     description: AWS IMDSv2 token veya metadata uç noktası hedefleme denemesi.
-    targets: [path, query]
+    targets: [path, query, body]
     pattern: '(?i)/latest/api/token|/latest/user-data|/latest/dynamic/instance-identity'
 
   - name: recon-source-map
