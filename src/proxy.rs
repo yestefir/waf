@@ -693,25 +693,39 @@ pub async fn handle(
             crate::proxy_metrics::observe("reputation", started.elapsed(), result.is_err());
             match result {
                 Ok(true) => {
-                    if let Err(error) = clients
-                        .observe_challenge(&site.site.name, client_ip, "blocked")
-                        .await
-                    {
-                        warn!(code = %error.code(), "challenge observation failed");
+                    if state.mode == Mode::Monitor {
+                        audit.record("reputation", "ip-ban", "medium", "monitored", "");
+                        warn!(site = %audit.site, rule = "ip-ban", category = "reputation", action = "monitored", "WAF policy matched");
+                        record_module_monitored(
+                            clients,
+                            &audit,
+                            "reputation",
+                            "reputation",
+                            "reputation-ban",
+                            "reputation:ip-ban",
+                        )
+                        .await;
+                    } else {
+                        if let Err(error) = clients
+                            .observe_challenge(&site.site.name, client_ip, "blocked")
+                            .await
+                        {
+                            warn!(code = %error.code(), "challenge observation failed");
+                        }
+                        return module_rejection(
+                            &audit,
+                            "reputation",
+                            &modular_proxy::Decision {
+                                allowed: false,
+                                status: Some(StatusCode::FORBIDDEN.as_u16()),
+                                reason: Some("reputation:ip-ban".into()),
+                                retry_after: None,
+                            },
+                            false,
+                            Some(clients),
+                        )
+                        .await;
                     }
-                    return module_rejection(
-                        &audit,
-                        "reputation",
-                        &modular_proxy::Decision {
-                            allowed: false,
-                            status: Some(StatusCode::FORBIDDEN.as_u16()),
-                            reason: Some("reputation:ip-ban".into()),
-                            retry_after: None,
-                        },
-                        false,
-                        Some(clients),
-                    )
-                    .await;
                 }
                 Ok(false) => {}
                 Err(error) => return module_unavailable("reputation", error),
@@ -723,25 +737,39 @@ pub async fn handle(
             crate::proxy_metrics::observe("ip-share", started.elapsed(), result.is_err());
             match result {
                 Ok(verdict) if !verdict.allowed && verdict.status == Some(403) => {
-                    if let Err(error) = clients
-                        .observe_challenge(&site.site.name, client_ip, "blocked")
-                        .await
-                    {
-                        warn!(code = %error.code(), "challenge observation failed");
+                    if state.mode == Mode::Monitor {
+                        audit.record("ip-share", "attacker", "medium", "monitored", "");
+                        warn!(site = %audit.site, rule = "attacker", category = "ip-share", action = "monitored", "WAF policy matched");
+                        record_module_monitored(
+                            clients,
+                            &audit,
+                            "ip-share",
+                            "ip-share",
+                            "attacker",
+                            "ip-share:attacker",
+                        )
+                        .await;
+                    } else {
+                        if let Err(error) = clients
+                            .observe_challenge(&site.site.name, client_ip, "blocked")
+                            .await
+                        {
+                            warn!(code = %error.code(), "challenge observation failed");
+                        }
+                        return module_rejection(
+                            &audit,
+                            "ip-share",
+                            &modular_proxy::Decision {
+                                allowed: false,
+                                status: Some(StatusCode::FORBIDDEN.as_u16()),
+                                reason: Some("ip-share:attacker".into()),
+                                retry_after: None,
+                            },
+                            false,
+                            Some(clients),
+                        )
+                        .await;
                     }
-                    return module_rejection(
-                        &audit,
-                        "ip-share",
-                        &modular_proxy::Decision {
-                            allowed: false,
-                            status: Some(StatusCode::FORBIDDEN.as_u16()),
-                            reason: Some("ip-share:attacker".into()),
-                            retry_after: None,
-                        },
-                        false,
-                        Some(clients),
-                    )
-                    .await;
                 }
                 Ok(_) => {}
                 Err(error) => return module_unavailable("ip-share", error),

@@ -55,8 +55,9 @@ devam eder. Bir istek ve yanıtı aynı kural sürümüyle değerlendirilir.
   değiştirir. Eşleşme yol segmenti sınırında yapılır, isteğe bağlı
   `strip_prefix` uygulanır ve query korunur. Frame içeriği tünelde opak
   aktarıldığından HTTP body kuralları WebSocket mesajlarını incelemez.
-- `mode: block` varsayılandır. `mode: monitor` kural, IP filtresi ve hız
-  kotası eşleşmelerini modüler ve yerel çalışma kiplerinde günlüğe kaydeder,
+- `mode: block` varsayılandır. `mode: monitor` kural, IP filtresi,
+  reputation, paylaşılan IP ve hız kotası eşleşmelerini modüler ve yerel
+  çalışma kiplerinde günlüğe kaydeder,
   akışı sürdürür. Trafik limitleri, kapalı rotalar ve başarısız Redis kararları
   iki modda da uygulanır.
 - Sürüm 1 YAML kuralları User-Agent, path, query, başlıklar ve metin
