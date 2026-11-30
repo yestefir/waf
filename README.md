@@ -591,12 +591,14 @@ tarayıcı doğrulaması açılır. `challenge.pages_dir` eski `index.html`
 `__waf_clearance` çerezi verir. Proof ve çerez site, host, şema, istemci
 IP’si ve User-Agent’a bağlıdır.
 
-Replikalar aynı anahtarı ve `redis` durum deposunu kullandığında proof
-yalnızca bir kez kullanılabilir. Redis ayarı boşsa tekrar denetimi
-süreç belleğinde çalışır. Yapılandırılmış depoya ulaşılamazsa proof
-reddedilir. PostgreSQL bağlıyken geçerli kimlik güven kaydı challenge
-muafiyeti sağlayabilir. Mevcut WAF kuralları ve shield başlık denetimleri
-uygulanmaya devam eder.
+Proof tekrar kullanımını replica'lar arasında engellemek için ortak Redis
+durum deposu gerekir. Redis yoksa challenge varsayılan olarak başlatılmaz.
+Yalnızca tek süreçli kurulumlarda `allow_local_replay_storage: true` ile
+süreç içi replay deposu seçilebilir; bu ayar birden fazla replica'da tokenın
+her replica'da bir kez kullanılmasına izin verir. Yapılandırılmış Redis'e
+ulaşılamazsa proof reddedilir. PostgreSQL bağlıyken geçerli kimlik güven
+kaydı challenge muafiyeti sağlayabilir. Mevcut WAF kuralları ve shield
+başlık denetimleri uygulanmaya devam eder.
 
 `always_challenge` açıkken genel GET trafiği doğrulanır. Statik ve
 muaf yollar ile public sayfaları okuyan doğrulanmış crawler’lar

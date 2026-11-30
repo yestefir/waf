@@ -119,6 +119,7 @@ pub struct Config {
     trust_seconds: i64,
     #[serde(deserialize_with = "default_on_null")]
     max_replay_entries: usize,
+    allow_local_replay_storage: bool,
     exempt_paths: Option<AllowedPaths>,
     sites: BTreeMap<String, SitePolicy>,
     site_overrides_file: PathBuf,
@@ -137,6 +138,7 @@ impl Default for Config {
             ttl_seconds: 86_400,
             trust_seconds: 1_800,
             max_replay_entries: 100_000,
+            allow_local_replay_storage: false,
             exempt_paths: None,
             sites: BTreeMap::new(),
             site_overrides_file: "site-overrides.json".into(),
@@ -636,6 +638,14 @@ impl Challenge {
             || config.max_replay_entries > 1_000_000
         {
             return Err("invalid challenge difficulty, TTL or replay limit".into());
+        }
+        if redis.is_none() && !config.allow_local_replay_storage {
+            return Err("challenge requires shared Redis replay storage; set allow_local_replay_storage: true only for a single process".into());
+        }
+        if redis.is_none() {
+            tracing::warn!(
+                "challenge replay protection is process-local; tokens may be reused across replicas"
+            );
         }
         let mut adaptive_config = config.adaptive.clone();
         adaptive_config.normalize();

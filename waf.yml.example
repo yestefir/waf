@@ -96,6 +96,7 @@ maintenance:
 
 challenge:
   enabled: false
+  allow_local_replay_storage: false
   always_challenge: true
   pages_dir: pages/challenge
   difficulty: 15

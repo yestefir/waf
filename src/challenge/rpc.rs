@@ -60,6 +60,7 @@ struct Settings {
     trust_seconds: i64,
     #[serde(deserialize_with = "super::default_on_null")]
     max_replay_entries: i64,
+    allow_local_replay_storage: bool,
     always_challenge: Option<bool>,
     exempt_paths: Option<crate::path_policy::AllowedPaths>,
     #[serde(deserialize_with = "super::default_on_null")]
@@ -74,6 +75,7 @@ impl Settings {
             ttl_seconds: self.ttl_seconds,
             trust_seconds: self.trust_seconds,
             max_replay_entries: usize::try_from(self.max_replay_entries).unwrap_or(0),
+            allow_local_replay_storage: self.allow_local_replay_storage,
             always_challenge: self.always_challenge.unwrap_or(true),
             exempt_paths: self.exempt_paths,
             sites: self
@@ -1003,9 +1005,9 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
              "capabilities_used": ["challenge.gear", "challenge.observe"],
              "description": "Optional adaptive gear. When missing, difficulty is fixed from config.yml without visitor reputation exemption."},
             {"module": "redis", "required": false, "version": "^1.0.0",
-             "active_when_missing": true, "fallback_behavior": "in_memory_tokens",
+             "active_when_missing": true, "fallback_behavior": "single_process_opt_in",
              "capabilities_used": ["redis.get", "redis.set", "redis.compare-set", "redis.status"],
-             "description": "Optional shared nonce/trust storage. If enabled, storage errors stop decisions; CAS prevents nonce replay and stale grants over newer risk."},
+             "description": "Shared nonce/trust storage. Required unless single-process local replay storage is explicitly enabled; storage errors stop decisions."},
         ], "consumers": ["proxy"],
     }));
     module::run_with_args(manifest, args, |host| {
