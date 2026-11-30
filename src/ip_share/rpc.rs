@@ -115,31 +115,30 @@ impl Settings {
         {
             return Err("ip-share: invalid trusted visitor policy".into());
         }
-        let (offender_window_hours, offender_scan, offender_resend) = if self.offender_weight < 0
-            || self.offender_weight > 100
-        {
-            return Err("ip-share: offender_weight must be between 0 and 100".into());
-        } else if self.offender_weight > 0 {
-            if self.offender_min_events < 1
-                || self.offender_min_days < 1
-                || duration(&self.offender_window, 3600).is_err()
-                || duration(&self.offender_scan_interval, 60).is_err()
-                || duration(&self.offender_resend, 3600).is_err()
-            {
-                return Err("ip-share: invalid offender policy".into());
-            }
-            (
-                duration(&self.offender_window, 3600)?.1.as_secs() / 3600,
-                duration(&self.offender_scan_interval, 60)?.0,
-                duration(&self.offender_resend, 3600)?.0,
-            )
-        } else {
-            (
-                168,
-                time::Duration::seconds(600),
-                time::Duration::seconds(86400),
-            )
-        };
+        let (offender_window_hours, offender_scan, offender_resend) =
+            if self.offender_weight < 0 || self.offender_weight > 100 {
+                return Err("ip-share: offender_weight must be between 0 and 100".into());
+            } else if self.offender_weight > 0 {
+                if self.offender_min_events < 1
+                    || self.offender_min_days < 1
+                    || duration(&self.offender_window, 3600).is_err()
+                    || duration(&self.offender_scan_interval, 60).is_err()
+                    || duration(&self.offender_resend, 3600).is_err()
+                {
+                    return Err("ip-share: invalid offender policy".into());
+                }
+                (
+                    duration(&self.offender_window, 3600)?.1.as_secs() / 3600,
+                    duration(&self.offender_scan_interval, 60)?.0,
+                    duration(&self.offender_resend, 3600)?.0,
+                )
+            } else {
+                (
+                    168,
+                    time::Duration::seconds(600),
+                    time::Duration::seconds(86400),
+                )
+            };
         Ok((
             lists,
             Some(Policy {
