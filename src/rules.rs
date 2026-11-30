@@ -3272,6 +3272,171 @@ pub fn xml_contains_unsupported_entities(body: &[u8]) -> bool {
     false
 }
 
+pub fn xml_contains_xinclude(body: &[u8]) -> bool {
+    const XINCLUDE_NAMESPACE: &str = "http://www.w3.org/2001/XInclude";
+    let Some(source) = xml_source(body) else {
+        return true;
+    };
+    let source = source.as_ref();
+    let bytes = source.as_bytes();
+    let mut tags = Vec::<String>::new();
+    let mut position = 0;
+    while position < bytes.len() {
+        let rest = &bytes[position..];
+        let skipped = if rest.starts_with(b"<!--") {
+            find_xml_terminator(rest, b"-->")
+        } else if rest.starts_with(b"<![CDATA[") {
+            find_xml_terminator(rest, b"]]>")
+        } else if rest.starts_with(b"<?") {
+            find_xml_terminator(rest, b"?>")
+        } else {
+            None
+        };
+        if let Some(length) = skipped {
+            position += length;
+            continue;
+        }
+        if rest.starts_with(b"<!--") || rest.starts_with(b"<![CDATA[") || rest.starts_with(b"<?") {
+            return true;
+        }
+        if rest.first() != Some(&b'<') {
+            position += source[position..]
+                .chars()
+                .next()
+                .expect("XML content remains")
+                .len_utf8();
+            continue;
+        }
+        let start = position;
+        position += 1;
+        let mut quote = None;
+        let mut closed = false;
+        while position < bytes.len() {
+            let byte = bytes[position];
+            match quote {
+                Some(mark) if byte == mark => quote = None,
+                Some(_) => {}
+                None if matches!(byte, b'\'' | b'"') => quote = Some(byte),
+                None if byte == b'>' => {
+                    position += 1;
+                    closed = true;
+                    break;
+                }
+                _ => {}
+            }
+            position += 1;
+        }
+        if !closed {
+            return true;
+        }
+        tags.push(source[start..position].to_owned());
+    }
+
+    let mut namespace_scopes = Vec::<std::collections::HashSet<String>>::new();
+    for tag in &tags {
+        let Some((name, attributes)) = xml_tag_parts(tag) else {
+            continue;
+        };
+        if name.starts_with('/') {
+            namespace_scopes.pop();
+            continue;
+        }
+        if name.starts_with('!') || name.starts_with('?') {
+            continue;
+        }
+        let mut xinclude_prefixes = namespace_scopes.last().cloned().unwrap_or_default();
+        for (attribute, value) in xml_tag_attributes(attributes) {
+            let prefix = if attribute == "xmlns" {
+                Some("")
+            } else {
+                attribute.strip_prefix("xmlns:")
+            };
+            if let Some(prefix) = prefix {
+                if decode_xml_attribute_references(value) == XINCLUDE_NAMESPACE {
+                    xinclude_prefixes.insert(prefix.to_owned());
+                } else {
+                    xinclude_prefixes.remove(prefix);
+                }
+            }
+        }
+        let (prefix, local) = name.split_once(':').unwrap_or(("", name));
+        if local == "include" && xinclude_prefixes.contains(prefix) {
+            return true;
+        }
+        if !tag.trim_end().ends_with("/>") {
+            namespace_scopes.push(xinclude_prefixes);
+        }
+    }
+    false
+}
+
+fn decode_xml_attribute_references(value: &str) -> String {
+    let mut output = String::with_capacity(value.len());
+    let mut position = 0;
+    while position < value.len() {
+        let rest = &value[position..];
+        if let Some(after_ampersand) = rest.strip_prefix('&')
+            && let Some(end) = after_ampersand.find(';')
+        {
+            let reference = &after_ampersand[..end];
+            if let Some(character) = xml_character_reference(reference) {
+                output.push(character);
+                position += end + 2;
+                continue;
+            }
+        }
+        let character = rest.chars().next().expect("XML attribute remains");
+        output.push(character);
+        position += character.len_utf8();
+    }
+    output
+}
+
+fn xml_tag_parts(tag: &str) -> Option<(&str, &str)> {
+    let tag = tag.strip_prefix('<')?.strip_suffix('>')?.trim();
+    let end = tag.find(char::is_whitespace).unwrap_or(tag.len());
+    Some((tag[..end].trim_end_matches('/'), tag[end..].trim()))
+}
+
+fn xml_tag_attributes(mut attributes: &str) -> impl Iterator<Item = (&str, &str)> {
+    std::iter::from_fn(move || {
+        loop {
+            attributes = attributes.trim_start();
+            if attributes.is_empty() || attributes.starts_with('/') {
+                return None;
+            }
+            let name_end = attributes
+                .find(|character: char| character.is_whitespace() || matches!(character, '=' | '/'))
+                .unwrap_or(attributes.len());
+            if name_end == 0 {
+                attributes = &attributes[1..];
+                continue;
+            }
+            let name = &attributes[..name_end];
+            attributes = attributes[name_end..].trim_start();
+            let Some(rest) = attributes.strip_prefix('=') else {
+                continue;
+            };
+            attributes = rest.trim_start();
+            let Some(quote) = attributes
+                .chars()
+                .next()
+                .filter(|quote| matches!(quote, '\'' | '"'))
+            else {
+                continue;
+            };
+            attributes = &attributes[quote.len_utf8()..];
+            let Some(value_end) = attributes.find(quote) else {
+                attributes = "";
+                return None;
+            };
+            let value = &attributes[..value_end];
+            attributes = &attributes[value_end + quote.len_utf8()..];
+            return Some((name, value));
+        }
+    })
+}
+
 fn find_xml_terminator(source: &[u8], marker: &[u8]) -> Option<usize> {
     memchr::memmem::find(source, marker).map(|at| at + marker.len())
 }

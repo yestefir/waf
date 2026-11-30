@@ -602,6 +602,8 @@ pub struct Inspection<'a> {
     uri: String,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     header: Headers,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    nextjs_image_hosts: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     rules_version: Option<u64>,
 }
@@ -617,12 +619,17 @@ impl<'a> Inspection<'a> {
                 .map_or("/", |uri| uri.as_str())
                 .into(),
             header: encode_headers(request.headers(), |_| true),
+            nextjs_image_hosts: Vec::new(),
             rules_version: None,
         }
     }
 
     pub fn set_rules_version(&mut self, version: Option<u64>) {
         self.rules_version = version;
+    }
+
+    pub fn set_nextjs_image_hosts(&mut self, hosts: &[String]) {
+        self.nextjs_image_hosts = hosts.to_vec();
     }
 
     pub fn response(
@@ -641,6 +648,7 @@ impl<'a> Inspection<'a> {
                 .map_or("/", |uri| uri.as_str())
                 .to_owned(),
             header: Headers::default(),
+            nextjs_image_hosts: Vec::new(),
             rules_version: version,
         }
     }
@@ -990,6 +998,7 @@ impl Clients {
             method: method.into(),
             uri: uri.to_string(),
             header: Headers::default(),
+            nextjs_image_hosts: Vec::new(),
             rules_version: None,
         };
         let mut input =

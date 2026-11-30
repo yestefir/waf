@@ -2,6 +2,7 @@ sites:
   - name: example
     listen: "0.0.0.0:8080"
     hosts: ["example.test"]
+    nextjs_image_hosts: ["images.example.test"]
     upstream: "${WAF_UPSTREAM}"
 
 rules_dir: "${WAF_RULES_DIR}"

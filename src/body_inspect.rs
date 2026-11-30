@@ -564,7 +564,8 @@ impl TextPart {
     ) -> Result<(), Failure<E>> {
         if let Some((structured, media)) = self.structured.take() {
             if media == "application/xml"
-                && crate::rules::xml_contains_unsupported_entities(&structured)
+                && (crate::rules::xml_contains_unsupported_entities(&structured)
+                    || crate::rules::xml_contains_xinclude(&structured))
             {
                 return Err(Failure::UnsafeXml);
             }

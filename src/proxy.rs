@@ -753,8 +753,11 @@ pub async fn handle(
         Err(()) => return inspection_memory_unavailable(&audit).await,
     };
     let mut allowed_ip = modules.is_none() && contains(&state.allow, client_ip);
-    let modular_inspection =
-        modules.map(|_| Inspection::new(&site.site.name, client_ip, &request, &target_uri));
+    let modular_inspection = modules.map(|_| {
+        let mut inspection = Inspection::new(&site.site.name, client_ip, &request, &target_uri);
+        inspection.set_nextjs_image_hosts(&site.site.nextjs_image_hosts);
+        inspection
+    });
     let mut module_rule_settings: Option<(Option<usize>, Option<usize>, Option<u64>, bool)> = None;
     if let (Some(clients), Some(inspection)) = (modules, modular_inspection.as_ref()) {
         let filter = clients.filter(inspection).await;
@@ -889,6 +892,7 @@ pub async fn handle(
         request_inspection.set_rules_version(rule_settings.2);
         if &target_uri != request.uri() {
             let mut original = Inspection::new(&site.site.name, client_ip, &request, request.uri());
+            original.set_nextjs_image_hosts(&site.site.nextjs_image_hosts);
             original.set_rules_version(rule_settings.2);
             if let Some(response) = module_gate(
                 clients,
@@ -986,6 +990,7 @@ pub async fn handle(
                 && nextjs_scope.permits_check(nextjs::CATEGORY, "nextjs-image-private-target")
                 && nextjs::image_target_dns_denied(
                     target_uri.query().unwrap_or_default(),
+                    &site.site.nextjs_image_hosts,
                     Duration::from_millis(500),
                 )
                 .await
@@ -1811,7 +1816,8 @@ pub async fn handle(
             }
         }
         if (xml_body_route || media.contains("xml"))
-            && crate::rules::xml_contains_unsupported_entities(&bytes)
+            && (crate::rules::xml_contains_unsupported_entities(&bytes)
+                || crate::rules::xml_contains_xinclude(&bytes))
         {
             if let Some(response) = Detection::UnsafeXml.apply(&audit, state.mode, false).await {
                 return response;
@@ -2005,7 +2011,8 @@ pub async fn handle(
                 }
             } else {
                 if (xml_body_route || media.contains("xml"))
-                    && crate::rules::xml_contains_unsupported_entities(&decoded)
+                    && (crate::rules::xml_contains_unsupported_entities(&decoded)
+                        || crate::rules::xml_contains_xinclude(&decoded))
                     && let Some(response) =
                         Detection::UnsafeXml.apply(&audit, state.mode, false).await
                 {
