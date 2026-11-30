@@ -3869,6 +3869,134 @@ impl<'de> de::Visitor<'de> for JsonArrayVisitor {
 mod tests {
     use super::*;
 
+    fn default_rule_set() -> RuleSet {
+        let files = vec![
+            (
+                PathBuf::from("request.yaml"),
+                include_bytes!("../rules/request.yaml").to_vec(),
+            ),
+            (
+                PathBuf::from("response.yaml"),
+                include_bytes!("../rules/response.yaml").to_vec(),
+            ),
+        ];
+        let mut rules = RuleSet::default();
+        rules.extend(&files, &mut HashMap::new(), false).unwrap();
+        rules
+    }
+
+    #[test]
+    fn default_rule_corpus_allows_normal_web_flows_and_blocks_attacks() {
+        let rules = default_rule_set();
+        let categories = HashMap::new();
+        let headers = HeaderMap::new();
+        let benign_requests = [
+            ("GET", "/", "", "", ""),
+            (
+                "GET",
+                "/search",
+                "q=choose+your+plan&sort=updated_at",
+                "",
+                "",
+            ),
+            (
+                "POST",
+                "/api/orders",
+                "",
+                r#"{"product":"pro","note":"Please select a delivery window","quantity":2}"#,
+                "application/json",
+            ),
+            (
+                "POST",
+                "/api/comments",
+                "",
+                r#"{"text":"I compared union plans and chose the annual option."}"#,
+                "application/json",
+            ),
+            ("GET", "/assets/app.js", "v=2026.11.30", "", ""),
+        ];
+        for (method, path, query, body, media) in benign_requests {
+            let method = Method::from_bytes(method.as_bytes()).unwrap();
+            let scope = Scope::new(&categories, &[], &method, path);
+            let uri = format!("{path}?{query}").parse().unwrap();
+            let matched = rules.request_sample(&uri, &headers, body.as_bytes(), media, &scope);
+            assert!(
+                matched.is_none(),
+                "benign {method} {uri} matched {:?}",
+                matched.map(|rule| &rule.name)
+            );
+        }
+
+        let attacks = [
+            (
+                "/search",
+                Some("q=1%27%20UNION%20SELECT%20password%20FROM%20users"),
+                "",
+                "",
+                "sqli-union-select",
+            ),
+            (
+                "/api/comments",
+                None,
+                r#"{"text":"<img src=x onerror=alert(1)>"}"#,
+                "application/json",
+                "xss-event-handler",
+            ),
+            (
+                "/api/import",
+                None,
+                r#"{"url":"http://127.0.0.1/admin"}"#,
+                "application/json",
+                "ssrf-local-target",
+            ),
+        ];
+        for (path, query, body, media, expected) in attacks {
+            let method = if body.is_empty() {
+                Method::GET
+            } else {
+                Method::POST
+            };
+            let scope = Scope::new(&categories, &[], &method, path);
+            let uri = match query {
+                Some(query) => format!("{path}?{query}").parse().unwrap(),
+                None => path.parse().unwrap(),
+            };
+            let matched = rules.request_sample(&uri, &headers, body.as_bytes(), media, &scope);
+            assert_eq!(matched.map(|rule| rule.name.as_str()), Some(expected));
+        }
+
+        let response_scope = Scope::new(&categories, &[], &Method::GET, "/api/orders");
+        assert_eq!(
+            rules
+                .response_body(
+                    500,
+                    b"SQLSTATE[42000]: syntax error at or near SELECT",
+                    &response_scope
+                )
+                .map(|rule| rule.name.as_str()),
+            Some("leak-sql-error")
+        );
+        assert_eq!(
+            rules
+                .response_body(
+                    200,
+                    b"AWS_SECRET_ACCESS_KEY=example-secret-value",
+                    &response_scope
+                )
+                .map(|rule| rule.name.as_str()),
+            Some("leak-dotenv")
+        );
+        assert!(
+            rules
+                .response_body(
+                    500,
+                    b"Request failed. Please try again later.",
+                    &response_scope
+                )
+                .is_none()
+        );
+    }
+
     #[test]
     fn exclusions_preserve_unrelated_inputs_and_response_scopes() {
         let files = vec![
