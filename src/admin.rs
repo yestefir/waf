@@ -47,6 +47,7 @@ struct AdminState {
     callback: Option<IdentityCallback>,
     maintenance: Option<Arc<maintenance::Maintenance>>,
     challenge: Option<Arc<challenge::Challenge>>,
+    proxy_modules: Option<Arc<crate::modular_proxy::Clients>>,
     readiness: Arc<tokio::sync::Mutex<Option<CachedReadiness>>>,
 }
 
@@ -80,6 +81,7 @@ pub struct Services {
     pub ip_share_module: Option<Arc<ip_share::rpc::Peer>>,
     pub maintenance: Option<Arc<maintenance::Maintenance>>,
     pub challenge: Option<Arc<challenge::Challenge>>,
+    pub proxy_modules: Option<Arc<crate::modular_proxy::Clients>>,
 }
 
 #[derive(Clone)]
@@ -176,6 +178,7 @@ pub fn router(cfg: &Config, services: Services) -> Router {
         callback: cfg.identity_callback.clone(),
         maintenance: services.maintenance,
         challenge: services.challenge,
+        proxy_modules: services.proxy_modules,
         readiness: Arc::new(tokio::sync::Mutex::new(None)),
     };
     Router::new()
@@ -602,7 +605,15 @@ async fn readiness_snapshot(state: &AdminState) -> Result<CachedReadiness, Respo
     {
         return Ok(cached.clone());
     }
-    let (rate_ready, database, redis, reputation_ready, challenge_ready, shared_ips_ready) = tokio::join!(
+    let (
+        rate_ready,
+        database,
+        redis,
+        reputation_ready,
+        challenge_ready,
+        shared_ips_ready,
+        proxy_modules_ready,
+    ) = tokio::join!(
         state.limiter.ready(),
         async {
             match state.events.database.as_deref() {
@@ -650,6 +661,13 @@ async fn readiness_snapshot(state: &AdminState) -> Result<CachedReadiness, Respo
                     None => "disabled",
                 }
             }
+        },
+        async {
+            match state.proxy_modules.as_ref() {
+                Some(modules) if modules.ready(state.mode).await => "ok",
+                Some(_) => "unavailable",
+                None => "disabled",
+            }
         }
     );
     let rate_degraded = state.limiter.status().fallback;
@@ -664,7 +682,8 @@ async fn readiness_snapshot(state: &AdminState) -> Result<CachedReadiness, Respo
         && maintenance != "unavailable"
         && reputation_ready != "unavailable"
         && challenge_ready != "unavailable"
-        && shared_ips_ready != "unavailable";
+        && shared_ips_ready != "unavailable"
+        && proxy_modules_ready != "unavailable";
     let status = if ready {
         StatusCode::OK
     } else {
@@ -689,6 +708,7 @@ async fn readiness_snapshot(state: &AdminState) -> Result<CachedReadiness, Respo
                 "reputation": reputation_ready,
                 "challenge": challenge_ready,
                 "ip_share": shared_ips_ready,
+                "protection_modules": proxy_modules_ready,
             },
             "rules": {"version": rules.version, "digest": rules.digest},
         }),

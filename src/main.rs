@@ -254,6 +254,7 @@ async fn serve(
                     .and_then(|runtime| runtime.clients.ip_share.clone()),
                 maintenance: maintenance.clone(),
                 challenge,
+                proxy_modules: modular.as_ref().map(|runtime| runtime.clients.clone()),
             },
         );
         listeners.push((listener, app, tls.clone(), None));
