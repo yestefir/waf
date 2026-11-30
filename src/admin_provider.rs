@@ -1441,51 +1441,9 @@ fn valid_account_ref(value: &str) -> bool {
 }
 
 fn is_public_ip(value: &str) -> bool {
-    value.parse::<std::net::IpAddr>().is_ok_and(|ip| {
-        let ip = match ip {
-            std::net::IpAddr::V6(ip) => ip
-                .to_ipv4_mapped()
-                .map(std::net::IpAddr::V4)
-                .unwrap_or(std::net::IpAddr::V6(ip)),
-            ip => ip,
-        };
-        match ip {
-            std::net::IpAddr::V4(ip) => {
-                let octets = ip.octets();
-                !ip.is_private()
-                    && !ip.is_loopback()
-                    && !ip.is_link_local()
-                    && !ip.is_unspecified()
-                    && !ip.is_broadcast()
-                    && !ip.is_multicast()
-                    && octets[0] != 0
-                    && !(octets[0] == 100 && (64..=127).contains(&octets[1]))
-                    && !(octets[0] == 192
-                        && octets[1] == 0
-                        && octets[2] == 0
-                        && !matches!(octets[3], 9 | 10))
-                    && !(octets[0] == 192 && octets[1] == 0 && octets[2] == 2)
-                    && !(octets[0] == 192 && octets[1] == 88 && octets[2] == 99)
-                    && !(octets[0] == 198 && matches!(octets[1], 18 | 19))
-                    && !(octets[0] == 198 && octets[1] == 51 && octets[2] == 100)
-                    && !(octets[0] == 203 && octets[1] == 0 && octets[2] == 113)
-                    && octets[0] < 240
-            }
-            std::net::IpAddr::V6(ip) => {
-                let segments = ip.segments();
-                !ip.is_loopback()
-                    && !ip.is_unique_local()
-                    && !ip.is_unicast_link_local()
-                    && !ip.is_unspecified()
-                    && !ip.is_multicast()
-                    && segments[0] & 0xe000 == 0x2000
-                    && !(segments[0] == 0x2001 && segments[1] < 0x0200)
-                    && !(segments[0] == 0x2001 && segments[1] == 0x0db8)
-                    && segments[0] != 0x2002
-                    && !(segments[0] == 0x3fff && segments[1] <= 0x0fff)
-            }
-        }
-    })
+    value
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(crate::client_ip::is_globally_routable)
 }
 
 fn query_values(url: &url::Url) -> BTreeMap<String, Vec<String>> {

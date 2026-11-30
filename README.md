@@ -90,9 +90,10 @@ devam eder. Bir istek ve yanıtı aynı kural sürümüyle değerlendirilir.
 - Next.js denetimi iç middleware başlıklarını, geliştirme uçlarını,
   GET/HEAD gövdelerini, action boyutunu ve görsel uçlarındaki özel ağ
   hedeflerini kontrol eder. Görsel hedef alan adları 500 ms sınırla çözülür;
-  özel IP döndüren veya çözülemeyen hedefler reddedilir. DNS rebinding riski
-  nedeniyle ağ çıkış kısıtları da kullanılmalıdır. Bu kontroller `nextjs`
-  kategorisine bağlıdır.
+  küresel yönlendirilemeyen IP döndüren veya çözülemeyen hedefler reddedilir.
+  Denetim uygulamanın sonraki DNS sorgusunu veya yönlendirmelerini sabitleyemez;
+  SSRF koruması için egress kısıtları ve uygulamada yönlendirme başına hedef
+  doğrulaması gerekir. Bu kontroller `nextjs` kategorisine bağlıdır.
 - `paths.shielded` ile seçilen yollar çapraz site isteğini, güvenilmeyen
   Origin/Referer değerlerini ve ikisi de bulunmayan güvenli olmayan HTTP
   yöntemlerini denetler.

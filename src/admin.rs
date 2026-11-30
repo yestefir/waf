@@ -378,24 +378,7 @@ async fn link_identity(State(state): State<AdminState>, request: Request) -> Res
 
 fn public_address(text: &str) -> Option<IpAddr> {
     let ip = text.parse::<IpAddr>().ok()?.to_canonical();
-    let eligible = match ip {
-        IpAddr::V4(ip) => {
-            !ip.is_private()
-                && !ip.is_loopback()
-                && !ip.is_link_local()
-                && !ip.is_multicast()
-                && !ip.is_unspecified()
-                && !ip.is_broadcast()
-        }
-        IpAddr::V6(ip) => {
-            !ip.is_unique_local()
-                && !ip.is_loopback()
-                && !ip.is_unicast_link_local()
-                && !ip.is_multicast()
-                && !ip.is_unspecified()
-        }
-    };
-    eligible.then_some(ip)
+    crate::client_ip::is_globally_routable(ip).then_some(ip)
 }
 
 async fn authorize(State(state): State<AdminState>, request: Request, next: Next) -> Response {

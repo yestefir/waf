@@ -147,19 +147,7 @@ fn image_target_denied(query: &str) -> bool {
 }
 
 fn private_ip(ip: IpAddr) -> bool {
-    let ip = ip.to_canonical();
-    ip.is_unspecified()
-        || ip.is_loopback()
-        || ip.is_multicast()
-        || match ip {
-            IpAddr::V4(ip) => {
-                ip.is_private()
-                    || ip.is_link_local()
-                    || ip.is_broadcast()
-                    || matches!(ip.octets(), [100, 64..=127, ..])
-            }
-            IpAddr::V6(ip) => ip.is_unique_local() || ip.is_unicast_link_local(),
-        }
+    !crate::client_ip::is_globally_routable(ip)
 }
 
 #[cfg(test)]
