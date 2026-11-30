@@ -7,14 +7,12 @@ patterns:
     severity: high
     description: Yanıtta veritabanı hata ayrıntılarının dışarı sızdığını gösterir.
     targets: [body, headers]
-    min_status: 400
     pattern: '(?i)(you have an error in your sql syntax|SQLSTATE\[|unclosed quotation mark after|pg_query\(\)|mysql_fetch|syntax error at or near|ORA-\d{5}|SQLite3::|psycopg2\.)'
   - name: leak-stack-trace
     category: data_leak
     severity: high
     description: Yanıtta uygulama stack trace veya çalışma zamanı hata ayrıntısı bulunduğunu gösterir.
     targets: [body, headers]
-    min_status: 400
     pattern: '(?i)(Traceback \(most recent call last\)|at [\w.$]+\([\w.]+\.(java|kt):\d+\)|at [^\r\n]*\.(js|cjs|mjs|ts|tsx|jsx):\d+:\d+|System\.\w+Exception|goroutine \d+ \[|\.rb:\d+:in `|Fatal error: Uncaught)'
   - name: leak-dotenv
     category: data_leak

@@ -120,7 +120,7 @@ patterns:
     severity: high
     description: İç içe şablon lookup ifadeleriyle JNDI protokolünü gizleme denemesi.
     targets: [path, query, headers, body]
-    pattern: '(?i)\$\{(?:\$\{[^{}]{1,16}\}[a-z0-9]{0,4}){1,8}:\s*(?:ldap|ldaps|rmi|dns|iiop|corba|nis):'
+    pattern: '(?i)(?:\$\{jndi:\s*(?:ldap|ldaps|rmi|dns|iiop|corba|nis):|\$\{(?:\$\{[^{}]{1,16}\}[a-z0-9]{0,4}){1,8}:\s*(?:ldap|ldaps|rmi|dns|iiop|corba|nis):)'
   - name: prototype-pollution-key
     category: prototype_pollution
     severity: high
