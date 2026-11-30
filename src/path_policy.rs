@@ -288,9 +288,12 @@ pub fn canonical_path(raw: &str) -> Option<Vec<u8>> {
         && !path.contains(&b';')
         && !path.contains(&0)
         && !path.windows(2).any(|pair| pair == b"//")
-        && !path
-            .split(|byte| *byte == b'/')
-            .any(|segment| matches!(segment, b"." | b".."));
+        && !path.split(|byte| *byte == b'/').any(|segment| {
+            matches!(segment, b"." | b"..")
+                || segment
+                    .last()
+                    .is_some_and(|byte| matches!(byte, b'.' | b' '))
+        });
     canonical.then_some(path)
 }
 

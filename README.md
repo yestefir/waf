@@ -94,8 +94,10 @@ devam eder. Bir istek ve yanıtı aynı kural sürümüyle değerlendirilir.
 - Siteye `allowed_paths: ['^/apps/', '^/status$']` eklenirse yalnızca bu
   desenlerle eşleşen kanonik yollar upstream'e ulaşır. Diğer yollar 404 alır.
   İç içe yüzde kodlamaları ve normalize edildiğinde traversal/ayraç oluşturan
-  yollar ile noktalı virgül içeren yollar, liste yapılandırılmamış olsa da
-  upstream'e gönderilmez. Desenler
+  yollar, nokta veya ASCII boşlukla biten segmentler ve noktalı virgül içeren
+  yollar, liste yapılandırılmamış olsa da upstream'e gönderilmez. Sonlu nokta/
+  boşluk segmentleri Windows upstream normalizasyonunun path politikasını
+  aşmasını önlemek için reddedilir. Desenler
   başlangıçta doğrulanır. Sağlık ve hazır olma uçları bu listeden bağımsız çalışır.
 - HTTP/1.1 WebSocket tünelleri açık kaldığı sürece site kotasında bir yer
   tutar. `ws_upstream` ayarlanırsa socket rotaları ve normal HTTP polling
