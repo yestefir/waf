@@ -27,6 +27,7 @@ services:
     networks: [data]
 
   waf:
+    image: ${WAF_IMAGE:-waf:latest}
     build:
       context: ..
       dockerfile: Dockerfile
@@ -69,7 +70,7 @@ services:
       - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
     networks:
       edge:
-        ipv4_address: 172.30.0.2
+        ipv4_address: 172.30.0.254
 
 volumes:
   redis-data:
