@@ -411,7 +411,7 @@ fn default_redis_timeout() -> u64 {
 pub struct Timeouts {
     pub request_body_seconds: u64,
     pub read_header_seconds: u64,
-    pub read_seconds: u64,
+    pub read_seconds: Option<u64>,
     pub write_seconds: u64,
     pub idle_seconds: u64,
     pub upstream_seconds: u64,
@@ -424,7 +424,7 @@ impl Default for Timeouts {
         Self {
             request_body_seconds: 10,
             read_header_seconds: 10,
-            read_seconds: 0,
+            read_seconds: None,
             write_seconds: 0,
             idle_seconds: 120,
             upstream_seconds: 30,
@@ -647,7 +647,7 @@ impl Config {
         let seconds = [
             self.timeouts.request_body_seconds,
             self.timeouts.read_header_seconds,
-            self.timeouts.read_seconds,
+            self.timeouts.read_seconds.unwrap_or_default(),
             self.timeouts.write_seconds,
             self.timeouts.idle_seconds,
             self.timeouts.upstream_seconds,

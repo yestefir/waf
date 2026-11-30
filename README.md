@@ -163,12 +163,14 @@ döner. Bu ayar HTTP/2 dahil eşzamanlı işlemleri sayar. Go’nun
 - `read_header_seconds` HTTP/1.1 başlığının tamamlanmasını sınırlar.
   HTTP/1.1’de sonraki isteği beklerken `idle_seconds` ile etkin başlık
   süresinin küçüğü uygulanır. HTTP/2 başlık boyutuyla sınırlandırılır.
-  `read_seconds` istemci gövdesinin taşıyıcıya aktarılması için süre verir.
+  `read_seconds` normal istemci gövdelerinin taşıyıcıya aktarılma süresini
+  sınırlar; ayar verilmezse 60 saniyedir. Yüklemeler `upload_seconds` bütçesini
+  kullanır; açıkça ayarlanmış `read_seconds` bu bütçeyi daha da kısaltabilir.
   Akış kesildiğinde upstream, beyan edilen uzunluğun bir kısmını almış olabilir.
 - `write_seconds` ilerleme göstermeyen istemci soketi yazmalarını keser.
   Ağda yazılacak veri yokken SSE veya WebSocket için toplam ömür sayacı çalışmaz.
 
-`read_seconds`, `write_seconds`, `response_header_seconds`,
+`read_seconds: 0`, `write_seconds`, `response_header_seconds`,
 `max_in_flight_per_origin` ve `upload_seconds` için sıfır ilgili sınırı
 devre dışı bırakır.
 

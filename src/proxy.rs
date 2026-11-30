@@ -38,7 +38,7 @@ use crate::{
     reputation,
     rule_bank::RuleBank,
     rules::{Exclusion, Rule, RuleSet, Scope},
-    upstream::{self, SendError, Upstreams, duration},
+    upstream::{self, SendError, Upstreams},
     visitors,
     websocket::{self, Handshake},
 };
@@ -59,7 +59,7 @@ pub struct AppState {
     inspection_timeout: Duration,
     inspection_memory: InspectionMemory,
     upstream_timeout: Duration,
-    read_timeout: Option<Duration>,
+    read_seconds: Option<u64>,
     ingress_tls: bool,
     upstreams: Arc<Upstreams>,
     limiter: Arc<RateLimiter>,
@@ -112,7 +112,7 @@ impl AppState {
             inspection_timeout: Duration::from_secs(cfg.timeouts.request_body_seconds.max(1)),
             inspection_memory: InspectionMemory::new(cfg.limits.max_inspection_memory_bytes),
             upstream_timeout: Duration::from_secs(cfg.timeouts.upstream_seconds.max(1)),
-            read_timeout: duration(cfg.timeouts.read_seconds),
+            read_seconds: cfg.timeouts.read_seconds,
             ingress_tls: cfg.tls.enabled,
             upstreams,
             limiter,
@@ -441,9 +441,9 @@ pub async fn handle(
     ConnectInfo(Peer(peer)): ConnectInfo<Peer>,
     mut request: Request<Body>,
 ) -> Response<Body> {
-    let mut read_deadline = state
-        .read_timeout
-        .map(|limit| tokio::time::Instant::now() + limit);
+    let read_seconds = state.read_seconds.unwrap_or(60);
+    let mut read_deadline =
+        (read_seconds > 0).then(|| tokio::time::Instant::now() + Duration::from_secs(read_seconds));
     let Some(site) = state.site(&request) else {
         return unknown_host();
     };
@@ -628,8 +628,14 @@ pub async fn handle(
     } else {
         None
     };
-    if let Some(deadline) = upload_deadline {
-        read_deadline = Some(read_deadline.map_or(deadline, |current| current.min(deadline)));
+    if upload {
+        read_deadline = match (state.read_seconds, upload_deadline) {
+            (None, deadline) => deadline,
+            (Some(_), Some(deadline)) => {
+                Some(read_deadline.map_or(deadline, |current| current.min(deadline)))
+            }
+            (Some(_), None) => read_deadline,
+        };
     }
     if content_length.is_some_and(|length| length > body_limit) {
         return blocked(&audit, "limit", "body-too-large", body_too_large());
