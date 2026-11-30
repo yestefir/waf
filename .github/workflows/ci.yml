@@ -41,6 +41,8 @@ jobs:
       - run: cargo check --locked --bins
       - name: Verify default rule behavior corpus
         run: cargo test --locked --lib default_rule_corpus_allows_normal_web_flows_and_blocks_attacks
+      - name: Verify request authority validation
+        run: cargo test --locked --bin waf proxy::authority_tests
       - name: Verify shared adaptive Redis state
         env:
           WAF_TEST_REDIS_URL: redis://127.0.0.1:6379/

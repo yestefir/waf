@@ -646,6 +646,11 @@ pub async fn handle(
         }
     };
     let media = media_type(request.headers());
+    if !request_host_supported(request.headers(), request.version())
+        || !request_authority_supported(request.uri(), request.headers(), request.version())
+    {
+        return error(StatusCode::BAD_REQUEST, "invalid request authority");
+    }
     if !request_framing_supported(request.headers(), request.version()) {
         return error(
             StatusCode::BAD_REQUEST,
@@ -3248,6 +3253,54 @@ fn request_framing_supported(headers: &HeaderMap, version: Version) -> bool {
     !headers.contains_key("trailer")
 }
 
+fn request_host_supported(headers: &HeaderMap, version: Version) -> bool {
+    let mut values = headers.get_all(header::HOST).iter();
+    let Some(value) = values.next() else {
+        return version != Version::HTTP_11;
+    };
+    if values.next().is_some() {
+        return false;
+    }
+    let Ok(value) = value.to_str() else {
+        return false;
+    };
+    value.is_empty() || parse_host_authority(value).is_some()
+}
+
+fn parse_host_authority(value: &str) -> Option<http::uri::Authority> {
+    let authority = value.parse::<http::uri::Authority>().ok()?;
+    let host = authority.host();
+    let suffix = authority.as_str().get(host.len()..)?;
+    if authority.as_str().contains('@')
+        || (suffix.starts_with(':') && authority.port_u16().is_none())
+    {
+        return None;
+    }
+    Some(authority)
+}
+
+fn request_authority_supported(uri: &Uri, headers: &HeaderMap, version: Version) -> bool {
+    if version != Version::HTTP_2 {
+        return true;
+    }
+    let (Some(authority), Some(value)) = (uri.authority(), headers.get(header::HOST)) else {
+        return true;
+    };
+    let Ok(value) = value.to_str() else {
+        return false;
+    };
+    let Some(host) = parse_host_authority(value) else {
+        return false;
+    };
+    let default_port = match uri.scheme_str() {
+        Some("http") => Some(80),
+        Some("https") => Some(443),
+        _ => None,
+    };
+    authority.host().eq_ignore_ascii_case(host.host())
+        && authority.port_u16().or(default_port) == host.port_u16().or(default_port)
+}
+
 async fn inspection_memory_unavailable(audit: &Audit<'_>) -> Response<Body> {
     let mut response = error(
         StatusCode::SERVICE_UNAVAILABLE,
@@ -4030,4 +4083,38 @@ fn unknown_host() -> Response<Body> {
         HeaderValue::from_static("nosniff"),
     );
     response
+}
+
+#[cfg(test)]
+mod authority_tests {
+    use super::*;
+
+    #[test]
+    fn host_field_cardinality_and_http11_requirement_are_enforced() {
+        let mut headers = HeaderMap::new();
+        assert!(!request_host_supported(&headers, Version::HTTP_11));
+        headers.insert(header::HOST, HeaderValue::from_static("one.example"));
+        assert!(request_host_supported(&headers, Version::HTTP_11));
+        headers.insert(header::HOST, HeaderValue::from_static("user@one.example"));
+        assert!(!request_host_supported(&headers, Version::HTTP_11));
+        headers.insert(header::HOST, HeaderValue::from_static("one.example:99999"));
+        assert!(!request_host_supported(&headers, Version::HTTP_11));
+        headers.insert(header::HOST, HeaderValue::from_static("one.example"));
+        headers.append(header::HOST, HeaderValue::from_static("two.example"));
+        assert!(!request_host_supported(&headers, Version::HTTP_11));
+    }
+
+    #[test]
+    fn http2_host_must_match_authority_after_scheme_normalization() {
+        let uri = "https://example.com/path".parse::<Uri>().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("EXAMPLE.COM:443"));
+        assert!(request_authority_supported(&uri, &headers, Version::HTTP_2));
+        headers.insert(header::HOST, HeaderValue::from_static("other.example"));
+        assert!(!request_authority_supported(
+            &uri,
+            &headers,
+            Version::HTTP_2
+        ));
+    }
 }

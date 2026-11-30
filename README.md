@@ -73,7 +73,9 @@ devam eder. Bir istek ve yanıtı aynı kural sürümüyle değerlendirilir.
   yükleme sırasıyla seçilir. Bir site gövde ve eşzamanlılık ayarlarını
   geçersiz kılabilir. HTTP/1.1 için yalnızca tek `Transfer-Encoding: chunked`
   kabul edilir; diğer kodlama zincirleri ve trailer alanları 400 alır.
-  Uzunluğu beyan edilmemiş gövdeler 413 alır.
+  HTTP/1.1 isteklerinde tek ve geçerli `Host` zorunludur; HTTP/2'de `Host`
+  varsa `:authority` ile aynı hedefi göstermelidir. Uzunluğu beyan edilmemiş
+  gövdeler 413 alır.
 - `trusted_proxies` içindeki eşlerde tekrarlanan `X-Forwarded-For` alanları
   tek zincirde birleştirilip sağdan sola, en fazla 32 atlama için çözülür;
   32 atlama içinde istemci adresi bulunamazsa zincir reddedilir.
