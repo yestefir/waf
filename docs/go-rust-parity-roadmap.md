@@ -260,6 +260,7 @@
 - Düz istek gövdesi pencereleri iki aşamalı yüzde çözümlemesinin en fazla beş katlık genişlemesini kapsıyor; bu örtüşmeyi aşan eşleşmeler tam gövde taraması istiyor. Multipart metin alanları quoted-printable soft-line-break çözümlemesi nedeniyle sınırsız genişleyebildiğinden incelenen multipart gövdeleri bütçe içinde tamamen tamponlanıyor, bütçeyi aşanlar reddediliyor.
 - Upstream'e yeniden çerçevelemeden önce yinelenen Content-Length ve Content-Length/Transfer-Encoding çakışmaları reddediliyor.
 - Response kuralı etkin ve upstream yanıtı kodlanmışsa block kipinde içerik incelemeden geçirilmez; monitor kipinde atlanan tarama kaydedilir.
+- SSE yanıtlarında ham frame yanında `data:` alanlarından EventSource'un ürettiği birleştirilmiş event verisi de kayıt sınırı içinde taranır.
 - CONNECT tüneli, TRACE/TRACK yöntemleri ve origin’in WAF denetlediği hedefi değiştirebilecek method/path override başlıkları varsayılan olarak engellenir; monitor kipinde olay kaydedilir.
 - Proxy ingress, bağlantı ve çalışan istek/yanıt sayılarını süreç genelinde sınırlar; idle timeout ilk isteği bekleyen HTTP/2 bağlantılarını da kapsar.
 - Path allowlist ve shield korumaları çift decode ile farklı route’a dönüşebilecek iç içe yüzde kodlamalarını ve traversal yollarını reddeder.

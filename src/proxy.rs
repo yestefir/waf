@@ -2807,6 +2807,7 @@ pub async fn handle(
                 input: Box::pin(stream::empty::<Result<Bytes, std::io::Error>>()),
                 kind: stream_kind.expect("stream response kind"),
                 media: response_media,
+                first_record: true,
                 chunk: Bytes::new(),
                 pending: BytesMut::new(),
                 carry: BytesMut::new(),
@@ -3308,6 +3309,7 @@ struct ResponseRecordScanner {
     input: Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>>,
     kind: ResponseRecordKind,
     media: String,
+    first_record: bool,
     chunk: Bytes,
     pending: BytesMut,
     carry: BytesMut,
@@ -3364,6 +3366,9 @@ impl ResponseRecordScanner {
         sample.extend_from_slice(&self.carry);
         sample.extend_from_slice(record);
         let sample = sample.freeze();
+        let event_data = matches!(self.kind, ResponseRecordKind::Sse)
+            .then(|| sse_event_data(record, self.first_record))
+            .flatten();
         let local_match = {
             let scope = Scope::new(
                 &self.categories,
@@ -3384,6 +3389,16 @@ impl ResponseRecordScanner {
                             )
                         })
                         .flatten()
+                })
+                .or_else(|| {
+                    event_data.as_deref().and_then(|data| {
+                        self.rules.response_body_media(
+                            i64::from(self.status.as_u16()),
+                            data,
+                            &self.media,
+                            &scope,
+                        )
+                    })
                 })
                 .map(|rule| {
                     (
@@ -3431,6 +3446,19 @@ impl ResponseRecordScanner {
                 } else {
                     result
                 };
+            let result = if matches!(&result, Ok(decision) if decision.allowed)
+                && let Some(data) = event_data.as_deref()
+            {
+                clients
+                    .windows(
+                        &inspection,
+                        SamplePhase::Response(self.status, &self.uri, &self.media),
+                        data,
+                    )
+                    .await
+            } else {
+                result
+            };
             match result {
                 Ok(decision) if decision.allowed => {}
                 Ok(decision) => {
@@ -3473,8 +3501,54 @@ impl ResponseRecordScanner {
         self.carry.clear();
         self.carry
             .extend_from_slice(&sample[sample.len().saturating_sub(keep)..]);
+        self.first_record = false;
         Ok(())
     }
+}
+
+fn sse_event_data(record: &[u8], first_record: bool) -> Option<Vec<u8>> {
+    let mut bytes = if first_record {
+        record.strip_prefix(b"\xef\xbb\xbf").unwrap_or(record)
+    } else {
+        record
+    };
+    let mut fields = Vec::new();
+    while !bytes.is_empty() {
+        let line_end = bytes
+            .iter()
+            .position(|byte| matches!(byte, b'\r' | b'\n'))
+            .unwrap_or(bytes.len());
+        let line = &bytes[..line_end];
+        bytes = &bytes[line_end..];
+        if bytes.starts_with(b"\r\n") {
+            bytes = &bytes[2..];
+        } else if !bytes.is_empty() {
+            bytes = &bytes[1..];
+        }
+        let Some(value) = line.strip_prefix(b"data") else {
+            continue;
+        };
+        let value = if let Some(value) = value.strip_prefix(b":") {
+            value.strip_prefix(b" ").unwrap_or(value)
+        } else if value.is_empty() {
+            b""
+        } else {
+            continue;
+        };
+        fields.push(value);
+    }
+    if fields.is_empty() {
+        return None;
+    }
+    let length = fields.iter().map(|field| field.len()).sum::<usize>() + fields.len() - 1;
+    let mut data = Vec::with_capacity(length);
+    for (index, field) in fields.into_iter().enumerate() {
+        if index != 0 {
+            data.push(b'\n');
+        }
+        data.extend_from_slice(field);
+    }
+    Some(data)
 }
 
 fn response_record_end(kind: ResponseRecordKind, bytes: &[u8]) -> Option<usize> {
