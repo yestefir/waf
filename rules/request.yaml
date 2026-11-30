@@ -151,6 +151,12 @@ patterns:
     description: Python pickle GLOBAL opcode ile komut veya kod çalıştırma denemesi.
     targets: [query, body]
     pattern: '(?s)c(?:os|posix)\r?\n(?:system|popen|execl|execv)\r?\n|csubprocess\r?\nPopen\r?\n|c(?:builtins|__builtin__)\r?\n(?:exec|eval)\r?\n'
+  - name: ldap-filter-injection
+    category: ldap_injection
+    severity: high
+    description: LDAP filtresini kapatıp mantıksal filtre ekleme denemesi.
+    targets: [query, body]
+    pattern: '(?i)\)\s*\(\s*[|&]\s*\(\s*[a-z][a-z0-9-]*\s*=\s*(?:\*|[^\s()]{1,64}\))'
 
   - name: traversal-dotdot
     category: path_traversal
@@ -218,6 +224,12 @@ patterns:
     description: CRLF karakterleriyle yanıt başlığı veya cookie enjekte etme denemesi.
     targets: [query, headers, body]
     pattern: '(?i)(?:\r|\n)\s*(set-cookie|location|content-(type|length)|x-[a-z0-9-]+)\s*:'
+  - name: http-request-smuggling
+    category: protocol
+    severity: high
+    description: İstek verisi içine ikinci bir HTTP/1.x istek satırı yerleştirme denemesi.
+    targets: [query, body]
+    pattern: '(?i)\b(?:get|post|put|patch|delete|head|options|connect|trace|copy|move|lock|unlock)\s+\S+\s+http/1\.[01]\b'
 
   - name: ssrf-local-target
     category: ssrf
