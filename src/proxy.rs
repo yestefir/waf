@@ -922,13 +922,15 @@ pub async fn handle(
             return response;
         }
         if modules.is_some() {
-            if state
+            if let Some(shared_mode) = state
                 .shared_ips
                 .as_ref()
                 .and_then(|lists| lists.attacker(client_ip, state.mode))
-                == Some(Mode::Block)
             {
-                break 'checks Some(Detection::SharedIp);
+                if shared_mode == Mode::Block {
+                    break 'checks Some(Detection::SharedIp);
+                }
+                Detection::SharedIp.apply(&audit, shared_mode, false).await;
             }
             break 'checks None;
         }
