@@ -71,8 +71,11 @@ devam eder. Bir istek ve yanıtı aynı kural sürümüyle değerlendirilir.
   tutar. `ws_upstream` ayarlanırsa socket rotaları ve normal HTTP polling
   istekleri bu upstream'e gider. `ws_routes` varsayılan `/socket.io` rotasını
   değiştirir. Eşleşme yol segmenti sınırında yapılır, isteğe bağlı
-  `strip_prefix` uygulanır ve query korunur. Frame içeriği tünelde opak
-  aktarıldığından HTTP body kuralları WebSocket mesajlarını incelemez.
+  `strip_prefix` uygulanır ve query korunur. Tünel HTTP body işlem hattından
+  geçmez; text/binary WebSocket mesajları ayrı request/response kural
+  denetiminden geçer. Frame ve mesaj boyutları sınırlıdır. Block kipinde eşleşme
+  veya denetim hatası bağlantıyı kapatır; monitor kipinde eşleşme kaydedilip
+  mesaj aktarılır.
 - `mode: block` varsayılandır. `mode: monitor` kural, IP filtresi,
   reputation, paylaşılan IP ve hız kotası eşleşmelerini modüler ve yerel
   çalışma kiplerinde günlüğe kaydeder,
