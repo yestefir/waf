@@ -619,22 +619,16 @@ pub async fn handle(
         Ok(handshake) => handshake,
         Err(message) => return error(StatusCode::BAD_REQUEST, message),
     };
-    let forwarded_proto = if trusted_peer {
-        request
-            .headers()
-            .get("x-forwarded-proto")
-            .filter(|value| !value.is_empty())
-            .cloned()
-    } else {
-        None
-    }
-    .unwrap_or_else(|| {
-        if state.ingress_tls {
-            HeaderValue::from_static("https")
-        } else {
-            HeaderValue::from_static("http")
+    let forwarded_proto = match forwarded_proto(request.headers(), trusted_peer, state.ingress_tls)
+    {
+        Ok(protocol) => protocol,
+        Err(()) => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "invalid forwarded protocol metadata",
+            );
         }
-    });
+    };
     let media = media_type(request.headers());
     if !request_framing_supported(request.headers(), request.version()) {
         return error(
@@ -2873,6 +2867,31 @@ fn request_content_length(headers: &HeaderMap) -> Result<Option<u64>, ()> {
                 .map_err(|_| ())
         })
         .transpose()
+}
+
+fn forwarded_proto(
+    headers: &HeaderMap,
+    trusted_peer: bool,
+    ingress_tls: bool,
+) -> Result<HeaderValue, ()> {
+    if trusted_peer {
+        let mut values = headers.get_all("x-forwarded-proto").iter();
+        match (values.next(), values.next()) {
+            (None, None) => {}
+            (Some(value), None) if value.as_bytes().eq_ignore_ascii_case(b"http") => {
+                return Ok(HeaderValue::from_static("http"));
+            }
+            (Some(value), None) if value.as_bytes().eq_ignore_ascii_case(b"https") => {
+                return Ok(HeaderValue::from_static("https"));
+            }
+            _ => return Err(()),
+        }
+    }
+    Ok(if ingress_tls {
+        HeaderValue::from_static("https")
+    } else {
+        HeaderValue::from_static("http")
+    })
 }
 
 fn request_framing_supported(headers: &HeaderMap, version: Version) -> bool {

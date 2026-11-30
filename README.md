@@ -48,6 +48,10 @@ devam eder. Bir istek ve yanıtı aynı kural sürümüyle değerlendirilir.
   yinelenen değerler kullanılmaz. Güvenilir ara proxy
   bu başlığı ancak güvenilmeyen istemci adresi zincirden bulunamazsa aktarabilir.
   Bu eşler, istemciden gelen forwarding başlıklarını temizleyip yeniden üretmelidir.
+  `X-Forwarded-Proto` da güvenilen eşten tek bir `http` veya `https` değeri
+  olarak gelmelidir; yinelenen, liste biçimindeki veya geçersiz değerler 400 alır.
+  TLS'i WAF'tan önce sonlandıran proxy bu başlığı dış bağlantının protokolüne göre
+  üzerine yazarak üretmelidir.
   IP izin listesi istek denetiminden ve hız sınırından muaftır.
   IP listeleri adres ve CIDR kabul eder. IPv6 hız kovaları /64 başına tutulur.
   Upstream'e iletilen IP başlıkları bu çözümden üretilir.
