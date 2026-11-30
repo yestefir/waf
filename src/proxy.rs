@@ -419,6 +419,14 @@ pub async fn ready(State(state): State<Arc<AppState>>) -> (StatusCode, &'static 
             "protection module unavailable\n",
         );
     }
+    if let Some(reputation) = &state.reputation
+        && !reputation.ready().await
+    {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "reputation service unavailable\n",
+        );
+    }
     if state
         .maintenance
         .as_ref()

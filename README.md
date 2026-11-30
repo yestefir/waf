@@ -12,7 +12,9 @@ cargo run --locked --release -- waf.yml
 
 `--check` yapılandırmayı ve kural dosyalarını dinleyici açmadan doğrular.
 `GET /__waf/health` WAF sürecinin çalıştığını, `GET /__waf/ready`
-ise varsa Redis hız sınırı kararının alınabildiğini gösterir. `rules_dir` yolu
+ise etkin koruma RPC'lerinin, bakım durumunun ve hız sınırı kararlarının
+kullanılabilir olduğunu gösterir; yerel itibar koruması etkinse PostgreSQL
+sağlığını da denetler. `rules_dir` yolu
 yapılandırma dosyasına göre çözülür. Örnek ayar, WAF ile gelen
 `rules/` dizinini kullanır. Kurallar başlangıçta derlenir. Geçersiz dosya,
 yinelenen kural adı veya derlenemeyen regex başlangıcı durdurur.

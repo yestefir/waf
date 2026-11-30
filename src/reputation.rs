@@ -1,6 +1,7 @@
 use std::{collections::HashMap, net::IpAddr, sync::Arc, time::Duration};
 
 use arc_swap::ArcSwap;
+use moka::future::Cache;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use tokio::{
@@ -13,6 +14,9 @@ use crate::{config::Reputation, events, postgres::Database};
 pub mod rpc;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
+const BAN_CHECK_TIMEOUT: Duration = Duration::from_secs(1);
+const BAN_CHECK_CACHE_TTL: Duration = Duration::from_secs(1);
+const BAN_CHECK_CACHE_CAPACITY: u64 = 100_000;
 type Candidate = (String, i64, i64, Vec<String>);
 
 #[derive(Deserialize, Serialize)]
@@ -60,6 +64,7 @@ pub struct Store {
     policy: Reputation,
     cached: ArcSwap<HashMap<IpAddr, Option<OffsetDateTime>>>,
     validated_at: Mutex<HashMap<IpAddr, tokio::time::Instant>>,
+    checks: Cache<IpAddr, bool>,
     writes: Mutex<()>,
 }
 
@@ -70,6 +75,10 @@ impl Store {
             policy,
             cached: ArcSwap::from_pointee(HashMap::new()),
             validated_at: Mutex::default(),
+            checks: Cache::builder()
+                .max_capacity(BAN_CHECK_CACHE_CAPACITY)
+                .time_to_live(BAN_CHECK_CACHE_TTL)
+                .build(),
             writes: Mutex::new(()),
         }
     }
@@ -77,7 +86,7 @@ impl Store {
     pub async fn is_banned(&self, ip: IpAddr) -> bool {
         let now = OffsetDateTime::now_utc();
         let Some(expiry) = self.cached.load().get(&ip).copied() else {
-            return false;
+            return self.check_uncached(ip).await;
         };
         if expiry.is_some_and(|expiry| expiry < now) {
             self.cached.rcu(|old| {
@@ -86,7 +95,8 @@ impl Store {
                 next
             });
             self.validated_at.lock().await.remove(&ip);
-            return false;
+            self.checks.invalidate(&ip).await;
+            return self.check_uncached(ip).await;
         }
         if self
             .validated_at
@@ -97,11 +107,8 @@ impl Store {
         {
             return true;
         }
-        match tokio::time::timeout(
-            Duration::from_secs(1),
-            self.database.is_banned(&ip.to_string()),
-        )
-        .await
+        match tokio::time::timeout(BAN_CHECK_TIMEOUT, self.database.is_banned(&ip.to_string()))
+            .await
         {
             Ok(Ok(true)) => {
                 self.validated_at
@@ -117,10 +124,39 @@ impl Store {
                     next
                 });
                 self.validated_at.lock().await.remove(&ip);
+                self.checks.insert(ip, false).await;
                 false
             }
-            _ => true,
+            _ => {
+                self.validated_at
+                    .lock()
+                    .await
+                    .insert(ip, tokio::time::Instant::now());
+                true
+            }
         }
+    }
+
+    async fn check_uncached(&self, ip: IpAddr) -> bool {
+        self.checks
+            .get_with(ip, async {
+                match tokio::time::timeout(
+                    BAN_CHECK_TIMEOUT,
+                    self.database.is_banned(&ip.to_string()),
+                )
+                .await
+                {
+                    Ok(Ok(banned)) => banned,
+                    _ => true,
+                }
+            })
+            .await
+    }
+
+    pub async fn ready(&self) -> bool {
+        timeout(BAN_CHECK_TIMEOUT, self.database.ready())
+            .await
+            .is_ok_and(|ready| ready)
     }
 
     pub async fn list(&self) -> Result<Vec<Ban>, sqlx::Error> {
@@ -156,6 +192,7 @@ impl Store {
             next
         });
         self.validated_at.lock().await.remove(&ip);
+        self.checks.invalidate(&ip).await;
         Ok(())
     }
 
@@ -174,6 +211,7 @@ impl Store {
             next
         });
         self.validated_at.lock().await.remove(&ip);
+        self.checks.invalidate(&ip).await;
         Ok(())
     }
 
@@ -192,6 +230,7 @@ impl Store {
             bans.insert(ip, record.expires_at);
         }
         self.cached.store(Arc::new(bans));
+        self.checks.invalidate_all();
         let current = self
             .cached
             .load()
@@ -258,6 +297,7 @@ impl Store {
         for (ip, reason, expires) in inserted {
             if let Ok(ip) = ip.parse::<IpAddr>() {
                 next.insert(ip, expires);
+                self.checks.invalidate(&ip).await;
                 events.record_auto_ban(ip, &reason);
                 tracing::info!("reputation: oto-ban {} ({})", ip, reason);
             }

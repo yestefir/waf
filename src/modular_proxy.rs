@@ -460,6 +460,7 @@ pub struct Clients {
     challenge: Option<Client>,
     crawler: Option<Client>,
     pub reputation: Option<Arc<reputation::rpc::Peer>>,
+    ip_share_runtime: Option<Client>,
     pub ip_share: Option<Arc<ip_share::rpc::Peer>>,
     identity: Option<Client>,
     events: Option<Client>,
@@ -742,6 +743,7 @@ impl Clients {
             crawler,
             reputation: reputation
                 .map(|client| Arc::new(reputation::rpc::Peer::new(client, timeout))),
+            ip_share_runtime: ip_share.clone(),
             ip_share: ip_share.map(|client| Arc::new(ip_share::rpc::Peer::new(client, timeout))),
             identity,
             events,
@@ -1063,6 +1065,32 @@ impl Clients {
             && !reputation.ready().await
         {
             return false;
+        }
+        if self.reputation.is_some()
+            && let Some(postgres) = &self.postgres
+        {
+            let status = postgres
+                .call_with_timeout::<_, Value>("postgres.status", (), self.timeout)
+                .await;
+            if !status.is_ok_and(|status| status["ready"].as_bool() == Some(true)) {
+                return false;
+            }
+        }
+        if let Some(ip_share) = &self.ip_share_runtime {
+            let result = ip_share
+                .call_with_timeout::<_, ModuleStatus>("runtime.status", (), self.timeout)
+                .await;
+            if !result.is_ok_and(|status| status.ready) {
+                return false;
+            }
+        }
+        if let Some(identity) = &self.identity {
+            let result = identity
+                .call_with_timeout::<_, ModuleStatus>("runtime.status", (), self.timeout)
+                .await;
+            if !result.is_ok_and(|status| status.ready) {
+                return false;
+            }
         }
         for client in [
             &self.ip,
