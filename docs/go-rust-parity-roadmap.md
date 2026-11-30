@@ -271,3 +271,4 @@
 - SSRF URL çıkarımı `//host/path` şema-göreli adreslerini HTTP hedefi olarak normalize edip mevcut özel ağ kurallarına veriyor; yanıt sızıntı kuralları 4xx+ JavaScript/TypeScript stack frame satırlarını da kapsıyor.
 - ZIP içerik incelemesi sınırlandırılmış üye adlarını request ve response kurallarından geçiriyor; kök dışına çıkan `..`, mutlak, UNC, sürücü yolları ve symlink girdileri block/monitor kararını `path_traversal` olarak alıyor. Windows'ta sondaki nokta/boşlukla `..` görünümü de kapsanıyor. Arşiv adı belleği giriş ve genişletilmiş veri bütçelerine dahil.
 - SSRF yerel hedef kuralı RFC 6761 gereği loopback'e çözülmesi beklenen tüm `.localhost` alt alanlarını kapsıyor.
+- URL hedef çıkarımı otorite bölümündeki köşeli parantezli IPv6 hostlarını koruyup HTTP dışı şemalarda mevcut özel ağ kurallarına normalize ediyor; yol ve metin parantezleri URL sınırı olarak kalıyor.

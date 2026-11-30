@@ -3647,9 +3647,54 @@ fn ssrf_url_targets(input: &str) -> Vec<String> {
         }) else {
             break;
         };
+        let authority_start = start + prefix.len();
+        let authority_end = input[authority_start..]
+            .char_indices()
+            .find(|(_, ch)| ch.is_ascii_whitespace() || matches!(ch, '/' | '?' | '#' | '\\'))
+            .map_or(input.len(), |(relative, _)| authority_start + relative);
+        let host_start = input[authority_start..authority_end]
+            .rfind('@')
+            .map_or(authority_start, |relative| authority_start + relative + 1);
+        let mut in_authority = true;
+        let mut in_brackets = false;
         let end = input[start..]
             .char_indices()
-            .find(|(_, ch)| {
+            .find(|(relative, ch)| {
+                let absolute = start + *relative;
+                if absolute < authority_start {
+                    return false;
+                }
+                if in_authority {
+                    if *ch == '[' && !in_brackets {
+                        if absolute < host_start {
+                            return false;
+                        }
+                        if absolute == host_start {
+                            in_brackets = true;
+                            return false;
+                        }
+                    }
+                    if in_brackets {
+                        if *ch == ']' {
+                            in_brackets = false;
+                            return false;
+                        }
+                        if matches!(*ch, '/' | '?' | '#' | '\\') || ch.is_ascii_whitespace() {
+                            in_brackets = false;
+                            in_authority = false;
+                        } else {
+                            return false;
+                        }
+                    }
+                    if *ch == ']' {
+                        if absolute < host_start {
+                            return false;
+                        }
+                    }
+                    if matches!(*ch, '/' | '?' | '#' | '\\') {
+                        in_authority = false;
+                    }
+                }
                 ch.is_ascii_whitespace()
                     || matches!(
                         ch,
