@@ -293,6 +293,10 @@ jobs:
             -H 'Host: example.test' http://127.0.0.1:8080/leak | grep -i '^x-waf-response-blocked:' || true)
           printf 'Default rules through ingress: benign_get=%s sqli_get=%s benign_json=%s xss_json=%s ssrf_json=%s leaked_response=%s\n' \
             "$benign_request" "$sqli_request" "$benign_body" "$xss_body" "$ssrf_body" "$leaked_response"
+          if [[ "$benign_request" != 200 ]]; then
+            curl --silent --show-error --include -H 'Host: example.test' \
+              'http://127.0.0.1:8080/search?q=choose+your+plan&sort=updated_at'
+          fi
           test "$benign_request" = 200
           test "$sqli_request" = 403
           test "$benign_body" = 200
