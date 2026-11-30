@@ -54,7 +54,9 @@ devam eder. Bir istek ve yanıtı aynı kural sürümüyle değerlendirilir.
   olarak gelmelidir; yinelenen, liste biçimindeki veya geçersiz değerler 400 alır.
   TLS'i WAF'tan önce sonlandıran proxy bu başlığı dış bağlantının protokolüne göre
   üzerine yazarak üretmelidir.
-  IP izin listesi istek denetiminden ve hız sınırından muaftır.
+  IP izin listesi IP itibarı, paylaşılan IP ve crawler kaynak politikalarını,
+  hız sınırını ve challenge'ı atlar. İçerik kuralları ile gövde, WebSocket ve
+  yanıt incelemesi çalışmaya devam eder.
   IP listeleri adres ve CIDR kabul eder. IPv6 hız kovaları /64 başına tutulur.
   Upstream'e iletilen IP başlıkları bu çözümden üretilir.
 - Siteye `allowed_paths: ['^/apps/', '^/status$']` eklenirse yalnızca bu

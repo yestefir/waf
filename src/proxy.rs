@@ -721,30 +721,23 @@ pub async fn handle(
         }
         return blocked(&audit, "limit", "concurrency-limit", response).await;
     };
+    let mut allowed_ip = modules.is_none() && contains(&state.allow, client_ip);
     let modular_inspection =
         modules.map(|_| Inspection::new(&site.site.name, client_ip, &request, &target_uri));
     let mut module_rule_settings: Option<(Option<usize>, Option<usize>, Option<u64>)> = None;
     if let (Some(clients), Some(inspection)) = (modules, modular_inspection.as_ref()) {
-        let rate = clients.rate(inspection).await;
-        if let Some(response) = module_gate(
-            clients,
-            &audit,
-            "rate-limit",
-            state.mode,
-            rate,
-            false,
-            false,
-        )
-        .await
-        {
-            return response;
-        }
+        let filter = clients.filter(inspection).await;
+        let allowlisted = matches!(
+            &filter,
+            Ok(decision)
+                if decision.allowed && decision.reason.as_deref() == Some("allowlist")
+        );
         if let Some(response) = module_gate(
             clients,
             &audit,
             "ip-filter",
             state.mode,
-            clients.filter(inspection).await,
+            filter,
             false,
             false,
         )
@@ -752,7 +745,24 @@ pub async fn handle(
         {
             return response;
         }
-        if let Some(reputation) = &clients.reputation {
+        allowed_ip = allowlisted;
+        if !allowed_ip {
+            let rate = clients.rate(inspection).await;
+            if let Some(response) = module_gate(
+                clients,
+                &audit,
+                "rate-limit",
+                state.mode,
+                rate,
+                false,
+                false,
+            )
+            .await
+            {
+                return response;
+            }
+        }
+        if !allowed_ip && let Some(reputation) = &clients.reputation {
             let started = Instant::now();
             let result = reputation.score(client_ip).await;
             crate::proxy_metrics::observe("reputation", started.elapsed(), result.is_err());
@@ -796,7 +806,7 @@ pub async fn handle(
                 Err(error) => return module_unavailable("reputation", error),
             }
         }
-        if let Some(shared) = &clients.ip_share {
+        if !allowed_ip && let Some(shared) = &clients.ip_share {
             let started = Instant::now();
             let result = shared.inspect(&site.site.name, client_ip).await;
             crate::proxy_metrics::observe("ip-share", started.elapsed(), result.is_err());
@@ -878,7 +888,6 @@ pub async fn handle(
         }
         module_rule_settings = Some(rule_settings);
     }
-    let allowed_ip = modules.is_none() && contains(&state.allow, client_ip);
     let snapshot = state.rules.snapshot();
     let rules = snapshot.for_site(&site.site.name);
     let method = request.method().clone();
@@ -889,42 +898,39 @@ pub async fn handle(
         target_uri.path(),
     );
     let detection = 'checks: {
-        if allowed_ip {
-            break 'checks None;
-        }
-        if modules.is_none() && contains(&state.block, client_ip) {
-            break 'checks Some(Detection::Ip);
-        }
-        let reputation_banned = if let Some(store) = &state.reputation {
-            store.is_banned(client_ip).await
-        } else {
-            false
-        };
-        if reputation_banned {
-            break 'checks Some(Detection::Reputation);
-        }
         let ua = request
             .headers()
             .get(header::USER_AGENT)
             .map(|value| String::from_utf8_lossy(value.as_bytes()))
             .unwrap_or_default();
-        if let Some(response) = state
-            .check_crawler(
-                &ua,
-                client_ip,
-                public_crawler_read,
-                target_uri.path(),
-                &audit,
-            )
-            .await
-        {
-            return response;
+        if !allowed_ip {
+            if modules.is_none() && contains(&state.block, client_ip) {
+                break 'checks Some(Detection::Ip);
+            }
+            if let Some(store) = &state.reputation
+                && store.is_banned(client_ip).await
+            {
+                break 'checks Some(Detection::Reputation);
+            }
+            if let Some(response) = state
+                .check_crawler(
+                    &ua,
+                    client_ip,
+                    public_crawler_read,
+                    target_uri.path(),
+                    &audit,
+                )
+                .await
+            {
+                return response;
+            }
         }
         if modules.is_some() {
-            if let Some(shared_mode) = state
-                .shared_ips
-                .as_ref()
-                .and_then(|lists| lists.attacker(client_ip, state.mode))
+            if !allowed_ip
+                && let Some(shared_mode) = state
+                    .shared_ips
+                    .as_ref()
+                    .and_then(|lists| lists.attacker(client_ip, state.mode))
             {
                 if shared_mode == Mode::Block {
                     break 'checks Some(Detection::SharedIp);
@@ -933,7 +939,7 @@ pub async fn handle(
             }
             break 'checks None;
         }
-        if ua.is_empty() && state.block_empty_user_agent {
+        if !allowed_ip && ua.is_empty() && state.block_empty_user_agent {
             break 'checks Some(Detection::MissingUserAgent);
         }
         if let Some(rule) = rules.user_agent(&ua, &scope) {
@@ -969,34 +975,38 @@ pub async fn handle(
                 break 'checks Some(Detection::NextJs(name));
             }
         }
-        match state
-            .limiter
-            .decide(
-                &site.site.name,
-                crate::client_ip::rate_limit_key(client_ip),
-                target_uri.path(),
-                &method,
-                request.headers(),
-            )
-            .await
-        {
-            RateDecision::Allow => {}
-            RateDecision::Limited(violation) => {
-                break 'checks Some(Detection::Rate(violation));
-            }
-            RateDecision::Unavailable => {
-                return error(StatusCode::SERVICE_UNAVAILABLE, "rate limiter unavailable");
+        if !allowed_ip {
+            match state
+                .limiter
+                .decide(
+                    &site.site.name,
+                    crate::client_ip::rate_limit_key(client_ip),
+                    target_uri.path(),
+                    &method,
+                    request.headers(),
+                )
+                .await
+            {
+                RateDecision::Allow => {}
+                RateDecision::Limited(violation) => {
+                    break 'checks Some(Detection::Rate(violation));
+                }
+                RateDecision::Unavailable => {
+                    return error(StatusCode::SERVICE_UNAVAILABLE, "rate limiter unavailable");
+                }
             }
         }
-        if let Some(mode) = state
-            .shared_ips
-            .as_ref()
-            .and_then(|lists| lists.attacker(client_ip, state.mode))
-        {
-            if mode == Mode::Block {
-                break 'checks Some(Detection::SharedIp);
+        if !allowed_ip {
+            if let Some(mode) = state
+                .shared_ips
+                .as_ref()
+                .and_then(|lists| lists.attacker(client_ip, state.mode))
+            {
+                if mode == Mode::Block {
+                    break 'checks Some(Detection::SharedIp);
+                }
+                Detection::SharedIp.apply(&audit, mode, false).await;
             }
-            Detection::SharedIp.apply(&audit, mode, false).await;
         }
         let original_scope = (&target_uri != request.uri()).then(|| {
             Scope::new(
@@ -1012,7 +1022,7 @@ pub async fn handle(
             .or_else(|| rules.request_head(&target_uri, request.headers(), &scope))
             .map(Detection::Rule)
     };
-    let inspect_requests = !allowed_ip && (detection.is_none() || state.mode == Mode::Monitor);
+    let inspect_requests = detection.is_none() || state.mode == Mode::Monitor;
     let has_detection = detection.is_some();
     if let Some(detection) = detection
         && let Some(response) = detection.apply(&audit, state.mode, false).await
@@ -1020,7 +1030,7 @@ pub async fn handle(
         return response;
     }
 
-    let crawler_verdict = if let Some(clients) = remote_crawler {
+    let crawler_verdict = if !allowed_ip && let Some(clients) = remote_crawler {
         let verdict = match clients
             .crawler(
                 client_ip,
@@ -1119,6 +1129,7 @@ pub async fn handle(
 
     if let (Some(clients), Some(inspection)) = (modules, modular_inspection.as_ref())
         && clients.challenge_enabled()
+        && !allowed_ip
     {
         let verified = if let Some(verdict) = &crawler_verdict {
             verdict.verified
@@ -2086,7 +2097,7 @@ pub async fn handle(
         None
     };
     let websocket_inspection_enabled =
-        !allowed_ip && (modules.is_some() || !has_detection || state.mode == Mode::Monitor);
+        modules.is_some() || !has_detection || state.mode == Mode::Monitor;
     let websocket_memory = if handshake.is_some() && websocket_inspection_enabled {
         let max_message =
             modules.map_or(websocket::MAX_MESSAGE_SIZE, |clients| clients.sample_bytes);
@@ -2315,9 +2326,7 @@ pub async fn handle(
         headers.insert("x-waf-site", site_header(site));
         let stop = state.modules.as_ref().map(|modules| modules.stop_token());
         drop(permits.3.take());
-        let inspector = if allowed_ip {
-            None
-        } else if let Some(clients) = &state.modules {
+        let inspector = if let Some(clients) = &state.modules {
             Some(websocket::Inspector::modular(
                 clients.clone(),
                 site.site.name.clone(),
