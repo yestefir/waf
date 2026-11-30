@@ -3233,6 +3233,7 @@ name = "waf"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
+ "async-compression",
  "axum",
  "base64 0.22.1",
  "bytes",

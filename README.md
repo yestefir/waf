@@ -71,8 +71,10 @@ devam eder. Bir istek ve yanıtı aynı kural sürümüyle değerlendirilir.
   isteğe bağlı kural, kategori, HTTP metodu ve hedefle kapsamı daraltır.
   Metot veya hedefle daraltılmış istisnalar yanıt sızıntısı kurallarına
   uygulanmaz. JSON, XML ve URL kodlu formlar `request_inspection_bytes`
-  bütçesi içinde tamamen denetlenir. Bütçeyi aşan yapılandırılmış gövdeler
-  413, denetlenebilir sıkıştırılmış gövdeler 415 alır.
+  bütçesi içinde tamamen denetlenir. Gzip kodlu gövdeler açılmış veri bütçesi
+  içinde taranır ve temizse özgün sıkıştırılmış baytlar upstream'e aktarılır;
+  bozuk gzip 400, açılmış gövde bütçesini aşan içerik 413 alır. Deflate, Brotli
+  ve zstd gibi desteklenmeyen istek kodlamaları 415 alır.
 - İncelenen multipart gövdeleri upstream’e iletilmeden önce tamamen
   tamponlanır; alan adları, dosya adları ve metin alanları bu gövde sınırı
   içinde taranır. Bütçeyi aşan multipart gövdeleri 413 alır. Dosya baytları

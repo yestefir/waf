@@ -2,6 +2,12 @@
 
 `../waf-old` eski davranış ve özellik kapsamı için referanstır; hedef birebir Go eşitliği değil, Rust WAF servisinin etkili ve dayanıklı bir genel koruma katmanı olmasıdır. Aşağıdaki eski modül envanteri geçişte nelerin bulunduğunu izler. Öncelik; koruma boşlukları, güvenli hata davranışı, kaynak sınırları, gözlemlenebilirlik ve canlı entegrasyon doğrulamasıdır.
 
+## Genel koruma öncelikleri
+
+1. **İstek gövdesi kapsamı:** Multipart, ZIP ve akış gövdeleri upstream öncesi taranıyor; JSON, Content-Type eksik veya yanlış olsa da başlangıç imzasından tanınıp inceleme bütçesi içinde tamamen taranıyor (`4a97b36`). Gzip gövdeleri ham baytları koruyarak açılmış veri bütçesi içinde taranıyor. Sıradaki iş, aynı güvenli akışla deflate, Brotli ve zstd kodlamalarını desteklemek; bunlar şu anda `415` alıyor.
+2. **Canlı bağımlılık doğrulaması:** Redis, PostgreSQL ve DNS kesinti/gecikme davranışlarını gerçek servislerle doğrulamak; fail-closed kararları ve hazır olma durumunu deployment koşullarında gözlemek. Kaynak denetimi bu doğrulamaların yerini tutmuyor.
+3. **Kural kapsamı ve işletilebilirlik:** Etkin site kural sayıları ve boş etkin kural kümesine karşı başlangıç/reload koruması mevcut. Sonraki iyileştirmeler genel koruma etkisi ve yanlış pozitif ölçümüyle seçilmeli; yalnızca Go davranış eşitliği için iş açılmamalı.
+
 ## Modül sırası ve durumu
 
 | Sıra | Go modülü | Rust karşılığı | Durum |
@@ -133,7 +139,7 @@
 - Response body inspection pencereleri Go’daki sabit 4 KiB örtüşmeyi ve küçük rule-engine örnek bütçelerinde `4097` byte minimum pencereyi kullanıyor; request body pencereleri kendi Go bütçe/örtüşme kuralını koruyor.
 - Response rule match, Go `withholdResponse` gibi yalnızca `error` alanlı 500 JSON üretir; Go’da bulunmayan ray alanı gövdeden kaldırıldı.
 - Proxy rule-engine body ve response inspection RPC kesintileri Go’daki `body protection unavailable` ve `response protection unavailable` 503 gövdelerini döndürüyor.
-- Go `protectBody` gibi, request body `Content-Type` önce parse ediliyor, non-identity encoding binary içeriklerde de 415 ile reddediliyor ve inspection/read body hata metinleri eşleniyor.
+- Go `protectBody` gibi, request body `Content-Type` önce parse ediliyor; non-identity encoding binary içeriklerde de ele alınıyor. Rust ek olarak gzip gövdelerini tarayıp özgün sıkıştırılmış veriyi koruyor; henüz desteklenmeyen kodlamalar `415` alıyor.
 - Multipart inspection, Go gibi ilk disposition/transfer-encoding başlığını kullanıyor; hatalı disposition’lı ve tanınmayan transfer-encoding’li part içeriğini reddetmeden tarıyor, yalnız `quoted-printable`’ı decode ediyor.
 - Multipart disposition parametreleri Go MIME parser’ı gibi escaped quoted değerleri ve eşit/çakışan duplicate alanları çözüyor; `filename*` ve RFC 2231 devam parçaları charset, segment sırası ve hatalı percent escape fallback’ini izliyor.
 - Multipart part header’ları Go `textproto` gibi katlanmış satırları tek boşlukla birleştiriyor.

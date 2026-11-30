@@ -7,7 +7,8 @@ use std::{
 };
 
 use axum::body::{Body, Bytes};
-use futures_util::{StreamExt, stream};
+use futures_util::{StreamExt, TryStreamExt, stream};
+use tokio::io::BufReader;
 use tokio::{
     io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
     sync::Mutex,
@@ -154,4 +155,30 @@ pub(crate) async fn reader(spool: SharedSpool) -> io::Result<Body> {
         }
     });
     Ok(Body::from_stream(stream))
+}
+
+pub(crate) async fn decode_gzip(body: Body, limit: usize) -> io::Result<Bytes> {
+    let input = body.into_data_stream().map_err(io::Error::other);
+    let reader = tokio_util::io::StreamReader::new(input);
+    let mut decoder = async_compression::tokio::bufread::GzipDecoder::new(BufReader::new(reader));
+    decoder.multiple_members(true);
+    let mut decoded = bytes::BytesMut::with_capacity(limit);
+    let mut chunk = [0; 64 * 1024];
+    loop {
+        let read = tokio::io::AsyncReadExt::read(&mut decoder, &mut chunk).await?;
+        if read == 0 {
+            return Ok(decoded.freeze());
+        }
+        if decoded
+            .len()
+            .checked_add(read)
+            .is_none_or(|length| length > limit)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                "decoded request body exceeds inspection limit",
+            ));
+        }
+        decoded.extend_from_slice(&chunk[..read]);
+    }
 }

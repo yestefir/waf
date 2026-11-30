@@ -1226,6 +1226,7 @@ pub async fn handle(
         && body_present
         && (modules.is_some() || rules.has_request_body_rules(&scope) || media.contains("xml"));
     let mut boundary = None;
+    let mut gzip_body = false;
     let archive_body = matches!(
         media.as_str(),
         "application/zip" | "application/x-zip-compressed"
@@ -1258,7 +1259,9 @@ pub async fn handle(
             .get(header::CONTENT_ENCODING)
             .map(|value| String::from_utf8_lossy(value.as_bytes()).trim().to_owned())
             .unwrap_or_default();
-        if !encoding.is_empty() && !encoding.eq_ignore_ascii_case("identity") {
+        if encoding.eq_ignore_ascii_case("gzip") {
+            gzip_body = true;
+        } else if !encoding.is_empty() && !encoding.eq_ignore_ascii_case("identity") {
             return error(
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,
                 "encoded request bodies are not supported",
@@ -1361,10 +1364,13 @@ pub async fn handle(
     let request_inspection_memory = if inspect_body {
         let buffers_body = boundary.is_some()
             || archive_body
+            || gzip_body
             || requires_full_body_scan
             || content_length.is_some_and(|length| length <= body_scan_limit as u64)
             || (content_length.is_none() && structured);
-        let bytes = if buffers_body {
+        let bytes = if gzip_body {
+            body_scan_limit
+        } else if buffers_body {
             content_length
                 .and_then(|length| usize::try_from(length).ok())
                 .unwrap_or(body_scan_limit)
@@ -1439,11 +1445,12 @@ pub async fn handle(
         }
     }
     let mut buffer_body = inspect_body
+        && !gzip_body
         && (complete_body_buffered
             || archive_body
             || content_length.map_or(structured, |length| length <= limit as u64)
             || multipart_buffered);
-    let mut stream_body = inspect_body && !buffer_body;
+    let mut stream_body = inspect_body && (gzip_body || !buffer_body);
     let mut _archive_probe_memory = None;
     if stream_body && boundary.is_none() && !archive_body {
         let inspection_deadline = tokio::time::Instant::now() + state.inspection_timeout;
@@ -1714,37 +1721,222 @@ pub async fn handle(
         let sample_limit = modules.map_or(256 * 1024, |clients| clients.sample_bytes);
         let inspection_deadline = tokio::time::Instant::now() + state.inspection_timeout;
         let deadline = read_deadline.map_or(inspection_deadline, |at| at.min(inspection_deadline));
-        let scan = body_inspect::inspect_stream_async_with_length_and_sample_limit(
-            scan_body,
-            content_length,
-            None,
-            None,
-            sample_limit,
-            &mut inspect_window,
-        );
-        match tokio::time::timeout_at(deadline, scan).await {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) if quota_exceeded.load(std::sync::atomic::Ordering::Acquire) => {
+        if gzip_body {
+            let drain = async {
+                let mut input = scan_body.into_data_stream();
+                let mut received = 0u64;
+                while let Some(item) = input.next().await {
+                    let chunk = item.map_err(std::io::Error::other)?;
+                    received = received
+                        .checked_add(chunk.len() as u64)
+                        .ok_or_else(|| std::io::Error::other("request body length overflow"))?;
+                    if content_length.is_some_and(|length| received > length) {
+                        return Err(std::io::Error::other("request body exceeds content length"));
+                    }
+                }
+                if content_length.is_some_and(|length| received != length) {
+                    return Err(std::io::Error::other("request body length mismatch"));
+                }
+                Ok::<_, std::io::Error>(())
+            };
+            match tokio::time::timeout_at(deadline, drain).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) if quota_exceeded.load(std::sync::atomic::Ordering::Acquire) => {
+                    return request_spool_unavailable(&audit);
+                }
+                Ok(Err(_)) if body_limit_exceeded.load(std::sync::atomic::Ordering::Acquire) => {
+                    return blocked(&audit, "limit", "body-too-large", body_too_large());
+                }
+                Ok(Err(_)) => return error(StatusCode::BAD_REQUEST, "could not read request body"),
+                Err(_) if upload => {
+                    return error(StatusCode::GATEWAY_TIMEOUT, "upstream timed out");
+                }
+                Err(_) => {
+                    return error(StatusCode::REQUEST_TIMEOUT, "request body read timed out");
+                }
+            }
+            if quota_exceeded.load(std::sync::atomic::Ordering::Acquire) {
                 return request_spool_unavailable(&audit);
             }
-            Ok(Err(_)) if body_limit_exceeded.load(std::sync::atomic::Ordering::Acquire) => {
+            if body_limit_exceeded.load(std::sync::atomic::Ordering::Acquire) {
                 return blocked(&audit, "limit", "body-too-large", body_too_large());
             }
-            Ok(Err(body_inspect::Failure::Blocked(response))) => return *response,
-            Ok(Err(failure)) => return inspection_failure(failure),
-            Err(_) if upload => {
-                return error(StatusCode::GATEWAY_TIMEOUT, "upstream timed out");
+            let compressed = match crate::request_spool::reader(spool.clone()).await {
+                Ok(body) => body,
+                Err(_) => return request_spool_unavailable(&audit),
+            };
+            let decoded = match tokio::time::timeout_at(
+                deadline,
+                crate::request_spool::decode_gzip(compressed, body_scan_limit),
+            )
+            .await
+            {
+                Ok(Ok(bytes)) => bytes,
+                Ok(Err(io_error)) if io_error.kind() == std::io::ErrorKind::FileTooLarge => {
+                    return blocked(
+                        &audit,
+                        "limit",
+                        "inspection-body-too-large",
+                        error(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            "decoded body exceeds inspection limit",
+                        ),
+                    );
+                }
+                Ok(Err(_)) => {
+                    return error(StatusCode::BAD_REQUEST, "invalid gzip request body");
+                }
+                Err(_) if upload => {
+                    return error(StatusCode::GATEWAY_TIMEOUT, "upstream timed out");
+                }
+                Err(_) => {
+                    return error(StatusCode::REQUEST_TIMEOUT, "request body read timed out");
+                }
+            };
+            if let Some(boundary) = boundary.as_deref() {
+                match body_inspect::inspect_buffered_multipart(
+                    decoded.clone(),
+                    boundary,
+                    &mut inspect_window,
+                    &mut inspect_archive,
+                )
+                .await
+                {
+                    Ok(()) => {}
+                    Err(body_inspect::Failure::UnsafeXml) => {
+                        if let Some(response) =
+                            Detection::UnsafeXml.apply(&audit, state.mode, false)
+                        {
+                            return response;
+                        }
+                    }
+                    Err(failure) => return inspection_failure(failure),
+                }
+            } else {
+                if media.contains("xml")
+                    && crate::rules::xml_contains_unsupported_entities(&decoded)
+                    && let Some(response) = Detection::UnsafeXml.apply(&audit, state.mode, false)
+                {
+                    return response;
+                }
+                let zip_body = archive_body || body_inspect::is_zip_candidate(&decoded);
+                if zip_body {
+                    match tokio::time::timeout_at(
+                        deadline,
+                        inspect_archive(Bytes::copy_from_slice(&decoded)),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(response)) => return *response,
+                        Err(_) => {
+                            return error(
+                                StatusCode::REQUEST_TIMEOUT,
+                                "request body inspection timed out",
+                            );
+                        }
+                    }
+                }
+                if let (Some(clients), Some(inspection)) = (modules, inspect) {
+                    let result = if structured && decoded.len() <= clients.sample_bytes {
+                        let content_type = if media.contains("json") {
+                            Some("application/json")
+                        } else if media.contains("xml") {
+                            Some("application/xml")
+                        } else {
+                            None
+                        };
+                        match tokio::time::timeout_at(
+                            deadline,
+                            clients.inspect(inspection, &decoded, content_type),
+                        )
+                        .await
+                        {
+                            Ok(result) => result,
+                            Err(_) => {
+                                return error(
+                                    StatusCode::REQUEST_TIMEOUT,
+                                    "request body inspection timed out",
+                                );
+                            }
+                        }
+                    } else {
+                        let text = crate::rules::inspectable_text(&decoded, &media);
+                        match tokio::time::timeout_at(
+                            deadline,
+                            clients.windows(inspection, SamplePhase::Body, text.as_bytes()),
+                        )
+                        .await
+                        {
+                            Ok(result) => result,
+                            Err(_) => {
+                                return error(
+                                    StatusCode::REQUEST_TIMEOUT,
+                                    "request body inspection timed out",
+                                );
+                            }
+                        }
+                    };
+                    match tokio::time::timeout_at(
+                        deadline,
+                        module_gate(clients, &audit, "rule-engine", mode, result, false, true),
+                    )
+                    .await
+                    {
+                        Ok(Some(response)) => return response,
+                        Ok(None) => {}
+                        Err(_) => {
+                            return error(
+                                StatusCode::REQUEST_TIMEOUT,
+                                "request body inspection timed out",
+                            );
+                        }
+                    }
+                } else if let Some(rule) = rules.request_body(&decoded, &media, &scope)
+                    && let Some(response) = Detection::Rule(rule).apply(&audit, state.mode, false)
+                {
+                    return response;
+                }
             }
-            Err(_) => {
-                return error(StatusCode::REQUEST_TIMEOUT, "request body read timed out");
+            outgoing_body = match crate::request_spool::reader(spool).await {
+                Ok(body) => body,
+                Err(_) => return request_spool_unavailable(&audit),
+            };
+            stream_body = false;
+            read_deadline = None;
+        } else {
+            let scan = body_inspect::inspect_stream_async_with_length_and_sample_limit(
+                scan_body,
+                content_length,
+                None,
+                None,
+                sample_limit,
+                &mut inspect_window,
+            );
+            match tokio::time::timeout_at(deadline, scan).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) if quota_exceeded.load(std::sync::atomic::Ordering::Acquire) => {
+                    return request_spool_unavailable(&audit);
+                }
+                Ok(Err(_)) if body_limit_exceeded.load(std::sync::atomic::Ordering::Acquire) => {
+                    return blocked(&audit, "limit", "body-too-large", body_too_large());
+                }
+                Ok(Err(body_inspect::Failure::Blocked(response))) => return *response,
+                Ok(Err(failure)) => return inspection_failure(failure),
+                Err(_) if upload => {
+                    return error(StatusCode::GATEWAY_TIMEOUT, "upstream timed out");
+                }
+                Err(_) => {
+                    return error(StatusCode::REQUEST_TIMEOUT, "request body read timed out");
+                }
             }
+            outgoing_body = match crate::request_spool::reader(spool).await {
+                Ok(body) => body,
+                Err(_) => return request_spool_unavailable(&audit),
+            };
+            stream_body = false;
+            read_deadline = None;
         }
-        outgoing_body = match crate::request_spool::reader(spool).await {
-            Ok(body) => body,
-            Err(_) => return request_spool_unavailable(&audit),
-        };
-        stream_body = false;
-        read_deadline = None;
     }
     let original_host = original_authority(&parts.uri, &parts.headers);
     if modules.is_none()
