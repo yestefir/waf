@@ -37,9 +37,9 @@ patterns:
   - name: leak-cloud-credentials
     category: data_leak
     severity: critical
-    description: Yanıtta yaygın bulut, GitHub veya Slack credential formatı bulunduğunu gösterir.
+    description: Yanıtta yaygın bulut, GitHub, GitLab veya Slack credential formatı bulunduğunu gösterir.
     targets: [body, headers]
-    pattern: '(?i)(AKIA[0-9A-Z]{16}|xox[baprs]-[0-9A-Za-z-]{20,}|gh[pousr]_[A-Za-z0-9_]{20,})'
+    pattern: '(?i)(AKIA[0-9A-Z]{16}|xox[baprs]-[0-9A-Za-z-]{20,}|gh[pousr]_[A-Za-z0-9_]{20,}|\bglpat-[A-Za-z0-9_-]{20,}\b)'
   - name: leak-stripe-live-secret
     category: data_leak
     severity: critical
