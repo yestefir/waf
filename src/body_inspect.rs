@@ -250,7 +250,7 @@ pub async fn inspect_stream_async_with_length_and_sample_limit<
     let mut reader = body.into_data_stream();
     let mut scanner = boundary.map_or_else(
         || Scanner::Text(Window::streaming(sample_limit)),
-        |boundary| Scanner::Multipart(Multipart::new(boundary)),
+        |boundary| Scanner::Multipart(Box::new(Multipart::new(boundary))),
     );
     let mut received = 0;
     while let Some(item) = reader.next().await {
@@ -348,7 +348,7 @@ pub fn sniff_multipart_boundary(body: &[u8]) -> Option<String> {
 
 enum Scanner {
     Text(Window),
-    Multipart(Multipart),
+    Multipart(Box<Multipart>),
 }
 
 impl Scanner {
