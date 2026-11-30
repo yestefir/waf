@@ -2348,7 +2348,7 @@ pub async fn handle(
                         &target_uri,
                         status,
                         &headers,
-                        module_rule_settings.and_then(|(_, _, version, _)| version),
+                        None,
                     )
                     .await;
                 if let Some(blocked_response) = module_gate(
@@ -2660,14 +2660,12 @@ pub async fn handle(
                             tonic::Status::failed_precondition("missing inspection context"),
                         );
                     };
-                    let (_, response_width, version, _) = module_rule_settings.unwrap_or_default();
-                    response_inspection.set_rules_version(version);
+                    let (_, response_width, _, _) = module_rule_settings.unwrap_or_default();
+                    response_inspection.set_rules_version(None);
                     if prefix.len() > clients.sample_bytes {
                         let window = clients.sample_bytes.max(4097);
                         let overlap = crate::rules::MAX_RULE_PATTERN_BYTES.min(window - 1);
-                        if version.is_none()
-                            || response_width.is_none_or(|width| width > overlap.saturating_add(1))
-                        {
+                        if response_width.is_none_or(|width| width > overlap.saturating_add(1)) {
                             return blocked(
                                 &audit,
                                 "limit",

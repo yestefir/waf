@@ -416,7 +416,12 @@ impl RuleEngine {
         }
         if matches!(phase, Phase::ResponseHeaders) {
             let headers = request.headers()?;
-            let scope = Scope::decoded(&current.categories, &self.exclusions, "", &request.uri);
+            let scope = Scope::decoded(
+                &current.categories,
+                &self.exclusions,
+                &request.method,
+                &request.uri,
+            );
             let status = u16::try_from(request.status)
                 .ok()
                 .filter(|status| (100..=599).contains(status))
@@ -439,7 +444,12 @@ impl RuleEngine {
                 .unwrap_or("")
                 .trim()
                 .to_ascii_lowercase();
-            let scope = Scope::decoded(&current.categories, &self.exclusions, "", &request.uri);
+            let scope = Scope::decoded(
+                &current.categories,
+                &self.exclusions,
+                &request.method,
+                &request.uri,
+            );
             let status = request.status;
             return Ok(Decision::from_rule(
                 current

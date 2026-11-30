@@ -3165,8 +3165,9 @@ fn xss_entity_targets(input: &str) -> Vec<String> {
     if let Some(decoded) = decode_xss_html_entities(input) {
         targets.push(decoded);
     }
-    let decoded_targets = targets.clone();
-    for target in decoded_targets {
+    let mut candidates = targets.clone();
+    candidates.push(input.to_owned());
+    for target in candidates {
         let compact = target
             .chars()
             .filter(|character| !matches!(character, '\t' | '\r' | '\n'))
