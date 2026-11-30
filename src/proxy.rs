@@ -435,6 +435,20 @@ pub async fn ready(State(state): State<Arc<AppState>>) -> (StatusCode, &'static 
             "challenge service unavailable\n",
         );
     }
+    if let Some(identity) = &state.identity
+        && identity.requires_dependencies()
+    {
+        let history_ready = match &state.visitor_history {
+            Some(history) => history.ready().await,
+            None => true,
+        };
+        if !identity.ready().await || !history_ready {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "identity dependency unavailable\n",
+            );
+        }
+    }
     if state
         .maintenance
         .as_ref()

@@ -1066,7 +1066,7 @@ impl Clients {
         {
             return false;
         }
-        if (self.reputation.is_some() || self.identity.is_some())
+        if self.reputation.is_some()
             && let Some(postgres) = &self.postgres
         {
             let status = postgres
@@ -1089,6 +1089,12 @@ impl Clients {
                 .call_with_timeout::<_, ModuleStatus>("runtime.status", (), self.timeout)
                 .await;
             if !result.is_ok_and(|status| status.ready) {
+                return false;
+            }
+            let dependencies = identity
+                .call_with_timeout::<_, Value>("identity.status", (), self.timeout)
+                .await;
+            if !dependencies.is_ok_and(|status| status["ready"].as_bool() == Some(true)) {
                 return false;
             }
         }

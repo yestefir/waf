@@ -329,7 +329,11 @@ struct Service {
 
 pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
     let mut manifest = Manifest::new("identity", "1.1.0");
-    manifest.capabilities = vec!["identity.assert".into(), "identity.verify".into()];
+    manifest.capabilities = vec![
+        "identity.assert".into(),
+        "identity.verify".into(),
+        "identity.status".into(),
+    ];
     manifest.optional.insert("geoip".into(), "^1.0.0".into());
     manifest.optional.insert("postgres".into(), "^1.1.0".into());
     manifest.requirements = Some(json!({
@@ -382,6 +386,11 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                 }
             },
         )?;
+        let status = service.clone();
+        host.handle_raw_with_context("identity.status", move |context, _raw| {
+            let service = status.clone();
+            async move { dependency_status(&service, &context).await }
+        })?;
         let verifying = service.clone();
         host.handle_raw_with_presence("identity.verify", move |input, payload_present| {
             let service = verifying.clone();
@@ -427,6 +436,31 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
         })
     })
     .await
+}
+
+async fn dependency_status(service: &Service, context: &CallContext) -> Result<Value, Status> {
+    if service.dependency_errors_omit {
+        return Ok(json!({"ready": true}));
+    }
+    let (geoip, postgres) = {
+        let backends = service
+            .backends
+            .read()
+            .map_err(|_| Status::internal("identity state unavailable"))?;
+        (backends.geoip.clone(), backends.postgres.clone())
+    };
+    for (client, operation) in [
+        (geoip.as_ref(), "geo.status"),
+        (postgres.as_ref(), "postgres.status"),
+    ] {
+        if let Some(client) = client {
+            let status: Value = client.call_with_context(context, operation, ()).await?;
+            if status["ready"].as_bool() != Some(true) {
+                return Ok(json!({"ready": false}));
+            }
+        }
+    }
+    Ok(json!({"ready": true}))
 }
 
 async fn assertion(

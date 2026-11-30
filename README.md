@@ -15,6 +15,8 @@ cargo run --locked --release -- waf.yml
 ise etkin koruma RPC'lerinin, bakım durumunun ve hız sınırı kararlarının
 kullanılabilir olduğunu gösterir; yerel itibar koruması etkinse PostgreSQL
 sağlığını, challenge etkinse Redis challenge depolamasını da denetler.
+Identity strict modda çalışıyorsa GeoIP ve PostgreSQL bağımlılıklarını da
+denetler.
 `rules_dir` yolu
 yapılandırma dosyasına göre çözülür. Örnek ayar, WAF ile gelen
 `rules/` dizinini kullanır. Kurallar başlangıçta derlenir. Geçersiz dosya,
@@ -448,7 +450,8 @@ GeoIP servisine sorgulanır. Yanıtlar IP’ye göre sınırlı süre ve kapasit
 önbelleğe alınır; toplam cache 64 MiB ile, şehir ve organizasyon alanları da
 ayrı boyut sınırlarıyla kısıtlanır. Bir kesintide `identity.dependency_errors: omit`
 IP’yi bilinmeyen ağ bilgisiyle imzalar. `fail` seçeneği 503 döndürür.
-GeoIP kaydı bulunmadığında her iki ayarda da bilinmeyen ağ bilgisi imzalanır.
+GeoIP servisi hataları bu iki ayara aktarılır. GeoIP kaydı bulunmadığında
+servis bunu 404 ile bildirir ve her iki ayarda da bilinmeyen ağ bilgisi imzalanır.
 
 PostgreSQL bağlıyken upstream’e iletilen istemcinin ilk görülme zamanı
 `waf_known_visitors` tablosundan alınır. `first_seen` ve varsa

@@ -72,6 +72,20 @@ impl Service {
         self.assertion_with_history(ip, Ok(None)).await
     }
 
+    pub fn requires_dependencies(&self) -> bool {
+        self.strict
+    }
+
+    pub async fn ready(&self) -> bool {
+        if !self.strict {
+            return true;
+        }
+        match &self.geoip {
+            Some(resolver) => resolver.health_check().await.is_ok(),
+            None => true,
+        }
+    }
+
     pub async fn assertion_with_history(
         &self,
         ip: IpAddr,

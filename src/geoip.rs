@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    net::IpAddr,
+    net::{IpAddr, Ipv4Addr},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -10,7 +10,7 @@ use serde::{
     Deserialize, Deserializer, Serialize,
     de::{self, DeserializeSeed, IgnoredAny, MapAccess, Visitor},
 };
-use tokio::sync::watch;
+use tokio::sync::{Mutex as AsyncMutex, watch};
 
 const MAX_BODY: usize = 65_536;
 const MAX_CACHE_BYTES: usize = 64 << 20;
@@ -274,6 +274,7 @@ pub struct Resolver {
     endpoint: Url,
     key: HeaderValue,
     cache: Mutex<CacheState>,
+    health: AsyncMutex<Option<(Instant, bool)>>,
     ttl: Duration,
 }
 
@@ -452,8 +453,49 @@ impl Resolver {
                 capacity: config.cache_entries as usize,
                 capacity_bytes: MAX_CACHE_BYTES,
             }),
+            health: AsyncMutex::new(None),
             ttl: cache_ttl,
         }))
+    }
+
+    pub async fn health_check(&self) -> Result<(), &'static str> {
+        let mut health = self.health.lock().await;
+        let now = Instant::now();
+        if self
+            .cache
+            .lock()
+            .expect("GeoIP cache mutex poisoned")
+            .retry_at
+            .is_some_and(|retry_at| now < retry_at)
+        {
+            *health = Some((now, false));
+            return Err("GeoIP service temporarily unavailable");
+        }
+        if let Some((checked_at, ready)) = *health {
+            let freshness = if ready {
+                Duration::from_secs(30)
+            } else {
+                Duration::from_secs(5)
+            };
+            if now.duration_since(checked_at) < freshness {
+                return if ready {
+                    Ok(())
+                } else {
+                    Err("GeoIP service temporarily unavailable")
+                };
+            }
+        }
+
+        let ip = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
+        {
+            let mut cache = self.cache.lock().expect("GeoIP cache mutex poisoned");
+            if !cache.in_flight.contains_key(&ip) {
+                cache.remove(ip);
+            }
+        }
+        let result = self.lookup(ip).await.map(|_| ());
+        *health = Some((Instant::now(), result.is_ok()));
+        result
     }
 
     pub async fn lookup(&self, ip: IpAddr) -> Result<Arc<Info>, &'static str> {

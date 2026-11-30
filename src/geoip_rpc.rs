@@ -146,7 +146,7 @@ struct Service {
 pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
     let mut manifest = Manifest::new("geoip", "1.2.0");
     manifest.description = "Remote GeoIP and ASN lookup".into();
-    manifest.capabilities = vec!["geo.lookup".into()];
+    manifest.capabilities = vec!["geo.lookup".into(), "geo.status".into()];
     manifest.requirements = Some(json!({
         "module":"geoip", "name":"GeoIP & ASN Lookup",
         "description":"Authenticated REST GeoIP City and ASN lookup with bounded caching",
@@ -193,6 +193,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
             resolver,
             last_warning: AtomicU64::new(0),
         });
+        let status_service = service.clone();
         host.handle_raw_with_context_presence(
             "geo.lookup",
             move |context, input, payload_present| {
@@ -200,6 +201,26 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                 async move { lookup(&service, context, input, payload_present).await }
             },
         )?;
+        host.handle_raw_with_context("geo.status", move |context, _raw| {
+            let service = status_service.clone();
+            async move {
+                let ready = match &service.resolver {
+                    Some(resolver) => match tokio::select! {
+                        biased;
+                        _ = context_cancelled(&context) => return Err(context_error(&context).unwrap_or_else(|| Status::cancelled("context canceled"))),
+                        result = resolver.health_check() => result,
+                    } {
+                        Ok(()) => true,
+                        Err(error) => {
+                            warn_rate_limited(&service, error);
+                            false
+                        }
+                    },
+                    None => true,
+                };
+                Ok(json!({"ready": ready}))
+            }
+        })?;
         Ok(Hooks::default())
     })
     .await
@@ -233,7 +254,7 @@ async fn lookup(
             Ok(info) => info,
             Err(error) => {
                 warn_rate_limited(service, error);
-                Arc::new(Info::default())
+                return Err(Status::unavailable(error));
             }
         },
         None => Arc::new(Info::default()),

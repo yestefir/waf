@@ -5,7 +5,7 @@
 ## Genel koruma öncelikleri
 
 1. **İstek gövdesi kapsamı:** Multipart, ZIP ve akış gövdeleri upstream öncesi taranıyor; JSON, Content-Type eksik veya yanlış olsa da başlangıç imzasından tanınıp inceleme bütçesi içinde tamamen taranıyor (`4a97b36`). Gzip, deflate, Brotli ve zstd gövdeleri ham baytları koruyarak açılmış veri bütçesi içinde taranıyor. Diğer istek kodlamaları `415` alıyor.
-2. **Bağımlılık hata davranışı:** Modüler readiness etkin ip-share/identity RPC'lerini, identity/reputation için PostgreSQL'i ve challenge için Redis'i denetliyor; yerel itibar cache miss'lerinde PostgreSQL sonucu doğrulanıyor ve DB hatası engelleme kararı üretiyor. Yerel itibar DB'si hazır değilse proxy readiness 503 dönüyor. GeoIP uzak servisinin canlı sağlık kontrolü ve Redis/PostgreSQL/DNS kesinti-gecikme davranışlarını deployment koşullarında doğrulama hâlâ açık.
+2. **Bağımlılık hata davranışı:** Modüler readiness etkin ip-share/identity RPC'lerini, strict identity için GeoIP/PostgreSQL'i ve challenge için Redis'i denetliyor; yerel itibar cache miss'lerinde PostgreSQL sonucu doğrulanıyor ve DB hatası engelleme kararı üretiyor. GeoIP servis hataları artık `identity.dependency_errors` politikasına aktarılıyor ve kısa aralıklı aktif probe ile ölçülüyor. Yerel itibar DB'si hazır değilse proxy readiness 503 dönüyor. Redis/PostgreSQL/DNS kesinti-gecikme davranışlarını deployment koşullarında doğrulama hâlâ açık.
 3. **Kural kapsamı ve işletilebilirlik:** Etkin site kural sayıları ve boş etkin kural kümesine karşı başlangıç/reload koruması mevcut. Sonraki iyileştirmeler genel koruma etkisi ve yanlış pozitif ölçümüyle seçilmeli; yalnızca Go davranış eşitliği için iş açılmamalı.
 
 ## Modül sırası ve durumu

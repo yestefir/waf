@@ -250,6 +250,12 @@ impl History {
         Self { database }
     }
 
+    pub async fn ready(&self) -> bool {
+        timeout(Duration::from_secs(1), self.database.ready())
+            .await
+            .is_ok_and(|ready| ready)
+    }
+
     pub async fn touch(&self, ip: IpAddr) -> Result<OffsetDateTime, &'static str> {
         self.touch_ip(&ip.to_canonical().to_string()).await
     }
