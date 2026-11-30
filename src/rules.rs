@@ -3615,7 +3615,7 @@ fn ssrf_url_targets(input: &str) -> Vec<String> {
     const MAX_URL_BYTES: usize = 4096;
     const MAX_URLS: usize = 256;
     const PRIVATE_TARGET: &str = "http://10.0.0.1/";
-    const URL_PREFIXES: [&[u8]; 12] = [
+    const URL_PREFIXES: [&[u8]; 13] = [
         b"http://",
         b"https://",
         b"ws://",
@@ -3628,6 +3628,7 @@ fn ssrf_url_targets(input: &str) -> Vec<String> {
         b"ldap://",
         b"ldaps://",
         b"smb://",
+        b"//",
     ];
 
     let bytes = input.as_bytes();
@@ -3674,7 +3675,12 @@ fn ssrf_url_targets(input: &str) -> Vec<String> {
             targets.push(PRIVATE_TARGET.to_owned());
             break;
         }
-        if let Ok(mut url) = url::Url::parse(candidate)
+        let parsed = if candidate.starts_with("//") {
+            url::Url::parse(&format!("http:{candidate}"))
+        } else {
+            url::Url::parse(candidate)
+        };
+        if let Ok(mut url) = parsed
             && url.host().is_some()
         {
             let web_scheme = matches!(url.scheme(), "http" | "https");

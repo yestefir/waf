@@ -268,3 +268,4 @@
 - Proxy ingress, bağlantı ve çalışan istek/yanıt sayılarını süreç genelinde sınırlar; idle timeout ilk isteği bekleyen HTTP/2 bağlantılarını da kapsar.
 - Path allowlist ve shield korumaları çift decode ile farklı route’a dönüşebilecek iç içe yüzde kodlamalarını ve traversal yollarını reddeder.
 - Gövde regex'lerinin azami eşleşme genişliği hesaplanır; uzun/sınırsız veya modülde bilinmeyen genişlik tek örnek olarak taranır, inceleme bütçesini aşan gövde reddedilir ve modül rule snapshot değişimi pencere taramasını fail-closed durdurur.
+- SSRF URL çıkarımı `//host/path` şema-göreli adreslerini HTTP hedefi olarak normalize edip mevcut özel ağ kurallarına veriyor; yanıt sızıntı kuralları 4xx+ JavaScript/TypeScript stack frame satırlarını da kapsıyor.

@@ -15,7 +15,7 @@ patterns:
     description: Yanıtta uygulama stack trace veya çalışma zamanı hata ayrıntısı bulunduğunu gösterir.
     targets: [body, headers]
     min_status: 400
-    pattern: '(?i)(Traceback \(most recent call last\)|at [\w.$]+\([\w.]+\.(java|kt):\d+\)|System\.\w+Exception|goroutine \d+ \[|\.rb:\d+:in `|Fatal error: Uncaught)'
+    pattern: '(?i)(Traceback \(most recent call last\)|at [\w.$]+\([\w.]+\.(java|kt):\d+\)|at [^\r\n]*\.(js|cjs|mjs|ts|tsx|jsx):\d+:\d+|System\.\w+Exception|goroutine \d+ \[|\.rb:\d+:in `|Fatal error: Uncaught)'
   - name: leak-dotenv
     category: data_leak
     severity: critical
