@@ -17,3 +17,14 @@ jobs:
           components: rustfmt
       - run: cargo fmt --all -- --check
       - run: cargo check --locked --bins
+
+  container:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build runtime image
+        run: docker build --tag waf:ci .
+      - name: Validate Compose configuration
+        run: docker compose --env-file deploy/.env.example -f deploy/compose.yaml config > /dev/null
+      - name: Validate Nginx configuration
+        run: docker run --rm -v "$PWD/deploy/nginx.conf:/etc/nginx/conf.d/default.conf:ro" nginx:stable-alpine nginx -t
