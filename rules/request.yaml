@@ -151,6 +151,12 @@ patterns:
     description: Python pickle GLOBAL opcode ile komut veya kod çalıştırma denemesi.
     targets: [query, body]
     pattern: '(?s)c(?:os|posix)\r?\n(?:system|popen|execl|execv)\r?\n|csubprocess\r?\nPopen\r?\n|c(?:builtins|__builtin__)\r?\n(?:exec|eval)\r?\n'
+  - name: deserialization-nodejs-function
+    category: deserialization
+    severity: high
+    description: Node.js güvenli olmayan nesne çözümleme marker’larıyla kod çalıştırma denemesi.
+    targets: [query, body]
+    pattern: '_\$\$ND_FUNC\$\$_|__js_function'
   - name: ldap-filter-injection
     category: ldap_injection
     severity: high

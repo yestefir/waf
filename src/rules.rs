@@ -3941,6 +3941,13 @@ mod tests {
                 r#"{"text":"LDAP filter examples use (uid=*), and HTTP/1.1 is a protocol version."}"#,
                 "application/json",
             ),
+            (
+                "POST",
+                "/api/comments",
+                "",
+                r#"{"text":"Node.js JSON serialization handles ordinary nested objects."}"#,
+                "application/json",
+            ),
             ("GET", "/assets/app.js", "v=2026.11.30", "", ""),
         ];
         for (method, path, query, body, media) in benign_requests {
@@ -3997,6 +4004,20 @@ mod tests {
                 r#"{"payload":"GET /admin HTTP/1.1\r\nHost: internal\r\n\r\n"}"#,
                 "application/json",
                 "http-request-smuggling",
+            ),
+            (
+                "/api/import",
+                None,
+                r#"{"payload":"_$$ND_FUNC$$_"}"#,
+                "application/json",
+                "deserialization-nodejs-function",
+            ),
+            (
+                "/api/import",
+                None,
+                r#"{"payload":"XyQkTkRfRlVOQyQkXw=="}"#,
+                "application/json",
+                "deserialization-nodejs-function",
             ),
             (
                 "/api/comments",
