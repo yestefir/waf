@@ -20,6 +20,7 @@ pub type Files = Vec<(PathBuf, Vec<u8>)>;
 pub const GO_REGEX_NEST_LIMIT: u32 = 1000;
 pub const GO_REGEX_SIZE_LIMIT: usize = 128 << 20;
 pub const MAX_RULE_PATTERN_BYTES: usize = 16 * 1024;
+pub const MAX_BASE64_RULE_OVERLAP_BYTES: usize = MAX_RULE_PATTERN_BYTES.div_ceil(3) * 4 + 3;
 
 const GO_UNICODE_PROPERTY_NAMES: &str = "adlam ahom anatolianhieroglyphs any arabic armenian ascii assigned avestan balinese bamum bassavah batak bengali bhaiksuki bopomofo brahmi braille buginese buhid c canadianaboriginal carian casedletter caucasianalbanian cc cf chakma cham cherokee chorasmian closepunctuation cn cntrl co combiningmark common connectorpunctuation control coptic cs cuneiform currencysymbol cypriot cyprominoan cyrillic dashpunctuation decimalnumber deseret devanagari digit divesakuru dogra duployan egyptianhieroglyphs elbasan elymaic enclosingmark ethiopic finalpunctuation format georgian glagolitic gothic grantha greek gujarati gunjalagondi gurmukhi han hangul hanifirohingya hanunoo hatran hebrew hiragana imperialaramaic inherited initialpunctuation inscriptionalpahlavi inscriptionalparthian javanese kaithi kannada katakana kawi kayahli kharoshthi khitansmallscript khmer khojki khudawadi l lao latin lc lepcha letter letternumber limbu lineara linearb lineseparator lisu ll lm lo lowercaseletter lt lu lycian lydian m mahajani makasar malayalam mandaic manichaean marchen mark masaramgondi mathsymbol mc me medefaidrin meeteimayek mendekikakui meroiticcursive meroitichieroglyphs miao mn modi modifierletter modifiersymbol mongolian mro multani myanmar n nabataean nagmundari nandinagari nd newa newtailue nko nl no nonspacingmark number nushu nyiakengpuachuehmong ogham olchiki oldhungarian olditalic oldnortharabian oldpermic oldpersian oldsogdian oldsoutharabian oldturkic olduyghur openpunctuation oriya osage osmanya other otherletter othernumber otherpunctuation othersymbol p pahawhhmong palmyrene paragraphseparator paucinhau pc pd pe pf phagspa phoenician pi po privateuse ps psalterpahlavi punct punctuation rejang runic s samaritan saurashtra sc separator sharada shavian siddham signwriting sinhala sk sm so sogdian sorasompeng soyombo spacingmark sundanese surrogate sylotinagri symbol syriac tagalog tagbanwa taile taitham taiviet takri tamil tangsa tangut telugu thaana thai tibetan tifinagh tirhuta titlecaseletter toto ugaritic unassigned uppercaseletter vai vithkuqi wancho warangciti yezidi yi z zanabazarsquare zl zp zs";
 const GO_UNICODE_EXACT_PROPERTIES: &str = "C Cc Cf Cn Co Cs L LC Ll Lm Lo Lt Lu M Mc Me Mn N Nd Nl No P Pc Pd Pe Pf Pi Po Ps S Sc Sk Sm So Z Zl Zp Zs Adlam Ahom Anatolian_Hieroglyphs Arabic Armenian Avestan Balinese Bamum Bassa_Vah Batak Bengali Bhaiksuki Bopomofo Brahmi Braille Buginese Buhid Canadian_Aboriginal Carian Caucasian_Albanian Chakma Cham Cherokee Chorasmian Common Coptic Cuneiform Cypriot Cypro_Minoan Cyrillic Deseret Devanagari Dives_Akuru Dogra Duployan Egyptian_Hieroglyphs Elbasan Elymaic Ethiopic Georgian Glagolitic Gothic Grantha Greek Gujarati Gunjala_Gondi Gurmukhi Han Hangul Hanifi_Rohingya Hanunoo Hatran Hebrew Hiragana Imperial_Aramaic Inherited Inscriptional_Pahlavi Inscriptional_Parthian Javanese Kaithi Kannada Katakana Kawi Kayah_Li Kharoshthi Khitan_Small_Script Khmer Khojki Khudawadi Lao Latin Lepcha Limbu Linear_A Linear_B Lisu Lycian Lydian Mahajani Makasar Malayalam Mandaic Manichaean Marchen Masaram_Gondi Medefaidrin Meetei_Mayek Mende_Kikakui Meroitic_Cursive Meroitic_Hieroglyphs Miao Modi Mongolian Mro Multani Myanmar Nabataean Nag_Mundari Nandinagari New_Tai_Lue Newa Nko Nushu Nyiakeng_Puachue_Hmong Ogham Ol_Chiki Old_Hungarian Old_Italic Old_North_Arabian Old_Permic Old_Persian Old_Sogdian Old_South_Arabian Old_Turkic Old_Uyghur Oriya Osage Osmanya Pahawh_Hmong Palmyrene Pau_Cin_Hau Phags_Pa Phoenician Psalter_Pahlavi Rejang Runic Samaritan Saurashtra Sharada Shavian Siddham SignWriting Sinhala Sogdian Sora_Sompeng Soyombo Sundanese Syloti_Nagri Syriac Tagalog Tagbanwa Tai_Le Tai_Tham Tai_Viet Takri Tamil Tangsa Tangut Telugu Thaana Thai Tibetan Tifinagh Tirhuta Toto Ugaritic Vai Vithkuqi Wancho Warang_Citi Yezidi Yi Zanabazar_Square Any Assigned Ascii Lc";
@@ -2952,8 +2953,38 @@ impl RuleSet {
         media: &str,
         scope: &Scope<'_>,
     ) -> Option<&Rule> {
+        self.response_body_media_inner(status, body, media, scope, false)
+    }
+
+    pub fn response_body_media_window(
+        &self,
+        status: i64,
+        body: &[u8],
+        media: &str,
+        scope: &Scope<'_>,
+        continuation: bool,
+    ) -> Option<&Rule> {
+        self.response_body_media_inner(status, body, media, scope, continuation)
+    }
+
+    fn response_body_media_inner(
+        &self,
+        status: i64,
+        body: &[u8],
+        media: &str,
+        scope: &Scope<'_>,
+        continuation: bool,
+    ) -> Option<&Rule> {
         let text = inspectable_text(body, media);
-        self.response_body_text_rule(status, &text, scope)
+        if let Some(rule) = self.response_body_text_rule(status, &text, scope) {
+            return Some(rule);
+        }
+        let mut matched = None;
+        visit_base64_targets(&text, continuation, |decoded| {
+            matched = self.response_body_text_rule(status, decoded, scope);
+            matched.is_none()
+        });
+        matched
     }
 
     fn response_body_text_rule<'a>(
@@ -3291,12 +3322,24 @@ pub fn decode(input: &str) -> String {
 }
 
 fn base64_targets(input: &str, align_partial_prefix: bool) -> Vec<String> {
+    let mut targets = Vec::new();
+    visit_base64_targets(input, align_partial_prefix, |decoded| {
+        targets.push(decoded.to_owned());
+        true
+    });
+    targets
+}
+
+fn visit_base64_targets(
+    input: &str,
+    align_partial_prefix: bool,
+    mut visit: impl FnMut(&str) -> bool,
+) {
     const MIN_TOKEN_BYTES: usize = 16;
     const TOKEN_WINDOW_BYTES: usize = 64 * 1024;
     const TOKEN_OVERLAP_BYTES: usize = MAX_RULE_PATTERN_BYTES.div_ceil(3) * 4;
 
     let bytes = input.as_bytes();
-    let mut targets = Vec::new();
     let mut cursor = 0;
     while cursor < bytes.len() {
         while cursor < bytes.len() && !is_base64_byte(bytes[cursor]) {
@@ -3342,7 +3385,9 @@ fn base64_targets(input: &str, align_partial_prefix: bool) -> Vec<String> {
             }
             if token.len() <= TOKEN_WINDOW_BYTES {
                 if let Some(decoded) = decode_base64(token) {
-                    targets.push(decoded);
+                    if !visit(&decoded) {
+                        return;
+                    }
                 }
                 continue;
             }
@@ -3350,7 +3395,9 @@ fn base64_targets(input: &str, align_partial_prefix: bool) -> Vec<String> {
             while window_start < token.len() {
                 let end = (window_start + TOKEN_WINDOW_BYTES).min(token.len());
                 if let Some(decoded) = decode_base64(&token[window_start..end]) {
-                    targets.push(decoded);
+                    if !visit(&decoded) {
+                        return;
+                    }
                 }
                 if end == token.len() {
                     break;
@@ -3359,7 +3406,6 @@ fn base64_targets(input: &str, align_partial_prefix: bool) -> Vec<String> {
             }
         }
     }
-    targets
 }
 
 fn decode_base64(input: &str) -> Option<String> {

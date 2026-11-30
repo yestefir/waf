@@ -152,7 +152,8 @@ devam eder. Bir istek ve yanıtı aynı kural sürümüyle değerlendirilir.
   `502` ile reddedilir. Eşleşme, upstream gövde ve başlıkları
   yerine genel bir 500 yanıtı üretir. JSON içindeki kaçışlar kural taraması
   öncesinde çözümlenir. Diğer akış dışı yanıt türleri de sınırlı ham içerik
-  taramasından geçer. `min_status` her kural için korunur.
+  taramasından geçer. Yanıt gövdelerindeki Base64 içerik de sınırlı çözülerek
+  mevcut sızıntı kurallarına uygulanır. `min_status` her kural için korunur.
   SSE ve NDJSON akışları kayıt başına sınır içinde kural motorundan geçirilir.
   Eşleşen kayıt block kipinde istemciye gönderilmeden akış kesilir; monitor
   kipinde olay kaydedilip kayıt aktarılır. `response_inspection_bytes` kayıt

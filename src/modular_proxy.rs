@@ -1051,7 +1051,7 @@ impl Clients {
                 let window = self.sample_bytes.max(4097);
                 (
                     window,
-                    crate::rules::MAX_RULE_PATTERN_BYTES.min(window.saturating_sub(1)),
+                    crate::rules::MAX_BASE64_RULE_OVERLAP_BYTES.min(window.saturating_sub(1)),
                 )
             }
         };
@@ -1080,9 +1080,7 @@ impl Clients {
         loop {
             let end = window_size.min(bytes.len());
             input["body"] = Value::String(STANDARD.encode(&bytes[..end]));
-            if matches!(phase, SamplePhase::Body) {
-                input["body_continuation"] = json!(continuation);
-            }
+            input["window_continuation"] = json!(continuation);
             let decision: Decision =
                 timed_call("rule-engine", &self.rules, method, &input, self.timeout).await?;
             if !decision.allowed || end == bytes.len() {

@@ -2770,7 +2770,7 @@ pub async fn handle(
                     response_inspection.set_rules_version(None);
                     if prefix.len() > clients.sample_bytes {
                         let window = clients.sample_bytes.max(4097);
-                        let overlap = crate::rules::MAX_RULE_PATTERN_BYTES.min(window - 1);
+                        let overlap = crate::rules::MAX_BASE64_RULE_OVERLAP_BYTES.min(window - 1);
                         if response_width.is_none_or(|width| width > overlap.saturating_add(1)) {
                             return blocked(
                                 &audit,
