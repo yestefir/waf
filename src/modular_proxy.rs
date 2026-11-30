@@ -755,12 +755,9 @@ impl Clients {
     }
 
     pub async fn resolve(&self, request: &HeaderMap, peer: SocketAddr) -> Result<Resolved, Status> {
-        let mut headers = encode_headers(request, |key| {
+        let headers = encode_headers(request, |key| {
             matches!(key, "x-forwarded-for" | "cf-connecting-ip")
         });
-        for values in headers.values_mut() {
-            values.truncate(1);
-        }
         timed_call(
             "client-ip",
             &self.ip,

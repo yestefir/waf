@@ -149,27 +149,65 @@ fn resolve(resolver: &Resolver, value: Box<RawValue>) -> Result<Resolved, Status
         return Err(too_large());
     }
     let header = request.header.unwrap_or_default();
-    let forwarded = header
-        .get("X-Forwarded-For")
-        .and_then(Option::as_ref)
-        .and_then(|values| values.first())
-        .and_then(Option::as_deref);
-    let cloudflare = header
-        .get("Cf-Connecting-Ip")
-        .and_then(Option::as_ref)
-        .and_then(|values| values.first())
-        .and_then(Option::as_deref);
-    if forwarded.is_some_and(|value| {
+    let forwarded_values = header_values(&header, "X-Forwarded-For", 64)?;
+    let forwarded = forwarded_values
+        .filter(|values| !values.is_empty())
+        .map(|values| values.join(","));
+    if forwarded.as_ref().is_some_and(|value| {
         value.len() > 16384 || value.bytes().filter(|byte| *byte == b',').count() >= 64
-    }) || cloudflare.is_some_and(|value| value.len() > 128)
-    {
+    }) {
+        return Err(too_large());
+    }
+    let cloudflare_values = header_values(&header, "Cf-Connecting-Ip", 1)?;
+    let cloudflare = cloudflare_values
+        .filter(|values| values.len() == 1)
+        .and_then(|values| values.into_iter().next());
+    if cloudflare.as_ref().is_some_and(|value| value.len() > 128) {
         return Err(too_large());
     }
     let peer = peer_ip(&request.remote_addr).ok_or_else(|| Status::unknown("invalid peer IP"))?;
     Ok(Resolved {
-        ip: resolver.resolve_values(forwarded, cloudflare, peer),
+        ip: resolver.resolve_values(forwarded.as_deref(), cloudflare.as_deref(), peer),
         trusted_peer: resolver.trusts(peer),
     })
+}
+
+fn header_values(
+    header: &BTreeMap<String, Option<Vec<Option<String>>>>,
+    name: &str,
+    maximum: usize,
+) -> Result<Option<Vec<String>>, Status> {
+    let too_large = || Status::unknown("forwarding metadata exceeds limits");
+    let mut matches = header
+        .iter()
+        .filter(|(key, _)| key.eq_ignore_ascii_case(name));
+    let Some((_, values)) = matches.next() else {
+        return Ok(None);
+    };
+    if matches.next().is_some() {
+        return Err(Status::invalid_argument(
+            "duplicate forwarding header names",
+        ));
+    }
+    let Some(values) = values else {
+        return Ok(None);
+    };
+    if values.len() > maximum {
+        return Err(too_large());
+    }
+    let mut output = Vec::with_capacity(values.len());
+    let mut bytes = 0usize;
+    for value in values {
+        let Some(value) = value else {
+            return Err(Status::invalid_argument("null forwarding header value"));
+        };
+        bytes = bytes.saturating_add(value.len());
+        if bytes > 16384 {
+            return Err(too_large());
+        }
+        output.push(value.clone());
+    }
+    Ok(Some(output))
 }
 
 fn peer_ip(address: &str) -> Option<IpAddr> {

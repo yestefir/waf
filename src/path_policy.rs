@@ -194,9 +194,6 @@ fn under_domain(host: &str, domain: &str) -> bool {
 }
 
 impl AllowedPaths {
-    pub fn restricted(&self) -> bool {
-        self.0.is_some()
-    }
     pub(crate) fn patterns<const N: usize>(patterns: [&str; N]) -> Self {
         Self(Some(
             RegexSet::new(patterns).expect("valid default path patterns"),
@@ -275,6 +272,7 @@ pub fn canonical_path(raw: &str) -> Option<Vec<u8>> {
     let canonical = !path.contains(&b'%')
         && path.starts_with(b"/")
         && !path.contains(&b'\\')
+        && !path.contains(&b';')
         && !path.contains(&0)
         && !path.windows(2).any(|pair| pair == b"//")
         && !path

@@ -225,10 +225,17 @@ impl Limiter {
         let request = serde_json::from_str::<Option<Request>>(input.get())
             .map_err(|error| Status::unknown(error.to_string()))?
             .unwrap_or_default();
-        if request.site.is_empty() || request.client_ip.parse::<IpAddr>().is_err() {
+        let Ok(client_ip) = request.client_ip.parse::<IpAddr>() else {
+            return Err(Status::unknown("site and client_ip required"));
+        };
+        if request.site.is_empty() {
             return Err(Status::unknown("site and client_ip required"));
         }
-        let key = format!("{}/{}", request.site, request.client_ip);
+        let key = format!(
+            "{}/{}",
+            request.site,
+            waf::client_ip::rate_limit_key(client_ip)
+        );
         if let Some(retry) = self.local_retry_after(&key, Instant::now()) {
             return Ok(Decision::limited(retry));
         }

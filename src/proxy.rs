@@ -34,7 +34,7 @@ use crate::{
     modular_proxy::{self, Admission, Clients, Inspection, SamplePhase},
     nextjs,
     path_policy::{InspectionPaths, ShieldViolation},
-    rate_limit::{Limit, RateDecision, RateLimiter, client_key},
+    rate_limit::{Limit, RateDecision, RateLimiter},
     reputation,
     rule_bank::RuleBank,
     rules::{Exclusion, Rule, RuleSet, Scope},
@@ -504,12 +504,15 @@ pub async fn handle(
         Ok(route) => route,
         Err(message) => return error(StatusCode::BAD_REQUEST, message),
     };
+    let challenge_verify = request.uri().path() == challenge::VERIFY_PATH
+        && (state.challenge.is_some()
+            || modules.is_some_and(|clients| clients.challenge_enabled()));
     if crate::path_policy::canonical_path(request.uri().path()).is_none()
         || crate::path_policy::canonical_path(target_uri.path()).is_none()
     {
         return error(StatusCode::BAD_REQUEST, "non-canonical request path");
     }
-    if !site.site.allowed_paths.permits(target_uri.path()) {
+    if !challenge_verify && !site.site.allowed_paths.permits(target_uri.path()) {
         if modules.is_some() {
             crate::proxy_metrics::block("request-limits");
         }
@@ -573,6 +576,12 @@ pub async fn handle(
         }
     });
     let media = media_type(request.headers());
+    if !request_framing_supported(request.headers(), request.version()) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "unsupported request message framing",
+        );
+    }
     let content_length = match request_content_length(request.headers()) {
         Ok(length) => length,
         Err(()) => return error(StatusCode::BAD_REQUEST, "invalid request message framing"),
@@ -869,7 +878,7 @@ pub async fn handle(
             .limiter
             .decide(
                 &site.site.name,
-                client_key(client_ip),
+                crate::client_ip::rate_limit_key(client_ip),
                 target_uri.path(),
                 &method,
                 request.headers(),
@@ -1037,9 +1046,7 @@ pub async fn handle(
         }
     }
 
-    if let Some(challenge) = &state.challenge
-        && !site.site.allowed_paths.restricted()
-    {
+    if let Some(challenge) = &state.challenge {
         let is_verify = request.uri().path() == challenge::VERIFY_PATH;
         let shielded =
             scope.category_enabled("path_shield") && state.paths.is_shielded(target_uri.path());
@@ -2367,6 +2374,35 @@ fn request_content_length(headers: &HeaderMap) -> Result<Option<u64>, ()> {
                 .map_err(|_| ())
         })
         .transpose()
+}
+
+fn request_framing_supported(headers: &HeaderMap, version: Version) -> bool {
+    let mut transfer_encodings = headers.get_all(header::TRANSFER_ENCODING).iter();
+    if let Some(encoding) = transfer_encodings.next() {
+        if version != Version::HTTP_11
+            || transfer_encodings.next().is_some()
+            || headers.contains_key(header::CONTENT_LENGTH)
+            || !encoding
+                .as_bytes()
+                .trim_ascii()
+                .eq_ignore_ascii_case(b"chunked")
+        {
+            return false;
+        }
+    }
+    let mut te_values = headers.get_all("te").iter();
+    if let Some(value) = te_values.next() {
+        if !matches!(version, Version::HTTP_11 | Version::HTTP_2)
+            || te_values.next().is_some()
+            || !value
+                .as_bytes()
+                .trim_ascii()
+                .eq_ignore_ascii_case(b"trailers")
+        {
+            return false;
+        }
+    }
+    !headers.contains_key("trailer")
 }
 
 fn inspection_memory_unavailable(audit: &Audit<'_>) -> Response<Body> {

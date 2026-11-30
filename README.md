@@ -31,10 +31,13 @@ devam eder. Bir istek ve yanıtı aynı kural sürümüyle değerlendirilir.
 - URL, başlık, gövde ve eşzamanlı istek limitleri upstream'den önce
   uygulanır. Gövde sınırları normal, `Next-Action`, multipart ve parça
   yükleme sırasıyla seçilir. Bir site gövde ve eşzamanlılık ayarlarını
-  geçersiz kılabilir. Uzunluğu beyan edilmemiş gövdeler 413 alır.
-- `trusted_proxies` içindeki eşler için ilk `X-Forwarded-For` alanı sağdan sola
-  çözülür. `cloudflare_proxies` içindeki doğrudan eşlerde ilk
-  `CF-Connecting-IP` alanı geçerli bir IP ise önceliklidir. Güvenilir ara proxy
+  geçersiz kılabilir. HTTP/1.1 için yalnızca tek `Transfer-Encoding: chunked`
+  kabul edilir; diğer kodlama zincirleri ve trailer alanları 400 alır.
+  Uzunluğu beyan edilmemiş gövdeler 413 alır.
+- `trusted_proxies` içindeki eşlerde tekrarlanan `X-Forwarded-For` alanları
+  tek zincirde birleştirilip sağdan sola çözülür. `cloudflare_proxies` içindeki
+  doğrudan eşlerde tek ve geçerli bir `CF-Connecting-IP` değeri önceliklidir;
+  yinelenen değerler kullanılmaz. Güvenilir ara proxy
   bu başlığı ancak güvenilmeyen istemci adresi zincirden bulunamazsa aktarabilir.
   Bu eşler, istemciden gelen forwarding başlıklarını temizleyip yeniden üretmelidir.
   IP izin listesi istek denetiminden ve hız sınırından muaftır.
@@ -43,7 +46,8 @@ devam eder. Bir istek ve yanıtı aynı kural sürümüyle değerlendirilir.
 - Siteye `allowed_paths: ['^/apps/', '^/status$']` eklenirse yalnızca bu
   desenlerle eşleşen kanonik yollar upstream'e ulaşır. Diğer yollar 404 alır.
   İç içe yüzde kodlamaları ve normalize edildiğinde traversal/ayraç oluşturan
-  yollar, liste yapılandırılmamış olsa da upstream'e gönderilmez. Desenler
+  yollar ile noktalı virgül içeren yollar, liste yapılandırılmamış olsa da
+  upstream'e gönderilmez. Desenler
   başlangıçta doğrulanır. Sağlık ve hazır olma uçları bu listeden bağımsız çalışır.
 - HTTP/1.1 WebSocket tünelleri açık kaldığı sürece site kotasında bir yer
   tutar. `ws_upstream` ayarlanırsa socket rotaları ve normal HTTP polling
@@ -465,8 +469,10 @@ uygulanmaya devam eder.
 
 `always_challenge` açıkken genel GET trafiği doğrulanır. Statik ve
 muaf yollar ile public sayfaları okuyan doğrulanmış crawler’lar
-challenge sayfası almaz. `allowed_paths` tanımlı API girişleri ve
-`monitor` modu challenge ile engellenmez.
+challenge sayfası almaz. API yolları `exempt_paths` ile muaf tutulabilir;
+`allowed_paths` koruması challenge denetimini devre dışı bırakmaz. Challenge
+doğrulama yolu site yol allowlist’inden bağımsız erişilebilir. `monitor` modu
+istekleri challenge ile engellemez.
 
 `challenge.sites.<site>` altında `enabled`, `always_challenge` ve
 `exempt_paths` siteye özel ayarlanabilir. Belirtilmeyen ayarlar genel

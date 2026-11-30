@@ -9,6 +9,13 @@ pub struct Resolver {
     cloudflare: NetworkIndex,
 }
 
+pub fn rate_limit_key(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V4(ip) => IpAddr::V4(ip),
+        IpAddr::V6(ip) => IpAddr::V6(ipnet::Ipv6Net::new(ip, 64).expect("IPv6 /64").network()),
+    }
+}
+
 impl Resolver {
     pub fn new(trusted: &[IpNet], cloudflare: &[IpNet]) -> Self {
         Self {

@@ -33,13 +33,6 @@ pub enum RateDecision<'a> {
     Unavailable,
 }
 
-pub(crate) fn client_key(ip: IpAddr) -> IpAddr {
-    match ip.to_canonical() {
-        IpAddr::V4(ip) => IpAddr::V4(ip),
-        IpAddr::V6(ip) => IpAddr::V6(ipnet::Ipv6Net::new(ip, 64).expect("IPv6 /64").network()),
-    }
-}
-
 pub(crate) enum CrawlerKind {
     Preview,
     AiSearch,
@@ -68,7 +61,11 @@ impl CrawlerBudget {
             CrawlerKind::Preview => ("preview", 0.5, 20),
             CrawlerKind::AiSearch => ("ai-search", 2.0, 60),
         };
-        let key = format!("{class}:{}:{site}:{}", site.len(), client_key(ip));
+        let key = format!(
+            "{class}:{}:{site}:{}",
+            site.len(),
+            crate::client_ip::rate_limit_key(ip)
+        );
         match &self.shared {
             Some(shared) => shared.take_crawler_quota(&key, rate, burst).await,
             None => Ok(self
