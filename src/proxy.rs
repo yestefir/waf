@@ -1497,7 +1497,7 @@ pub async fn handle(
     let response_inspection_possible = state.limits.response_inspection_bytes > 0
         && parts.method != Method::HEAD
         && !state.paths.skip_response(target_uri.path())
-        && (modules.is_some() || rules.has_response_rules(599, &scope));
+        && (modules.is_some() || rules.has_response_body_rules(599, &scope));
     let response_inspection_memory = if response_inspection_possible {
         match state
             .inspection_memory
@@ -2337,6 +2337,16 @@ pub async fn handle(
 
     let status = response.status();
     let mut headers = response.headers().clone();
+    if status != StatusCode::SWITCHING_PROTOCOLS
+        && modules.is_none()
+        && !state.paths.skip_response(target_uri.path())
+        && rules.has_response_header_rules(status.as_u16(), &scope)
+        && let Some(rule) = rules.response_headers(status.as_u16(), &headers, &scope)
+        && let Some(blocked_response) = Detection::Rule(rule).apply(&audit, state.mode, true).await
+    {
+        crate::proxy_metrics::block("rule-engine");
+        return blocked_response;
+    }
     if status == StatusCode::SWITCHING_PROTOCOLS {
         let Some(handshake) = handshake.filter(|handshake| handshake.accepts(&headers)) else {
             return error(
@@ -2417,7 +2427,7 @@ pub async fn handle(
     let response_inspection_enabled = !is_head
         && state.limits.response_inspection_bytes > 0
         && !state.paths.skip_response(target_uri.path())
-        && (modules.is_some() || rules.has_response_rules(status.as_u16(), &scope));
+        && (modules.is_some() || rules.has_response_body_rules(status.as_u16(), &scope));
     let response_has_body = response.content_length() != Some(0);
     if response_inspection_enabled && response_has_body && status == StatusCode::PARTIAL_CONTENT {
         if state.mode == Mode::Block {
@@ -3590,7 +3600,7 @@ impl Detection<'_> {
                 format!("profile={} level={}", violation.profile, violation.level)
             }
             Self::Shield(violation) => violation.decision().1.into(),
-            _ if response => "response body pattern matched".into(),
+            _ if response => "response rule matched".into(),
             _ => String::new(),
         };
         let ray = if action == "blocked" {

@@ -2286,6 +2286,14 @@ impl Rule {
     fn targets(&self, target: Target) -> bool {
         self.targets.is_empty() || self.targets.contains(&target)
     }
+
+    fn response_targets(&self, target: Target) -> bool {
+        if !self.targets_present || self.targets.is_empty() {
+            target == Target::Body
+        } else {
+            self.targets.contains(&target)
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -2462,6 +2470,17 @@ impl RuleSet {
                         .ok_or_else(|| error(format!("unsupported target {value:?}")))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
+            if kind == Kind::Response
+                && targets_present
+                && (targets.is_empty()
+                    || targets
+                        .iter()
+                        .any(|target| !matches!(target, Target::Body | Target::Headers)))
+            {
+                return Err(
+                    error("response targets must include body and/or headers".into()).into(),
+                );
+            }
             if let Some(previous) = seen.get(&pattern.name) {
                 if let Some(path) = source_path {
                     return Err(format!(
@@ -2695,10 +2714,11 @@ impl RuleSet {
         self.requests
             .iter()
             .any(|rule| rule.targets(Target::Body) && scope.permits(rule, Some(Target::Body)))
-            || self
-                .responses
-                .iter()
-                .any(|rule| rule.min_status == 0 && scope.permits(rule, None))
+            || self.responses.iter().any(|rule| {
+                rule.min_status == 0
+                    && rule.response_targets(Target::Body)
+                    && scope.permits(rule, Some(Target::Body))
+            })
     }
 
     pub fn request_body_requires_full_buffer(&self, scope: &Scope<'_>) -> bool {
@@ -2710,7 +2730,8 @@ impl RuleSet {
                     .is_none_or(|width| width > MAX_RULE_PATTERN_BYTES)
         }) || self.responses.iter().any(|rule| {
             rule.min_status == 0
-                && scope.permits(rule, None)
+                && rule.response_targets(Target::Body)
+                && scope.permits(rule, Some(Target::Body))
                 && rule
                     .maximum_match_bytes
                     .is_none_or(|width| width > MAX_RULE_PATTERN_BYTES)
@@ -2723,7 +2744,11 @@ impl RuleSet {
             .requests
             .iter()
             .filter(|rule| rule.targets(Target::Body))
-            .chain(self.responses.iter().filter(|rule| rule.min_status == 0))
+            .chain(
+                self.responses
+                    .iter()
+                    .filter(|rule| rule.min_status == 0 && rule.response_targets(Target::Body)),
+            )
         {
             maximum = maximum
                 .zip(rule.maximum_match_bytes)
@@ -2736,11 +2761,14 @@ impl RuleSet {
     }
 
     pub fn max_response_body_match_bytes(&self) -> Option<usize> {
-        self.responses.iter().fold(Some(0), |maximum, rule| {
-            maximum
-                .zip(rule.maximum_match_bytes)
-                .map(|(left, right)| left.max(right))
-        })
+        self.responses
+            .iter()
+            .filter(|rule| rule.response_targets(Target::Body))
+            .fold(Some(0), |maximum, rule| {
+                maximum
+                    .zip(rule.maximum_match_bytes)
+                    .map(|(left, right)| left.max(right))
+            })
     }
 
     pub fn max_response_body_match_bytes_for(
@@ -2750,7 +2778,11 @@ impl RuleSet {
     ) -> Option<usize> {
         self.responses
             .iter()
-            .filter(|rule| status >= rule.min_status && scope.permits(rule, None))
+            .filter(|rule| {
+                status >= rule.min_status
+                    && rule.response_targets(Target::Body)
+                    && scope.permits(rule, Some(Target::Body))
+            })
             .fold(Some(0), |maximum, rule| {
                 maximum
                     .zip(rule.maximum_match_bytes)
@@ -2776,15 +2808,54 @@ impl RuleSet {
     }
 
     fn stored_leak(&self, text: &str, scope: &Scope<'_>) -> Option<&Rule> {
-        self.responses
-            .iter()
-            .find(|rule| rule.min_status == 0 && scope.permits(rule, None) && rule.matches(text))
+        self.responses.iter().find(|rule| {
+            rule.min_status == 0
+                && rule.response_targets(Target::Body)
+                && scope.permits(rule, Some(Target::Body))
+                && rule.matches(text)
+        })
     }
 
     pub fn has_response_rules(&self, status: u16, scope: &Scope<'_>) -> bool {
-        self.responses
-            .iter()
-            .any(|rule| status >= rule.min_status && scope.permits(rule, None))
+        self.has_response_body_rules(status, scope) || self.has_response_header_rules(status, scope)
+    }
+
+    pub fn has_response_body_rules(&self, status: u16, scope: &Scope<'_>) -> bool {
+        self.responses.iter().any(|rule| {
+            status >= rule.min_status
+                && rule.response_targets(Target::Body)
+                && scope.permits(rule, Some(Target::Body))
+        })
+    }
+
+    pub fn has_response_header_rules(&self, status: u16, scope: &Scope<'_>) -> bool {
+        self.responses.iter().any(|rule| {
+            status >= rule.min_status
+                && rule.response_targets(Target::Headers)
+                && scope.permits(rule, Some(Target::Headers))
+        })
+    }
+
+    pub fn response_headers(
+        &self,
+        status: u16,
+        headers: &HeaderMap,
+        scope: &Scope<'_>,
+    ) -> Option<&Rule> {
+        let mut names = headers.keys().collect::<Vec<_>>();
+        names.sort_unstable_by_key(|name| name.as_str());
+        self.responses.iter().find(|rule| {
+            status >= rule.min_status
+                && rule.response_targets(Target::Headers)
+                && scope.permits(rule, Some(Target::Headers))
+                && names.iter().any(|name| {
+                    let prefix = canonical_header_name(name.as_str());
+                    headers.get_all(*name).iter().any(|value| {
+                        let value = String::from_utf8_lossy(value.as_bytes());
+                        rule.matches_nonempty(&format!("{prefix}: {value}"))
+                    })
+                })
+        })
     }
 
     pub fn response_body(&self, status: i64, body: &[u8], scope: &Scope<'_>) -> Option<&Rule> {
@@ -2801,7 +2872,8 @@ impl RuleSet {
         let text = inspectable_text(body, media);
         self.responses.iter().find(|rule| {
             (status <= 0 || status >= i64::from(rule.min_status))
-                && scope.permits(rule, None)
+                && rule.response_targets(Target::Body)
+                && scope.permits(rule, Some(Target::Body))
                 && rule.matches_nonempty(&text)
         })
     }

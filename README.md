@@ -147,6 +147,10 @@ devam eder. Bir istek ve yanıtı aynı kural sürümüyle değerlendirilir.
   JSON-seq akışları da kayıt bazında taranır. Multipart mixed akışları block
   kipinde 502 alır; monitor kipinde uyarı kaydedilip aktarılır.
   `paths.no_inspect` ile açıkça istisna verilebilir.
+  Yanıt kuralları `targets: [body, headers]` ile başlıkları da tarayabilir;
+  varsayılan özel anahtar ve bulut kimlik bilgisi kuralları yanıt başlıklarında
+  da eşleşir. Başlık eşleşmesi block kipinde yanıtı gizler, monitor kipinde
+  olay kaydeder.
   Yanıt kuralları etkin ve gövdeli upstream yanıtı `206 Partial Content` ise
   block kipinde `502` döner; böylece hassas eşleşmeler Range parçalarına
   bölünerek kaçırılamaz. Monitor kipinde olay kaydedilir ve yanıt taranıp iletilir.
