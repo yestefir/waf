@@ -3232,6 +3232,9 @@ fn forwarded_proto(
 }
 
 fn request_framing_supported(headers: &HeaderMap, version: Version) -> bool {
+    if !request_connection_supported(headers) {
+        return false;
+    }
     let mut transfer_encodings = headers.get_all(header::TRANSFER_ENCODING).iter();
     if let Some(encoding) = transfer_encodings.next() {
         if version != Version::HTTP_11
@@ -3258,6 +3261,17 @@ fn request_framing_supported(headers: &HeaderMap, version: Version) -> bool {
         }
     }
     !headers.contains_key("trailer")
+}
+
+fn request_connection_supported(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .flat_map(|value| value.as_bytes().split(|byte| *byte == b','))
+        .all(|token| {
+            let token = token.trim_ascii();
+            !token.is_empty() && HeaderName::from_bytes(token).is_ok()
+        })
 }
 
 fn request_host_supported(headers: &HeaderMap, version: Version) -> bool {

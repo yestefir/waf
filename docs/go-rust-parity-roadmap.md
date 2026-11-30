@@ -263,7 +263,7 @@ Varsayılan kural seti için CI, gerçek iki-replica ingress üzerinden normal G
 - Monitor kipinde ön tespit gövde taramasını atlamıyor; yinelenen Content-Type/Content-Encoding başlıkları belirsiz istek içeriği oluşturmadan reddediliyor.
 - Yanıt denetimi etkinken yinelenen upstream `Content-Type` değerleri block kipinde `502` ile reddediliyor; monitor kipinde olay kaydı düşülüp belirsiz içerik türü nedeniyle tarama atlanıyor.
 - Düz istek gövdesi pencereleri iki aşamalı yüzde çözümlemesinin en fazla beş katlık genişlemesini kapsıyor; bu örtüşmeyi aşan eşleşmeler tam gövde taraması istiyor. Multipart metin alanları quoted-printable soft-line-break çözümlemesi nedeniyle sınırsız genişleyebildiğinden incelenen multipart gövdeleri bütçe içinde tamamen tamponlanıyor, bütçeyi aşanlar reddediliyor.
-- Upstream'e yeniden çerçevelemeden önce yinelenen Content-Length ve Content-Length/Transfer-Encoding çakışmaları reddediliyor.
+- Upstream'e yeniden çerçevelemeden önce yinelenen Content-Length, Content-Length/Transfer-Encoding çakışmaları ve boş/geçersiz `Connection` tokenları reddediliyor.
 - Response kuralı etkin ve upstream yanıtı kodlanmışsa block kipinde içerik incelemeden geçirilmez; monitor kipinde atlanan tarama kaydedilir.
 - SSE yanıtlarında ham frame yanında `data:` alanlarından EventSource'un ürettiği birleştirilmiş event verisi de kayıt sınırı içinde taranır.
 - CONNECT tüneli, TRACE/TRACK yöntemleri ve origin’in WAF denetlediği hedefi değiştirebilecek method/path override başlıkları varsayılan olarak engellenir; monitor kipinde olay kaydedilir.
