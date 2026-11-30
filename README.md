@@ -112,7 +112,9 @@ devam eder. Bir istek ve yanıtı aynı kural sürümüyle değerlendirilir.
   loopback ve kısaltılmış private IPv4 gösterimlerini de tanır. URL
   userinfo içeren private hedefler, sondaki noktalı localhost/metadata adları
   ve private IPv4'e eşlenmiş IPv6 adresleri de kapsanır. Varsayılan SQL
-  enjeksiyonu kuralları path, query ve gövdede çalışır.
+  enjeksiyonu kuralları path, query ve gövdede çalışır. XSS kuralları HTML
+  numeric/named karakter referanslarını tarama kopyasında çözüp gizlenen
+  `javascript:` şemalarını da tarar.
   `multipart/*` parçaları iki iç içe MIME seviyesi ve toplam 128 parça sınırıyla
   taranır. Quoted-printable parçalar çözülür; ZIP üyeleri ve `application/zip`
   gövdeleri bellek/açılma sınırlarıyla incelenir. Akış gövdesinde Content-Type

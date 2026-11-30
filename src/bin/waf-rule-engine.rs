@@ -414,6 +414,17 @@ impl RuleEngine {
                 "rule snapshot changed during inspection",
             ));
         }
+        if matches!(phase, Phase::ResponseHeaders) {
+            let headers = request.headers()?;
+            let scope = Scope::decoded(&current.categories, &self.exclusions, "", &request.uri);
+            let status = u16::try_from(request.status)
+                .ok()
+                .filter(|status| (100..=599).contains(status))
+                .ok_or_else(|| Status::invalid_argument("invalid response status"))?;
+            return Ok(Decision::from_rule(
+                current.rules.response_headers(status, &headers, &scope),
+            ));
+        }
         if matches!(phase, Phase::Response) {
             let headers = request.headers()?;
             if headers.get_all(header::CONTENT_TYPE).iter().count() > 1 {
@@ -763,6 +774,7 @@ enum Phase {
     Request,
     Body,
     Response,
+    ResponseHeaders,
 }
 
 #[derive(Serialize)]
@@ -816,15 +828,16 @@ struct RuleStatus {
     persistent_version: u64,
 }
 
-const INSPECTIONS: [(&str, Phase); 3] = [
+const INSPECTIONS: [(&str, Phase); 4] = [
     ("rules.inspect", Phase::Request),
     ("rules.inspect-body", Phase::Body),
     ("rules.inspect-response", Phase::Response),
+    ("rules.inspect-response-headers", Phase::ResponseHeaders),
 ];
 
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
-    let mut manifest = Manifest::new("rule-engine", "1.1.0");
+    let mut manifest = Manifest::new("rule-engine", "1.2.0");
     manifest.capabilities = INSPECTIONS
         .iter()
         .map(|(method, _)| *method)
@@ -841,7 +854,7 @@ async fn main() -> std::process::ExitCode {
         "module": "rule-engine",
         "name": "Security Rule Engine",
         "description": "L7 inspection engine evaluating request and response rules",
-        "provides": ["rules.inspect", "rules.inspect-body", "rules.inspect-response", "rules.settings", "rules.status", "rules.categories", "rules.runtime", "rules.reload"],
+        "provides": ["rules.inspect", "rules.inspect-body", "rules.inspect-response", "rules.inspect-response-headers", "rules.settings", "rules.status", "rules.categories", "rules.runtime", "rules.reload"],
         "dependencies": [],
         "emits": ["request.blocked", "security.event"],
         "consumers": ["proxy"],
@@ -874,6 +887,7 @@ async fn main() -> std::process::ExitCode {
                     "max_inspect_bytes": engine.max_inspect_bytes,
                     "max_request_body_match_bytes": snapshot.rules.max_request_body_match_bytes(),
                     "max_response_body_match_bytes": snapshot.rules.max_response_body_match_bytes(),
+                    "has_response_header_rules": snapshot.rules.has_response_header_targets(),
                     "rules_version": snapshot.version,
                 }))
             }

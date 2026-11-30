@@ -506,6 +506,8 @@ struct RuleSettings {
     max_response_body_match_bytes: Option<usize>,
     #[serde(default)]
     rules_version: Option<u64>,
+    #[serde(default)]
+    has_response_header_rules: bool,
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -1088,7 +1090,7 @@ impl Clients {
 
     pub async fn rule_scan_settings(
         &self,
-    ) -> Result<(Option<usize>, Option<usize>, Option<u64>), Status> {
+    ) -> Result<(Option<usize>, Option<usize>, Option<u64>, bool), Status> {
         let settings: RuleSettings = timed_call(
             "rule-engine",
             &self.rules,
@@ -1101,7 +1103,36 @@ impl Clients {
             settings.max_request_body_match_bytes,
             settings.max_response_body_match_bytes,
             settings.rules_version,
+            settings.has_response_header_rules,
         ))
+    }
+
+    pub async fn inspect_response_headers(
+        &self,
+        site: &str,
+        client_ip: IpAddr,
+        method: &str,
+        uri: &Uri,
+        status: StatusCode,
+        headers: &HeaderMap,
+        rules_version: Option<u64>,
+    ) -> Result<Decision, Status> {
+        let inspection = Inspection::response(site, client_ip, method, uri, rules_version);
+        let mut input = serde_json::to_value(inspection)
+            .map_err(|_| Status::internal("invalid rule payload"))?;
+        input["header"] = serde_json::to_value(encode_headers(headers, |_| true))
+            .map_err(|_| Status::internal("invalid response headers"))?;
+        input["status"] = json!(status.as_u16());
+        input["uri"] = json!(percent_decode_str(uri.path()).decode_utf8_lossy());
+        input["body"] = json!("");
+        timed_call(
+            "rule-engine",
+            &self.rules,
+            "rules.inspect-response-headers",
+            &input,
+            self.timeout,
+        )
+        .await
     }
 
     pub async fn ready(&self, mode: crate::config::Mode) -> bool {

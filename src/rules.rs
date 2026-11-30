@@ -3,6 +3,7 @@ use std::{
     error::Error,
     fmt, fs, io,
     path::{Path, PathBuf},
+    sync::LazyLock,
 };
 
 use http::{HeaderMap, Method, Uri};
@@ -2654,6 +2655,24 @@ impl RuleSet {
         if let Some(body) = &body {
             inputs.push((Target::Body, decode(body)));
         }
+        let scan_xss = self.requests.iter().any(|rule| {
+            rule.category == "xss"
+                && inputs
+                    .iter()
+                    .any(|(target, _)| rule.targets(*target) && scope.permits(rule, Some(*target)))
+        });
+        let xss_inputs = if scan_xss {
+            inputs
+                .iter()
+                .flat_map(|(target, value)| {
+                    xss_entity_targets(value)
+                        .into_iter()
+                        .map(|value| (*target, value))
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         let mut url_inputs = Vec::new();
         url_inputs.extend(raw_url_inputs);
         for (target, value) in &inputs {
@@ -2691,6 +2710,12 @@ impl RuleSet {
                         && rule.matches_nonempty(value)
                 });
                 matches_input
+                    || (rule.category == "xss"
+                        && xss_inputs.iter().any(|(target, value)| {
+                            rule.targets(*target)
+                                && scope.permits(rule, Some(*target))
+                                && rule.matches_nonempty(value)
+                        }))
                     || (rule.category == "ssrf"
                         && url_inputs.iter().any(|(target, value)| {
                             rule.targets(*target)
@@ -2793,6 +2818,15 @@ impl RuleSet {
     pub fn request_body(&self, body: &[u8], media: &str, scope: &Scope<'_>) -> Option<&Rule> {
         let text = inspectable_text(body, media);
         let decoded = decode(&text);
+        let xss_inputs = if self.requests.iter().any(|rule| {
+            rule.category == "xss"
+                && rule.targets(Target::Body)
+                && scope.permits(rule, Some(Target::Body))
+        }) {
+            xss_entity_targets(&decoded)
+        } else {
+            Vec::new()
+        };
         let mut url_inputs = ssrf_url_targets(&text);
         url_inputs.extend(ssrf_url_targets(&decoded));
         self.requests
@@ -2801,6 +2835,8 @@ impl RuleSet {
                 rule.targets(Target::Body)
                     && scope.permits(rule, Some(Target::Body))
                     && (rule.matches_nonempty(&decoded)
+                        || (rule.category == "xss"
+                            && xss_inputs.iter().any(|input| rule.matches_nonempty(input)))
                         || (rule.category == "ssrf"
                             && url_inputs.iter().any(|url| rule.matches_nonempty(url))))
             })
@@ -2834,6 +2870,12 @@ impl RuleSet {
                 && rule.response_targets(Target::Headers)
                 && scope.permits(rule, Some(Target::Headers))
         })
+    }
+
+    pub fn has_response_header_targets(&self) -> bool {
+        self.responses
+            .iter()
+            .any(|rule| rule.response_targets(Target::Headers))
     }
 
     pub fn response_headers(
@@ -3116,6 +3158,123 @@ pub fn decode(input: &str) -> String {
     percent_decode(once.replace('+', " ").as_bytes())
         .decode_utf8_lossy()
         .into_owned()
+}
+
+fn xss_entity_targets(input: &str) -> Vec<String> {
+    let mut targets = Vec::new();
+    if let Some(decoded) = decode_xss_html_entities(input) {
+        targets.push(decoded);
+    }
+    let decoded_targets = targets.clone();
+    for target in decoded_targets {
+        let compact = target
+            .chars()
+            .filter(|character| !matches!(character, '\t' | '\r' | '\n'))
+            .collect::<String>();
+        if compact != target && !targets.contains(&compact) {
+            targets.push(compact);
+        }
+    }
+    targets
+}
+
+fn decode_xss_html_entities(input: &str) -> Option<String> {
+    static NAMED: LazyLock<HashMap<&'static [u8], &'static str>> = LazyLock::new(|| {
+        html_escape::NAMED_ENTITIES
+            .iter()
+            .copied()
+            .collect::<HashMap<_, _>>()
+    });
+    static MAX_NAME_BYTES: LazyLock<usize> = LazyLock::new(|| {
+        NAMED
+            .keys()
+            .map(|name| name.len())
+            .max()
+            .unwrap_or_default()
+    });
+
+    let bytes = input.as_bytes();
+    let mut output = String::with_capacity(input.len());
+    let mut copied = 0;
+    let mut cursor = 0;
+    let mut changed = false;
+    while let Some(relative) = bytes[cursor..].iter().position(|byte| *byte == b'&') {
+        let start = cursor + relative;
+        let (end, value) = if let Some((end, character)) = xss_numeric_entity(bytes, start) {
+            (end, character.to_string())
+        } else {
+            let mut name_end = start + 1;
+            while name_end < bytes.len()
+                && name_end - (start + 1) < *MAX_NAME_BYTES
+                && bytes[name_end].is_ascii_alphanumeric()
+            {
+                name_end += 1;
+            }
+            let entity = (start + 2..=name_end)
+                .rev()
+                .find_map(|end| NAMED.get(&bytes[start + 1..end]).map(|value| (end, *value)));
+            let Some((mut end, value)) = entity else {
+                cursor = start + 1;
+                continue;
+            };
+            if bytes.get(end) == Some(&b';') {
+                end += 1;
+            } else if bytes
+                .get(end)
+                .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'=')
+            {
+                cursor = start + 1;
+                continue;
+            }
+            (end, value.to_owned())
+        };
+        output.push_str(&input[copied..start]);
+        output.push_str(&value);
+        cursor = end;
+        copied = end;
+        changed = true;
+    }
+    if changed {
+        output.push_str(&input[copied..]);
+        Some(output)
+    } else {
+        None
+    }
+}
+
+fn xss_numeric_entity(bytes: &[u8], start: usize) -> Option<(usize, char)> {
+    if bytes.get(start..start + 2) != Some(b"&#") {
+        return None;
+    }
+    let mut digits = start + 2;
+    let radix = if matches!(bytes.get(digits), Some(b'x' | b'X')) {
+        digits += 1;
+        16
+    } else {
+        10
+    };
+    let digit_start = digits;
+    while bytes.get(digits).is_some_and(|byte| match radix {
+        16 => byte.is_ascii_hexdigit(),
+        _ => byte.is_ascii_digit(),
+    }) {
+        digits += 1;
+    }
+    if digits == digit_start {
+        return None;
+    }
+    let value = u32::from_str_radix(
+        std::str::from_utf8(&bytes[digit_start..digits]).ok()?,
+        radix,
+    )
+    .ok()?;
+    let character = char::from_u32(value)?;
+    let end = if bytes.get(digits) == Some(&b';') {
+        digits + 1
+    } else {
+        digits
+    };
+    Some((end, character))
 }
 
 fn ssrf_url_targets(input: &str) -> Vec<String> {

@@ -741,7 +741,7 @@ pub async fn handle(
     let mut allowed_ip = modules.is_none() && contains(&state.allow, client_ip);
     let modular_inspection =
         modules.map(|_| Inspection::new(&site.site.name, client_ip, &request, &target_uri));
-    let mut module_rule_settings: Option<(Option<usize>, Option<usize>, Option<u64>)> = None;
+    let mut module_rule_settings: Option<(Option<usize>, Option<usize>, Option<u64>, bool)> = None;
     if let (Some(clients), Some(inspection)) = (modules, modular_inspection.as_ref()) {
         let filter = clients.filter(inspection).await;
         let allowlisted = matches!(
@@ -1409,7 +1409,7 @@ pub async fn handle(
         if let Some(clients) = modules {
             let stream_threshold = limit.min(clients.sample_bytes) as u64;
             if content_length.is_none_or(|length| length > stream_threshold) {
-                let (width, _, version) = module_rule_settings.unwrap_or_default();
+                let (width, _, version, _) = module_rule_settings.unwrap_or_default();
                 let overlap =
                     crate::body_inspect::MAX_REQUEST_BODY_OVERLAP.min(clients.sample_bytes / 2);
                 version.is_none()
@@ -1637,7 +1637,7 @@ pub async fn handle(
     }
     let mut body_inspection = modular_inspection.clone();
     if let Some(inspection) = body_inspection.as_mut() {
-        inspection.set_rules_version(module_rule_settings.and_then(|(_, _, version)| version));
+        inspection.set_rules_version(module_rule_settings.and_then(|(_, _, version, _)| version));
     }
     let mut observed = false;
     let inspect = body_inspection.as_ref();
@@ -2337,15 +2337,42 @@ pub async fn handle(
 
     let status = response.status();
     let mut headers = response.headers().clone();
-    if status != StatusCode::SWITCHING_PROTOCOLS
-        && modules.is_none()
-        && !state.paths.skip_response(target_uri.path())
-        && rules.has_response_header_rules(status.as_u16(), &scope)
-        && let Some(rule) = rules.response_headers(status.as_u16(), &headers, &scope)
-        && let Some(blocked_response) = Detection::Rule(rule).apply(&audit, state.mode, true).await
-    {
-        crate::proxy_metrics::block("rule-engine");
-        return blocked_response;
+    if status != StatusCode::SWITCHING_PROTOCOLS && !state.paths.skip_response(target_uri.path()) {
+        if let Some(clients) = modules {
+            if module_rule_settings.is_some_and(|(_, _, _, enabled)| enabled) {
+                let result = clients
+                    .inspect_response_headers(
+                        &site.site.name,
+                        client_ip,
+                        method.as_str(),
+                        &target_uri,
+                        status,
+                        &headers,
+                        module_rule_settings.and_then(|(_, _, version, _)| version),
+                    )
+                    .await;
+                if let Some(blocked_response) = module_gate(
+                    clients,
+                    &audit,
+                    "rule-engine",
+                    state.mode,
+                    result,
+                    true,
+                    false,
+                )
+                .await
+                {
+                    return blocked_response;
+                }
+            }
+        } else if rules.has_response_header_rules(status.as_u16(), &scope)
+            && let Some(rule) = rules.response_headers(status.as_u16(), &headers, &scope)
+            && let Some(blocked_response) =
+                Detection::Rule(rule).apply(&audit, state.mode, true).await
+        {
+            crate::proxy_metrics::block("rule-engine");
+            return blocked_response;
+        }
     }
     if status == StatusCode::SWITCHING_PROTOCOLS {
         let Some(handshake) = handshake.filter(|handshake| handshake.accepts(&headers)) else {
@@ -2539,7 +2566,7 @@ pub async fn handle(
         && stream_kind.is_some();
     let response_carry_bytes = if inspect_stream_response {
         let (width, unknown_version) = if modules.is_some() {
-            let (_, width, version) = module_rule_settings.unwrap_or_default();
+            let (_, width, version, _) = module_rule_settings.unwrap_or_default();
             (width, version.is_none())
         } else {
             (
@@ -2633,7 +2660,7 @@ pub async fn handle(
                             tonic::Status::failed_precondition("missing inspection context"),
                         );
                     };
-                    let (_, response_width, version) = module_rule_settings.unwrap_or_default();
+                    let (_, response_width, version, _) = module_rule_settings.unwrap_or_default();
                     response_inspection.set_rules_version(version);
                     if prefix.len() > clients.sample_bytes {
                         let window = clients.sample_bytes.max(4097);
@@ -2716,7 +2743,7 @@ pub async fn handle(
                 challenge: state.challenge.clone(),
                 database: state.events.database.clone(),
                 modules: state.modules.clone(),
-                rules_version: module_rule_settings.and_then(|(_, _, version)| version),
+                rules_version: module_rule_settings.and_then(|(_, _, version, _)| version),
             };
             let upstream_stream = timeout_response_chunks(upstream_stream, response_body_timeout);
             let scanned = inspect_response_records(upstream_stream, scanner);
