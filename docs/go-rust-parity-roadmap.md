@@ -55,6 +55,7 @@
 ## Çalışma notları
 
 - Commitler tek davranış değişikliği veya tek dar metadata düzeltmesi etrafında tutuluyor.
+- Unix event log’u `0600` izinle açılıyor ve önceden var olan dosyanın izinleri de sıkılaştırılıyor; kayıtlar istemci IP’si, yol ve User-Agent içerebildiğinden yerel kullanıcıların okuması engelleniyor.
 - Reputation ban cache’i 100.000 etkin IP ile sınırlı; tüm PostgreSQL yazma yolları replikalar arası advisory transaction lock altında kapasiteyi denetliyor. Eski veritabanı kapasiteyi aşarsa aktif listenin bir bölümüyle başlamak yerine servis başlangıcı başarısız oluyor; süresi dolan kayıtlar yenileme/yazım başına en çok 1.000 satır temizleniyor. Canlı PostgreSQL concurrency ve kapasite sınırı doğrulaması açık.
 - Modüler proxy’de yerel IP-share monitor eşleşmeleri de artık istek başına audit kaydına yazılıyor; block ve monitor kararlarının görünürlüğü çalışma kipleri arasında tutarlı.
 - Challenge clearance doğrulamasında yinelenen `Origin` ve `Sec-Fetch-Site` başlıkları belirsiz kabul edilip reddediliyor.

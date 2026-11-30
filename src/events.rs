@@ -209,9 +209,15 @@ impl Store {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o644);
+                options.mode(0o600);
             }
             let file = options.open(path).await?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                    .await?;
+            }
             let (tx, rx) = mpsc::channel(LOG_QUEUE);
             let stop = CancellationToken::new();
             let task = tokio::spawn(write_log(
