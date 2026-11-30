@@ -209,6 +209,10 @@ süreleri dolmadan tahliye etmesi ilgili kovayı sıfırlar.
 `rate_limit.profiles` sıralıdır. İlk eşleşen profil kendi kotasını uygular.
 `path` bir regex’tir. `methods`, `header` ve `navigation_only` isteğe
 bağlı ek koşullardır. Hiçbir profil eşleşmezse varsayılan profil kullanılır.
+`navigation_only`, istemci tarafından değiştirilebilen `Accept` ve
+`Sec-Fetch-Dest` başlıklarına göre sınıflandırma yapar; güvenlik sınırı değildir.
+Belirli bir yolu korumak için bu koşulları kullanmayan bir yol/metot profili
+tanımlayın.
 Eşleşmemiş GET/HEAD istekleri `skip_paths` ile seçilirse, varsayılanın dört
 katı hız ve burst sağlayan yerel statik kotaya girer.
 
