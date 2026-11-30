@@ -1575,12 +1575,12 @@ impl Challenge {
     }
 
     fn sign(&self, raw: &str) -> String {
+        format!("{}.{}", GO_RAW_URL.encode(raw), self.signature(raw))
+    }
+
+    fn signature(&self, raw: &str) -> String {
         let signature = hmac::sign(&self.key, raw.as_bytes());
-        format!(
-            "{}.{}",
-            GO_RAW_URL.encode(raw),
-            GO_RAW_URL.encode(signature.as_ref())
-        )
+        GO_RAW_URL.encode(signature.as_ref())
     }
 
     fn decode(&self, token: &str) -> Option<String> {
@@ -1593,7 +1593,7 @@ impl Challenge {
             )
             .ok()?;
         let body = String::from_utf8(body).ok()?;
-        let expected = self.sign(&body);
+        let expected = self.signature(&body);
         use subtle::ConstantTimeEq;
         bool::from(expected.as_bytes().ct_eq(signature.as_bytes())).then_some(body)
     }
