@@ -60,7 +60,14 @@ jobs:
                   "rate_limit:\n  redis:\n",
                   "rate_limit:\n  requests_per_second: 1000\n  burst: 1000\n  profiles:\n    - name: replica-smoke\n      path: ^/replica-limit$\n      methods: [GET]\n      requests_per_second: 0.01\n      burst: 1\n      ban_seconds: 1\n  redis:\n",
               ),
-              ("postgres:\n", "reputation:\n  enabled: true\n\npostgres:\n"),
+              (
+                  "postgres:\n",
+                  "reputation:\n  enabled: true\n\ncrawler:\n  enabled: true\n  verify_dns: true\n  dns_timeout: {secs: 0, nanos: 500000000}\n  refresh_ranges: false\n\npostgres:\n",
+              ),
+              (
+                  'trusted_proxies: ["172.30.0.254/32"]',
+                  'trusted_proxies: ["172.30.0.254/32", "127.0.0.1/32"]',
+              ),
               (
                   "limits:\n  max_connections: 2048\n",
                   "limits:\n  max_connections: 2048\n  max_concurrent_requests: 16\n",
@@ -72,6 +79,12 @@ jobs:
               config = config.replace(original, replacement, 1)
           path.write_text(config)
           PY
+          cat > deploy/dns-test.yaml <<'YAML'
+          services:
+            waf:
+              dns:
+                - 192.0.2.1
+          YAML
           python - <<'PY' &
           from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
           from time import sleep
@@ -90,8 +103,9 @@ jobs:
           ThreadingHTTPServer(("0.0.0.0", 3000), Handler).serve_forever()
           PY
           upstream_pid=$!
-          compose=(--project-name waf-ci --env-file deploy/.env -f deploy/compose.yaml)
-          trap 'kill "$upstream_pid" 2>/dev/null || true; docker compose "${compose[@]}" down --volumes --remove-orphans; rm -f deploy/.env deploy/waf.yml' EXIT
+          compose=(--project-name waf-ci --env-file deploy/.env -f deploy/compose.yaml -f deploy/dns-test.yaml)
+          trap 'kill "$upstream_pid" 2>/dev/null || true; docker compose "${compose[@]}" down --volumes --remove-orphans; rm -f deploy/.env deploy/waf.yml deploy/dns-test.yaml' EXIT
+          docker compose "${compose[@]}" config > /dev/null
           upstream_ready=false
           for attempt in {1..30}; do
             if curl --fail --silent http://127.0.0.1:3000/ >/dev/null; then
@@ -133,6 +147,16 @@ jobs:
           for replica in "${replicas[@]}"; do
             docker exec "$replica" curl --fail --silent --show-error \
               -H 'Host: example.test' http://127.0.0.1:8080/__waf/ready
+          done
+          for replica in "${replicas[@]}"; do
+            dns_failure_status=$(docker exec "$replica" curl --silent --show-error \
+              --connect-timeout 2 --max-time 5 --output /dev/null --write-out '%{http_code}' \
+              -H 'Host: example.test' \
+              -H 'User-Agent: Googlebot/2.1 (+http://www.google.com/bot.html)' \
+              -H 'X-Forwarded-For: 198.51.100.123' \
+              http://127.0.0.1:8080/dns-outage)
+            printf 'DNS outage crawler decision: replica=%s status=%s\n' "$replica" "$dns_failure_status"
+            test "$dns_failure_status" = 200
           done
           first_status=$(docker exec "${replicas[0]}" curl --silent --show-error \
             --output /dev/null --write-out '%{http_code}' \
