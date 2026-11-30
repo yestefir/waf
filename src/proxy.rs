@@ -9,7 +9,7 @@ use std::{
 use axum::{
     body::{Body, Bytes, HttpBody, to_bytes},
     extract::{ConnectInfo, State},
-    http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, Version, header},
+    http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, Uri, Version, header},
     response::{IntoResponse, Response},
 };
 use bytes::BytesMut;
@@ -740,6 +740,13 @@ pub async fn handle(
         }
         return blocked(&audit, "limit", "concurrency-limit", response).await;
     };
+    let _request_head_memory = match state
+        .inspection_memory
+        .reserve(request_head_inspection_bytes(&request, &target_uri))
+    {
+        Ok(permit) => permit,
+        Err(()) => return inspection_memory_unavailable(&audit).await,
+    };
     let mut allowed_ip = modules.is_none() && contains(&state.allow, client_ip);
     let modular_inspection =
         modules.map(|_| Inspection::new(&site.site.name, client_ip, &request, &target_uri));
@@ -1048,6 +1055,7 @@ pub async fn handle(
     {
         return response;
     }
+    drop(_request_head_memory);
 
     let crawler_verdict = if !allowed_ip && let Some(clients) = remote_crawler {
         let verdict = match clients
@@ -1913,7 +1921,7 @@ pub async fn handle(
             };
             let decoder_memory = match state
                 .inspection_memory
-                .reserve(encoding.decoder_memory_bytes())
+                .reserve_buffer(encoding.decoder_memory_bytes())
             {
                 Ok(permit) => permit,
                 Err(()) => return inspection_memory_unavailable(&audit).await,
@@ -3225,6 +3233,35 @@ fn body_limit(
         }
     }
     (limit, is_multipart_upload)
+}
+
+fn request_head_inspection_bytes(request: &Request<Body>, target: &Uri) -> usize {
+    let headers = request
+        .headers()
+        .iter()
+        .fold(0usize, |bytes, (name, value)| {
+            bytes
+                .saturating_add(name.as_str().len())
+                .saturating_add(value.as_bytes().len())
+                .saturating_add(4)
+        });
+    let uri_bytes = |uri: &Uri| {
+        uri.scheme_str()
+            .map_or(0, str::len)
+            .saturating_add(
+                uri.authority()
+                    .map_or(0, |authority| authority.as_str().len()),
+            )
+            .saturating_add(
+                uri.path_and_query()
+                    .map_or(0, |path_and_query| path_and_query.as_str().len()),
+            )
+            .saturating_add(8)
+    };
+    headers
+        .saturating_add(uri_bytes(request.uri()).max(uri_bytes(target)))
+        .saturating_add(request.method().as_str().len())
+        .saturating_add(64)
 }
 
 fn is_upload_operation(method: &Method, path: &str) -> bool {
