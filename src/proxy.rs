@@ -840,6 +840,17 @@ pub async fn handle(
             let normalized_scope = (path != target_uri.path()).then(|| {
                 Scope::decoded(&state.categories, &state.exclusions, method.as_str(), &path)
             });
+            let nextjs_scope = normalized_scope.as_ref().unwrap_or(&scope);
+            if path == "/_next/image"
+                && nextjs_scope.permits_check(nextjs::CATEGORY, "nextjs-image-private-target")
+                && nextjs::image_target_dns_denied(
+                    target_uri.query().unwrap_or_default(),
+                    Duration::from_millis(500),
+                )
+                .await
+            {
+                break 'checks Some(Detection::NextJs("nextjs-image-private-target"));
+            }
             if let Some(name) = nextjs::inspect(
                 &target_uri,
                 &path,
@@ -849,7 +860,7 @@ pub async fn handle(
                 site.site
                     .max_action_bytes
                     .unwrap_or(state.limits.max_action_bytes),
-                normalized_scope.as_ref().unwrap_or(&scope),
+                nextjs_scope,
             ) {
                 break 'checks Some(Detection::NextJs(name));
             }

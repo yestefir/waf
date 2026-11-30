@@ -81,8 +81,10 @@ devam eder. Bir istek ve yanıtı aynı kural sürümüyle değerlendirilir.
   desteklenmeyen sıkıştırma kullanan arşivler reddedilir.
 - Next.js denetimi iç middleware başlıklarını, geliştirme uçlarını,
   GET/HEAD gövdelerini, action boyutunu ve görsel uçlarındaki özel ağ
-  hedeflerini kontrol eder. Görsel hedef denetimi URL’deki ana makineye
-  bakar ve DNS sorgusu yapmaz. Bu kontroller `nextjs` kategorisine bağlıdır.
+  hedeflerini kontrol eder. Görsel hedef alan adları 500 ms sınırla çözülür;
+  özel IP döndüren veya çözülemeyen hedefler reddedilir. DNS rebinding riski
+  nedeniyle ağ çıkış kısıtları da kullanılmalıdır. Bu kontroller `nextjs`
+  kategorisine bağlıdır.
 - `paths.shielded` ile seçilen yollar çapraz site isteğini, güvenilmeyen
   Origin/Referer değerlerini ve ikisini de içermeyen POST’u denetler.
   `trusted_domains`, aynı alanın alt alanları arasında referer kabulüne

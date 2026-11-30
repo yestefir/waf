@@ -500,6 +500,19 @@ impl RuleEngine {
             method.as_str(),
             &normalized,
         );
+        if normalized == "/_next/image"
+            && next_scope.permits_check(nextjs::CATEGORY, "nextjs-image-private-target")
+            && nextjs::image_target_dns_denied(
+                uri.query().unwrap_or_default(),
+                std::time::Duration::from_millis(500),
+            )
+            .await
+        {
+            return Ok(Decision::deny(
+                nextjs::CATEGORY,
+                "nextjs-image-private-target",
+            ));
+        }
         if let Some(rule) = nextjs::inspect(
             &uri,
             &normalized,

@@ -1,4 +1,4 @@
-use std::{borrow::Cow, net::IpAddr};
+use std::{borrow::Cow, net::IpAddr, time::Duration};
 
 use http::{HeaderMap, Method, Uri};
 use url::{Host, Url};
@@ -68,6 +68,41 @@ pub fn inspect(
     checks.into_iter().find_map(|(name, matched)| {
         (matched && scope.permits_check(CATEGORY, name)).then_some(name)
     })
+}
+
+pub async fn image_target_dns_denied(query: &str, timeout: Duration) -> bool {
+    if image_target_denied(query) {
+        return true;
+    }
+    let Some((_, raw)) =
+        url::form_urlencoded::parse(query.as_bytes()).find(|(key, _)| key == "url")
+    else {
+        return false;
+    };
+    if raw.is_empty() || (raw.starts_with('/') && !raw.starts_with("//")) {
+        return false;
+    }
+    let Ok(target) = Url::parse(&raw) else {
+        return false;
+    };
+    let Some(Host::Domain(host)) = target.host() else {
+        return false;
+    };
+    let Some(port) = target.port_or_known_default() else {
+        return true;
+    };
+    let resolved = tokio::time::timeout(timeout, tokio::net::lookup_host((host, port))).await;
+    let Ok(Ok(addresses)) = resolved else {
+        return true;
+    };
+    let mut found = false;
+    for address in addresses {
+        found = true;
+        if private_ip(address.ip()) {
+            return true;
+        }
+    }
+    !found
 }
 
 fn has_value(headers: &HeaderMap, key: &str) -> bool {
