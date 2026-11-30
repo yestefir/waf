@@ -530,6 +530,9 @@ impl RuleEngine {
             .filter(|value| !value.is_empty())
             .unwrap_or("text/plain");
         let media = content_type.to_ascii_lowercase();
+        if media.contains("xml") && waf::rules::xml_contains_unsupported_entities(&body) {
+            return Ok(Decision::deny("protocol", "xml-entity-not-supported"));
+        }
         if !body.is_empty() && media.contains("multipart/form-data") {
             let Some(boundary) = body_inspect::multipart_boundary(content_type) else {
                 return Ok(Decision::from_rule(current.rules.request_sample_parts(
@@ -557,8 +560,12 @@ impl RuleEngine {
                 },
             )
             .await;
-            if scan.is_err() && text.is_empty() {
-                text = body;
+            match scan {
+                Err(body_inspect::Failure::UnsafeXml) => {
+                    return Ok(Decision::deny("protocol", "xml-entity-not-supported"));
+                }
+                Err(_) if text.is_empty() => text = body,
+                _ => {}
             }
             return Ok(Decision::from_rule(current.rules.request_sample_parts(
                 &raw_path,

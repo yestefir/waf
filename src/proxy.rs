@@ -1187,7 +1187,7 @@ pub async fn handle(
 
     let inspect_body = inspect_requests
         && body_present
-        && (modules.is_some() || rules.has_request_body_rules(&scope));
+        && (modules.is_some() || rules.has_request_body_rules(&scope) || media.contains("xml"));
     let mut boundary = None;
     let archive_body = matches!(
         media.as_str(),
@@ -1499,6 +1499,11 @@ pub async fn handle(
                     return error(StatusCode::BAD_REQUEST, "could not read request body");
                 }
             };
+        if media.contains("xml") && crate::rules::xml_contains_unsupported_entities(&bytes) {
+            if let Some(response) = Detection::UnsafeXml.apply(&audit, state.mode, false) {
+                return response;
+            }
+        }
         let zip_body =
             archive_body || (boundary.is_none() && body_inspect::is_zip_candidate(&bytes));
         if zip_body && let Err(response) = inspect_archive(bytes.clone()).await {
@@ -1523,8 +1528,14 @@ pub async fn handle(
                 )
                 .await
             };
-            if let Err(failure) = inspection {
-                return inspection_failure(failure);
+            match inspection {
+                Ok(()) => {}
+                Err(body_inspect::Failure::UnsafeXml) => {
+                    if let Some(response) = Detection::UnsafeXml.apply(&audit, state.mode, false) {
+                        return response;
+                    }
+                }
+                Err(failure) => return inspection_failure(failure),
             }
         } else if let (Some(clients), Some(inspection)) = (modules, inspect) {
             let result = if structured && bytes.len() <= clients.sample_bytes {
@@ -1702,6 +1713,9 @@ pub async fn handle(
             Err(_) if body_limit_exceeded.load(std::sync::atomic::Ordering::Acquire) => {
                 Err(blocked(&audit, "limit", "body-too-large", body_too_large()))
             }
+            Err(body_inspect::Failure::UnsafeXml) => Detection::UnsafeXml
+                .apply(&audit, state.mode, false)
+                .map_or(Ok(()), Err),
             Err(body_inspect::Failure::Invalid) => {
                 Err(error(StatusCode::BAD_GATEWAY, "upstream unavailable"))
             }
@@ -2194,6 +2208,9 @@ fn inspection_failure(failure: body_inspect::Failure<Box<Response<Body>>>) -> Re
     match failure {
         body_inspect::Failure::Blocked(response) => *response,
         body_inspect::Failure::Invalid => error(StatusCode::BAD_REQUEST, "invalid request body"),
+        body_inspect::Failure::UnsafeXml => {
+            error(StatusCode::BAD_REQUEST, "unsupported XML entity syntax")
+        }
     }
 }
 
@@ -2889,6 +2906,7 @@ enum Detection<'a> {
     MissingUserAgent,
     UnsupportedMethod,
     RequestTargetOverride,
+    UnsafeXml,
     Rate(Limit<'a>),
 }
 
@@ -2908,6 +2926,7 @@ impl Detection<'_> {
             Self::MissingUserAgent => ("empty-user-agent", "bad_user_agent", "medium"),
             Self::UnsupportedMethod => ("unsupported-http-method", "protocol", "medium"),
             Self::RequestTargetOverride => ("request-target-override", "protocol", "medium"),
+            Self::UnsafeXml => ("xml-entity-not-supported", "protocol", "high"),
             Self::Rate(violation) => (
                 if violation.banned {
                     "rate-limit-ban"
@@ -2959,7 +2978,7 @@ impl Detection<'_> {
                 response
             }
             Self::Rule(_) if response => withheld_response(),
-            Self::Rule(_) | Self::NextJs(_) => {
+            Self::Rule(_) | Self::NextJs(_) | Self::UnsafeXml => {
                 error(StatusCode::FORBIDDEN, "request blocked by waf")
             }
             Self::Shield(violation) => (

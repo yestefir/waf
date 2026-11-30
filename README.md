@@ -60,8 +60,9 @@ devam eder. Bir istek ve yanıtı aynı kural sürümüyle değerlendirilir.
   akışı sürdürür. Trafik limitleri, kapalı rotalar ve başarısız Redis kararları
   iki modda da uygulanır.
 - Sürüm 1 YAML kuralları User-Agent, path, query, başlıklar ve metin
-  gövdelerine uygulanır. JSON dizgileri ve XML karakter başvuruları
-  normalleştirilir. `rules` haritasında bir
+  gövdelerine uygulanır. JSON dizgileri ve XML’in yerleşik/sayısal karakter
+  başvuruları normalleştirilir. DTD ve tanınmayan XML entity’leri block kipinde
+  reddedilir, monitor kipinde olay kaydedilip aktarılır. `rules` haritasında bir
   kategori `false` ile kapatılabilir. `exclusions` yolu regex ile seçer ve
   isteğe bağlı kural, kategori, HTTP metodu ve hedefle kapsamı daraltır.
   Metot veya hedefle daraltılmış istisnalar yanıt sızıntısı kurallarına

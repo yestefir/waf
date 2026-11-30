@@ -2751,8 +2751,105 @@ pub fn inspectable_text<'a>(body: &'a [u8], media: &str) -> std::borrow::Cow<'a,
     String::from_utf8_lossy(body)
 }
 
+pub fn xml_contains_unsupported_entities(body: &[u8]) -> bool {
+    let Some(source) = xml_source(body) else {
+        return true;
+    };
+    let bytes = source.as_bytes();
+    let mut position = 0;
+    while position < bytes.len() {
+        let rest = &bytes[position..];
+        let skipped = if rest.starts_with(b"<!--") {
+            find_xml_terminator(rest, b"-->")
+        } else if rest.starts_with(b"<![CDATA[") {
+            find_xml_terminator(rest, b"]]>")
+        } else if rest.starts_with(b"<?") {
+            find_xml_terminator(rest, b"?>")
+        } else {
+            None
+        };
+        if let Some(length) = skipped {
+            position += length;
+            continue;
+        }
+        if rest.starts_with(b"<!--")
+            || rest.starts_with(b"<![CDATA[")
+            || rest.starts_with(b"<?")
+            || rest.starts_with(b"<!DOCTYPE")
+            || rest.starts_with(b"<!ENTITY")
+            || rest.starts_with(b"<!")
+        {
+            return true;
+        }
+        if rest[0] == b'<' {
+            position += 1;
+            let mut quote = None;
+            let mut closed = false;
+            while position < bytes.len() {
+                let byte = bytes[position];
+                match quote {
+                    Some(mark) if byte == mark => {
+                        quote = None;
+                        position += 1;
+                    }
+                    Some(_) if byte == b'<' => return true,
+                    Some(_) if byte == b'&' => {
+                        let Some(end) = xml_reference_end(bytes, position) else {
+                            return true;
+                        };
+                        position = end;
+                    }
+                    Some(_) => position += 1,
+                    None if byte == b'>' => {
+                        closed = true;
+                        position += 1;
+                        break;
+                    }
+                    None if byte == b'<' || byte == b'&' => return true,
+                    None if matches!(byte, b'\'' | b'"') => {
+                        quote = Some(byte);
+                        position += 1;
+                    }
+                    None => position += 1,
+                }
+            }
+            if !closed || quote.is_some() {
+                return true;
+            }
+            continue;
+        }
+        if rest[0] == b'&' {
+            let Some(end) = xml_reference_end(bytes, position) else {
+                return true;
+            };
+            position = end;
+        } else {
+            let character = source[position..].chars().next().expect("XML text remains");
+            position += character.len_utf8();
+        }
+    }
+    false
+}
+
+fn find_xml_terminator(source: &[u8], marker: &[u8]) -> Option<usize> {
+    memchr::memmem::find(source, marker).map(|at| at + marker.len())
+}
+
+fn xml_reference_end(source: &[u8], start: usize) -> Option<usize> {
+    let end = source[start + 1..]
+        .iter()
+        .position(|byte| *byte == b';')?
+        .checked_add(start + 1)?;
+    if end.saturating_sub(start) > 66 {
+        return None;
+    }
+    let value = std::str::from_utf8(&source[start + 1..end]).ok()?;
+    xml_character_reference(value)?;
+    Some(end + 1)
+}
+
 fn inspectable_xml<'a>(body: &'a [u8]) -> std::borrow::Cow<'a, str> {
-    let source = String::from_utf8_lossy(body);
+    let source = xml_source(body).unwrap_or_else(|| String::from_utf8_lossy(body));
     if !source.contains('&') {
         return source;
     }
@@ -2796,6 +2893,46 @@ fn inspectable_xml<'a>(body: &'a [u8]) -> std::borrow::Cow<'a, str> {
         position += character.len_utf8();
     }
     output.into()
+}
+
+fn xml_source(body: &[u8]) -> Option<std::borrow::Cow<'_, str>> {
+    if body.starts_with(&[0x00, 0x00, 0xFE, 0xFF])
+        || body.starts_with(&[0xFF, 0xFE, 0x00, 0x00])
+        || body.starts_with(&[0x00, 0x00, 0x00, b'<'])
+        || body.starts_with(&[b'<', 0x00, 0x00, 0x00])
+    {
+        return None;
+    }
+    let utf16 = if body.starts_with(&[0xFE, 0xFF]) {
+        Some((2, true))
+    } else if body.starts_with(&[0xFF, 0xFE]) {
+        Some((2, false))
+    } else if body.len() >= 4 && body[0] == 0 && body[2] == 0 {
+        Some((0, true))
+    } else if body.len() >= 4 && body[1] == 0 && body[3] == 0 {
+        Some((0, false))
+    } else {
+        None
+    };
+    if let Some((offset, big_endian)) = utf16 {
+        let bytes = body.get(offset..)?;
+        if bytes.len() % 2 != 0 {
+            return None;
+        }
+        let units = bytes
+            .chunks_exact(2)
+            .map(|pair| {
+                let pair = [pair[0], pair[1]];
+                if big_endian {
+                    u16::from_be_bytes(pair)
+                } else {
+                    u16::from_le_bytes(pair)
+                }
+            })
+            .collect::<Vec<_>>();
+        return String::from_utf16(&units).ok().map(Into::into);
+    }
+    std::str::from_utf8(body).ok().map(Into::into)
 }
 
 fn xml_character_reference(value: &str) -> Option<char> {

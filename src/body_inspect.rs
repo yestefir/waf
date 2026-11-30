@@ -131,6 +131,7 @@ pub fn zip_members(data: &[u8]) -> Result<Vec<Bytes>, ArchiveError> {
 #[derive(Debug)]
 pub enum Failure<E> {
     Invalid,
+    UnsafeXml,
     Blocked(E),
 }
 
@@ -198,6 +199,7 @@ pub async fn inspect_buffered_multipart<
             Ok::<_, ()>(())
         })
         .map_err(|failure| match failure {
+            Failure::UnsafeXml => Failure::UnsafeXml,
             Failure::Invalid | Failure::Blocked(()) => Failure::Invalid,
         })?;
     for window in windows {
@@ -448,6 +450,11 @@ impl TextPart {
         inspect: &mut impl FnMut(&[u8]) -> Result<(), E>,
     ) -> Result<(), Failure<E>> {
         if let Some((structured, media)) = self.structured.take() {
+            if media == "application/xml"
+                && crate::rules::xml_contains_unsupported_entities(&structured)
+            {
+                return Err(Failure::UnsafeXml);
+            }
             let text = crate::rules::inspectable_text(&structured, media);
             inspect(text.as_bytes()).map_err(Failure::Blocked)?;
             return Ok(());
