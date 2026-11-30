@@ -435,7 +435,7 @@ impl Store {
         }
         state.ring.push_back(event.clone());
         if let Some(database) = &self.database {
-            database.enqueue(event.clone());
+            let _ = database.enqueue(event.clone());
         }
         if self
             .log

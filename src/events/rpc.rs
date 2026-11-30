@@ -69,12 +69,12 @@ struct Runtime {
 pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
     let mut manifest = Manifest::new("events", "1.1.0");
     manifest.description = "Security event ring, redacted event log and request statistics".into();
-    manifest.capabilities = vec!["events.store".into()];
+    manifest.capabilities = vec!["events.store".into(), "events.write-stats".into()];
     manifest.subscriptions = vec!["security.event".into()];
     manifest.requirements = Some(json!({
         "module":"events", "name":"Security Event Ring",
         "description":"In-memory ring buffer, redacted JSON event log and live security statistics",
-        "provides":["events.store","events.recent","events.stats"],
+        "provides":["events.store","events.recent","events.stats","events.write-stats"],
         "dependencies":[{"module":"postgres","required":false,"version":"^1.0.0",
             "active_when_missing":true,"fallback_behavior":"in_memory_ring_buffer",
             "capabilities_used":["storage.postgres"],
@@ -110,6 +110,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
             "events.add",
             "events.count-request",
             "events.stats",
+            "events.write.stats",
             "events.recent",
         ] {
             let runtime = runtime.clone();
@@ -143,6 +144,10 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                         }
                         "events.stats" => serde_json::to_value(store.stats())
                             .map_err(|_| Status::internal("event statistics unavailable")),
+                        "events.write.stats" => {
+                            let (log_dropped, log_write_errors) = store.log_stats();
+                            Ok(json!({"log_dropped":log_dropped,"log_write_errors":log_write_errors}))
+                        }
                         "events.recent" => {
                             if !payload_present {
                                 return Err(Status::unknown("unexpected end of JSON input"));

@@ -865,16 +865,23 @@ impl Clients {
         {
             tracing::warn!(code = %error.code(), "event write failed");
         }
-        if let Some(postgres) = &self.postgres
-            && let Err(error) = postgres
+        if let Some(postgres) = &self.postgres {
+            match postgres
                 .call_with_timeout::<_, Value>(
                     "postgres.events.add",
                     json!({"event":event}),
                     self.timeout,
                 )
                 .await
-        {
-            tracing::warn!(code = %error.code(), "PostgreSQL event write failed");
+            {
+                Ok(result) if result["queued"] == false => {
+                    tracing::warn!("PostgreSQL event queue full; event dropped")
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(code = %error.code(), "PostgreSQL event write failed")
+                }
+            }
         }
         if emit
             && let Err(error) = self.host.emit(

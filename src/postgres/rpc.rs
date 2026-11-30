@@ -386,7 +386,7 @@ fn canonical_ip(input: &str) -> Option<String> {
 
 pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
     let mut manifest = Manifest::new("postgres", "1.1.0");
-    manifest.capabilities = vec!["storage.postgres".into()];
+    manifest.capabilities = vec!["storage.postgres".into(), "postgres.write-stats".into()];
     manifest.requirements = Some(json!({"module":"postgres", "name":"PostgreSQL Persistence",
         "description":"Relational database storage, audit log archiving and schema migrations",
         "provides":manifest.capabilities, "dependencies":[],
@@ -438,6 +438,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
         })?;
         for op in [
             "postgres.events.add",
+            "postgres.write.stats",
             "postgres.requests.add",
             "postgres.requests.stats",
             "postgres.events.stats",
@@ -610,9 +611,9 @@ async fn call(
                 .event
                 .ok_or_else(|| Status::unknown("event is required"))?;
             event.normalize_module_time().map_err(Status::unknown)?;
-            db.enqueue(Arc::new(event));
-            Ok(json!({}))
+            Ok(json!({"queued":db.enqueue(Arc::new(event))}))
         }
+        "postgres.write.stats" => Ok(serde_json::to_value(db.write_stats()).map_err(internal)?),
         "postgres.requests.add" => {
             db.count_request();
             Ok(json!({}))
