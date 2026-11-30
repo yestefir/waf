@@ -290,7 +290,8 @@ jobs:
           leaked_response=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
             -H 'Host: example.test' http://127.0.0.1:8080/leak)
           leaked_response_header=$(curl --silent --show-error --include \
-            -H 'Host: example.test' http://127.0.0.1:8080/leak | grep -i '^x-waf-response-blocked:' || true)
+            -H 'Host: example.test' http://127.0.0.1:8080/leak | \
+            grep -i '^x-waf-response-blocked:' | tr -d '\r' || true)
           printf 'Default rules through ingress: benign_get=%s sqli_get=%s benign_json=%s xss_json=%s ssrf_json=%s leaked_response=%s\n' \
             "$benign_request" "$sqli_request" "$benign_body" "$xss_body" "$ssrf_body" "$leaked_response"
           if [[ "$benign_request" != 200 ]]; then
