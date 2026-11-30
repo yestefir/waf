@@ -1386,7 +1386,7 @@ impl Challenge {
             let direct = redis.is_direct();
             let now_ns = OffsetDateTime::now_utc().unix_timestamp_nanos() as u64;
             if direct && now_ns < self.nonce_retry_at.load(Relaxed) {
-                return Ok(());
+                return Err(storage_error());
             }
             let key = format!("{}:nonce:{}", self.prefix, hex(&hash));
             let request = redis.compare_and_swap_for(context, &key, None, "used", REPLAY_TTL);
