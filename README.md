@@ -356,6 +356,12 @@ Otomatik ban, yapılandırılan zaman penceresinde eşiğe ulaşan ve en az
 iki farklı kuralla engellenmiş IP’leri değerlendirir. Kota, limit ve
 reputation engelleri gibi Go’nun hariç tuttuğu olaylar sayılmaz.
 Otomatik ban taraması etkin manuel banları korur.
+Aktif ban kümesi tüm replikalarda toplam 100.000 kayıtla sınırlıdır; dolu
+kapasitede mevcut IP banı güncellenebilir, yeni IP reddedilir. Süresi dolan
+kayıtlar yenileme ve ban yazımı sırasında en çok 1.000’lik gruplarla silinir.
+Veritabanında zaten 100.000’den fazla
+aktif ban varsa servis kısmi listeyle başlamaz ve güvenli biçimde açılmaz;
+operatör veritabanını inceleyip etkin kayıt sayısını sınırın altına indirmelidir.
 
 ### Paylaşılan IP listeleri
 

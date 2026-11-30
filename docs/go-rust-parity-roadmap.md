@@ -49,6 +49,7 @@
 ## Çalışma notları
 
 - Commitler tek davranış değişikliği veya tek dar metadata düzeltmesi etrafında tutuluyor.
+- Reputation ban cache’i 100.000 etkin IP ile sınırlı; tüm PostgreSQL yazma yolları replikalar arası advisory transaction lock altında kapasiteyi denetliyor. Eski veritabanı kapasiteyi aşarsa aktif listenin bir bölümüyle başlamak yerine servis başlangıcı başarısız oluyor; süresi dolan kayıtlar yenileme/yazım başına en çok 1.000 satır temizleniyor. Canlı PostgreSQL concurrency ve kapasite sınırı doğrulaması açık.
 - SDK `Host` normal kontrol akışı (configure/start/stop, event dispatch, readiness ve Serve teardown) Go kaynağıyla statik karşılaştırıldı; bu bölümde somut fark bulunmadı. Runtime client wire ve gerçek subprocess lifecycle doğrulaması açık.
 - Önceki kullanıcı değişiklikleri özellikle `src/ip_share/rpc.rs` dosyasında ayrı tutulmalı ve bu migration commitlerine eklenmemeli.
 - Go regex parser/derleyici sınırları Rust tarafında 1000 nesting ve her regex için 128 MiB olarak uygulanıyor; `skip_paths` her desen için ayrı derleniyor.

@@ -87,6 +87,9 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
 const BATCH_SIZE: usize = 200;
 const FLUSH_ATTEMPTS: usize = 3;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+pub const MAX_ACTIVE_IP_BANS: i64 = 100_000;
+const IP_BAN_CAPACITY_LOCK: i64 = 0x57414642414E;
+const IP_BAN_PURGE_BATCH: i64 = 1_000;
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(10);
 const RETENTION_TIMEOUT: Duration = Duration::from_secs(30);
 const NANOS_PER_MINUTE: i64 = 60_000_000_000;
@@ -248,13 +251,13 @@ pub struct WriteStats {
 
 #[derive(Serialize)]
 pub struct BanRecord {
-    ip: String,
-    reason: String,
-    source: String,
+    pub(crate) ip: String,
+    pub(crate) reason: String,
+    pub(crate) source: String,
     #[serde(with = "::time::serde::rfc3339")]
-    created_at: ::time::OffsetDateTime,
+    pub(crate) created_at: ::time::OffsetDateTime,
     #[serde(default, with = "::time::serde::rfc3339::option")]
-    expires_at: Option<::time::OffsetDateTime>,
+    pub(crate) expires_at: Option<::time::OffsetDateTime>,
 }
 
 #[derive(Serialize)]
@@ -877,10 +880,35 @@ impl Database {
             .collect()
     }
 
+    pub fn is_ban_capacity_error(error: &sqlx::Error) -> bool {
+        matches!(error, sqlx::Error::Protocol(message) if message.to_string().starts_with("active IP ban capacity"))
+    }
+
     pub async fn active_bans(&self) -> Result<Vec<BanRecord>, sqlx::Error> {
         let pool = self.migrated_pool()?;
-        time::timeout(
-            QUERY_TIMEOUT,
+        time::timeout(QUERY_TIMEOUT, async {
+            sqlx::query(
+                "DELETE FROM waf_ip_bans WHERE ip IN (
+                    SELECT ip FROM waf_ip_bans WHERE expires_at <= clock_timestamp()
+                    ORDER BY expires_at LIMIT $1
+                )",
+            )
+                .bind(IP_BAN_PURGE_BATCH)
+                .execute(pool)
+                .await?;
+            let count: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM waf_ip_bans WHERE expires_at IS NULL OR expires_at > clock_timestamp()",
+            )
+            .fetch_one(pool)
+            .await?;
+            if count > MAX_ACTIVE_IP_BANS {
+                return Err(sqlx::Error::Protocol(
+                    format!(
+                        "active IP ban count {count} exceeds capacity {MAX_ACTIVE_IP_BANS}"
+                    )
+                    .into(),
+                ));
+            }
             sqlx::query_as::<
                 _,
                 (
@@ -891,11 +919,12 @@ impl Database {
                     Option<::time::OffsetDateTime>,
                 ),
             >(
-                "SELECT ip, reason, source, created_at, expires_at FROM waf_ip_bans
-             WHERE expires_at IS NULL OR expires_at > now() ORDER BY created_at DESC",
+                "SELECT ip, COALESCE(reason, ''), COALESCE(source, ''), created_at, expires_at FROM waf_ip_bans
+             WHERE expires_at IS NULL OR expires_at > clock_timestamp() ORDER BY created_at DESC",
             )
-            .fetch_all(pool),
-        )
+            .fetch_all(pool)
+            .await
+        })
         .await
         .map_err(|_| sqlx::Error::PoolTimedOut)?
         .map(|rows| {
@@ -924,24 +953,158 @@ impl Database {
         reason: &str,
         source: &str,
         expires_at: Option<::time::OffsetDateTime>,
-    ) -> Result<(), sqlx::Error> {
+    ) -> Result<Option<::time::OffsetDateTime>, sqlx::Error> {
         let pool = self.migrated_pool()?;
-        time::timeout(
-            QUERY_TIMEOUT,
+        time::timeout(QUERY_TIMEOUT, async {
+            let mut tx = pool.begin().await?;
+            sqlx::query("SELECT pg_advisory_xact_lock($1)")
+                .bind(IP_BAN_CAPACITY_LOCK)
+                .execute(&mut *tx)
+                .await?;
             sqlx::query(
+                "DELETE FROM waf_ip_bans WHERE ip IN (
+                    SELECT ip FROM waf_ip_bans WHERE expires_at <= clock_timestamp()
+                    ORDER BY expires_at LIMIT $1
+                )",
+            )
+                .bind(IP_BAN_PURGE_BATCH)
+                .execute(&mut *tx)
+                .await?;
+            let already_active: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM waf_ip_bans WHERE ip = $1 AND (expires_at IS NULL OR expires_at > clock_timestamp()))",
+            )
+            .bind(ip)
+            .fetch_one(&mut *tx)
+            .await?;
+            if !already_active {
+                let count: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM waf_ip_bans WHERE expires_at IS NULL OR expires_at > clock_timestamp()",
+                )
+                .fetch_one(&mut *tx)
+                .await?;
+                if count >= MAX_ACTIVE_IP_BANS {
+                    return Err(sqlx::Error::Protocol(
+                        format!("active IP ban capacity {MAX_ACTIVE_IP_BANS} reached").into(),
+                    ));
+                }
+            }
+            let expires = sqlx::query_scalar::<_, Option<::time::OffsetDateTime>>(
                 "INSERT INTO waf_ip_bans (ip, reason, source, expires_at) VALUES ($1, $2, $3, $4)
              ON CONFLICT (ip) DO UPDATE SET reason = EXCLUDED.reason, source = EXCLUDED.source,
-             expires_at = EXCLUDED.expires_at, created_at = now()",
+             expires_at = EXCLUDED.expires_at, created_at = now()
+             RETURNING expires_at",
             )
             .bind(ip)
             .bind(reason)
             .bind(source)
             .bind(expires_at)
-            .execute(pool),
-        )
+            .fetch_one(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            Ok(expires)
+        })
         .await
         .map_err(|_| sqlx::Error::PoolTimedOut)?
-        .map(|_| ())
+    }
+
+    pub async fn add_ban_for_hours(
+        &self,
+        ip: &str,
+        reason: &str,
+        source: &str,
+        hours: i32,
+    ) -> Result<Option<::time::OffsetDateTime>, sqlx::Error> {
+        let pool = self.migrated_pool()?;
+        let expires_at = time::timeout(
+            QUERY_TIMEOUT,
+            sqlx::query_scalar::<_, Option<::time::OffsetDateTime>>(
+                "SELECT CASE WHEN $1 > 0 THEN clock_timestamp() + make_interval(hours => $1) END",
+            )
+            .bind(hours)
+            .fetch_one(pool),
+        )
+        .await
+        .map_err(|_| sqlx::Error::PoolTimedOut)??;
+        self.add_ban(ip, reason, source, expires_at).await
+    }
+
+    pub async fn add_auto_bans(
+        &self,
+        ips: &[String],
+        reasons: &[String],
+        hours: i32,
+    ) -> Result<Vec<(String, String, Option<::time::OffsetDateTime>)>, sqlx::Error> {
+        if ips.len() != reasons.len() {
+            return Err(sqlx::Error::Protocol("invalid automatic ban batch".into()));
+        }
+        if ips.is_empty() {
+            return Ok(Vec::new());
+        }
+        let pool = self.migrated_pool()?;
+        time::timeout(QUERY_TIMEOUT, async {
+            let mut tx = pool.begin().await?;
+            sqlx::query("SELECT pg_advisory_xact_lock($1)")
+                .bind(IP_BAN_CAPACITY_LOCK)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query(
+                "DELETE FROM waf_ip_bans WHERE ip IN (
+                    SELECT ip FROM waf_ip_bans WHERE expires_at <= clock_timestamp()
+                    ORDER BY expires_at LIMIT $1
+                )",
+            )
+                .bind(IP_BAN_PURGE_BATCH)
+                .execute(&mut *tx)
+                .await?;
+            let count: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM waf_ip_bans WHERE expires_at IS NULL OR expires_at > clock_timestamp()",
+            )
+            .fetch_one(&mut *tx)
+            .await?;
+            let remaining = (MAX_ACTIVE_IP_BANS - count).max(0);
+            let inserted = sqlx::query_as::<
+                _,
+                (String, String, Option<::time::OffsetDateTime>),
+            >(
+                "WITH candidates AS (
+                    SELECT DISTINCT ON (candidate.ip) candidate.ip, candidate.reason
+                    FROM unnest($1::text[], $2::text[]) AS candidate(ip, reason)
+                    ORDER BY candidate.ip
+                 ), active_existing AS (
+                    SELECT c.ip, c.reason FROM candidates c
+                    JOIN waf_ip_bans b ON b.ip = c.ip
+                    WHERE b.expires_at IS NULL OR b.expires_at > clock_timestamp()
+                 ), new_candidates AS (
+                    SELECT c.ip, c.reason FROM candidates c
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM waf_ip_bans b WHERE b.ip = c.ip
+                          AND (b.expires_at IS NULL OR b.expires_at > clock_timestamp())
+                    )
+                    ORDER BY c.ip LIMIT $4
+                 ), selected AS (
+                    SELECT ip, reason FROM active_existing
+                    UNION ALL
+                    SELECT ip, reason FROM new_candidates
+                 )
+                 INSERT INTO waf_ip_bans (ip, reason, source, expires_at)
+                 SELECT ip, reason, 'auto',
+                    CASE WHEN $3 <> 0 THEN clock_timestamp() + make_interval(hours => $3) END
+                 FROM selected
+                 ON CONFLICT (ip) DO UPDATE SET reason = EXCLUDED.reason, source = EXCLUDED.source,
+                    expires_at = EXCLUDED.expires_at, created_at = now()
+                 RETURNING ip, reason, expires_at",
+            )
+            .bind(ips)
+            .bind(reasons)
+            .bind(hours)
+            .bind(remaining)
+            .fetch_all(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            Ok(inserted)
+        })
+        .await
+        .map_err(|_| sqlx::Error::PoolTimedOut)?
     }
 
     pub async fn remove_ban(&self, ip: &str) -> Result<(), sqlx::Error> {

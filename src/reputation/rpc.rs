@@ -376,6 +376,18 @@ impl Service {
         Ok(records.unwrap_or_default())
     }
 
+    async fn refresh_before_new_ban(&self, ip: &str) -> Result<(), Status> {
+        let should_refresh = {
+            let bans = self.bans.lock().await;
+            !bans.bans.contains_key(ip)
+                && bans.bans.len() >= crate::postgres::MAX_ACTIVE_IP_BANS as usize
+        };
+        if should_refresh {
+            self.refresh().await?;
+        }
+        Ok(())
+    }
+
     async fn score(&self, context: &CallContext, ip: &str) -> Result<Score, Status> {
         self.call_for_request(context, "postgres.bans.check", json!({"ip": ip}))
             .await
@@ -435,6 +447,7 @@ impl Service {
         source: &str,
         hours: i64,
     ) -> Result<Option<OffsetDateTime>, Status> {
+        self.refresh_before_new_ban(ip).await?;
         let expiry = (hours != 0).then(|| OffsetDateTime::now_utc() + time::Duration::hours(hours));
         let request = json!({
             "ip": ip, "reason": reason, "source": source, "expires_at": expiry.map(timestamp).transpose()?,
@@ -522,6 +535,10 @@ impl Service {
                 };
                 let expiry = match result {
                     Ok(expiry) => expiry,
+                    Err(status) if status.code() == tonic::Code::ResourceExhausted => {
+                        tracing::warn!("active IP ban capacity reached; automatic bans paused");
+                        break;
+                    }
                     Err(status) => {
                         tracing::warn!(ip = %candidate.ip, %status, "automatic reputation ban write failed");
                         continue;

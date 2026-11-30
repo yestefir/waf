@@ -641,18 +641,25 @@ async fn call(
         }
         "postgres.bans.add" => {
             let ip = ip()?;
-            db.add_ban(
-                &ip,
-                &input.reason,
-                if input.source.is_empty() {
-                    "manual"
-                } else {
-                    &input.source
-                },
-                input.expires_at,
-            )
-            .await
-            .map_err(internal)?;
+            let result = db
+                .add_ban(
+                    &ip,
+                    &input.reason,
+                    if input.source.is_empty() {
+                        "manual"
+                    } else {
+                        &input.source
+                    },
+                    input.expires_at,
+                )
+                .await;
+            match result {
+                Ok(_) => {}
+                Err(error) if Database::is_ban_capacity_error(&error) => {
+                    return Err(Status::resource_exhausted("active IP ban capacity reached"));
+                }
+                Err(error) => return Err(internal(error)),
+            }
             Ok(json!({}))
         }
         "postgres.bans.remove" => {

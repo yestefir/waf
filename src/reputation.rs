@@ -13,13 +13,6 @@ use crate::{config::Reputation, events, postgres::Database};
 pub mod rpc;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
-type BanRow = (
-    String,
-    String,
-    String,
-    OffsetDateTime,
-    Option<OffsetDateTime>,
-);
 type Candidate = (String, i64, i64, Vec<String>);
 
 #[derive(Deserialize, Serialize)]
@@ -131,38 +124,32 @@ impl Store {
     }
 
     pub async fn list(&self) -> Result<Vec<Ban>, sqlx::Error> {
-        let pool = self.database.migrated_pool()?;
-        let rows = bounded(
-            sqlx::query_as::<_, BanRow>(
-                "SELECT ip, COALESCE(reason, ''), COALESCE(source, ''), created_at, expires_at
-             FROM waf_ip_bans WHERE expires_at IS NULL OR expires_at > now()
-             ORDER BY created_at DESC",
-            )
-            .fetch_all(pool),
-        )
-        .await?;
-        Ok(rows
+        Ok(self
+            .database
+            .active_bans()
+            .await?
             .into_iter()
-            .map(|(ip, reason, source, created_at, expires_at)| Ban {
-                ip,
-                reason,
-                source,
-                created_at,
-                expires_at,
+            .map(|record| Ban {
+                ip: record.ip,
+                reason: record.reason,
+                source: record.source,
+                created_at: record.created_at,
+                expires_at: record.expires_at,
             })
             .collect())
     }
 
     pub async fn add(&self, ip: IpAddr, reason: &str, hours: i32) -> Result<(), sqlx::Error> {
         let _write = self.writes.lock().await;
-        let pool = self.database.migrated_pool()?;
-        let expires = bounded(sqlx::query_scalar::<_, Option<OffsetDateTime>>(
-            "INSERT INTO waf_ip_bans (ip, reason, source, expires_at)
-             VALUES ($1, $2, 'manual', CASE WHEN $3 <> 0 THEN now() + make_interval(hours => $3) END)
-             ON CONFLICT (ip) DO UPDATE SET reason = EXCLUDED.reason, source = EXCLUDED.source,
-                 expires_at = EXCLUDED.expires_at, created_at = now()
-             RETURNING expires_at",
-        ).bind(ip.to_string()).bind(reason).bind(hours).fetch_one(pool)).await?;
+        if !self.cached.load().contains_key(&ip)
+            && self.cached.load().len() >= crate::postgres::MAX_ACTIVE_IP_BANS as usize
+        {
+            self.refresh_locked().await?;
+        }
+        let expires = self
+            .database
+            .add_ban_for_hours(&ip.to_string(), reason, "manual", hours)
+            .await?;
         self.cached.rcu(|old| {
             let mut next = (**old).clone();
             next.insert(ip, expires);
@@ -192,14 +179,18 @@ impl Store {
 
     pub async fn refresh(&self) -> Result<(), sqlx::Error> {
         let _write = self.writes.lock().await;
-        let pool = self.database.migrated_pool()?;
-        let rows = bounded(sqlx::query_as::<_, (String, Option<OffsetDateTime>)>(
-            "SELECT ip, expires_at FROM waf_ip_bans WHERE expires_at IS NULL OR expires_at > now()",
-        ).fetch_all(pool)).await?;
-        let bans = rows
-            .into_iter()
-            .filter_map(|(ip, expires)| Some((ip.parse::<IpAddr>().ok()?, expires)))
-            .collect();
+        self.refresh_locked().await
+    }
+
+    async fn refresh_locked(&self) -> Result<(), sqlx::Error> {
+        let mut bans = HashMap::new();
+        for record in self.database.active_bans().await? {
+            let ip = record
+                .ip
+                .parse::<IpAddr>()
+                .map_err(|_| sqlx::Error::Protocol("invalid IP in ban database".into()))?;
+            bans.insert(ip, record.expires_at);
+        }
         self.cached.store(Arc::new(bans));
         let current = self
             .cached
@@ -250,24 +241,19 @@ impl Store {
         if unique.is_empty() {
             return Ok(());
         }
+        if self.cached.load().len().saturating_add(unique.len())
+            > crate::postgres::MAX_ACTIVE_IP_BANS as usize
+        {
+            self.refresh_locked().await?;
+        }
         let (ips, reasons): (Vec<_>, Vec<_>) = unique.into_iter().unzip();
-        let inserted = bounded(
-            sqlx::query_as::<_, (String, String, Option<OffsetDateTime>)>(
-                "INSERT INTO waf_ip_bans (ip, reason, source, expires_at)
-             SELECT candidate.ip, candidate.reason, 'auto',
-                    CASE WHEN $3 <> 0 THEN now() + make_interval(hours => $3) END
-             FROM unnest($1::text[], $2::text[]) AS candidate(ip, reason)
-             ORDER BY candidate.ip
-             ON CONFLICT (ip) DO UPDATE SET reason = EXCLUDED.reason, source = EXCLUDED.source,
-                 expires_at = EXCLUDED.expires_at, created_at = now()
-             RETURNING ip, reason, expires_at",
-            )
-            .bind(ips)
-            .bind(reasons)
-            .bind(self.policy.ban_hours)
-            .fetch_all(pool),
-        )
-        .await?;
+        let inserted = self
+            .database
+            .add_auto_bans(&ips, &reasons, self.policy.ban_hours)
+            .await?;
+        if inserted.len() < ips.len() {
+            tracing::warn!("active IP ban capacity reached; some automatic bans were skipped");
+        }
         let mut next = (**self.cached.load()).clone();
         for (ip, reason, expires) in inserted {
             if let Ok(ip) = ip.parse::<IpAddr>() {

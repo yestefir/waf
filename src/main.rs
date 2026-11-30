@@ -158,7 +158,7 @@ async fn serve(
         .filter(|_| cfg.reputation.enabled)
         .map(|db| Arc::new(reputation::Store::new(db.clone(), cfg.reputation.clone())));
     if let Some(store) = &reputation {
-        let _ = store.refresh().await;
+        store.refresh().await?;
     }
     let (events, mut event_log) = events::Store::open(cfg.log.file.as_deref(), database).await?;
     let events = Arc::new(events);
