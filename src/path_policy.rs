@@ -181,9 +181,10 @@ fn same_site(referer: &str, host: &str, trusted: &[String]) -> bool {
     referer == host
         || matches!(referer.as_str(), "localhost" | "127.0.0.1")
             && matches!(host.as_str(), "localhost" | "127.0.0.1")
-        || trusted
-            .iter()
-            .any(|domain| under_domain(&referer, domain) && under_domain(&host, domain))
+        || trusted.iter().any(|domain| {
+            let domain = crate::config::normalize_host(domain);
+            referer == domain && under_domain(&host, &domain)
+        })
 }
 
 fn under_domain(host: &str, domain: &str) -> bool {
@@ -411,7 +412,7 @@ mod tests {
         ));
         headers.insert(
             header::REFERER,
-            HeaderValue::from_static("https://www.example.org/read"),
+            HeaderValue::from_static("https://example.org/read"),
         );
         assert!(
             policy

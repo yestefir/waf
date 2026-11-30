@@ -999,7 +999,7 @@ impl Clients {
                 self.sample_bytes,
                 crate::body_inspect::MAX_REQUEST_BODY_OVERLAP.min(self.sample_bytes / 2),
             ),
-            SamplePhase::Response(_, _) => {
+            SamplePhase::Response(_, _, _) => {
                 let window = self.sample_bytes.max(4097);
                 (
                     window,
@@ -1017,11 +1017,12 @@ impl Clients {
                     .remove("header");
                 "rules.inspect-body"
             }
-            SamplePhase::Response(status, uri) => {
+            SamplePhase::Response(status, uri, media) => {
                 input
                     .as_object_mut()
                     .expect("inspection object")
                     .remove("header");
+                input["header"] = json!({"Content-Type": [media]});
                 input["status"] = json!(status.as_u16());
                 input["uri"] = json!(percent_decode_str(uri.path()).decode_utf8_lossy());
                 "rules.inspect-response"
@@ -1262,7 +1263,7 @@ impl Clients {
 #[derive(Clone, Copy)]
 pub enum SamplePhase<'a> {
     Body,
-    Response(StatusCode, &'a Uri),
+    Response(StatusCode, &'a Uri, &'a str),
 }
 
 pub struct Admission(Arc<AtomicUsize>);

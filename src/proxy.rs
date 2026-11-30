@@ -1898,6 +1898,7 @@ pub async fn handle(
         && !state.paths.skip_response(target_uri.path())
         && (modules.is_some() || rules.has_response_rules(status.as_u16(), &scope));
     let response_has_body = response.content_length() != Some(0);
+    let response_media = media_type(&headers);
     let encoded_response = response_has_content_encoding(&headers);
     let ambiguous_response_content_type = headers.get_all(header::CONTENT_TYPE).iter().count() > 1;
     if response_inspection_enabled && response_has_body && ambiguous_response_content_type {
@@ -2092,7 +2093,7 @@ pub async fn handle(
                     let result = clients
                         .windows(
                             &response_inspection,
-                            SamplePhase::Response(status, &target_uri),
+                            SamplePhase::Response(status, &target_uri, &response_media),
                             &prefix,
                         )
                         .await;
@@ -2101,9 +2102,13 @@ pub async fn handle(
                     {
                         return response;
                     }
-                } else if let Some(rule) =
-                    rules.response_body(i64::from(status.as_u16()), &prefix, &scope)
-                    && let Some(response) = Detection::Rule(rule).apply(&audit, state.mode, true)
+                } else if let Some(rule) = rules.response_body_media(
+                    i64::from(status.as_u16()),
+                    &prefix,
+                    &response_media,
+                    &scope,
+                ) && let Some(response) =
+                    Detection::Rule(rule).apply(&audit, state.mode, true)
                 {
                     crate::proxy_metrics::block("rule-engine");
                     return response;
@@ -2126,6 +2131,7 @@ pub async fn handle(
             let scanner = ResponseRecordScanner {
                 input: Box::pin(stream::empty::<reqwest::Result<Bytes>>()),
                 kind: stream_kind.expect("stream response kind"),
+                media: response_media,
                 chunk: Bytes::new(),
                 pending: BytesMut::new(),
                 carry: BytesMut::new(),
@@ -2581,6 +2587,7 @@ fn response_record_kind(headers: &HeaderMap) -> Option<ResponseRecordKind> {
 struct ResponseRecordScanner {
     input: Pin<Box<dyn Stream<Item = reqwest::Result<Bytes>> + Send>>,
     kind: ResponseRecordKind,
+    media: String,
     chunk: Bytes,
     pending: BytesMut,
     carry: BytesMut,
@@ -2644,13 +2651,14 @@ impl ResponseRecordScanner {
                 self.uri.path(),
             );
             self.rules
-                .response_body(i64::from(self.status.as_u16()), record, &scope)
+                .response_body_media(i64::from(self.status.as_u16()), record, &self.media, &scope)
                 .or_else(|| {
                     (!self.carry.is_empty())
                         .then(|| {
-                            self.rules.response_body(
+                            self.rules.response_body_media(
                                 i64::from(self.status.as_u16()),
                                 &sample,
+                                &self.media,
                                 &scope,
                             )
                         })
@@ -2686,7 +2694,7 @@ impl ResponseRecordScanner {
             let result = clients
                 .windows(
                     &inspection,
-                    SamplePhase::Response(self.status, &self.uri),
+                    SamplePhase::Response(self.status, &self.uri, &self.media),
                     record,
                 )
                 .await;
@@ -2695,7 +2703,7 @@ impl ResponseRecordScanner {
                     clients
                         .windows(
                             &inspection,
-                            SamplePhase::Response(self.status, &self.uri),
+                            SamplePhase::Response(self.status, &self.uri, &self.media),
                             &sample,
                         )
                         .await

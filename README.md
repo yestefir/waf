@@ -93,13 +93,15 @@ devam eder. Bir istek ve yanıtı aynı kural sürümüyle değerlendirilir.
   kategorisine bağlıdır.
 - `paths.shielded` ile seçilen yollar çapraz site isteğini, güvenilmeyen
   Origin/Referer değerlerini ve ikisini de içermeyen POST’u denetler.
-  `trusted_domains`, aynı alanın alt alanları arasında referer kabulüne
-  izin verir. Tarayıcı clearance gereksinimi challenge aşamasına bağlıdır.
+  `trusted_domains`, yalnız listelenen tam alan adından gelen origin/referer
+  değerini o alanın altındaki korunan hostlarda kabul eder; kardeş alt alanlar
+  güvenilir sayılmaz. Tarayıcı clearance gereksinimi challenge aşamasına bağlıdır.
 - Metin, JSON, XML, JavaScript, CSS ve Next.js RSC yanıtlarının tamamı
   `response_inspection_bytes` sınırı
   içinde kalıyorsa istemciye gönderilmeden önce taranır. Sınırı aşan yanıtlar
   `502` ile reddedilir. Eşleşme, upstream gövde ve başlıkları
-  yerine genel bir 500 yanıtı üretir. `min_status` her kural için korunur.
+  yerine genel bir 500 yanıtı üretir. JSON içindeki kaçışlar kural taraması
+  öncesinde çözümlenir. `min_status` her kural için korunur.
   SSE ve NDJSON akışları kayıt başına sınır içinde kural motorundan geçirilir.
   Eşleşen kayıt block kipinde istemciye gönderilmeden akış kesilir; monitor
   kipinde olay kaydedilip kayıt aktarılır. `response_inspection_bytes` kayıt

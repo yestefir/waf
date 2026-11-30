@@ -2730,7 +2730,17 @@ impl RuleSet {
     }
 
     pub fn response_body(&self, status: i64, body: &[u8], scope: &Scope<'_>) -> Option<&Rule> {
-        let text = String::from_utf8_lossy(body);
+        self.response_body_media(status, body, "text/plain", scope)
+    }
+
+    pub fn response_body_media(
+        &self,
+        status: i64,
+        body: &[u8],
+        media: &str,
+        scope: &Scope<'_>,
+    ) -> Option<&Rule> {
+        let text = inspectable_text(body, media);
         self.responses.iter().find(|rule| {
             (status <= 0 || status >= i64::from(rule.min_status))
                 && scope.permits(rule, None)
@@ -2741,7 +2751,18 @@ impl RuleSet {
 
 pub fn inspectable_text<'a>(body: &'a [u8], media: &str) -> std::borrow::Cow<'a, str> {
     if media.contains("json") {
-        if let Ok(parsed) = json_text_documents(body) {
+        let normalized_json_seq;
+        let json_body = if media.trim() == "application/json-seq" {
+            normalized_json_seq = body
+                .iter()
+                .copied()
+                .filter(|byte| *byte != 0x1e)
+                .collect::<Vec<_>>();
+            normalized_json_seq.as_slice()
+        } else {
+            body
+        };
+        if let Ok(parsed) = json_text_documents(json_body) {
             return parsed.into();
         }
     }

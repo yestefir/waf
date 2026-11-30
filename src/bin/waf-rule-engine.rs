@@ -415,10 +415,25 @@ impl RuleEngine {
             ));
         }
         if matches!(phase, Phase::Response) {
+            let headers = request.headers()?;
+            if headers.get_all(header::CONTENT_TYPE).iter().count() > 1 {
+                return Err(Status::invalid_argument("ambiguous response content type"));
+            }
+            let media = headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("text/plain")
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
             let scope = Scope::decoded(&current.categories, &self.exclusions, "", &request.uri);
             let status = request.status;
             return Ok(Decision::from_rule(
-                current.rules.response_body(status, &body, &scope),
+                current
+                    .rules
+                    .response_body_media(status, &body, &media, &scope),
             ));
         }
         let request_method = if matches!(phase, Phase::Request) {
