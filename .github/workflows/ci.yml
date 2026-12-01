@@ -43,18 +43,12 @@ jobs:
           components: rustfmt
       - run: cargo fmt --all -- --check
       - run: cargo check --locked --bins
-      - name: Verify default rule behavior corpus
-        run: cargo test --locked --lib default_rule_corpus_allows_normal_web_flows_and_blocks_attacks
-      - name: Verify request authority validation
-        run: cargo test --locked --bin waf proxy::authority_tests
-      - name: Verify shared adaptive Redis state
+      - name: Run tests
+        run: cargo test --locked
+      - name: Run Redis tests
         env:
           WAF_TEST_REDIS_URL: redis://127.0.0.1:6379/
-        run: cargo test --locked --bin waf redis_state::tests::adaptive_state_is_shared_bounded_and_evaluates_atomically -- --ignored
-      - name: Verify challenge replay across replicas
-        env:
-          WAF_TEST_REDIS_URL: redis://127.0.0.1:6379/
-        run: cargo test --locked --bin waf challenge::tests::challenge_replay_is_shared_between_instances -- --ignored
+        run: cargo test --locked -- --ignored
 
   container:
     runs-on: ubuntu-latest
