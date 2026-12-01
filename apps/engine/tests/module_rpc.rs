@@ -122,7 +122,10 @@ async fn lifecycle_authentication_and_events_over_loopback() {
         .unwrap()
         .unwrap();
     assert_eq!(event.source, "source");
-    assert_eq!(event.data, json!({"value": 9}));
+    assert_eq!(
+        serde_json::from_str::<Value>(event.data.get()).unwrap(),
+        json!({"value": 9})
+    );
     client.call::<_, Value>("runtime.stop", ()).await.unwrap();
     assert!(
         !client

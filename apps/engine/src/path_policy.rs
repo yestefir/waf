@@ -260,10 +260,8 @@ impl AllowedPaths {
         let Some(patterns) = &self.0 else {
             return true;
         };
-        canonical_path(raw).is_some_and(|path| {
-            let path = go_utf8_lossy(&path);
-            patterns.is_match(path.as_bytes())
-        })
+        canonical_path(raw)
+            .is_some_and(|path| std::str::from_utf8(&path).is_ok() && patterns.is_match(&path))
     }
 }
 

@@ -3,7 +3,10 @@ use std::{fmt::Write, net::IpAddr, time::Duration};
 use base64::{
     Engine,
     alphabet::Alphabet,
-    engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig},
+    engine::{
+        DecodePaddingMode,
+        general_purpose::{GeneralPurpose, GeneralPurposeConfig},
+    },
 };
 use ring::{hkdf, hmac};
 use serde::{Deserialize, Deserializer, Serialize, de::IgnoredAny};
@@ -21,7 +24,8 @@ const GO_RAW_URL: GeneralPurpose = GeneralPurpose::new(
     &URL_SAFE_ALPHABET,
     GeneralPurposeConfig::new()
         .with_encode_padding(false)
-        .with_decode_allow_trailing_bits(true),
+        .with_decode_allow_trailing_bits(true)
+        .with_decode_padding_mode(DecodePaddingMode::RequireNone),
 );
 
 #[derive(Default, Deserialize)]

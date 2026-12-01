@@ -942,6 +942,9 @@ mod tests {
         let state = monitor.state.lock().expect("adaptive site");
         assert_eq!(state.gear, 3);
         assert_eq!(state.window.blocked, 0);
-        assert_eq!(state.reason, "traffic_above_baseline");
+        assert_eq!(
+            state.reason,
+            "traffic 24 req/s is 12.0x the 2 req/s baseline"
+        );
     }
 }
