@@ -114,6 +114,13 @@
     store.set({ status: "success", progress: 100, showSpinner: false, showRetry: false, message: "Doğrulandı! Yönlendiriliyorsunuz…" });
   }
 
+  // The card fades out before the page is reloaded, instead of jumping to it.
+  function leave() {
+    var calm = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (!calm) document.documentElement.classList.add("leaving");
+    setTimeout(function () { location.reload(); }, calm ? 0 : 450);
+  }
+
   function fail(msg, waitSeconds) {
     hasFailed = true;
     var box = RT.el("human-check-box");
@@ -213,9 +220,7 @@
       });
       if (res.ok) {
         succeed();
-        setTimeout(function () {
-          location.reload();
-        }, 350);
+        setTimeout(leave, 400);
       } else {
         var errData = null;
         try { errData = await res.json(); } catch (_) {}
