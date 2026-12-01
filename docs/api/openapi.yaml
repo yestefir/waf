@@ -465,34 +465,56 @@ paths:
   /v1/maintenance:
     get:
       tags: [maintenance]
-      summary: Maintenance state
+      summary: Global and site switches
       operationId: getMaintenance
+      parameters:
+        - name: site
+          in: query
+          description: Return only the switch of this site
+          schema: { type: string }
       responses:
         "200":
-          description: Current state
+          description: The global switch with every site, or one site's switch
           content:
             application/json:
-              schema: { $ref: "#/components/schemas/Maintenance" }
+              schema: { $ref: "#/components/schemas/MaintenanceOverview" }
         "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: Unknown site
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
         "503": { $ref: "#/components/responses/Unavailable" }
   /internal/maintenance:
     put:
       tags: [maintenance]
-      summary: Change maintenance state
+      summary: Change the global switch or the switch of one site
       operationId: setMaintenance
       requestBody:
         required: true
         content:
           application/json:
-            schema: { $ref: "#/components/schemas/Maintenance" }
+            schema:
+              type: object
+              required: [enabled, version]
+              additionalProperties: false
+              properties:
+                site: { type: string, description: Omit for the global switch }
+                enabled: { type: boolean }
+                version: { type: integer, minimum: 1 }
       responses:
         "200":
-          description: New state
+          description: New state of the switch
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Maintenance" }
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: Unknown site
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
         "409":
           description: The version is older than the current one
           content:
@@ -732,4 +754,21 @@ components:
       required: [enabled, version]
       properties:
         enabled: { type: boolean }
-        version: { type: integer, minimum: 1 }
+        version: { type: integer, minimum: 0 }
+    MaintenanceOverview:
+      type: object
+      required: [enabled, version]
+      properties:
+        enabled: { type: boolean }
+        version: { type: integer, minimum: 0 }
+        sites:
+          type: object
+          description: Present when no site was requested
+          additionalProperties:
+            type: object
+            required: [enabled, version, managed, active]
+            properties:
+              enabled: { type: boolean }
+              version: { type: integer, minimum: 0 }
+              managed: { type: boolean }
+              active: { type: boolean }

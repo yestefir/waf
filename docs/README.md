@@ -6,6 +6,7 @@
 |---|---|
 | [Getting started](getting-started.md) | Installation, first configuration, monitor mode |
 | [Configuration reference](configuration.md) | Every setting, default and environment variable |
+| [Multiple sites](multi-site.md) | Host routing, per-site settings, pages and maintenance |
 
 ## Protection
 

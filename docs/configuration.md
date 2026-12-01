@@ -19,7 +19,7 @@ waf waf.yml           # start
 | Key | Default | Description |
 |---|---|---|
 | `sites` | required | [Sites](#sites) to protect; at least one |
-| `mode` | `block` | `block` or `monitor` |
+| `mode` | `block` | `block` or `monitor`; sites can [override it](multi-site.md#observe-a-new-site-first) |
 | `rules_dir` | none | Directory with the [rule files](rules.md) |
 | `allow_empty_rules` | `false` | Allow a site with no active request or response rule |
 | `rule_reload_interval_seconds` | `30` | Rule file reload interval; `0` disables it |
@@ -47,6 +47,7 @@ Other sections: [`limits`](#limits), [`timeouts`](#timeouts),
 | `name` | required | Unique site name used in events and quotas |
 | `listen` | required | Listen address, for example `0.0.0.0:8080`; sites may share one |
 | `upstream` | required | `http` or `https` URL without credentials, query or fragment |
+| `mode` | global `mode` | `block` or `monitor` for this site |
 | `hosts` | `[]` | Host names routed to this site. A site without hosts accepts any host |
 | `allowed_methods` | `GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS` | Extension methods such as `PROPFIND` must be listed. `CONNECT`, `TRACE` and `TRACK` are always refused |
 | `allowed_paths` | unset | Regular expressions; when set, other paths return `404` |
@@ -259,7 +260,9 @@ Requires `WAF_SERVICE_API_KEY` (32 to 1024 bytes).
 | Key | Default | Description |
 |---|---|---|
 | `maintenance.enabled` | `false` | Make [maintenance mode](client-policies.md#maintenance-mode) available |
-| `maintenance.pages_dir` | `pages` | HTML templates; **not shipped with the repository** |
+| `maintenance.pages_dir` | `pages` if it holds an `index.html` | [Page files](multi-site.md#site-pages); missing files come from the built-in page |
+| `maintenance.sites.<site>.pages_dir` | unset | Page files of one site |
+| `maintenance.sites.<site>.enabled` | `true` | `false` keeps the site online during maintenance |
 | `maintenance.redis_url` | empty | Share state between replicas |
 | `maintenance.state_key` | `waf:maintenance:state` | |
 | `maintenance.version_key` | `waf:maintenance:version` | |
@@ -281,14 +284,14 @@ Requires `WAF_CHALLENGE_SECRET` (at least 32 bytes). See
 | Key | Default | Description |
 |---|---|---|
 | `challenge.enabled` | `false` | |
-| `challenge.pages_dir` | `pages/challenge` | The image ships it at `/opt/waf/pages/challenge` |
+| `challenge.pages_dir` | `pages/challenge` if it holds an `index.html` | [Page files](multi-site.md#site-pages); missing files come from the built-in page |
 | `challenge.always_challenge` | `true` | Challenge all eligible `GET` requests |
 | `challenge.mode` | `pow` | `pow` or `interactive` |
 | `challenge.difficulty` | `15` | Leading zero bits, 1 to 20 |
 | `challenge.ttl_seconds` | `86400` | Clearance cookie lifetime |
 | `challenge.trust_seconds` | `1800` | Lifetime of the server-side grant for the address after a proof |
 | `challenge.exempt_paths` | [defaults](challenge.md#exempt-paths) | Replaces the default list |
-| `challenge.sites.<site>` | `{}` | `enabled`, `always_challenge`, `exempt_paths` per site |
+| `challenge.sites.<site>` | `{}` | `enabled`, `always_challenge`, `exempt_paths`, `pages_dir` per site |
 | `challenge.site_overrides_file` | `site-overrides.json` | Runtime overrides when Redis is off |
 | `challenge.allow_local_replay_storage` | `false` | Allow running without Redis (single process only) |
 | `challenge.max_replay_entries` | `100000` | |

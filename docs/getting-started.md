@@ -15,6 +15,8 @@ The setup script reads these `.env` values:
 | Variable | Default | Purpose |
 |---|---|---|
 | `WAF_UPSTREAM_URL` | `http://host.docker.internal:3000` | Application behind the WAF |
+| `WAF_CONFIG` | `./apps/engine/waf.compose.yml` | Configuration file, for example for [several sites](multi-site.md) |
+| `WAF_SITES_DIR` | `./sites` | Directory with [site pages](multi-site.md#site-pages) |
 | `WAF_BIND` | `127.0.0.1` | Host address the WAF port is published on |
 | `WAF_PORT` | `8080` | Published WAF port |
 | `console_enabled` | `true` | Set to `false` and rerun the script to stop the console |
@@ -30,7 +32,8 @@ The upstream must be reachable **from inside the WAF container**.
 `host.docker.internal` points at the Docker host; an application that only
 listens on the host's loopback interface may not be reachable through it.
 
-To change the WAF settings, edit `apps/engine/waf.compose.yml` and restart:
+To change the WAF settings, copy `apps/engine/waf.compose.yml`, point
+`WAF_CONFIG` at your copy and restart:
 
 ```sh
 docker compose --profile console up -d --force-recreate waf console
@@ -39,9 +42,9 @@ docker compose --profile console up -d --force-recreate waf console
 The console shares the WAF's network namespace, so recreate both together. Leave
 out `--profile console` and `console` if the console is disabled.
 
-The Compose setup runs one WAF without PostgreSQL or Redis. Event history is
-kept in memory, and the browser challenge, IP reputation and identity features
-are off. See [Operations](operations.md#storage) to add the databases.
+The Compose setup runs one WAF without PostgreSQL or Redis. Event history and
+maintenance switches are kept in memory, and the browser challenge, IP reputation
+and identity features are off. See [Operations](operations.md#storage) to add the databases.
 
 ### Accepting external traffic
 

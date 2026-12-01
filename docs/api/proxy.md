@@ -6,7 +6,7 @@ What clients of a protected site see.
 
 | Endpoint | Method | Description |
 |---|---|---|
-| `/__waf/health` | any | `{"site":"web","status":"ok"}` |
+| `/__waf/health` | any | `{"site":"web","status":"ok"}`; without `site` for a host no site serves |
 | `/__waf/ready` | `GET` | `ready`, or `503` with the unavailable component |
 | `/__waf/challenge` | `POST` | Proof submission used by the challenge page; `404` when the challenge is off for the site |
 | `/__waf/modules` | `GET` | Module status, only in the modular runtime with `WAF_MODULE_ADMIN_TOKEN` |
@@ -32,7 +32,7 @@ a JSON body of at most 4096 bytes without content encoding and answers
 | `413` | `request body exceeds configured limit` | Body limits |
 | `414` | `request URL exceeds configured limit` | URL limit |
 | `415` | `encoded request bodies are not supported` | Unsupported content encoding |
-| `421` | `unknown host` | No site for the `Host` |
+| `421` | `unknown host` | No site for the `Host` (health and readiness still answer) |
 | `429` | text or JSON, with `Retry-After` | Rate limit |
 | `431` | `request headers exceed configured limit` | Header limit |
 | `500` | `{"error":"response withheld by waf"}` | Response rule matched; `X-WAF-Response-Blocked: 1` |

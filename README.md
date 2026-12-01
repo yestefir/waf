@@ -20,6 +20,7 @@ abuse, and can require a browser challenge before traffic reaches your servers.
 | Abuse control | Rate limit profiles with escalating bans, concurrency and size limits, IP allow and block lists, IP reputation |
 | Client checks | Browser proof-of-work challenge, automation blocking, search crawler verification, optional GeoIP policies |
 | Operations | Block and monitor modes, rule reload, signed management API, Prometheus metrics, PostgreSQL event history, Redis shared state |
+| Multiple sites | Host routing with per-site mode, rules, challenge and maintenance pages and switches |
 | Console | Nuxt management UI for status, events and rules |
 
 ## Quick start
@@ -63,6 +64,7 @@ Ports are bound to loopback by default. Read
 |---|---|
 | [Getting started](docs/getting-started.md) | Installation, first configuration, monitor mode |
 | [Configuration reference](docs/configuration.md) | Every setting, default and environment variable |
+| [Multiple sites](docs/multi-site.md) | Host routing, per-site settings, pages and maintenance |
 | [Traffic inspection](docs/protection.md) | How requests, responses and WebSockets are processed |
 | [Rules](docs/rules.md) | Rule format, categories, exclusions, reload |
 | [Rate limiting](docs/rate-limiting.md) | Profiles, bans, shared quotas |
@@ -79,6 +81,8 @@ Ports are bound to loopback by default. Read
 | [`apps/engine`](apps/engine) | Rust WAF engine, default rules and challenge page |
 | [`apps/console`](apps/console) | Vue and Nuxt management console |
 | [`docs`](docs) | Documentation |
+| [`examples`](examples/multi-site) | Runnable example setups |
+| [`sites`](sites) | Your site pages for the Compose setup |
 | [`scripts`](scripts) | Compose setup scripts |
 
 GitHub Actions workflows live in `.github/`.

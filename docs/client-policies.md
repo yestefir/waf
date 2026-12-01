@@ -89,20 +89,34 @@ your application can trust the client address and its attributes. See
 
 ## Maintenance mode
 
-`maintenance.enabled` makes the mode available; it is **off** until switched on
-through the API.
+`maintenance.enabled` makes the mode available; every switch is **off** until
+changed through the API. There is a global switch and one switch per site; a site
+is in maintenance when either is on.
 
-```sh
+```text
 GET /v1/maintenance
 PUT /internal/maintenance   {"enabled": true, "version": 2}
+PUT /internal/maintenance   {"site": "shop", "enabled": true, "version": 2}
 ```
 
-`version` must be positive; an update with an older version gets `409`. With
-`maintenance.redis_url`, replicas share the state and see changes within about a
-second; `dial_timeout`, `read_timeout` and `write_timeout` in the URL set socket
-timeouts. During a Redis outage the last known state applies; before the first
-state is read the proxy answers `503`. Configure either the built-in maintenance
-setting or the maintenance module.
+`version` must be positive and is tracked per switch; an update with an older
+version gets `409`. Sites listed with `enabled: false` stay online and cannot be
+switched:
+
+```yaml
+maintenance:
+  enabled: true
+  sites:
+    console:
+      enabled: false
+```
+
+With `maintenance.redis_url`, replicas share the switches and see changes within
+about a second, and they survive restarts. Without it they are held in memory and
+**a restart reopens all sites**. `dial_timeout`, `read_timeout` and
+`write_timeout` in the URL set socket timeouts. During a Redis outage the last
+known state applies; before the first state is read the proxy answers `503`.
+Configure either the built-in maintenance setting or the maintenance module.
 
 Login and session routes, static resources and public reads by verified crawlers
 can pass the gate; traffic that passes still goes through the other WAF checks.
@@ -111,14 +125,21 @@ authenticated with `WAF_MAINTENANCE_AUTH_TOKEN` and
 `WAF_MAINTENANCE_PROXY_TOKEN`. Remote endpoints require HTTPS (HTTP only on
 loopback), must answer `200` directly, and redirects are not followed.
 
-API requests receive a JSON `503` containing the maintenance version. HTML
-requests receive pages from `pages_dir`:
+API requests receive a JSON `503` containing the maintenance version. Browser
+page loads receive the maintenance page.
 
-| File | Requirement |
+### Pages
+
+A simple page is built in. A page directory (`maintenance.pages_dir` or
+`maintenance.sites.<site>.pages_dir`, see
+[site pages](multi-site.md#site-pages)) may replace any of:
+
+| File | Use |
 |---|---|
-| `index.html` | Must contain `__LOGIN_CONTENT__` and `__TURNSTILE_SITE_KEY__`; may inline `src/styles.css`, `src/runtime.js`, `src/api.js`, `src/app.js` |
-| `login.html` | Inserted for anonymous visitors |
-| `profile.html` | Inserted for signed-in users; `__AVATAR__`, `__USERNAME__`, `__LOGOUT_PATH__` |
+| `index.html` | The page |
+| `theme.css`, `src/styles.css` | Inlined at `/* __INJECT_STYLE__ */` |
+| `src/runtime.js`, `src/api.js`, `src/app.js` | Inlined at `/* __INJECT_SCRIPT__ */`; all three are needed if the marker is present |
+| `login.html` | Inserted at `__LOGIN_CONTENT__` for anonymous visitors; empty by default |
+| `profile.html` | Inserted instead for signed-in users; `__AVATAR__`, `__USERNAME__`, `__LOGOUT_PATH__` |
 
-> The repository does not ship maintenance pages. The WAF does not start with
-> `maintenance.enabled: true` until you provide them.
+`__TURNSTILE_SITE_KEY__` is replaced when present.

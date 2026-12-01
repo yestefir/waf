@@ -17,7 +17,7 @@ when `tls.enabled`). Every request must be [signed](README.md#authentication).
 |---|---|
 | `400` | Invalid path, parameter or body |
 | `401` | `unauthorized`, `expired signature` or `replayed request` |
-| `404` | `not found` |
+| `404` | `not found` or `unknown maintenance site` |
 | `405` | `method not allowed` |
 | `408` | `request body timeout` |
 | `409` | Stale maintenance version |
@@ -49,7 +49,7 @@ when `tls.enabled`). Every request must be [signed](README.md#authentication).
 | [`GET /v1/challenge/sites`](#challenge) | Per-site challenge state |
 | [`PUT /internal/challenge/sites`](#challenge) | Switch a site |
 | [`GET /v1/defense`](#challenge) | Adaptive defense state |
-| [`GET /v1/maintenance`](#maintenance) | Maintenance state |
+| [`GET /v1/maintenance`](#maintenance) | Global and site switches |
 | [`PUT /internal/maintenance`](#maintenance) | Change maintenance state |
 | [`POST /internal/identity/link`](#identity-link) | Vouch for a user's new address |
 
@@ -434,27 +434,58 @@ Without adaptive difficulty: `{"enabled": false, ..., "sites": []}`.
 
 ## Maintenance
 
-`503 maintenance state unavailable` when maintenance is not configured or its
-state cannot be read.
+`503 maintenance state unavailable` when maintenance is not configured or the
+switch cannot be read. There is a global switch and one per site; a site is in
+maintenance when either is on.
 
-`GET /v1/maintenance`
+### `GET /v1/maintenance`
 
-```json
-{"enabled": false, "version": 0}
-```
-
-`PUT /internal/maintenance`
+The global switch and an overview of the sites:
 
 ```json
-{"enabled": true, "version": 1796114004}
+{
+  "enabled": false,
+  "version": 1796116976,
+  "sites": {
+    "blog": {"enabled": false, "version": 0, "managed": true, "active": false},
+    "console": {"enabled": false, "version": 0, "managed": false, "active": false},
+    "shop": {"enabled": true, "version": 1796116988, "managed": true, "active": true}
+  }
+}
 ```
 
-The response repeats the new state. `version` must be positive. A version lower
-than the current one gets `409 stale maintenance version`. A timestamp is a
-convenient version. Missing fields or `version: 0`:
-`400 enabled ve pozitif version gerekli`.
+| Field | Description |
+|---|---|
+| `enabled`, `version` | The switch |
+| `managed` | `false` for sites excluded in the configuration |
+| `active` | Whether the site's visitors currently get the maintenance response |
 
-> `"enabled": true` takes your sites out of service immediately.
+`GET /v1/maintenance?site=shop` returns only that switch:
+`{"enabled": true, "version": 1796116988}`.
+
+### `PUT /internal/maintenance`
+
+| Field | Required | Description |
+|---|---|---|
+| `site` | no | Site to switch; omit it for the global switch |
+| `enabled` | yes | |
+| `version` | yes | Positive; a timestamp is convenient |
+
+```json
+{"site": "shop", "enabled": true, "version": 1796116988}
+```
+
+The response is the new switch: `{"enabled": true, "version": 1796116988}`.
+Unknown fields are rejected, so a misspelled `site` cannot switch every site.
+
+| Status | Message |
+|---|---|
+| `400` | `enabled ve pozitif version gerekli` (invalid body), `site is excluded from maintenance` |
+| `404` | `unknown maintenance site` |
+| `409` | `stale maintenance version`: older than the current version of that switch |
+
+> `"enabled": true` takes the site, or all managed sites, out of service
+> immediately.
 
 ## Identity link
 

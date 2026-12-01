@@ -101,13 +101,16 @@ Add `maintenance` to `enabled` in `core.yml` and ship
 `modules/maintenance.module.json` with its template. Share state with
 `WAF_REDIS_URL` and identical `state_key` and `version_key`. During a Redis outage
 the last known state is kept; before the first read the proxy returns `503`.
-`pages_dir` defaults to `pages` relative to the module or configuration
-directory, and the module does not start when the HTML files are missing. Enable
-either this module or the built-in maintenance setting.
+`pages_dir` and `sites.<site>.{enabled,pages_dir}` work as in the
+[built-in setting](client-policies.md#maintenance-mode); relative paths start at
+the module directory. The module accepts a switch for any site name, because it
+does not know the proxy's site list. Enable either this module or the built-in
+maintenance setting.
 
 ### challenge and challenge-agear
 
-Enable `challenge` in `core.yml`, set `pages_dir` and `WAF_CHALLENGE_SECRET`.
+Enable `challenge` in `core.yml` and set `WAF_CHALLENGE_SECRET`. The page is built
+in; `pages_dir` and `sites.<site>.pages_dir` [replace it](multi-site.md#site-pages).
 With the Redis module, replicas share nonces, risk, authorized addresses and site
 settings. With `challenge-agear` enabled the challenge module shares decisions
 and observations with it over RPC. The cookie lifetime is `ttl_seconds`. Go and

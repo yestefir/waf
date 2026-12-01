@@ -10,14 +10,12 @@ automation.
 - Redis (`redis.url`) so a proof cannot be reused across replicas. A single
   process may set `allow_local_replay_storage: true` instead; with several
   replicas that setting lets each replica accept the same token once.
-- The page templates. The repository ships them in
-  [`apps/engine/pages/challenge`](../apps/engine/pages/challenge) and the image
-  at `/opt/waf/pages/challenge`.
+
+The challenge page is built in; [change it](#custom-pages) globally or per site.
 
 ```yaml
 challenge:
   enabled: true
-  pages_dir: /opt/waf/pages/challenge
   mode: pow            # or: interactive
   difficulty: 15
   ttl_seconds: 86400
@@ -30,7 +28,7 @@ If a configured Redis is unreachable, proofs are rejected.
 
 ## Enable it in the Compose setup
 
-The default Compose setup has neither Redis nor a challenge secret. To add them:
+The default Compose setup has no Redis, so the challenge is off. To turn it on:
 
 1. Create `compose.override.yaml` next to `compose.yaml`:
 
@@ -43,12 +41,11 @@ The default Compose setup has neither Redis nor a challenge secret. To add them:
 
      waf:
        depends_on: [redis]
-       environment:
-         WAF_CHALLENGE_SECRET: ${WAF_CHALLENGE_SECRET:?set it in .env}
    ```
 
 2. Add `WAF_CHALLENGE_SECRET=<random value of 32 bytes or more>` to `.env`.
-3. Append to `apps/engine/waf.compose.yml`:
+3. Append to `apps/engine/waf.compose.yml`, or to your own
+   [`WAF_CONFIG`](multi-site.md#with-docker-compose) file:
 
    ```yaml
    redis:
@@ -56,7 +53,6 @@ The default Compose setup has neither Redis nor a challenge secret. To add them:
 
    challenge:
      enabled: true
-     pages_dir: /opt/waf/pages/challenge
      sites:
        console:
          enabled: false
@@ -110,8 +106,9 @@ challenge, and the verification endpoint stays reachable regardless of it.
 
 ### Per-site settings
 
-`challenge.sites.<site>` accepts `enabled`, `always_challenge` and
-`exempt_paths`; omitted values come from the global policy. A site list replaces
+`challenge.sites.<site>` accepts `enabled`, `always_challenge`, `exempt_paths`
+and [`pages_dir`](multi-site.md#site-pages); omitted values come from the global
+policy. A site list replaces
 the global one, and `[]` removes all exemptions. The legacy
 `sites[].challenge: true` turns `always_challenge` on when the site setting is
 absent.
@@ -188,9 +185,14 @@ reason and solve time buckets.
 
 ## Custom pages
 
-`pages_dir` must contain `index.html` and `src/runtime.js`, `src/pow.js`,
-`src/app.js` (plus `src/styles.css` when the template includes the style marker).
+A page directory (`challenge.pages_dir` or `challenge.sites.<site>.pages_dir`)
+may contain `index.html`, `src/styles.css`, `theme.css`, `src/runtime.js`,
+`src/pow.js` and `src/app.js`. Files you leave out come from the
+[next level](multi-site.md#site-pages), ending with the built-in page.
+
 The assembled page must stay under 256 KiB and contain `__WAF_TOKEN__`,
 `__WAF_DIFFICULTY__`, `__WAF_MODE__` and `__WAF_TARGET__`; `__WAF_RAY__` and
 `__WAF_RISK__` are optional. Markers for inlining are
-`/* __INJECT_STYLE__ */` and `/* __INJECT_SCRIPT__ */`.
+`/* __INJECT_STYLE__ */` (style sheet and `theme.css`) and
+`/* __INJECT_SCRIPT__ */` (the three scripts). The built-in scripts expect the
+element ids of the built-in `index.html`.

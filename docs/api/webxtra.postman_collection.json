@@ -620,7 +620,7 @@
           }
         },
         {
-          "name": "Maintenance state",
+          "name": "Maintenance overview",
           "event": [
             {
               "listen": "test",
@@ -645,7 +645,42 @@
                 "maintenance"
               ]
             },
-            "description": "Requires maintenance; 503 otherwise."
+            "description": "Global and site switches; 503 when maintenance is off."
+          }
+        },
+        {
+          "name": "Site maintenance switch",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status is 200', () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/v1/maintenance?site={{site}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "maintenance"
+              ],
+              "query": [
+                {
+                  "key": "site",
+                  "value": "{{site}}"
+                }
+              ]
+            },
+            "description": "Switch of one site."
           }
         }
       ]
@@ -854,6 +889,49 @@
             "body": {
               "mode": "raw",
               "raw": "{\"enabled\": false, \"version\": {{maintenance_version}}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "Set site maintenance off",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status is 200', () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/internal/maintenance",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "internal",
+                "maintenance"
+              ]
+            },
+            "description": "Switches one site. Sites excluded in the configuration answer 400.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"site\": \"{{site}}\", \"enabled\": false, \"version\": {{maintenance_version}}}",
               "options": {
                 "raw": {
                   "language": "json"

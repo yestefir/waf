@@ -39,8 +39,10 @@ prioritized by real security impact, measurable evidence and a safe way back.
   automatically ([details](rules.md#rule-versions-with-postgresql)).
 - Browser challenge automation signals are reported by the client and can be
   bypassed ([details](challenge.md#automation-blocking)).
-- Maintenance mode has no bundled page templates
-  ([details](client-policies.md#maintenance-mode)).
+- Rate limit profiles, path settings and exclusions cannot differ per site
+  ([details](multi-site.md#what-can-differ-per-site)).
+- The console cannot switch maintenance or challenge settings; use the
+  management API.
 - Some management API error messages are in Turkish.
 
 ## Current acceptance status

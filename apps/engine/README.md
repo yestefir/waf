@@ -11,8 +11,9 @@ cargo run --locked -- --check waf.yml      # validate settings and rules
 cargo run --locked --release -- waf.yml    # start
 ```
 
-`Dockerfile` builds the container image. It contains the binary, the default
-rules in `/opt/waf/rules` and the challenge page in `/opt/waf/pages/challenge`.
+`Dockerfile` builds the container image. It contains the binary and the default
+rules in `/opt/waf/rules`. The challenge and maintenance pages in `pages/` are
+compiled into the binary and also copied to `/opt/waf/pages`.
 Site-specific topology and service configuration belong to the deployment.
 
 ## Layout
@@ -22,7 +23,7 @@ Site-specific topology and service configuration belong to the deployment.
 | `src/` | Proxy, inspection, policies, management API and module runtime |
 | `src/bin/` | `waf-core` supervisor and standalone modules |
 | `rules/` | Default request, response and User-Agent rules |
-| `pages/challenge/` | Browser challenge page |
+| `pages/` | Built-in challenge and maintenance pages |
 | `modules/`, `config/` | Module manifests and configuration templates |
 | `tests/` | Integration tests and the acceptance Compose setup |
 | `vendor/` | Patched third-party crates under their own licenses |

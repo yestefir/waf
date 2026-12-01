@@ -9,8 +9,7 @@
 | `GET /healthz`, `GET /readyz`, `GET /v1/readyz` | management | Same purpose, **signed requests only** |
 
 Use `/__waf/health` for container liveness and `/__waf/ready` for load balancer
-checks; neither needs credentials. Sites with `hosts` answer only for a matching
-`Host` header (`421` otherwise).
+checks; neither needs credentials, and both answer for any `Host` header.
 
 ## Logs and events
 
@@ -72,7 +71,7 @@ postgres:
 |---|---|
 | Challenge replay protection, site overrides, adaptive state, API nonce protection, crawler quotas | `redis` |
 | Shared rate limit quotas | `rate_limit.redis` |
-| Maintenance state | `maintenance.redis_url` |
+| Maintenance switches | `maintenance.redis_url` |
 
 `checks.redis` in `/v1/readyz` is `disabled` without `redis.url` and `degraded`
 when the connection fails.
@@ -124,6 +123,5 @@ cd apps/engine
 cargo test --locked
 # Tests that need a writable Redis; they use unique namespaces:
 export WAF_TEST_REDIS_URL=redis://127.0.0.1:6379/
-cargo test --locked redis_replicas_share_one_burst -- --ignored
-cargo test --locked --lib redis_state_is_shared_atomic_and_keeps_counter_expiration -- --ignored
+cargo test --locked -- --ignored
 ```
