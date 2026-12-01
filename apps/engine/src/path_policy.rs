@@ -25,7 +25,7 @@ impl Default for InspectionPaths {
     fn default() -> Self {
         Self {
             private: AllowedPaths(Some(
-                RegexSet::new([r"^/api/"]).expect("valid default private path"),
+                RegexSet::new([r"^/v1/"]).expect("valid default private path"),
             )),
             no_inspect: AllowedPaths::default(),
             static_paths: AllowedPaths::patterns([r"^/_next/static/", r"^/favicon\.ico$"]),

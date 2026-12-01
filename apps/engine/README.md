@@ -367,34 +367,34 @@ data_api:
   token: "${WAF_DATA_TOKEN}"
 ```
 
-- `GET /api/rate-limit` profil, backend, fallback, Redis hata sayısı ve
+- `GET /v1/rate-limit` profil, backend, fallback, Redis hata sayısı ve
   aktif ban bilgilerini verir. `active_bans` bu sürecin gördüğü ve süresi
   dolmamış banları içerir. `site` alanı ayrı site kotalarını ayırt eder.
-- `GET /api/events` ve `GET /api/history` en yeni eşleşmeleri verir.
+- `GET /v1/events` ve `GET /v1/history` en yeni eşleşmeleri verir.
   `site`, `category`, `severity`, `ip` ve `ray` ile filtrelenir.
   Sayfalama için `before_id` ve `limit` kullanılır. PostgreSQL kapalıyken
   sorgular süreç belleğindeki son 1000 olayla çalışır.
-- `GET /api/stats` istek ve olay sayaçlarını, kural yükleme durumunu
+- `GET /v1/stats` istek ve olay sayaçlarını, kural yükleme durumunu
   ve hız sınırı özetini verir. `GET /metrics` Prometheus biçiminde
   sayaç ve göstergeleri verir.
-- `GET /api/top-ips` PostgreSQL’de engelleme veya challenge olaylarıyla
+- `GET /v1/top-ips` PostgreSQL’de engelleme veya challenge olaylarıyla
   ilişkili IP’leri listeler. `hours` pencereyi, `limit` sonuç sayısını belirler.
-- `GET /api/rules` kategori ayarlarını verir. `GET /api/rules/status`
+- `GET /v1/rules` kategori ayarlarını verir. `GET /v1/rules/status`
   etkin ve yerel dosyalardaki kural özeti, geçmiş derinliği ve kalıcı
   sürüm bilgisini verir. `site_rules` her site için yüklenmiş ve etkin request
   ile response kurallarının sayısını ayrı gösterir.
-- `GET /api/runtime/status` çalışma modu, etkin kategoriler ve challenge
+- `GET /v1/runtime/status` çalışma modu, etkin kategoriler ve challenge
   ile hız sınırı durumunu döndürür.
 - WAF veya proxy modülünün `metrics_listen` endpointi, koruma aşaması
   metriklerine ek olarak yanıt durum sınıfını, yanıt başlığına kadar geçen
   süreyi, etkin istek/
   bağlantıları, yapılandırılmış sınırları ve eşzamanlılık nedeniyle reddedilen
   istekleri sunar. Varsayılan dinleyici `127.0.0.1:9100` adresindedir.
-- `GET /api/migrations` uygulanan, bekleyen, checksum’ı değişen ve bu
+- `GET /v1/migrations` uygulanan, bekleyen, checksum’ı değişen ve bu
   sürümün tanımadığı PostgreSQL migrasyonlarını gösterir.
 - `GET /readyz` yük dengeleyiciler için token gerektirmeden yalnızca hazır
   durumunu verir; probe sonucu bir saniye cache'lenir. Ayrıntılı kural,
-  PostgreSQL, Redis ve kota bilgisi token isteyen `GET /api/readyz` ucundadır.
+  PostgreSQL, Redis ve kota bilgisi token isteyen `GET /v1/readyz` ucundadır.
 
 `log.file` ayarlandığında olaylar JSONL olarak eklenir. Göreli dosya yolu
 yapılandırma dosyasının dizinine göre çözülür. Olay adreslerindeki sorgu
@@ -441,16 +441,16 @@ tarafından yazılan etkin sürümler Rust tarafından da okunabilir.
 
 Olaylar en çok 200 kayıtlık gruplar halinde veya saniyelik döngüde
 yazılır. Yönetim uçları kaydı veritabanı işlemi tamamlandığında görür.
-Bağlantı kesilirse `/api/events`, `/api/stats` ve `/metrics` 503,
-`/api/history` 500 döner. Kuyruk taşması ve yazma hataları süreklilik
+Bağlantı kesilirse `/v1/events`, `/v1/stats` ve `/metrics` 503,
+`/v1/history` 500 döner. Kuyruk taşması ve yazma hataları süreklilik
 sağlandıktan sonra PostgreSQL sayaçlarından izlenebilir.
 
 ### IP itibarı ve ban yönetimi
 
 `reputation.enabled` PostgreSQL ile birlikte açılır. Token korumalı
-`GET /api/bans` etkin IP banlarını listeler. `POST /api/bans` JSON
+`GET /v1/bans` etkin IP banlarını listeler. `POST /v1/bans` JSON
 gövdesinde `ip`, isteğe bağlı `reason` ve `hours` alır. Sıfır saat kalıcı
-ban oluşturur. `DELETE /api/bans?ip=...` banı kaldırır.
+ban oluşturur. `DELETE /v1/bans?ip=...` banı kaldırır.
 
 İstekler ban önbelleğini kullanır. Aynı replikadaki başarılı yönetim
 yazımları hemen uygulanır. Diğer replikalar
@@ -483,7 +483,7 @@ başarısız olur.
 `monitor` kipinde son liste izleme için kullanılmaya devam eder. Tek yenileme
 64 MiB ve liste başına 500.000 IP ile
 sınırlıdır; delta değişiklikleri tamamlanınca atomik yayımlanır. Kota aşılırsa
-son geçerli liste korunur. Token korumalı `GET /api/ip-share` liste boyutlarını,
+son geçerli liste korunur. Token korumalı `GET /v1/ip-share` liste boyutlarını,
 eşleşmeleri ve son yenileme durumunu verir. Mod açıkken anahtar yoksa WAF
 başlangıçta hata verir; koruma sessizce devre dışı bırakılmaz. `block` kipinde
 hem saldırgan hem güvenilir listelerin ilk eşitlemesi tamamlanmadan proxy
@@ -500,7 +500,7 @@ geçmişi eşiklerini karşılayan IP’leri servise toplu olarak bildirir.
 Bu seçenek PostgreSQL ve `WAF_SERVICE_API_KEY` gerektirir. Aynı proje
 anahtarını kullanan replikalar aynı PostgreSQL veritabanını kullanmalıdır.
 Bir grup gönderilmeden önce veritabanına yazılır. Yanıt kaybolursa
-aynı sıra numarası ve içerikle yeniden gönderilir. `/api/ip-share`
+aynı sıra numarası ve içerikle yeniden gönderilir. `/v1/ip-share`
 gönderim durumunu da gösterir. `offender_weight: 0` geçmişe dayalı
 bildirimleri kapatır. Güvenilir ziyaretçi kanıtı, kalıcı ziyaretçi
 geçmişiyle birlikte ele alınacaktır.
@@ -577,7 +577,7 @@ challenge’ından muafiyet sağlar.
 ### Bakım modu
 
 `maintenance.enabled` açıldığında bakım durumu başlangıçta kapalıdır.
-Yönetim dinleyicisindeki `GET /api/maintenance` veri API tokenını,
+Yönetim dinleyicisindeki `GET /v1/maintenance` veri API tokenını,
 `PUT /internal/maintenance` ise `WAF_CALLBACK_TOKEN` değerini kullanır.
 Güncelleme gövdesi `enabled` ve pozitif `version` içerir. Eski bir
 sürümle gelen güncelleme 409 alır.
@@ -636,7 +636,7 @@ politikadan gelir. `exempt_paths` listesi genel listeyi değiştirir ve
 `[]` muafiyet listesini boşaltır. Eski giriş ayarı `sites[].challenge: true`,
 siteye özel `always_challenge` belirtilmediğinde sürekli challenge açar.
 
-`GET /api/challenge/sites?site=web&site=api` yapılandırılan ayarı, çalışma
+`GET /v1/challenge/sites?site=web&site=api` yapılandırılan ayarı, çalışma
 anındaki değişikliği ve geçerli durumu gösterir. `PUT /internal/challenge/sites`
 callback veya yapılandırılmış challenge yazma tokenıyla `{"site":"web","enabled":false}`
 gibi bir gövde alır. `enabled: null` yapılandırmadaki değere döner. Değişiklikler
@@ -661,7 +661,7 @@ penceresi izlenir. Redis modülü yapılandırılmışsa istek ve engelleme topl
 ve adaptive gear kararı replikalar arasında ortak tutulur; Redis yoksa her
 replika kendi penceresini kullanır. Ortak kipte engellenen farklı istemci sayısı
 da sınırlı bir fingerprint kümesiyle paylaşılır. Trafik sakinleştiğinde seviye
-`cooldown_seconds` aralığıyla bir kademe düşer. `GET /api/defense` geçerli
+`cooldown_seconds` aralığıyla bir kademe düşer. `GET /v1/defense` geçerli
 seviyeyi, proof zorluğunu ve sayaçları gösterir. Ortak pencere Redis kesilirse
 adaptive gear kararı hata verir; istek challenge denetimini tamamlayamadığı için
 upstream'e aktarılmaz.
@@ -848,7 +848,7 @@ Modüler IP itibarı için `modules/reputation.module.json` ve
 `modules/reputation/config.default.yml` dosyalarını dağıt ve `core.yml`
 içinde `reputation` ile `postgres` modüllerini etkinleştir. Proxy ban
 durumunu kural denetiminden önce sorgular. Bu sorgu başarısız olursa
-`503` döndürür. Yerel Data API etkinse `/api/bans` aynı modül üzerinden
+`503` döndürür. Yerel Data API etkinse `/v1/bans` aynı modül üzerinden
 listeleme, ekleme ve kaldırma yapar. Otomatik ban taraması, PostgreSQL’de
 eşik sayısına ulaşan ve en az iki farklı kuralla engellenmiş IP’leri kullanır.
 
@@ -859,4 +859,4 @@ denetiminin ardından paylaşılan saldırgan listesini sorgular. `monitor`
 yalnızca sayacı artırır, `block` 403 yanıtı verir. RPC erişilemezse istek
 devam eder. Modül, PostgreSQL ve reputation servislerinden ban, olay ve
 ziyaretçi verilerini isteğe bağlı alır ve raporları sıralı, kalıcı gruplar
-halinde gönderir. `/api/ip-share` modül durumunu gösterir.
+halinde gönderir. `/v1/ip-share` modül durumunu gösterir.

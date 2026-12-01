@@ -8,6 +8,6 @@ backends: {}
 # routes: null enables the default management API; routes: [] disables API routes.
 # routes:
 #   - method: GET
-#     path: /api/stats
+#     path: /v1/stats
 #     provider: management
 #     scope: data.read

@@ -720,16 +720,16 @@ fn default_routes(provider: &str) -> Vec<Route> {
     .into_iter()
     .map(|path| Route {
         method: "GET".into(),
-        path: format!("/api/{path}"),
+        path: format!("/v1/{path}"),
         provider: provider.into(),
         scope: "data.read".into(),
     })
     .collect();
     routes.extend(
         [
-            ("POST", "/api/bans", "bans.write"),
-            ("DELETE", "/api/bans", "bans.write"),
-            ("GET", "/api/challenge/sites", "data.read"),
+            ("POST", "/v1/bans", "bans.write"),
+            ("DELETE", "/v1/bans", "bans.write"),
+            ("GET", "/v1/challenge/sites", "data.read"),
             ("PUT", "/internal/challenge/sites", "challenge.write"),
             ("PUT", "/internal/maintenance", "maintenance.write"),
             ("POST", "/internal/identity/link", "identity.link"),

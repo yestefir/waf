@@ -1,0 +1,52 @@
+WAF NON-COMMERCIAL LICENSE
+Version 1.0, December 2026
+
+Copyright (c) 2026 Cihqt and contributors
+
+1. Definitions
+
+“Software” means the WAF project code and accompanying documentation to which
+this license file applies. Software supplied by third parties and identified
+as such in the repository remains subject to its own license.
+
+“Commercial Use” means using, modifying, distributing, hosting, or making the
+Software available in connection with a business, commercial product or
+service, or an activity intended to generate revenue or other commercial
+advantage. This includes production use by or for an organization, offering the
+Software as a hosted or managed service, and incorporating it into a product
+or service provided to customers.
+
+2. Permission for non-commercial use
+
+Subject to this license, the copyright holders grant you a worldwide,
+non-exclusive, royalty-free license to use, reproduce, modify, and distribute
+the Software solely for non-commercial purposes. You may distribute
+unmodified or modified copies only under this license and must include this
+license and preserve applicable copyright and attribution notices.
+
+3. Commercial use requires separate permission
+
+This license does not grant permission for Commercial Use. You must obtain
+prior written permission from the copyright holders before any Commercial Use.
+Commercial permission may be subject to separate terms or fees.
+
+4. Restrictions and termination
+
+You may not remove or misrepresent copyright or license notices. Any rights
+granted under this license terminate automatically if you materially breach
+its terms. Upon termination, you must stop using and distributing the Software.
+
+5. No warranty or liability
+
+THE SOFTWARE IS PROVIDED “AS IS”, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO WARRANTIES OF MERCHANTABILITY, FITNESS
+FOR A PARTICULAR PURPOSE, AND NON-INFRINGEMENT. TO THE MAXIMUM EXTENT
+PERMITTED BY LAW, THE COPYRIGHT HOLDERS ARE NOT LIABLE FOR ANY CLAIM, DAMAGES,
+OR OTHER LIABILITY ARISING FROM, OUT OF, OR IN CONNECTION WITH THE SOFTWARE OR
+ITS USE.
+
+6. Other rights
+
+This license does not grant rights to use project names, trademarks, or logos,
+except as needed to identify the origin of an unmodified copy. Third-party
+components are governed by their respective licenses.

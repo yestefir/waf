@@ -182,22 +182,22 @@ pub fn router(cfg: &Config, services: Services) -> Router {
         readiness: Arc::new(tokio::sync::Mutex::new(None)),
     };
     Router::new()
-        .route("/api/rate-limit", get(rate_limit))
-        .route("/api/events", get(list_events))
-        .route("/api/rules", get(rule_categories))
-        .route("/api/rules/status", get(rule_status))
-        .route("/api/runtime/status", get(runtime_status))
-        .route("/api/migrations", get(migrations))
-        .route("/api/history", get(history))
-        .route("/api/top-ips", get(top_ips))
-        .route("/api/ip-share", get(ip_share_status))
-        .route("/api/bans", get(list_bans).post(add_ban).delete(remove_ban))
-        .route("/api/stats", get(stats))
-        .route("/api/maintenance", get(maintenance_state))
-        .route("/api/challenge", get(challenge_status))
-        .route("/api/challenge/sites", get(challenge_sites))
-        .route("/api/defense", get(defense_status))
-        .route("/api/readyz", get(readiness_details))
+        .route("/v1/rate-limit", get(rate_limit))
+        .route("/v1/events", get(list_events))
+        .route("/v1/rules", get(rule_categories))
+        .route("/v1/rules/status", get(rule_status))
+        .route("/v1/runtime/status", get(runtime_status))
+        .route("/v1/migrations", get(migrations))
+        .route("/v1/history", get(history))
+        .route("/v1/top-ips", get(top_ips))
+        .route("/v1/ip-share", get(ip_share_status))
+        .route("/v1/bans", get(list_bans).post(add_ban).delete(remove_ban))
+        .route("/v1/stats", get(stats))
+        .route("/v1/maintenance", get(maintenance_state))
+        .route("/v1/challenge", get(challenge_status))
+        .route("/v1/challenge/sites", get(challenge_sites))
+        .route("/v1/defense", get(defense_status))
+        .route("/v1/readyz", get(readiness_details))
         .route("/metrics", get(metrics))
         .route("/internal/identity/link", post(link_identity))
         .route("/internal/maintenance", put(set_maintenance))
@@ -468,7 +468,7 @@ async fn authorize(State(state): State<AdminState>, request: Request, next: Next
                         .is_some_and(|challenge| challenge.has_write_token()))
         }
         "/internal/maintenance" | "/internal/identity/link" => callback,
-        "/api/bans" if matches!(*request.method(), Method::POST | Method::DELETE) => data,
+        "/v1/bans" if matches!(*request.method(), Method::POST | Method::DELETE) => data,
         _ => data || read,
     };
     if allowed {

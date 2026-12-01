@@ -27,7 +27,7 @@ Eşikler site sahibi tarafından ölçümden önce belirlenir; ölçüm sonrası
 - WAF ingress: `waf_ingress_responses_total`, `waf_ingress_request_duration_seconds`, `waf_ingress_active_requests`, `waf_ingress_active_connections` ve `waf_ingress_request_admission_rejected_total`.
 - Upstream ve edge: 5xx, timeout, bağlantı hatası, gecikme yüzdelikleri ve gerçek kullanıcı işlem başarısı.
 - Güvenlik kararı: kural/kategori bazında block ve monitor sayıları; özellikle canary örneklerindeki beklenmeyen block'lar.
-- Bağımlılıklar: `/readyz`, kimlik doğrulamalı `/api/readyz`, PostgreSQL/Redis sağlık durumu ve DNS/GeoIP hata oranı.
+- Bağımlılıklar: `/readyz`, kimlik doğrulamalı `/v1/readyz`, PostgreSQL/Redis sağlık durumu ve DNS/GeoIP hata oranı.
 
 Metrikler kullanıcı isteğinin son baytına kadar toplam süreyi tek başına kanıtlamaz; uygulama ve edge ölçümleriyle birlikte değerlendirin.
 
@@ -42,7 +42,7 @@ Metrikler kullanıcı isteğinin son baytına kadar toplam süreyi tek başına 
 
 2026-12-01 tarihinde `c2a816d` commit'i yerel Docker 27.5.1 üzerinde dağıtım örneğiyle çalıştırıldı. Geçici image manifest digest'i `sha256:61677a46b147edbbea220f7fe3b193e9cc1eb54292e89d8b7a91c4a3da292979` idi. İki WAF replika, Redis, PostgreSQL ve Nginx sağlıklı başladı; ingress üzerinden normal GET `200` döndü. Alternatif namespace prefix'li XInclude `403`, izinli hostta standart dışı port, URL userinfo ve izin dışı host içeren Next.js görsel hedefleri `403` aldı. Sıradan XML isteği engellenmeden upstream'e ulaştı ve upstream `404` döndürdü. Geçici container'lar, ağ, veri volume'leri ve image kaldırıldı.
 
-`1e59738` readiness değişikliği ayrıca Docker 29.9.2 üzerinde tek WAF, Redis ve PostgreSQL ile gözlendi. `challenge.enabled` ve kimlik doğrulamalı Data API açıkken normal durumda `/api/readyz` `ready=true`, `challenge=ok` ve `rate_limit=ok` döndürdü. Redis durdurulduğunda `ready=false`, `challenge=unavailable`, `rate_limit=unavailable` ve `redis=degraded` oldu; Redis yeniden başlatılınca readiness tekrar hazır duruma geldi. Bu denemede geçici challenge HTML şablonu kullanıldı; container'lar, ağ, volume'ler ve geçici dosyalar temizlendi.
+`1e59738` readiness değişikliği ayrıca Docker 29.9.2 üzerinde tek WAF, Redis ve PostgreSQL ile gözlendi. `challenge.enabled` ve kimlik doğrulamalı Data API açıkken normal durumda `/v1/readyz` `ready=true`, `challenge=ok` ve `rate_limit=ok` döndürdü. Redis durdurulduğunda `ready=false`, `challenge=unavailable`, `rate_limit=unavailable` ve `redis=degraded` oldu; Redis yeniden başlatılınca readiness tekrar hazır duruma geldi. Bu denemede geçici challenge HTML şablonu kullanıldı; container'lar, ağ, volume'ler ve geçici dosyalar temizlendi.
 
 `af97699` için Docker 27.5.1 üzerinde güncel imaj yeniden derlenip geçici upstream, Redis, PostgreSQL, WAF ve Nginx ingress ile çalıştırıldı. HTTP/1.1 `Connection: keep-alive,,close` isteği WAF listener'ından `400` aldı; geçerli GET doğrudan WAF ve Nginx ingress üzerinden `200` aldı. Bozuk başlık ingress'in önünde Nginx tarafından normalleştirildiğinden bu özel kontrol doğrudan WAF listener'ına gönderildi. Test projesinin container, ağ, volume, imaj ve geçici config/env dosyaları temizlendi.
 

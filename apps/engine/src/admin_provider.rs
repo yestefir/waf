@@ -166,24 +166,24 @@ struct Backends {
 
 const ENDPOINTS: &[(&str, &str)] = &[
     ("GET", "/readyz"),
-    ("GET", "/api/stats"),
-    ("GET", "/api/events"),
-    ("GET", "/api/history"),
-    ("GET", "/api/top-ips"),
-    ("GET", "/api/rules"),
-    ("GET", "/api/rules/status"),
-    ("GET", "/api/runtime/status"),
-    ("GET", "/api/bans"),
-    ("POST", "/api/bans"),
-    ("DELETE", "/api/bans"),
-    ("GET", "/api/challenge"),
-    ("GET", "/api/challenge/sites"),
+    ("GET", "/v1/stats"),
+    ("GET", "/v1/events"),
+    ("GET", "/v1/history"),
+    ("GET", "/v1/top-ips"),
+    ("GET", "/v1/rules"),
+    ("GET", "/v1/rules/status"),
+    ("GET", "/v1/runtime/status"),
+    ("GET", "/v1/bans"),
+    ("POST", "/v1/bans"),
+    ("DELETE", "/v1/bans"),
+    ("GET", "/v1/challenge"),
+    ("GET", "/v1/challenge/sites"),
     ("PUT", "/internal/challenge/sites"),
-    ("GET", "/api/rate-limit"),
-    ("GET", "/api/defense"),
-    ("GET", "/api/migrations"),
-    ("GET", "/api/maintenance"),
-    ("GET", "/api/ip-share"),
+    ("GET", "/v1/rate-limit"),
+    ("GET", "/v1/defense"),
+    ("GET", "/v1/migrations"),
+    ("GET", "/v1/maintenance"),
+    ("GET", "/v1/ip-share"),
     ("PUT", "/internal/maintenance"),
     ("POST", "/internal/identity/link"),
     ("GET", "/metrics"),
@@ -419,7 +419,7 @@ async fn dispatch(
                 json!({"status":if ready{"ready"}else{"not_ready"},"ready":ready,"checks":checks,"rules":rules}),
             )
         }
-        ("GET", "/api/stats") => {
+        ("GET", "/v1/stats") => {
             let requests = match optional_call(
                 &context,
                 services.postgres.as_ref(),
@@ -507,7 +507,7 @@ async fn dispatch(
                 },
             );
         }
-        ("GET", "/api/rules") => {
+        ("GET", "/v1/rules") => {
             let Some(client) = services.rules.as_ref() else {
                 return make_response(503, json!({"error":"waf data unavailable"}));
             };
@@ -524,7 +524,7 @@ async fn dispatch(
                 Err(_) => return make_response(503, json!({"error":"waf data unavailable"})),
             }
         }
-        ("GET", "/api/rules/status") => {
+        ("GET", "/v1/rules/status") => {
             let Some(client) = services.rules.as_ref() else {
                 return make_response(503, json!({"error":"waf data unavailable"}));
             };
@@ -541,7 +541,7 @@ async fn dispatch(
                 Err(_) => return make_response(503, json!({"error":"waf data unavailable"})),
             }
         }
-        ("GET", "/api/runtime/status") => {
+        ("GET", "/v1/runtime/status") => {
             let (mode, categories, applied_version) = match services.rules.as_ref() {
                 None => ("block".to_owned(), json!({}), 0),
                 Some(client) => {
@@ -593,7 +593,7 @@ async fn dispatch(
                 json!({"available":true,"persistent":false,"version":0,"updated_at":null,"mode":mode,"challenge_enabled":challenge["enabled"].as_bool().unwrap_or(false),"rate_limit_enabled":rate["enabled"].as_bool().unwrap_or(false),"categories":categories,"applied_version":applied_version}),
             )
         }
-        ("GET", "/api/rate-limit") => {
+        ("GET", "/v1/rate-limit") => {
             let fallback = json!({"enabled":false,"configurable":false,"profiles":[],"skip_paths":[],"backend":"none","fallback":false,"redis_errors":0,"active_bans":[],"ban_scope":"observed_on_this_instance"});
             if let Some(client) = services.rate.as_ref() {
                 if let Ok(value) = client
@@ -610,7 +610,7 @@ async fn dispatch(
             }
             (200, fallback)
         }
-        ("GET", "/api/ip-share") => match services.ip_share.as_ref() {
+        ("GET", "/v1/ip-share") => match services.ip_share.as_ref() {
             Some(client) => match client
                 .call_with_context_timeout::<_, Value>(
                     &context,
@@ -627,7 +627,7 @@ async fn dispatch(
             },
             None => (200, json!({"enabled":false})),
         },
-        ("GET", "/api/bans") => {
+        ("GET", "/v1/bans") => {
             return pass(
                 &context,
                 services.reputation.as_ref(),
@@ -637,7 +637,7 @@ async fn dispatch(
             )
             .await;
         }
-        ("GET", "/api/challenge") => {
+        ("GET", "/v1/challenge") => {
             return pass(
                 &context,
                 services.challenge.as_ref(),
@@ -647,7 +647,7 @@ async fn dispatch(
             )
             .await;
         }
-        ("GET", "/api/maintenance") => {
+        ("GET", "/v1/maintenance") => {
             return pass(
                 &context,
                 services.maintenance.as_ref(),
@@ -657,7 +657,7 @@ async fn dispatch(
             )
             .await;
         }
-        ("GET", "/api/migrations") => match services.postgres.as_ref() {
+        ("GET", "/v1/migrations") => match services.postgres.as_ref() {
             Some(client) => {
                 let status = client
                     .call_with_context_timeout::<_, Box<RawValue>>(
@@ -682,9 +682,9 @@ async fn dispatch(
             }
             None => (200, json!({"enabled":false})),
         },
-        ("GET", "/api/top-ips") | ("GET", "/api/events") | ("GET", "/api/history") => {
+        ("GET", "/v1/top-ips") | ("GET", "/v1/events") | ("GET", "/v1/history") => {
             let (rpc, input) = match url.path() {
-                "/api/top-ips" => {
+                "/v1/top-ips" => {
                     let hours = match query_number(&url, "hours", 24, 1, 8760) {
                         Ok(v) => v,
                         Err(e) => return make_response(400, json!({"error":e})),
@@ -730,14 +730,14 @@ async fn dispatch(
                 .await
             {
                 Ok(data) => data,
-                Err(_) if url.path() == "/api/top-ips" => {
+                Err(_) if url.path() == "/v1/top-ips" => {
                     return make_response(503, json!({"error":"waf data unavailable"}));
                 }
                 Err(_) => return make_response(503, json!({"error":"event history unavailable"})),
             };
             return make_raw_response(200, data);
         }
-        ("POST", "/api/bans") => {
+        ("POST", "/v1/bans") => {
             let Some(client) = services.reputation.as_ref() else {
                 return make_response(503, json!({"error":"reputation kapalı"}));
             };
@@ -793,7 +793,7 @@ async fn dispatch(
             }
             (200, json!({"status":"banned","ip":ip}))
         }
-        ("DELETE", "/api/bans") => {
+        ("DELETE", "/v1/bans") => {
             let Some(client) = services.reputation.as_ref() else {
                 return make_response(503, json!({"error":"reputation kapalı"}));
             };
@@ -822,7 +822,7 @@ async fn dispatch(
             }
             (200, json!({"status":"unbanned","ip":ip}))
         }
-        ("GET", "/api/defense") => match services.gear.as_ref() {
+        ("GET", "/v1/defense") => match services.gear.as_ref() {
             Some(client) => {
                 let state = match client
                     .call_with_context_timeout::<_, Value>(
@@ -1058,7 +1058,7 @@ async fn dispatch(
             }
             return make_text_response(200, body);
         }
-        ("GET", "/api/challenge/sites") => {
+        ("GET", "/v1/challenge/sites") => {
             let sites = url
                 .query_pairs()
                 .filter(|(k, _)| k == "site")
