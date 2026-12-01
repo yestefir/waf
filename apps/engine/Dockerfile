@@ -16,7 +16,7 @@ RUN apt-get update \
 
 COPY --from=build /src/target/release/waf /usr/local/bin/waf
 COPY --from=build /src/rules /opt/waf/rules
-RUN mkdir -p /opt/waf/pages/challenge
+COPY --from=build /src/pages /opt/waf/pages
 
 USER 10001:10001
 EXPOSE 8080

@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Güvenlik Doğrulaması · Webxtra WAF</title>
+<style>
+/* __INJECT_STYLE__ */
+</style>
+</head>
+<body>
+  <div class="card" role="main">
+    <svg class="logo" viewBox="0 0 112 112" fill="none" role="img" aria-label="Webxtra">
+      <path d="M56 5 107 56 56 107 5 56 56 5Z" fill="#142B45"/>
+      <path d="m25 29 12 51 19-29 19 29 12-51" stroke="#F5F8FA" stroke-width="10" stroke-linecap="square" stroke-linejoin="bevel"/>
+      <path d="m48 50 24 29" stroke="#12A895" stroke-width="9" stroke-linecap="square"/>
+      <path d="M72 50 48 79" stroke="#62A5E5" stroke-width="9" stroke-linecap="square"/>
+    </svg>
+
+    <h1 class="card-title">Bağlantınız Kontrol Ediliyor</h1>
+    <p class="card-desc">Site güvenliği için tarayıcınız doğrulanıyor.</p>
+
+    <div class="bar-container" aria-hidden="true"><i id="progress"></i></div>
+    <div class="human-check" id="human-check" hidden>
+      <p class="human-check-title">Devam etmek için aşağıdaki doğrulamayı başlatın</p>
+      <button id="human-check-button" class="human-check-button" type="button">
+        <span class="check-box" id="human-check-box" aria-hidden="true"></span>
+        <span id="human-check-label">Ben bir insanım</span>
+      </button>
+      <p class="human-check-note">Bu kısa kontrol sırasında yalnızca toplulaştırılmış etkileşim sinyalleri incelenir.</p>
+    </div>
+    <div class="status-text" id="status-container" aria-live="polite">
+      <span class="spinner" id="spinner" aria-hidden="true"></span>
+      <span id="status">Doğrulama gerçekleştiriliyor…</span>
+    </div>
+    <button id="retry" type="button" hidden>Tekrar Dene</button>
+    <noscript>Devam etmek için tarayıcınızda JavaScript'i etkinleştirmeniz gerekir.</noscript>
+  </div>
+
+  <div class="foot">
+    <span class="ray">Ray ID: __WAF_RAY__</span>
+  </div>
+
+  <script>
+/* __INJECT_SCRIPT__ */
+  </script>
+</body>
+</html>
