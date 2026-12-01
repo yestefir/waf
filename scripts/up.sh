@@ -60,8 +60,8 @@ waf_port="$(read_value WAF_PORT)"
 [[ -n "$waf_port" ]] || waf_port=8080
 
 [[ "$access_key" =~ ^[A-Za-z0-9_-]{16,128}$ ]] || { echo 'Invalid WAF_ACCESS_KEY format.' >&2; exit 1; }
-[[ "$secret_key" =~ ^[A-Za-z0-9_-]{32,256}$ ]] || { echo 'WAF_SECRET_KEY must be 32-256 URL-safe characters.' >&2; exit 1; }
-[[ "$session_password" =~ ^[A-Za-z0-9_-]{32,256}$ ]] || { echo 'NUXT_SESSION_PASSWORD must be 32-256 URL-safe characters.' >&2; exit 1; }
+{ [[ "$secret_key" =~ ^[A-Za-z0-9_-]+$ ]] && (( ${#secret_key} >= 32 && ${#secret_key} <= 256 )); } || { echo 'WAF_SECRET_KEY must be 32-256 URL-safe characters.' >&2; exit 1; }
+{ [[ "$session_password" =~ ^[A-Za-z0-9_-]+$ ]] && (( ${#session_password} >= 32 && ${#session_password} <= 256 )); } || { echo 'NUXT_SESSION_PASSWORD must be 32-256 URL-safe characters.' >&2; exit 1; }
 [[ "$console_enabled" == true || "$console_enabled" == false ]] || { echo 'CONSOLE_ENABLED must be true or false.' >&2; exit 1; }
 [[ "$console_host" =~ ^[A-Za-z0-9.-]+$ ]] || { echo 'CONSOLE_HOST must be a hostname without a port.' >&2; exit 1; }
 
