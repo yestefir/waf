@@ -24,7 +24,7 @@ The setup script reads these `.env` values:
 | `WAF_ACCESS_KEY` | generated | Management API access key |
 | `WAF_SECRET_KEY` | generated | Management API secret key |
 | `NUXT_SESSION_PASSWORD` | generated | Encrypts the console session cookie |
-| `WEBXTRA_VERSION` | `0.1.0-alpha.1` | Image tag |
+| `WEBXTRA_VERSION` | `0.1.0-alpha.2` | Image tag |
 
 Keep `.env` private. Git ignores it.
 
