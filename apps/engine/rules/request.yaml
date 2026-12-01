@@ -25,7 +25,7 @@ patterns:
     severity: high
     description: Veritabanı gecikme fonksiyonlarıyla zaman tabanlı SQL enjeksiyonu denemesi.
     targets: [path, query, body]
-    pattern: '(?i)\b(sleep|benchmark|pg_sleep)\s*\(|\bwaitfor\s+delay\b'
+    pattern: '(?i)\bsleep\(|\bsleep\s+\(\s*(?:[\d(@+-]|if\s*\(|select\b)|\bpg_sleep\s*\(|\bbenchmark\s*\(\s*\d|\bwaitfor\s+delay\b'
   - name: sqli-error-based-xml
     category: sql_injection
     severity: high
@@ -37,13 +37,13 @@ patterns:
     severity: high
     description: İkinci bir SQL komutunu zincirleyerek sorgu akışını değiştirme denemesi.
     targets: [path, query, body]
-    pattern: '(?i);\s*(select|insert|update|delete|drop|truncate|alter|create)\b'
+    pattern: '(?i);\s*(?:select\s*(?:[*@''"(\d]|(?:distinct|all)\s|top\s+\d|case\s+when\b|[\w.]+\s*(?:,|\(|;|--|#|/\*|from\b))|insert\s+(?:ignore\s+)?into\b|update\s+[\w.`"\[\]]+\s+set\b|delete\s+from\b|(?:drop|alter)\s+(?:temporary\s+)?(?:table|database|schema|view|index|procedure|function|trigger|user|column|role|sequence|event|session|system)\b|truncate\s+(?:table\b|[\w.`"]+\s*(?:;|--|#|$))|create\s+(?:or\s+replace\s+)?(?:(?:temporary|temp)\s+)?(?:table|database|schema|view|index|procedure|function|trigger|user|role|sequence|type|extension)\b)'
   - name: sqli-comment-terminator
     category: sql_injection
     severity: medium
     description: SQL yorum veya komut sonlandırıcısıyla sorgunun kalanını devre dışı bırakma denemesi.
     targets: [path, query, body]
-    pattern: '(?i)(?:\b\w+[''\"]\s*(?:--|#)|['']\s*--)'
+    pattern: '(?i)\b\w+[''"]\s*--|\b\w+''\s*#|\b\w+"(?:#|\s+#\s*$)|''\s*--'
   - name: sqli-information-schema
     category: sql_injection
     severity: high
@@ -89,7 +89,7 @@ patterns:
     category: xss
     severity: high
     description: JavaScript veya VBScript URI şemasıyla istemci kodu çalıştırma denemesi.
-    pattern: '(?i)(javascript|vbscript)\s*:'
+    pattern: '(?i)(?:javascript|vbscript)\s*:(?:\S|\s+(?:[\w$.]{1,64}\s*[(=\[`]|[/''"({\[;!+-]|void\b))'
   - name: xss-dangerous-tag
     category: xss
     severity: high
@@ -201,7 +201,7 @@ patterns:
     category: command_injection
     severity: high
     description: Shell ayırıcılarıyla sistem komutunu mevcut girdiye zincirleme denemesi.
-    pattern: '(?i)(;|\||&&|\$\(|`)\s*[\(\{]?\s*(cat|ls|id|whoami|uname|wget|curl|nc|ncat|bash|sh|zsh|cmd(\.exe)?|powershell|ping|nslookup|rm|del|python[23]?|perl|ruby|node|php|busybox|socat|awk|sed|lua)\b'
+    pattern: '(?i)(?:;|\||&&|\$\(|`)\s*[\(\{]?\s*(?:(?:whoami|uname|wget|curl|nc|ncat|nslookup|busybox|socat)\b|(?:sh|bash|zsh)\b(?:\s*(?:$|[;&)`\n])|\s*[<>]|\$\{?ifs|\s+(?:-{1,2}\w|/[\w.*-]|\.{1,2}/|[~$<>]|https?:|[\w-]+\.[a-z0-9]{1,5}\b))|(?:cat|ls|id|rm|del|ping|awk|sed|cmd(?:\.exe)?|powershell)\b(?:\s*(?:$|[;&)`\n])|\s*[<>]|\$\{?ifs|\s+(?:-{1,2}\w|/[\w.*-]|\.{1,2}/|[~$<>]|https?:|[\w-]+\.[a-z0-9]{1,5}\b)|\s+(?:[''"]|/[a-z]\b|[\w.-]{1,64}\s*(?:$|[;&)`\n])))|(?:python[23]?|perl|ruby|node|php|lua)\b(?:\s*[<>]|\$\{?ifs|\s+(?:-{1,2}\w|/[\w.*-]|\.{1,2}/|[~$<>]|https?:|[\w-]+\.[a-z0-9]{1,5}\b)))'
   - name: cmdi-shell-read
     category: command_injection
     severity: high
@@ -322,7 +322,7 @@ patterns:
     severity: high
     description: Yedek, dump veya geçici arşiv dosyalarını keşfetme denemesi.
     targets: [path]
-    pattern: '(?i)\.(bak|backup|old|orig|save|swp|sql|tar|gz|zip|rar|7z|dump|db)$'
+    pattern: '(?i)\.(?:bak|backup|old|orig|save|swp|dump|db)$|(?:^|/)(?:[^/]*[._-])?(?:backups?|bak|dump|database|db|wwwroot|public_html|htdocs|www|site|source|src|old|config)\d{0,14}(?:[._-][^/]*)?\.(?:sql|tar|tgz|gz|zip|rar|7z|bz2|xz)$'
   - name: recon-admin-probe
     category: reconnaissance
     severity: medium
