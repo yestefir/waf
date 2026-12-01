@@ -36,7 +36,8 @@ patterns:
 | `min_status` | Response rules only: apply when the status is at least this value |
 
 Prefer patterns with a bounded match width, for example `\w{1,64}` instead of
-`\w+`. Unbounded rules force a full-body scan and block streaming responses; see
+`\w+`. Unbounded rules force a full-body scan, and an unbounded response rule
+blocks streaming responses; see
 [Streaming responses](protection.md#streaming-responses).
 
 ## Categories

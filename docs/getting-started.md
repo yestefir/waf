@@ -105,8 +105,6 @@ mode.
 
 Before switching, check these default behaviours against your application:
 
-- Block mode rejects `text/event-stream` and NDJSON responses with the default
-  rules. See [Streaming responses](protection.md#streaming-responses).
 - Responses of inspectable types larger than `limits.response_inspection_bytes`
   (512 KiB) return `502`.
 - Request bodies larger than `limits.max_body_bytes` (1 MiB) return `413`;

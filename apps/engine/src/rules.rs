@@ -4295,6 +4295,55 @@ mod tests {
     }
 
     #[test]
+    fn default_response_rules_have_a_bounded_width_and_still_find_leaks() {
+        let rules = default_rule_set();
+        // Streaming responses are only inspectable in block mode with a known width.
+        let width = rules.max_response_body_match_bytes().expect("bounded");
+        assert!(width <= 8 * 1024, "{width}");
+        let categories = HashMap::new();
+        let scope = Scope::decoded(&categories, &[], "GET", "/");
+        let long = "a".repeat(300);
+        let samples = [
+            "You have an error in your SQL syntax near 'x'".to_owned(),
+            "Traceback (most recent call last):".to_owned(),
+            "at com.example.shop.Cart.add(Cart.java:42)".to_owned(),
+            format!("at Object.<anonymous> (/srv/{long}/app.js:10:15)"),
+            "goroutine 17 [running]:".to_owned(),
+            "System.NullReferenceException: object".to_owned(),
+            "app/models/user.rb:12:in `save'".to_owned(),
+            format!("-----BEGIN RSA PRIVATE KEY-----\\n\\n  MIIE{long}"),
+            format!("-----BEGIN OPENSSH PRIVATE KEY-----\n{long}"),
+            "APP_DB_PASSWORD = supersecretvalue".to_owned(),
+            "AWS_SESSION_TOKEN: FwoGZXIvYXdzEXAMPLE".to_owned(),
+            "AKIAIOSFODNN7EXAMPLE".to_owned(),
+            format!("ghp_{long}"),
+            format!("glpat-{long}"),
+            format!("xoxb-{long}"),
+            format!("sk_live_{long}"),
+        ];
+        for sample in &samples {
+            assert!(
+                rules
+                    .response_body_media(200, sample.as_bytes(), "text/plain", &scope)
+                    .is_some(),
+                "{sample}"
+            );
+        }
+        for benign in [
+            "data: {\"status\":\"look at the docs\"}",
+            "The DB_PASSWORD setting is required.",
+            "sk_live_short",
+        ] {
+            assert!(
+                rules
+                    .response_body_media(200, benign.as_bytes(), "text/plain", &scope)
+                    .is_none(),
+                "{benign}"
+            );
+        }
+    }
+
+    #[test]
     fn narrowed_default_rules_keep_attack_variants_and_allow_ordinary_text() {
         let rules = default_rule_set();
         let categories = HashMap::new();

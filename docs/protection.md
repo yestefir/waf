@@ -137,11 +137,11 @@ oversized record ends the stream before it reaches the client. In monitor mode
 matches are recorded and forwarded.
 
 A stream can start in block mode only if every active response rule has a known
-maximum match width. **The default response rules do not, so with the default
-rules block mode answers every SSE and NDJSON stream with `502`.** Use
-`paths.no_inspect` for streaming routes you trust, or run those routes with
-rules whose width is bounded. `multipart/mixed` streams get `502` in block mode
-and a warning in monitor mode.
+maximum match width. The default response rules do. **A response rule of your own
+with an unbounded repetition (`*`, `+` or `{8,}`) makes block mode answer every
+SSE and NDJSON stream with `502`**; write `{0,64}` or `{8}` instead.
+`paths.no_inspect` exempts streaming routes you trust. `multipart/mixed` streams
+get `502` in block mode and a warning in monitor mode.
 
 ## Inspection memory
 

@@ -13,34 +13,34 @@ patterns:
     severity: high
     description: Yanıtta uygulama stack trace veya çalışma zamanı hata ayrıntısı bulunduğunu gösterir.
     targets: [body, headers]
-    pattern: '(?i)(Traceback \(most recent call last\)|at [\w.$]+\([\w.]+\.(java|kt):\d+\)|at [^\r\n]*\.(js|cjs|mjs|ts|tsx|jsx):\d+:\d+|System\.\w+Exception|goroutine \d+ \[|\.rb:\d+:in `|Fatal error: Uncaught)'
+    pattern: '(?i)(Traceback \(most recent call last\)|at [\w.$]{1,256}\([\w.]{1,128}\.(java|kt):\d{1,10}\)|at [^\r\n]{0,512}\.(js|cjs|mjs|ts|tsx|jsx):\d{1,10}:\d{1,10}|System\.\w{1,128}Exception|goroutine \d{1,20} \[|\.rb:\d{1,10}:in `|Fatal error: Uncaught)'
   - name: leak-dotenv
     category: data_leak
     severity: critical
     description: Yanıtta özel anahtar veya ortam değişkeni sırrı bulunduğunu gösterir.
     targets: [body, headers]
-    pattern: '(?i)(-----BEGIN (RSA |EC )?PRIVATE KEY-----(?:\\[nr]|\s)*[A-Za-z0-9+/]{16,}|\b[A-Z0-9_]*(?:DB_PASSWORD|AWS_SECRET_ACCESS_KEY)\s*=\s*[^\s"''\\]{8,})'
+    pattern: '(?i)(-----BEGIN (RSA |EC )?PRIVATE KEY-----(?:\\[nr]|\s){0,64}[A-Za-z0-9+/]{16}|\b[A-Z0-9_]{0,128}(?:DB_PASSWORD|AWS_SECRET_ACCESS_KEY)\s{0,64}=\s{0,64}[^\s"''\\]{8})'
   - name: leak-private-key-variants
     category: data_leak
     severity: critical
     description: Yanıtta özel anahtar materyali bulunduğunu gösterir.
     targets: [body, headers]
-    pattern: '(?i)-----BEGIN (OPENSSH|DSA|PGP) PRIVATE KEY-----(?:\\[nr]|\s)*[A-Za-z0-9+/]{16,}'
+    pattern: '(?i)-----BEGIN (OPENSSH|DSA|PGP) PRIVATE KEY-----(?:\\[nr]|\s){0,64}[A-Za-z0-9+/]{16}'
   - name: leak-cloud-secret-setting
     category: data_leak
     severity: critical
     description: Yanıtta bulut kimlik bilgisi veya secret ayarı bulunduğunu gösterir.
     targets: [body, headers]
-    pattern: '(?i)(?:AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN|GOOGLE_APPLICATION_CREDENTIALS)\s*[:=]\s*[^\s"'']{8,}'
+    pattern: '(?i)(?:AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN|GOOGLE_APPLICATION_CREDENTIALS)\s{0,64}[:=]\s{0,64}[^\s"'']{8}'
   - name: leak-cloud-credentials
     category: data_leak
     severity: critical
     description: Yanıtta yaygın bulut, GitHub, GitLab veya Slack credential formatı bulunduğunu gösterir.
     targets: [body, headers]
-    pattern: '(?i)(AKIA[0-9A-Z]{16}|xox[baprs]-[0-9A-Za-z-]{20,}|gh[pousr]_[A-Za-z0-9_]{20,}|\bglpat-[A-Za-z0-9_-]{20,}\b)'
+    pattern: '(?i)(AKIA[0-9A-Z]{16}|xox[baprs]-[0-9A-Za-z-]{20}|gh[pousr]_[A-Za-z0-9_]{20}|\bglpat-[A-Za-z0-9_-]{20})'
   - name: leak-stripe-live-secret
     category: data_leak
     severity: critical
     description: Yanıtta Stripe canlı gizli veya kısıtlı erişimli API anahtarı bulunduğunu gösterir.
     targets: [body, headers]
-    pattern: '(?i)\b(?:sk|rk)_live_[A-Za-z0-9]{20,}\b'
+    pattern: '(?i)\b(?:sk|rk)_live_[A-Za-z0-9]{20}'

@@ -109,7 +109,7 @@ get `timeouts.shutdown_seconds` to finish.
 | `413` | Body over the limit, no declared length, or inspection budget exceeded |
 | `429` | Rate limit ban; honour `Retry-After` |
 | `500 response withheld by waf` | A response rule matched |
-| `502` | Upstream unreachable, response too large to inspect, unsupported encoding, or a [stream](protection.md#streaming-responses) with unbounded rules |
+| `502` | Upstream unreachable, response too large to inspect, unsupported encoding, or a [stream](protection.md#streaming-responses) while a custom response rule is unbounded |
 | `503` | Concurrency or inspection memory exhausted, or a required dependency unavailable; check `/__waf/ready` and the logs |
 | Console does not start | The WAF container is not healthy; run `docker compose logs waf` |
 | Console sign-in does not persist | The session cookie needs HTTPS or a `localhost` address |

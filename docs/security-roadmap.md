@@ -33,8 +33,6 @@ prioritized by real security impact, measurable evidence and a safe way back.
 
 ## Known gaps
 
-- With the default response rules, block mode returns `502` for every SSE and
-  NDJSON stream ([details](protection.md#streaming-responses)).
 - With PostgreSQL, rule changes shipped with a new release are not activated
   automatically ([details](rules.md#rule-versions-with-postgresql)).
 - Browser challenge automation signals are reported by the client and can be
