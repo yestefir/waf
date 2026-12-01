@@ -8,10 +8,10 @@ use tokio::sync::{Mutex, watch};
 use tonic::Status;
 use waf::{
     modruntime::parse_duration,
-    module::{self, Client, Hooks, Manifest, ModuleStatus},
+    module::{self, Client, Hooks, Manifest},
 };
 
-use crate::{config::Mode, reputation};
+use crate::reputation;
 
 use super::{Config, Lists, ShareMode, push};
 
@@ -70,16 +70,12 @@ struct Policy {
     trust_min_clean: i64,
     trust_scan: time::Duration,
     trust_refresh: time::Duration,
-    offender_weight: i32,
-    offender_window_hours: u64,
-    offender_min_events: i64,
-    offender_min_days: i64,
-    offender_scan: time::Duration,
-    offender_resend: time::Duration,
 }
 
+type Configured = (Option<Arc<Lists>>, Option<Policy>);
+
 impl Settings {
-    fn configure(&self) -> Result<(Option<Arc<Lists>>, Option<Policy>), Box<dyn Error>> {
+    fn configure(&self) -> Result<Configured, Box<dyn Error>> {
         let key = std::env::var("WAF_SERVICE_API_KEY").unwrap_or_default();
         let key = key.trim();
         if key.is_empty() {
@@ -115,30 +111,18 @@ impl Settings {
         {
             return Err("ip-share: invalid trusted visitor policy".into());
         }
-        let (offender_window_hours, offender_scan, offender_resend) =
-            if self.offender_weight < 0 || self.offender_weight > 100 {
-                return Err("ip-share: offender_weight must be between 0 and 100".into());
-            } else if self.offender_weight > 0 {
-                if self.offender_min_events < 1
-                    || self.offender_min_days < 1
-                    || duration(&self.offender_window, 3600).is_err()
-                    || duration(&self.offender_scan_interval, 60).is_err()
-                    || duration(&self.offender_resend, 3600).is_err()
-                {
-                    return Err("ip-share: invalid offender policy".into());
-                }
-                (
-                    duration(&self.offender_window, 3600)?.1.as_secs() / 3600,
-                    duration(&self.offender_scan_interval, 60)?.0,
-                    duration(&self.offender_resend, 3600)?.0,
-                )
-            } else {
-                (
-                    168,
-                    time::Duration::seconds(600),
-                    time::Duration::seconds(86400),
-                )
-            };
+        if self.offender_weight < 0 || self.offender_weight > 100 {
+            return Err("ip-share: offender_weight must be between 0 and 100".into());
+        }
+        if self.offender_weight > 0
+            && (self.offender_min_events < 1
+                || self.offender_min_days < 1
+                || duration(&self.offender_window, 3600).is_err()
+                || duration(&self.offender_scan_interval, 60).is_err()
+                || duration(&self.offender_resend, 3600).is_err())
+        {
+            return Err("ip-share: invalid offender policy".into());
+        }
         Ok((
             lists,
             Some(Policy {
@@ -150,12 +134,6 @@ impl Settings {
                 trust_min_clean: self.trust_min_clean,
                 trust_scan: duration(&self.trust_scan_interval, 60)?.0,
                 trust_refresh: duration(&self.trust_refresh, 3600)?.0,
-                offender_weight: self.offender_weight,
-                offender_window_hours,
-                offender_min_events: self.offender_min_events,
-                offender_min_days: self.offender_min_days,
-                offender_scan,
-                offender_resend,
             }),
         ))
     }
@@ -208,10 +186,10 @@ impl Service {
         };
         if let (Some(lists), Some(ip)) = (&self.lists, ip) {
             let ip = ip.to_canonical();
-            if let Some(mode) = lists.attacker(ip, Mode::Block) {
+            if lists.attacker(ip, crate::config::Mode::Block).is_some() {
                 result.attacker = true;
                 result.reason = Some("ip-share:attacker".into());
-                if mode == Mode::Block {
+                if self.mode == ShareMode::Block {
                     result.allowed = false;
                     result.status = Some(403);
                 }
@@ -258,13 +236,6 @@ impl Peer {
         self.client
             .call_with_timeout("ipshare.status", (), self.timeout)
             .await
-    }
-
-    pub async fn ready(&self) -> bool {
-        self.client
-            .call_with_timeout::<_, ModuleStatus>("runtime.status", (), self.timeout)
-            .await
-            .is_ok_and(|status| status.ready)
     }
 }
 
