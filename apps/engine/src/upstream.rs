@@ -108,7 +108,6 @@ pub enum SendError {
 
 pub struct SentResponse {
     pub response: Response,
-    pub body_complete: bool,
 }
 
 pub fn request_body(
@@ -236,7 +235,6 @@ pub async fn send(
 ) -> Result<SentResponse, SendError> {
     let sending = request.send();
     tokio::pin!(sending);
-    let mut body_complete = complete.is_none();
     if let Some(mut complete) = complete {
         let deadline = async {
             match read_deadline {
@@ -248,14 +246,14 @@ pub async fn send(
             biased;
             result = &mut complete => {
                 match result {
-                    Ok(Ok(())) => body_complete = true,
+                    Ok(Ok(())) => {}
                     Ok(Err(())) => return Err(SendError::Body),
                     Err(_) => {}
                 }
             }
             result = &mut sending => {
                 return result
-                    .map(|response| SentResponse { response, body_complete })
+                    .map(|response| SentResponse { response })
                     .map_err(SendError::Upstream);
             }
             () = deadline => return Err(SendError::ClientTimeout),
@@ -276,10 +274,7 @@ pub async fn send(
         None => sending.await,
     };
     result
-        .map(|response| SentResponse {
-            response,
-            body_complete,
-        })
+        .map(|response| SentResponse { response })
         .map_err(SendError::Upstream)
 }
 

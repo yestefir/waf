@@ -30,6 +30,25 @@ Site-specific topology and service configuration belong to the deployment.
 | `waf.yml.example` | Example configuration |
 | `waf.compose.yml` | Configuration used by the root Compose setup |
 
+## Source map
+
+A larger area is a file such as `src/rules.rs`, which holds the shared types,
+with its parts in the directory of the same name.
+
+| Path | Contents |
+|---|---|
+| `src/proxy/handler.rs` | The order of the stages every request passes through |
+| `src/proxy/handler/` | One file per stage: admission, screening, gates, request body, forwarding and response |
+| `src/rules/` | Rule loading and request and response matching |
+| `src/body_inspect/` | Multipart, archive and streamed body inspection |
+| `src/challenge/`, `src/maintenance/` | Challenge and maintenance pages and their state |
+| `src/rate_limit/`, `src/redis_state/`, `src/postgres/` | Rate limiting and storage |
+| `src/admin/` | Management API of the single-process proxy |
+| `src/admin_provider/`, `src/rest_api/` | Management API in a modular deployment |
+| `src/modular_proxy/`, `src/module/`, `src/modruntime/` | Modular proxy, module protocol and supervisor |
+
+In a `handler` stage, `Err` carries the response that ends the request.
+
 ## Tests
 
 ```sh
