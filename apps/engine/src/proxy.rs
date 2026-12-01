@@ -214,6 +214,7 @@ impl AppState {
 
     async fn check_crawler(
         &self,
+        mode: Mode,
         ua: &str,
         ip: IpAddr,
         public_read: bool,
@@ -229,6 +230,7 @@ impl AppState {
                 crawler::Claim::Mismatch { .. } => {
                     if let Some(response) = self
                         .crawler_denial(
+                            mode,
                             audit,
                             crawler::FAKE,
                             "fake-search-bot-spoof",
@@ -264,6 +266,7 @@ impl AppState {
             };
             return self
                 .crawler_denial(
+                    mode,
                     audit,
                     crawler::AI,
                     "ai-crawler-blocked",
@@ -277,6 +280,7 @@ impl AppState {
         {
             return self
                 .crawler_denial(
+                    mode,
                     audit,
                     crawler::AI,
                     "automated-scraper-blocked",
@@ -290,13 +294,14 @@ impl AppState {
 
     async fn crawler_denial(
         &self,
+        mode: Mode,
         audit: &Audit<'_>,
         category: &str,
         rule: &str,
         detail: &str,
         message: &str,
     ) -> Option<Response<Body>> {
-        let blocking = self.mode == Mode::Block;
+        let blocking = mode == Mode::Block;
         let action = if blocking { "blocked" } else { "monitored" };
         let ray = if blocking {
             audit
@@ -319,6 +324,7 @@ impl AppState {
 
     async fn shield_response(
         &self,
+        mode: Mode,
         audit: &Audit<'_>,
         target: &axum::http::Uri,
         method: &Method,
@@ -327,9 +333,7 @@ impl AppState {
         scheme: &str,
     ) -> Option<Response<Body>> {
         if let Some(violation) = self.shield_violation(target, method, headers, authority, scheme) {
-            Detection::Shield(violation)
-                .apply(audit, self.mode, false)
-                .await
+            Detection::Shield(violation).apply(audit, mode, false).await
         } else {
             None
         }
@@ -500,6 +504,7 @@ pub async fn handle(
     let Some(site) = state.site(&request) else {
         return unknown_host();
     };
+    let mode = site.site.mode.unwrap_or(state.mode);
     let modules = state.modules.as_deref();
     let (client_ip, trusted_peer) = match modules {
         Some(clients) => match clients.resolve(request.headers(), peer).await {
@@ -521,14 +526,14 @@ pub async fn handle(
         || matches!(request.method().as_str(), "TRACE" | "TRACK")
         || !method_allowed(&site.site, request.method()))
         && let Some(response) = Detection::UnsupportedMethod
-            .apply(&audit, state.mode, false)
+            .apply(&audit, mode, false)
             .await
     {
         return response;
     }
     if has_request_target_override(request.headers())
         && let Some(response) = Detection::RequestTargetOverride
-            .apply(&audit, state.mode, false)
+            .apply(&audit, mode, false)
             .await
     {
         return response;
@@ -754,32 +759,16 @@ pub async fn handle(
             Ok(decision)
                 if decision.allowed && decision.reason.as_deref() == Some("allowlist")
         );
-        if let Some(response) = module_gate(
-            clients,
-            &audit,
-            "ip-filter",
-            state.mode,
-            filter,
-            false,
-            false,
-        )
-        .await
+        if let Some(response) =
+            module_gate(clients, &audit, "ip-filter", mode, filter, false, false).await
         {
             return response;
         }
         allowed_ip = allowlisted;
         if !allowed_ip {
             let rate = clients.rate(inspection).await;
-            if let Some(response) = module_gate(
-                clients,
-                &audit,
-                "rate-limit",
-                state.mode,
-                rate,
-                false,
-                false,
-            )
-            .await
+            if let Some(response) =
+                module_gate(clients, &audit, "rate-limit", mode, rate, false, false).await
             {
                 return response;
             }
@@ -790,7 +779,7 @@ pub async fn handle(
             crate::proxy_metrics::observe("reputation", started.elapsed(), result.is_err());
             match result {
                 Ok(true) => {
-                    if state.mode == Mode::Monitor {
+                    if mode == Mode::Monitor {
                         audit.record("reputation", "ip-ban", "medium", "monitored", "");
                         warn!(site = %audit.site, rule = "ip-ban", category = "reputation", action = "monitored", "WAF policy matched");
                         record_module_monitored(
@@ -842,7 +831,7 @@ pub async fn handle(
                 clients,
                 &audit,
                 "rule-engine",
-                state.mode,
+                mode,
                 clients.inspect(&original, &[], None).await,
                 false,
                 false,
@@ -856,7 +845,7 @@ pub async fn handle(
             clients,
             &audit,
             "rule-engine",
-            state.mode,
+            mode,
             clients.inspect(&request_inspection, &[], None).await,
             false,
             false,
@@ -893,6 +882,7 @@ pub async fn handle(
             }
             if let Some(response) = state
                 .check_crawler(
+                    mode,
                     &ua,
                     client_ip,
                     public_crawler_read,
@@ -979,10 +969,10 @@ pub async fn handle(
             .or_else(|| rules.request_head(&target_uri, request.headers(), &scope))
             .map(Detection::Rule)
     };
-    let inspect_requests = detection.is_none() || state.mode == Mode::Monitor;
+    let inspect_requests = detection.is_none() || mode == Mode::Monitor;
     let has_detection = detection.is_some();
     if let Some(detection) = detection
-        && let Some(response) = detection.apply(&audit, state.mode, false).await
+        && let Some(response) = detection.apply(&audit, mode, false).await
     {
         return response;
     }
@@ -1003,7 +993,14 @@ pub async fn handle(
         };
         if let Some(denial) = &verdict.denial
             && let Some(response) = state
-                .crawler_denial(&audit, denial.category, denial.rule, "", denial.message)
+                .crawler_denial(
+                    mode,
+                    &audit,
+                    denial.category,
+                    denial.rule,
+                    "",
+                    denial.message,
+                )
                 .await
         {
             crate::proxy_metrics::block("crawler");
@@ -1036,7 +1033,7 @@ pub async fn handle(
     {
         let (rule, _) = violation.decision();
         if let Some(response) = Detection::Shield(violation)
-            .apply(&audit, state.mode, false)
+            .apply(&audit, mode, false)
             .await
         {
             crate::proxy_metrics::block("rule-engine");
@@ -1125,7 +1122,7 @@ pub async fn handle(
                 target_uri.path(),
                 state.paths.is_static(target_uri.path()),
             );
-        let eligible = state.mode == Mode::Block && !allowed_ip && (shielded || requires_page);
+        let eligible = mode == Mode::Block && !allowed_ip && (shielded || requires_page);
         if (is_verify || eligible) && challenge.enabled_for(&site.site.name).await {
             let decision = challenge.decision(&site.site.name);
             let authority = request
@@ -1588,7 +1585,6 @@ pub async fn handle(
     let mut observed = false;
     let mut body_window_count = 0usize;
     let inspect = body_inspection.as_ref();
-    let mode = state.mode;
     let audit_ref = &audit;
     let mut inspect_window = |bytes: Bytes| {
         let local_rule = if modules.is_none()
@@ -1742,7 +1738,7 @@ pub async fn handle(
             && (crate::rules::xml_contains_unsupported_entities(&bytes)
                 || crate::rules::xml_contains_xinclude(&bytes))
         {
-            if let Some(response) = Detection::UnsafeXml.apply(&audit, state.mode, false).await {
+            if let Some(response) = Detection::UnsafeXml.apply(&audit, mode, false).await {
                 return response;
             }
         }
@@ -1779,9 +1775,7 @@ pub async fn handle(
             match inspection {
                 Ok(()) => {}
                 Err(body_inspect::Failure::UnsafeXml) => {
-                    if let Some(response) =
-                        Detection::UnsafeXml.apply(&audit, state.mode, false).await
-                    {
+                    if let Some(response) = Detection::UnsafeXml.apply(&audit, mode, false).await {
                         return response;
                     }
                 }
@@ -1809,7 +1803,7 @@ pub async fn handle(
                 return response;
             }
         } else if let Some(rule) = rules.request_body(&bytes, inspection_media, &scope)
-            && let Some(response) = Detection::Rule(rule).apply(&audit, state.mode, false).await
+            && let Some(response) = Detection::Rule(rule).apply(&audit, mode, false).await
         {
             return response;
         }
@@ -1925,7 +1919,7 @@ pub async fn handle(
                     Ok(()) => {}
                     Err(body_inspect::Failure::UnsafeXml) => {
                         if let Some(response) =
-                            Detection::UnsafeXml.apply(&audit, state.mode, false).await
+                            Detection::UnsafeXml.apply(&audit, mode, false).await
                         {
                             return response;
                         }
@@ -1936,8 +1930,7 @@ pub async fn handle(
                 if (xml_body_route || media.contains("xml"))
                     && (crate::rules::xml_contains_unsupported_entities(&decoded)
                         || crate::rules::xml_contains_xinclude(&decoded))
-                    && let Some(response) =
-                        Detection::UnsafeXml.apply(&audit, state.mode, false).await
+                    && let Some(response) = Detection::UnsafeXml.apply(&audit, mode, false).await
                 {
                     return response;
                 }
@@ -2021,8 +2014,7 @@ pub async fn handle(
                         }
                     }
                 } else if let Some(rule) = rules.request_body(&decoded, inspection_media, &scope)
-                    && let Some(response) =
-                        Detection::Rule(rule).apply(&audit, state.mode, false).await
+                    && let Some(response) = Detection::Rule(rule).apply(&audit, mode, false).await
                 {
                     return response;
                 }
@@ -2072,6 +2064,7 @@ pub async fn handle(
         && scope.category_enabled("path_shield")
         && let Some(response) = state
             .shield_response(
+                mode,
                 &audit,
                 &target_uri,
                 &method,
@@ -2124,8 +2117,7 @@ pub async fn handle(
     } else {
         None
     };
-    let websocket_inspection_enabled =
-        modules.is_some() || !has_detection || state.mode == Mode::Monitor;
+    let websocket_inspection_enabled = modules.is_some() || !has_detection || mode == Mode::Monitor;
     let websocket_memory = if handshake.is_some() && websocket_inspection_enabled {
         let max_message =
             modules.map_or(websocket::MAX_MESSAGE_SIZE, |clients| clients.sample_bytes);
@@ -2214,7 +2206,7 @@ pub async fn handle(
                     Err(blocked(&audit, "limit", "body-too-large", body_too_large()).await)
                 }
                 Err(body_inspect::Failure::UnsafeXml) => Detection::UnsafeXml
-                    .apply(&audit, state.mode, false)
+                    .apply(&audit, mode, false)
                     .await
                     .map_or(Ok(()), Err),
                 Err(body_inspect::Failure::Invalid) => {
@@ -2330,24 +2322,15 @@ pub async fn handle(
                         None,
                     )
                     .await;
-                if let Some(blocked_response) = module_gate(
-                    clients,
-                    &audit,
-                    "rule-engine",
-                    state.mode,
-                    result,
-                    true,
-                    false,
-                )
-                .await
+                if let Some(blocked_response) =
+                    module_gate(clients, &audit, "rule-engine", mode, result, true, false).await
                 {
                     return blocked_response;
                 }
             }
         } else if rules.has_response_header_rules(status.as_u16(), &scope)
             && let Some(rule) = rules.response_headers(status.as_u16(), &headers, &scope)
-            && let Some(blocked_response) =
-                Detection::Rule(rule).apply(&audit, state.mode, true).await
+            && let Some(blocked_response) = Detection::Rule(rule).apply(&audit, mode, true).await
         {
             crate::proxy_metrics::block("rule-engine");
             return blocked_response;
@@ -2395,11 +2378,11 @@ pub async fn handle(
                 method.clone(),
                 target_uri.path().to_owned(),
                 target_uri.clone(),
-                state.mode,
+                mode,
                 state.events.clone(),
                 state.inspection_memory.clone(),
             ))
-        } else if !has_detection || state.mode == Mode::Monitor {
+        } else if !has_detection || mode == Mode::Monitor {
             Some(websocket::Inspector::new(
                 rules.clone(),
                 state.categories.clone(),
@@ -2408,7 +2391,7 @@ pub async fn handle(
                 target_uri.path().to_owned(),
                 site.site.name.clone(),
                 client_ip,
-                state.mode,
+                mode,
                 state.events.clone(),
                 state.inspection_memory.clone(),
             ))
@@ -2435,7 +2418,7 @@ pub async fn handle(
         && (modules.is_some() || rules.has_response_body_rules(status.as_u16(), &scope));
     let response_has_body = response.content_length() != Some(0);
     if response_inspection_enabled && response_has_body && status == StatusCode::PARTIAL_CONTENT {
-        if state.mode == Mode::Block {
+        if mode == Mode::Block {
             return blocked(
                 &audit,
                 "rule-engine",
@@ -2459,7 +2442,7 @@ pub async fn handle(
     let encoded_response = response_has_content_encoding(&headers);
     let ambiguous_response_content_type = headers.get_all(header::CONTENT_TYPE).iter().count() > 1;
     if response_inspection_enabled && response_has_body && ambiguous_response_content_type {
-        if state.mode == Mode::Block {
+        if mode == Mode::Block {
             return blocked(
                 &audit,
                 "rule-engine",
@@ -2488,7 +2471,7 @@ pub async fn handle(
         && response_streaming_content_type(&headers)
         && (stream_kind.is_none() || encoded_response)
     {
-        if state.mode == Mode::Block {
+        if mode == Mode::Block {
             return blocked(
                 &audit,
                 "rule-engine",
@@ -2513,7 +2496,7 @@ pub async fn handle(
         && response_type_inspectable
         && encoded_response
     {
-        if state.mode == Mode::Block {
+        if mode == Mode::Block {
             return blocked(
                 &audit,
                 "rule-engine",
@@ -2555,7 +2538,7 @@ pub async fn handle(
         let unsupported_width = unknown_version
             || width.is_none_or(|width| width > crate::rules::MAX_RULE_PATTERN_BYTES);
         if unsupported_width {
-            if state.mode == Mode::Block {
+            if mode == Mode::Block {
                 return blocked(
                     &audit,
                     "rule-engine",
@@ -2655,7 +2638,7 @@ pub async fn handle(
                             .await;
                     let members = match archive_result {
                         Ok(Ok(members)) => members,
-                        _ if state.mode == Mode::Block => {
+                        _ if mode == Mode::Block => {
                             return blocked(
                                 &audit,
                                 "limit",
@@ -2681,7 +2664,7 @@ pub async fn handle(
                     for member in members {
                         if member.unsafe_entry
                             && let Some(response) = Detection::ArchiveExtractionRisk
-                                .apply(&audit, state.mode, true)
+                                .apply(&audit, mode, true)
                                 .await
                         {
                             return response;
@@ -2708,7 +2691,7 @@ pub async fn handle(
                                 clients,
                                 &audit,
                                 "rule-engine",
-                                state.mode,
+                                mode,
                                 result,
                                 true,
                                 false,
@@ -2723,7 +2706,7 @@ pub async fn handle(
                             "text/plain",
                             &scope,
                         ) && let Some(response) =
-                            Detection::Rule(rule).apply(&audit, state.mode, true).await
+                            Detection::Rule(rule).apply(&audit, mode, true).await
                         {
                             crate::proxy_metrics::block("rule-engine");
                             return response;
@@ -2753,7 +2736,7 @@ pub async fn handle(
                                 clients,
                                 &audit,
                                 "rule-engine",
-                                state.mode,
+                                mode,
                                 result,
                                 true,
                                 false,
@@ -2768,7 +2751,7 @@ pub async fn handle(
                             "text/plain",
                             &scope,
                         ) && let Some(response) =
-                            Detection::Rule(rule).apply(&audit, state.mode, true).await
+                            Detection::Rule(rule).apply(&audit, mode, true).await
                         {
                             crate::proxy_metrics::block("rule-engine");
                             return response;
@@ -2819,7 +2802,7 @@ pub async fn handle(
                         &response_media,
                         &scope,
                     ) && let Some(response) =
-                        Detection::Rule(rule).apply(&audit, state.mode, true).await
+                        Detection::Rule(rule).apply(&audit, mode, true).await
                     {
                         crate::proxy_metrics::block("rule-engine");
                         return response;
@@ -2865,7 +2848,7 @@ pub async fn handle(
                 site: site.site.name.clone(),
                 client_ip,
                 user_agent: request_user_agent,
-                mode: state.mode,
+                mode,
                 events: state.events.clone(),
                 challenge: state.challenge.clone(),
                 database: state.events.database.clone(),

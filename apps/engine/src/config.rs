@@ -227,7 +227,7 @@ impl DataApi {
     }
 }
 
-#[derive(Clone, Copy, Default, Deserialize, serde::Serialize, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, serde::Serialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
     #[default]
@@ -259,6 +259,8 @@ pub struct Site {
     pub name: String,
     pub listen: String,
     pub upstream: String,
+    /// Overrides the global `mode` for this site.
+    pub mode: Option<Mode>,
     pub rules_overlay_dir: Option<PathBuf>,
     pub ws_upstream: Option<String>,
     #[serde(default)]
