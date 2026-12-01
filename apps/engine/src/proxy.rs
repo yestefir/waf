@@ -2165,11 +2165,7 @@ pub async fn handle(
         parts.headers.insert(header::HOST, host.clone());
         parts.headers.insert("x-forwarded-host", host);
     }
-    let forwarded_ip = HeaderValue::from_str(&format!("{client_ip}, {}", peer.ip())).unwrap();
-    parts
-        .headers
-        .insert("x-forwarded-for", forwarded_ip.clone());
-    parts.headers.insert("x-real-ip", forwarded_ip);
+    insert_client_ip_headers(&mut parts.headers, client_ip, peer.ip());
     parts.headers.insert("x-forwarded-proto", forwarded_proto);
     if let Some(assertion) = assertion {
         parts.headers.insert(identity::HEADER, assertion);
@@ -3181,6 +3177,14 @@ fn request_framing_supported(headers: &HeaderMap, version: Version) -> bool {
     !headers.contains_key("trailer")
 }
 
+/// `X-Real-IP` names the resolved client alone; `X-Forwarded-For` also records
+/// the peer that connected to the WAF.
+fn insert_client_ip_headers(headers: &mut HeaderMap, client: IpAddr, peer: IpAddr) {
+    let value = |text: String| HeaderValue::from_str(&text).expect("IP address header");
+    headers.insert("x-forwarded-for", value(format!("{client}, {peer}")));
+    headers.insert("x-real-ip", value(client.to_string()));
+}
+
 fn method_allowed(site: &Site, method: &Method) -> bool {
     site.allowed_methods
         .iter()
@@ -4024,6 +4028,26 @@ fn unknown_host() -> Response<Body> {
         HeaderValue::from_static("nosniff"),
     );
     response
+}
+
+#[cfg(test)]
+mod forwarding_tests {
+    use super::*;
+
+    #[test]
+    fn real_ip_is_one_address_and_forwarded_for_keeps_the_peer() {
+        for (client, peer) in [
+            ("203.0.113.9", "172.30.0.254"),
+            ("2001:db8::1", "2001:db8::1"),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-real-ip", HeaderValue::from_static("spoofed"));
+            insert_client_ip_headers(&mut headers, client.parse().unwrap(), peer.parse().unwrap());
+            assert_eq!(headers.get_all("x-real-ip").iter().count(), 1);
+            assert_eq!(headers["x-real-ip"], client);
+            assert_eq!(headers["x-forwarded-for"], format!("{client}, {peer}"));
+        }
+    }
 }
 
 #[cfg(test)]

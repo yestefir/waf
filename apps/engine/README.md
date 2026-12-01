@@ -65,7 +65,8 @@ devam eder. Bir istek ve yanıtı aynı kural sürümüyle değerlendirilir.
   hız sınırını ve challenge'ı atlar. İçerik kuralları ile gövde, WebSocket ve
   yanıt incelemesi çalışmaya devam eder.
   IP listeleri adres ve CIDR kabul eder. IPv6 hız kovaları /64 başına tutulur.
-  Upstream'e iletilen IP başlıkları bu çözümden üretilir.
+  Upstream'e iletilen IP başlıkları bu çözümden üretilir: `X-Real-IP` yalnızca
+  çözümlenen istemci adresini, `X-Forwarded-For` istemci ve doğrudan eşi taşır.
 - Siteye `allowed_paths: ['^/apps/', '^/status$']` eklenirse yalnızca bu
   desenlerle eşleşen kanonik yollar upstream'e ulaşır. Diğer yollar 404 alır.
   İç içe yüzde kodlamaları ve normalize edildiğinde traversal/ayraç oluşturan
