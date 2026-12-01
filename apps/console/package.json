@@ -1,7 +1,7 @@
 {
   "name": "o3-console",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.1.0-alpha.1",
   "type": "module",
   "scripts": {
     "dev": "nuxt dev --host 127.0.0.1 --port 5173",

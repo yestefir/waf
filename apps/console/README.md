@@ -1,9 +1,14 @@
 # O3 WAF Console
 
+<p align="center">
+  <img src="public/brand/o3-orbit.svg" alt="O3 WAF" width="360">
+</p>
+
 Vue 3 + Nuxt SSR management UI. Start it with `npm install`, then `npm run dev`.
 
-The O3 Orbit logo is available in `public/brand/o3-orbit.svg`; the matching mark
-and favicon are in `public/brand/o3-orbit-mark.svg`.
+O3 Orbit is the primary logo. The matching mark and favicon are in
+`public/brand/o3-orbit-mark.svg`; `o3-shield.svg` and `o3-gateway.svg` are
+alternate concepts.
 
 The browser submits credentials only to the console server. Nuxt keeps them in
 an encrypted, `HttpOnly`, `SameSite=Strict` session cookie and signs WAF API
