@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import {
   Activity, ArrowUpRight, Blocks, CircleHelp,
   Clock3, Eye, EyeOff, Fingerprint, Gauge, KeyRound, LayoutDashboard,
-  LockKeyhole, LogOut, Menu, Moon, RefreshCw, Search, Server, Settings2, Shield, Sun,
+  LockKeyhole, LogOut, Menu, Moon, RefreshCw, Search, Server, Settings2, Sun,
   ShieldAlert, ShieldCheck, SlidersHorizontal, Waves, X,
 } from '@lucide/vue'
 import type { Overview } from '../../server/utils/waf'
@@ -114,7 +114,8 @@ function eventField(event: unknown, field: string) {
   return event && typeof event === 'object' ? (event as Record<string, unknown>)[field] : undefined
 }
 onMounted(() => {
-  darkMode.value = localStorage.getItem('waf-console-theme') === 'dark'
+  const savedTheme = localStorage.getItem('o3-theme') ?? localStorage.getItem('waf-console-theme')
+  darkMode.value = savedTheme === 'dark'
   document.documentElement.classList.toggle('dark-mode', darkMode.value)
   if (authenticated.value) {
     lastUpdated.value = new Date()
@@ -123,7 +124,7 @@ onMounted(() => {
 })
 function toggleTheme() {
   darkMode.value = !darkMode.value
-  localStorage.setItem('waf-console-theme', darkMode.value ? 'dark' : 'light')
+  localStorage.setItem('o3-theme', darkMode.value ? 'dark' : 'light')
   document.documentElement.classList.toggle('dark-mode', darkMode.value)
 }
 onBeforeUnmount(() => {
@@ -134,7 +135,7 @@ onBeforeUnmount(() => {
 <template>
   <main v-if="!authenticated" class="login-shell">
     <section class="login-visual">
-      <div class="brand brand-large"><span class="brand-mark"><Shield :size="21" /></span><span>WAF<span class="brand-muted">/</span>CONSOLE</span></div>
+      <div class="brand brand-large"><span class="brand-mark"><img class="brand-symbol" src="/brand/o3-orbit-mark.svg" alt="" /></span><span>O3<span class="brand-muted">/</span>WAF</span></div>
       <div class="visual-copy">
         <h1>Görünürlük.<br /><span>Kontrol.</span><br />Güven.</h1>
         <p>Altyapınızı tek bir yerden izleyin ve yönetin.</p>
@@ -142,7 +143,7 @@ onBeforeUnmount(() => {
       <div class="login-art" aria-hidden="true"><div class="login-art-core"><ShieldCheck :size="38" /></div><span></span><i></i><b></b></div>
     </section>
     <section class="login-panel">
-      <div class="login-top"><span class="brand brand-small"><span class="brand-mark"><Shield :size="18" /></span>WAF<span class="brand-muted">/</span>CONSOLE</span></div>
+      <div class="login-top"><span class="brand brand-small"><span class="brand-mark"><img class="brand-symbol" src="/brand/o3-orbit-mark.svg" alt="" /></span>O3<span class="brand-muted">/</span>WAF</span><button class="theme-button" :aria-label="darkMode ? 'Açık moda geç' : 'Koyu moda geç'" :title="darkMode ? 'Açık mod' : 'Koyu mod'" @click="toggleTheme"><Sun v-if="darkMode" :size="17"/><Moon v-else :size="17"/></button></div>
       <div class="login-card">
         <h2>Tekrar hoş geldin</h2>
         <p class="form-subtitle">WAF servisine bağlanmak için kimlik bilgilerini gir.</p>
@@ -156,13 +157,13 @@ onBeforeUnmount(() => {
         </form>
         <div class="credential-note"><LockKeyhole :size="15" /><span>Secret Key tarayıcıda saklanmaz. SSR sunucusunda imzalanır ve şifreli, HttpOnly oturumda tutulur.</span></div>
       </div>
-      <div class="login-footer"><span>WAF Console <b>•</b> v1.0</span><a href="https://github.com/yestefir/waf/issues"><CircleHelp :size="14" /> Yardım</a></div>
+      <div class="login-footer"><span>O3 WAF</span><a href="https://github.com/yestefir/o3/issues"><CircleHelp :size="14" /> Yardım</a></div>
     </section>
   </main>
 
   <main v-else class="app-shell">
     <aside class="sidebar" :class="{ 'sidebar-open': sidebarOpen }">
-      <div class="sidebar-brand"><span class="brand-mark"><Shield :size="19" /></span><span>WAF<span class="brand-muted">/</span>CONSOLE</span><button class="mobile-close" @click="sidebarOpen = false"><X :size="18" /></button></div>
+      <div class="sidebar-brand"><span class="brand-mark"><img class="brand-symbol" src="/brand/o3-orbit-mark.svg" alt="" /></span><span>O3<span class="brand-muted">/</span>WAF</span><button class="mobile-close" @click="sidebarOpen = false"><X :size="18" /></button></div>
       <nav class="side-nav">
         <button v-for="item in nav" :key="item.id" :class="{ active: view === item.id }" @click="view = item.id; sidebarOpen = false"><component :is="item.icon" :size="18" /><span>{{ item.label }}</span><span v-if="item.id === 'overview' && !readiness" class="nav-alert"></span></button>
       </nav>
@@ -171,7 +172,7 @@ onBeforeUnmount(() => {
     </aside>
     <div v-if="sidebarOpen" class="mobile-backdrop" @click="sidebarOpen = false"></div>
     <section class="main-area">
-      <header class="topbar"><div class="topbar-left"><button class="mobile-menu" @click="sidebarOpen = true"><Menu :size="20" /></button><div class="breadcrumbs"><span>WAF</span><span class="crumb-slash">/</span><b>{{ pageTitle }}</b></div></div><button class="theme-button" :aria-label="darkMode ? 'Açık moda geç' : 'Koyu moda geç'" :title="darkMode ? 'Açık mod' : 'Koyu mod'" @click="toggleTheme"><Sun v-if="darkMode" :size="17"/><Moon v-else :size="17"/></button></header>
+      <header class="topbar"><div class="topbar-left"><button class="mobile-menu" @click="sidebarOpen = true"><Menu :size="20" /></button><div class="breadcrumbs"><span>O3 WAF</span><span class="crumb-slash">/</span><b>{{ pageTitle }}</b></div></div><button class="theme-button" :aria-label="darkMode ? 'Açık moda geç' : 'Koyu moda geç'" :title="darkMode ? 'Açık mod' : 'Koyu mod'" @click="toggleTheme"><Sun v-if="darkMode" :size="17"/><Moon v-else :size="17"/></button></header>
       <div class="page-content">
         <div class="page-heading"><div><h1>{{ pageTitle }}</h1></div><div class="heading-actions"><span class="updated-label"><Clock3 :size="14" /> {{ lastUpdated?.toLocaleTimeString('tr-TR') ?? '—' }}</span><button class="secondary-button" :disabled="busy" @click="refresh"><RefreshCw :size="15" :class="{ spin: busy }" /> Yenile</button></div></div>
         <div v-if="error" class="connection-warning"><ShieldAlert :size="17" /><span>{{ error }}</span><button @click="refresh">Tekrar dene</button></div>

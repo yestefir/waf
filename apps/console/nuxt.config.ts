@@ -8,13 +8,14 @@ export default defineNuxtConfig({
   },
   app: {
     head: {
-      title: 'WAF Console',
+      title: 'O3 WAF Console',
       htmlAttrs: { lang: 'tr' },
       meta: [
         { name: 'viewport', content: 'width=device-width, initial-scale=1' },
-        { name: 'theme-color', content: '#090d12' },
+        { name: 'theme-color', content: '#f4f6f8' },
         { name: 'description', content: 'WAF yönetim konsolu' },
       ],
+      link: [{ rel: 'icon', type: 'image/svg+xml', href: '/brand/o3-orbit-mark.svg' }],
     },
   },
 })
