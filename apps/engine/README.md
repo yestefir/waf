@@ -214,7 +214,15 @@ kabul etmez. `limits.max_concurrent_requests` tüm dinleyicilerde çalışan ist
 ve yanıtların toplamını sınırlar; kapasite dolduğunda yeni istek 503 ve
 `Retry-After` alır.
 Gövde ve yanıt incelemeleri süreç genelinde `limits.max_inspection_memory_bytes`
-kotası paylaşır; varsayılan 64 MiB'dir ve kapasite dolduğunda tarama 503 alır.
+kotası paylaşır; varsayılan 64 MiB'dir ve istek gövdesi taraması kapasite
+dolduğunda 503 alır. Yanıt taraması belleği upstream yanıt başlığı geldikten
+sonra beyan edilen uzunluğa göre ayrılır (uzunluk yoksa
+`response_inspection_bytes`). Yer yoksa `timeouts.request_body_seconds` kadar
+beklenir, ardından 503 döner; bu durumda upstream isteği işlemiş olabilir. Gövde
+okunduktan sonra kullanılmayan pay geri verilir. Uzunluğu bilinmeyen veya akışlı
+yanıtlar okunurken tam payı tutar. Büyük yanıt ayırmaları yeni istekler için
+bütçenin en fazla sekizde birini boş bırakır; varsayılan ayarda aynı anda 15 tam
+pay sığar.
 Akış gövdelerini upstream öncesi taramak için kullanılan geçici dosyalar
 `limits.max_request_spool_bytes` ortak kotasına bağlıdır; varsayılan 2 GiB'dir.
 Kota dolduğunda yeni istek 503 alır; dosyalar istek tamamlanınca silinir.

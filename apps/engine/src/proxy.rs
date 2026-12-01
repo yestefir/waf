@@ -1436,21 +1436,6 @@ pub async fn handle(
     } else {
         None
     };
-    let response_inspection_possible = state.limits.response_inspection_bytes > 0
-        && parts.method != Method::HEAD
-        && !state.paths.skip_response(target_uri.path())
-        && (modules.is_some() || rules.has_response_body_rules(599, &scope));
-    let response_inspection_memory = if response_inspection_possible {
-        match state
-            .inspection_memory
-            .reserve(state.limits.response_inspection_bytes)
-        {
-            Ok(permit) => Some(permit),
-            Err(()) => return inspection_memory_unavailable(&audit).await,
-        }
-    } else {
-        None
-    };
     let mut multipart_buffered = false;
     let mut complete_body_buffered = false;
     if inspect_body && content_length.is_none() && (boundary.is_some() || requires_full_body_scan) {
@@ -2142,7 +2127,8 @@ pub async fn handle(
         permit,
         upstream_permit,
         request_inspection_memory,
-        response_inspection_memory,
+        // Reserved once the response head shows how much has to be inspected.
+        None::<tokio::sync::OwnedSemaphorePermit>,
         websocket_memory,
     );
     let (upstream_input, inspection) = if stream_body {
@@ -2386,7 +2372,6 @@ pub async fn handle(
         };
         headers.insert("x-waf-site", site_header(site));
         let stop = state.modules.as_ref().map(|modules| modules.stop_token());
-        drop(permits.3.take());
         let inspector = if let Some(clients) = &state.modules {
             Some(websocket::Inspector::modular(
                 clients.clone(),
@@ -2599,8 +2584,18 @@ pub async fn handle(
         )
         .await;
     }
-    if !inspect_response && !inspect_stream_response {
-        drop(permits.3.take());
+    if inspect_response || inspect_stream_response {
+        // A record scanner can buffer up to the limit whatever the declared length is.
+        let bytes = response
+            .content_length()
+            .filter(|_| inspect_response)
+            .and_then(|length| usize::try_from(length).ok())
+            .unwrap_or(response_inspection_limit);
+        let deadline = tokio::time::Instant::now() + state.inspection_timeout;
+        match state.inspection_memory.reserve_until(bytes, deadline).await {
+            Ok(permit) => permits.3 = Some(permit),
+            Err(()) => return inspection_memory_unavailable(&audit).await,
+        }
     }
     let response_body_timeout = state
         .upstreams
@@ -2827,6 +2822,10 @@ pub async fn handle(
     } else {
         (Bytes::new(), Bytes::new())
     };
+    // The reservation outlives inspection while the client downloads the body.
+    if inspect_response && let Some(permit) = permits.3.as_mut() {
+        InspectionMemory::shrink(permit, prefix.len());
+    }
 
     let response_stream: Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send + '_>> =
         if inspect_stream_response {
