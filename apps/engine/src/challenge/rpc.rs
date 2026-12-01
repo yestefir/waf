@@ -935,20 +935,22 @@ impl Service {
                 .assess_with_context(ip, &input.ip, None, &decision, Some(context))
                 .await
                 .map_err(|_| Status::unknown("shared challenge storage unavailable"))?;
-            let cleared = self.challenge.can_pass(&scope, &headers, &assessment)
-                || (gateway && self.challenge.known(ip, &decision, None, &assessment).await)
-                || (operation != "challenge.page"
-                    && self.challenge.adaptive.is_some()
-                    && assessment.level != super::risk::Level::Malicious
-                    && self
-                        .grants
-                        .active_with_context(
-                            &self.challenge,
-                            &input.ip,
-                            &assessment.signal,
-                            Some(context),
-                        )
-                        .await?);
+            // Automation gets the page but never a clearance or an exemption.
+            let cleared = !super::automated_client(&headers)
+                && (self.challenge.can_pass(&scope, &headers, &assessment)
+                    || (gateway && self.challenge.known(ip, &decision, None, &assessment).await)
+                    || (operation != "challenge.page"
+                        && self.challenge.adaptive.is_some()
+                        && assessment.level != super::risk::Level::Malicious
+                        && self
+                            .grants
+                            .active_with_context(
+                                &self.challenge,
+                                &input.ip,
+                                &assessment.signal,
+                                Some(context),
+                            )
+                            .await?));
             if operation == "challenge.clearance" || (gateway && cleared) {
                 return Ok(json!({"allowed": cleared}));
             }

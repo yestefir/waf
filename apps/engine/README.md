@@ -587,8 +587,9 @@ dosyalardan doldurulur. API istekleri bakım sürümünü içeren JSON 503 alır
 ### Tarayıcı challenge’ı
 
 `challenge.enabled` ve `WAF_CHALLENGE_SECRET` ile Go biçimindeki
-tarayıcı doğrulaması açılır. `challenge.pages_dir` eski `index.html`
-şablonunu ve varsa stil ve JS kaynaklarını içerir. `pow` veya
+tarayıcı doğrulaması açılır. `challenge.pages_dir` `index.html` şablonunu ve
+varsa stil ve JS kaynaklarını içerir. Hazır sayfa depoda `pages/challenge`,
+container imajında `/opt/waf/pages/challenge` altındadır. `pow` veya
 `interactive` modu, zorluk ve clearance süresi yapılandırılabilir.
 `/__waf/challenge` proof isteğini alır ve başarılı doğrulamada
 `__waf_clearance` çerezi verir. Proof ve çerez site, host, şema, istemci
@@ -609,6 +610,18 @@ challenge sayfası almaz. API yolları `exempt_paths` ile muaf tutulabilir;
 `allowed_paths` koruması challenge denetimini devre dışı bırakmaz. Challenge
 doğrulama yolu site yol allowlist’inden bağımsız erişilebilir. `monitor` modu
 istekleri challenge ile engellemez.
+
+Challenge gereken isteklerde tarayıcı otomasyonu kabul edilmez. `User-Agent`
+veya `Sec-CH-UA` içinde HeadlessChrome, Playwright, Puppeteer, PhantomJS ya da
+Selenium geçen istek, clearance çerezi olsa da 403 alır. Hazır sayfa ayrıca
+`navigator.webdriver`, bu değeri gizleyen müdahaleleri, headless tarayıcı
+izlerini ve taklit edilmiş görüntü alanını bildirir; bildirilen istemciye
+clearance verilmez. Sayfa sinyalleri istemciden gelir: otomasyon bayrağı
+kapatılmış ve görüntü alanı taklit etmeyen bir tarayıcı, yamalı bir tarayıcı
+veya proof isteğini kendisi üreten bir script bunları aşabilir. Muaf yollar ve
+challenge gerektirmeyen istekler (ör. `GET` dışı yöntemler) otomasyon
+denetiminden de geçmez. `adaptive.exempt_known` ile tanınan ziyaretçiler sayfayı
+görmez; onlara yalnız başlık denetimi uygulanır.
 
 `challenge.sites.<site>` altında `enabled`, `always_challenge` ve
 `exempt_paths` siteye özel ayarlanabilir. Belirtilmeyen ayarlar genel

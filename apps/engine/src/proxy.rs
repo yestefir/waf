@@ -1188,6 +1188,22 @@ pub async fn handle(
                 false
             };
             if decision.required && !crawler_exempt {
+                // Ahead of clearance cookies and known-visitor exemptions.
+                if challenge::automated_client(request.headers()) {
+                    let ray =
+                        audit.record("js_challenge", "automation-client", "medium", "blocked", "");
+                    return with_ray(
+                        (
+                            StatusCode::FORBIDDEN,
+                            axum::Json(serde_json::json!({
+                                "error": "automated clients are not permitted",
+                                "reason": "automation",
+                            })),
+                        )
+                            .into_response(),
+                        ray,
+                    );
+                }
                 let Ok(assessment) = challenge
                     .assess(client_ip, &client_ip.to_string(), database, &decision)
                     .await

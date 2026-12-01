@@ -1167,6 +1167,7 @@ impl Challenge {
                 );
             }
         }
+        let automated = automated_client(request.headers());
         let body =
             match tokio::time::timeout(Duration::from_secs(5), to_bytes(request.into_body(), 4096))
                 .await
@@ -1194,9 +1195,10 @@ impl Challenge {
                 }
             };
         let normalized = waf::module::go_json_lossy_bytes(&body);
-        let Ok(proof) = serde_json::from_slice::<Submission>(&normalized) else {
+        let Ok(mut proof) = serde_json::from_slice::<Submission>(&normalized) else {
             return reject(StatusCode::BAD_REQUEST, "body", "bad request");
         };
+        proof.behavior.webdriver |= automated;
         match self
             .verify_proof(scope, proof, database, decision, context)
             .await
@@ -1617,6 +1619,25 @@ fn valid_pow(token: &str, nonce: &str, difficulty: u32) -> bool {
     bytes[..full].iter().all(|byte| *byte == 0) && bytes[full].leading_zeros() >= difficulty % 8
 }
 
+/// Whether the request headers announce browser automation. Browsers driven in
+/// headed mode send ordinary headers and are only caught by the challenge page.
+pub fn automated_client(headers: &HeaderMap) -> bool {
+    const MARKERS: [&str; 5] = [
+        "headlesschrome",
+        "playwright",
+        "puppeteer",
+        "phantomjs",
+        "selenium",
+    ];
+    [header::USER_AGENT.as_str(), "sec-ch-ua"]
+        .into_iter()
+        .flat_map(|name| headers.get_all(name))
+        .any(|value| {
+            let value = String::from_utf8_lossy(value.as_bytes()).to_ascii_lowercase();
+            MARKERS.iter().any(|marker| value.contains(marker))
+        })
+}
+
 fn matches_ip(value: &str, ip: IpAddr) -> bool {
     value
         .parse::<IpAddr>()
@@ -1702,6 +1723,60 @@ fn hex(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
+
+    #[test]
+    fn automation_is_recognised_from_request_headers() {
+        let with = |name: &'static str, value: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(name, HeaderValue::from_str(value).unwrap());
+            automated_client(&headers)
+        };
+        for (name, value) in [
+            (
+                "user-agent",
+                "Playwright/1.65.1 (x64; windows 10.0) node/24.15",
+            ),
+            (
+                "user-agent",
+                "Mozilla/5.0 HeadlessChrome/159.0.0.0 Safari/537.36",
+            ),
+            ("user-agent", "Mozilla/5.0 PhantomJS/2.1.1"),
+            (
+                "sec-ch-ua",
+                r#""HeadlessChrome";v="159", "Chromium";v="159""#,
+            ),
+        ] {
+            assert!(with(name, value), "{name}: {value}");
+        }
+        for (name, value) in [
+            ("user-agent", "Mozilla/5.0 Chrome/159.0.0.0 Safari/537.36"),
+            ("user-agent", "Mozilla/5.0 Firefox/159.0"),
+            (
+                "sec-ch-ua",
+                r#""Google Chrome";v="159", "Chromium";v="159""#,
+            ),
+        ] {
+            assert!(!with(name, value), "{name}: {value}");
+        }
+    }
+
+    #[test]
+    fn bundled_challenge_page_assembles_with_every_marker() {
+        let pages = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("pages/challenge");
+        let html =
+            page_assets::assemble(&pages, &["src/runtime.js", "src/pow.js", "src/app.js"]).unwrap();
+        for marker in [
+            "__WAF_TOKEN__",
+            "__WAF_DIFFICULTY__",
+            "__WAF_MODE__",
+            "__WAF_TARGET__",
+            "__WAF_RAY__",
+        ] {
+            assert!(html.contains(marker), "missing {marker}");
+        }
+        assert!(!html.contains("__INJECT_"));
+        assert!(html.contains("webdriver: automated()"));
+    }
 
     #[test]
     fn evicted_risk_preserves_local_credential_revocation() {
