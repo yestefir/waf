@@ -4,51 +4,91 @@
   <img src="apps/console/public/brand/webxtra.svg" alt="Webxtra WAF" width="360">
 </p>
 
-Webxtra, web uygulamalarını koruyan Rust tabanlı bir WAF projesidir. Motor ve teknik
-belgeler [`apps/engine`](apps/engine), Vue/Nuxt yönetim konsolu
-[`apps/console`](apps/console) altındadır.
+Webxtra is a web application firewall written in Rust. It runs as a reverse
+proxy in front of your application, inspects requests and responses, limits
+abuse, and can require a browser challenge before traffic reaches your servers.
 
-## Docker Compose ile kurulum
+> **Status: alpha.** Passing builds and CI do not show that a deployment is
+> ready for production. See [Production acceptance](docs/production-acceptance.md).
 
-Docker ve Docker Compose kurulu sistemlerde depoyu indirin, ardından platformunuza
-uygun tek komutu çalıştırın:
+## What it does
+
+| Area | Capabilities |
+|---|---|
+| Request inspection | Rules for SQL injection, XSS, command injection, path traversal, SSRF, template injection, XXE, deserialization, protocol abuse and more; JSON, XML, forms, multipart, ZIP, Base64 and compressed bodies |
+| Response inspection | Withholds responses that leak secrets, private keys, database errors or stack traces, including SSE and NDJSON records |
+| Abuse control | Rate limit profiles with escalating bans, concurrency and size limits, IP allow and block lists, IP reputation |
+| Client checks | Browser proof-of-work challenge, automation blocking, search crawler verification, optional GeoIP policies |
+| Operations | Block and monitor modes, rule reload, signed management API, Prometheus metrics, PostgreSQL event history, Redis shared state |
+| Console | Nuxt management UI for status, events and rules |
+
+## Quick start
+
+You need Docker with Docker Compose. Clone the repository and run the setup
+script. To protect your own application, set `WAF_UPSTREAM_URL` in the
+environment before the first run, or edit it in `.env` and run the script again.
 
 ```powershell
+# Windows
 .\scripts\up.ps1
 ```
 
 ```sh
+# Linux and macOS
 ./scripts/up.sh
 ```
 
-İlk çalıştırmada Access Key, Secret Key ve konsol oturum anahtarı güvenli
-rastgele değerlerle üretilir ve git dışında tutulan `.env` dosyasına yazılır.
-Sonraki çalıştırmalarda aynı anahtarlar kullanılır. Konsola giriş için
-`WAF_ACCESS_KEY` ve `WAF_SECRET_KEY` değerlerini `.env` dosyasından alın.
+The first run creates `.env` with random keys. Later runs reuse them.
 
-- Konsol: `http://console.localhost:8080` (WAF üzerinden; ayrı port açılmaz)
-- WAF HTTP: `http://localhost:8080`
-- Backend hedefi: `.env` içindeki `WAF_UPSTREAM_URL` (varsayılan
-  `http://host.docker.internal:3000`)
+| What | Where |
+|---|---|
+| Your application through the WAF | `http://localhost:8080` |
+| Management console | `http://console.localhost:8080` |
+| Console sign-in | `WAF_ACCESS_KEY` and `WAF_SECRET_KEY` from `.env` |
+| Upstream application | `WAF_UPSTREAM_URL` in `.env` (default `http://host.docker.internal:3000`) |
 
-Varsayılan portlar yalnızca loopback üzerinde açılır. WAF yönetim API’si
-`127.0.0.1:9090` üzerinde kalır; Compose konsolunu WAF ile aynı network
-namespace’inde çalıştırır ve Console host adı üzerinden WAF’a proxy’ler. Console
-varsayılan olarak açıktır; kapatmak için `.env` içinde `console_enabled=false`
-yapıp kurulum script’ini yeniden çalıştırın. Sunucuya dışarıdan
-trafik kabul edecekseniz `.env` içindeki `WAF_BIND` değerini
-bilinçli olarak değiştirin ve ağ güvenlik duvarınızı buna göre yapılandırın.
+Check that blocking works:
 
-Geliştirme ve çalıştırma talimatları için [engine README'sine](apps/engine/README.md)
-bakın. GitHub Actions iş akışları GitHub gereği repo kökündeki `.github/`
-dizininde kalır.
+```sh
+curl -i "http://localhost:8080/search?q=1%20UNION%20SELECT%20password%20FROM%20users"
+# HTTP/1.1 403 Forbidden
+```
 
-## Lisans
+Ports are bound to loopback by default. Read
+[Getting started](docs/getting-started.md) before exposing the WAF to a network.
 
-WAF, kişisel, eğitim, araştırma ve değerlendirme gibi ticari olmayan
-kullanımlar için ücretsizdir. Kurum içi üretim kullanımı, müşterilere hizmet
-sunma, ürüne dahil etme ve gelir getiren diğer kullanımlar için önceden yazılı
-izin gerekir. Ayrıntılar için [LICENSE](LICENSE) dosyasına bakın. Depodaki
-üçüncü taraf bileşenler kendi lisanslarına tabidir. Ticari izin için GitHub'daki
-depo sahibiyle iletişime geçin. Bu ticari kullanım kısıtı nedeniyle proje OSI
-tanımına göre açık kaynak lisanslı değildir.
+## Documentation
+
+| Guide | Contents |
+|---|---|
+| [Getting started](docs/getting-started.md) | Installation, first configuration, monitor mode |
+| [Configuration reference](docs/configuration.md) | Every setting, default and environment variable |
+| [Traffic inspection](docs/protection.md) | How requests, responses and WebSockets are processed |
+| [Rules](docs/rules.md) | Rule format, categories, exclusions, reload |
+| [Rate limiting](docs/rate-limiting.md) | Profiles, bans, shared quotas |
+| [Browser challenge](docs/challenge.md) | Proof of work, automation blocking, adaptive difficulty |
+| [Client policies](docs/client-policies.md) | IP lists, reputation, crawlers, GeoIP, identity, maintenance |
+| [Operations](docs/operations.md) | Health checks, logs, metrics, storage, replicas, upgrades |
+| [Modular runtime](docs/modules.md) | Running protection stages as separate processes |
+| [API documentation](docs/api/README.md) | Management API, proxy behaviour, upstream integration |
+
+## Repository layout
+
+| Path | Contents |
+|---|---|
+| [`apps/engine`](apps/engine) | Rust WAF engine, default rules and challenge page |
+| [`apps/console`](apps/console) | Vue and Nuxt management console |
+| [`docs`](docs) | Documentation |
+| [`scripts`](scripts) | Compose setup scripts |
+
+GitHub Actions workflows live in `.github/`.
+
+## License
+
+Webxtra WAF is free for non-commercial use such as personal, educational,
+research and evaluation purposes. Internal production use by an organization,
+serving customers, inclusion in a product and other revenue-generating use
+require prior written permission. See [LICENSE](LICENSE); third-party
+components in this repository keep their own licenses. Contact the repository
+owner on GitHub for a commercial license. Because of this restriction the
+project is not open source under the OSI definition.

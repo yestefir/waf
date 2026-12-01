@@ -1,0 +1,735 @@
+openapi: 3.1.0
+info:
+  title: Webxtra WAF Management API
+  version: 0.1.0-alpha.1
+  description: |
+    Management API of Webxtra WAF, served on `data_api.listen`.
+
+    Every request is signed with HMAC-SHA256. The signature covers
+    `METHOD`, the path and query as sent, `X-WAF-Date`, `X-WAF-Nonce` and
+    `X-WAF-Content-SHA256`, joined by newlines. OpenAPI cannot express this
+    scheme, so generated clients need a signing step; see `docs/api/README.md`.
+  license:
+    name: Webxtra WAF Non-Commercial License
+    identifier: LicenseRef-Webxtra-NonCommercial
+servers:
+  - url: http://127.0.0.1:9090
+    description: Default loopback listener
+security:
+  - signature: []
+    date: []
+    nonce: []
+    contentHash: []
+tags:
+  - name: health
+  - name: runtime
+  - name: events
+  - name: rules
+  - name: protection
+  - name: bans
+  - name: challenge
+  - name: maintenance
+  - name: identity
+
+paths:
+  /healthz:
+    get:
+      tags: [health]
+      summary: Management process is up
+      operationId: getHealth
+      responses:
+        "200":
+          description: Up
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status: { type: string, const: ok }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /readyz:
+    get:
+      tags: [health]
+      summary: Readiness
+      operationId: getReadiness
+      responses:
+        "200":
+          description: Ready
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Readiness" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "503":
+          description: Not ready, or a check is already in progress
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/Readiness"
+                  - $ref: "#/components/schemas/Error"
+  /v1/readyz:
+    get:
+      tags: [health]
+      summary: Readiness with details
+      operationId: getReadinessDetails
+      responses:
+        "200":
+          description: Ready
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReadinessDetails" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "503":
+          description: Not ready, or a check is already in progress
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/ReadinessDetails"
+                  - $ref: "#/components/schemas/Error"
+  /v1/auth/verify:
+    get:
+      tags: [runtime]
+      summary: Check credentials
+      operationId: verifyCredentials
+      responses:
+        "200":
+          description: Valid signature
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  authenticated: { type: boolean }
+                  api_version: { type: string }
+                  access_key_id: { type: string }
+                  permissions: { type: array, items: { type: string } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /v1/stats:
+    get:
+      tags: [runtime]
+      summary: Counters and summaries
+      operationId: getStats
+      responses:
+        "200":
+          description: Statistics
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Stats" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /v1/runtime/status:
+    get:
+      tags: [runtime]
+      summary: Mode and enabled features
+      operationId: getRuntimeStatus
+      responses:
+        "200":
+          description: Runtime status
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  available: { type: boolean }
+                  mode: { $ref: "#/components/schemas/Mode" }
+                  challenge_enabled: { type: boolean }
+                  rate_limit_enabled: { type: boolean }
+                  categories: { $ref: "#/components/schemas/Categories" }
+                  persistent: { type: boolean }
+                  version: { type: integer }
+                  applied_version: { type: integer }
+                  updated_at: { type: [string, "null"] }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /metrics:
+    get:
+      tags: [runtime]
+      summary: Prometheus metrics
+      operationId: getMetrics
+      responses:
+        "200":
+          description: Prometheus text format
+          content:
+            text/plain:
+              schema: { type: string }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /v1/migrations:
+    get:
+      tags: [runtime]
+      summary: Database migration status
+      operationId: getMigrations
+      responses:
+        "200":
+          description: Migration status
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [enabled]
+                properties:
+                  enabled: { type: boolean }
+                  status:
+                    type: object
+                    properties:
+                      table: { type: string }
+                      clean: { type: boolean }
+                      applied:
+                        type: array
+                        items:
+                          type: object
+                          properties:
+                            id: { type: integer }
+                            name: { type: string }
+                            applied_at: { type: string, format: date-time }
+                      pending: { type: array, items: { type: object } }
+                      drifted: { type: array, items: { type: object } }
+                      unknown: { type: array, items: { type: object } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /v1/events:
+    get:
+      tags: [events]
+      summary: Recent events
+      operationId: listEvents
+      parameters: &eventParameters
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 1000, default: 100 } }
+        - { name: before_id, in: query, schema: { type: integer, minimum: 1 } }
+        - { name: site, in: query, schema: { type: string } }
+        - { name: category, in: query, schema: { type: string } }
+        - { name: severity, in: query, schema: { type: string } }
+        - { name: ip, in: query, schema: { type: string } }
+        - { name: ray, in: query, schema: { type: string, pattern: "^[0-9a-fA-F]{16}$" } }
+      responses:
+        "200": &eventList
+          description: Newest events first
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: "#/components/schemas/Event" } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /v1/history:
+    get:
+      tags: [events]
+      summary: Event history
+      operationId: listHistory
+      parameters: *eventParameters
+      responses:
+        "200": *eventList
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "500":
+          description: The database query failed
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+  /v1/top-ips:
+    get:
+      tags: [events]
+      summary: Addresses with the most block or challenge events
+      operationId: listTopAddresses
+      parameters:
+        - { name: hours, in: query, schema: { type: integer, minimum: 1, maximum: 8760, default: 24 } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 20 } }
+      responses:
+        "200":
+          description: Empty without PostgreSQL
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    ip: { type: string }
+                    count: { type: integer }
+                    categories: { type: array, items: { type: string } }
+                    sites: { type: array, items: { type: string } }
+                    last_seen: { type: string, format: date-time }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "500":
+          description: The database query failed
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+  /v1/rules:
+    get:
+      tags: [rules]
+      summary: Category switches
+      operationId: getRuleCategories
+      responses:
+        "200":
+          description: Category name to enabled flag
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Categories" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /v1/rules/status:
+    get:
+      tags: [rules]
+      summary: Active rule version
+      operationId: getRuleStatus
+      responses:
+        "200":
+          description: Rule status
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RuleStatus" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /v1/rate-limit:
+    get:
+      tags: [protection]
+      summary: Rate limit state
+      operationId: getRateLimit
+      responses:
+        "200":
+          description: Rate limit state
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RateLimit" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /v1/bans:
+    get:
+      tags: [bans]
+      summary: Active bans
+      operationId: listBans
+      responses:
+        "200":
+          description: Active bans
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: "#/components/schemas/Ban" } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+    post:
+      tags: [bans]
+      summary: Ban an address
+      operationId: addBan
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [ip]
+              additionalProperties: false
+              properties:
+                ip: { type: string, description: IPv4 or IPv6 address }
+                reason: { type: string }
+                hours:
+                  type: integer
+                  minimum: 0
+                  maximum: 8760
+                  default: 0
+                  description: 0 is permanent
+      responses:
+        "200":
+          description: Banned
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/BanResult" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+    delete:
+      tags: [bans]
+      summary: Remove a ban
+      operationId: removeBan
+      parameters:
+        - { name: ip, in: query, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Removed, also when the address was not banned
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/BanResult" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /v1/challenge:
+    get:
+      tags: [challenge]
+      summary: Challenge statistics
+      operationId: getChallengeStats
+      responses:
+        "200":
+          description: Statistics
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  enabled: { type: boolean }
+                  pages_issued_total: { type: integer }
+                  verification_attempts_total: { type: integer }
+                  verified_total: { type: integer }
+                  rejected_total: { type: object, additionalProperties: { type: integer } }
+                  storage_errors_total: { type: integer }
+                  replay_entries: { type: integer }
+                  replay_capacity: { type: integer }
+                  solve_duration_count: { type: integer }
+                  solve_duration_sum_seconds: { type: number }
+                  solve_duration_buckets:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        le: { type: number }
+                        count: { type: integer }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /v1/challenge/sites:
+    get:
+      tags: [challenge]
+      summary: Challenge state per site
+      operationId: listChallengeSites
+      parameters:
+        - name: site
+          in: query
+          description: Additional sites to include
+          schema: { type: array, maxItems: 64, items: { type: string } }
+          style: form
+          explode: true
+      responses:
+        "200":
+          description: Site states
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ChallengeSites" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /internal/challenge/sites:
+    put:
+      tags: [challenge]
+      summary: Override the challenge switch of a site
+      operationId: setChallengeSite
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [site, enabled]
+              additionalProperties: false
+              properties:
+                site: { type: string }
+                enabled:
+                  type: [boolean, "null"]
+                  description: null removes the override
+      responses:
+        "200":
+          description: New state
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ChallengeSites" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /v1/defense:
+    get:
+      tags: [challenge]
+      summary: Adaptive defense state
+      operationId: getDefense
+      responses:
+        "200":
+          description: Levels and counters
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  enabled: { type: boolean }
+                  store_enabled: { type: boolean }
+                  store_errors_total: { type: integer }
+                  known_visitors_tracked: { type: integer }
+                  sites:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        site: { type: string }
+                        level: { type: string }
+                        level_num: { type: integer }
+                        rps: { type: number }
+                        baseline_rps: { type: number }
+                        difficulty_floor: { type: integer }
+                        escalations_total: { type: integer }
+                        window_requests: { type: integer }
+                        window_blocked: { type: integer }
+                        window_offenders: { type: integer }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /v1/maintenance:
+    get:
+      tags: [maintenance]
+      summary: Maintenance state
+      operationId: getMaintenance
+      responses:
+        "200":
+          description: Current state
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Maintenance" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /internal/maintenance:
+    put:
+      tags: [maintenance]
+      summary: Change maintenance state
+      operationId: setMaintenance
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Maintenance" }
+      responses:
+        "200":
+          description: New state
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Maintenance" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "409":
+          description: The version is older than the current one
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /internal/identity/link:
+    post:
+      tags: [identity]
+      summary: Vouch for a signed-in user's new address
+      operationId: linkIdentity
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [account_ref, new_ip]
+              additionalProperties: false
+              properties:
+                account_ref: { type: string, pattern: "^[A-Za-z0-9_.:-]{1,128}$" }
+                new_ip: { type: string, description: Public address }
+                old_ip: { type: string, description: Public address }
+      responses:
+        "200":
+          description: Whether trust was granted
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [vouched]
+                properties:
+                  vouched: { type: boolean }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+
+components:
+  securitySchemes:
+    signature:
+      type: apiKey
+      in: header
+      name: Authorization
+      description: "WAF-HMAC-SHA256 Credential=<access key>, Signature=<hex>"
+    date:
+      type: apiKey
+      in: header
+      name: X-WAF-Date
+      description: Unix time in seconds, within 300 s of the server clock
+    nonce:
+      type: apiKey
+      in: header
+      name: X-WAF-Nonce
+      description: 32 lowercase hex characters, single use
+    contentHash:
+      type: apiKey
+      in: header
+      name: X-WAF-Content-SHA256
+      description: Lowercase hex SHA-256 of the request body
+  responses:
+    BadRequest:
+      description: Invalid path, parameter or body
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Unauthorized:
+      description: "unauthorized, expired signature or replayed request"
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Unavailable:
+      description: Feature not configured or a dependency unavailable
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error: { type: string }
+    Mode:
+      type: string
+      enum: [block, monitor]
+    Categories:
+      type: object
+      additionalProperties: { type: boolean }
+    Readiness:
+      type: object
+      required: [status, ready]
+      properties:
+        status: { type: string, enum: [ready, not_ready] }
+        ready: { type: boolean }
+    ReadinessDetails:
+      allOf:
+        - $ref: "#/components/schemas/Readiness"
+        - type: object
+          properties:
+            checks:
+              type: object
+              additionalProperties:
+                type: string
+                enum: [ok, disabled, degraded, unavailable, not_ready]
+            rules:
+              type: object
+              properties:
+                version: { type: integer }
+                digest: { type: string }
+    Event:
+      type: object
+      properties:
+        id: { type: integer }
+        time: { type: string, format: date-time }
+        site: { type: string }
+        ip: { type: string }
+        method: { type: string }
+        path: { type: string, description: Query values are redacted }
+        category: { type: string }
+        rule: { type: string }
+        severity: { type: string }
+        action: { type: string }
+        user_agent: { type: string }
+        detail: { type: string }
+    Stats:
+      type: object
+      properties:
+        stats:
+          type: object
+          properties:
+            total_requests: { type: integer }
+            total_events: { type: integer }
+            by_category: { type: object, additionalProperties: { type: integer } }
+        mode: { $ref: "#/components/schemas/Mode" }
+        db: { type: boolean }
+        capabilities:
+          type: object
+          properties:
+            database: { type: boolean }
+            reputation: { type: boolean }
+            challenge: { type: boolean }
+            maintenance: { type: boolean }
+        rate_limit: { $ref: "#/components/schemas/RateLimit" }
+        rules: { $ref: "#/components/schemas/RuleStatus" }
+        log_dropped: { type: integer }
+        log_write_errors: { type: integer }
+        db_written: { type: integer }
+        db_dropped: { type: integer }
+        db_write_errors: { type: integer }
+        db_request_write_errors: { type: integer }
+        db_request_dropped: { type: integer }
+    RuleStatus:
+      type: object
+      properties:
+        version: { type: integer }
+        persistent_version: { type: integer }
+        directory: { type: string }
+        loaded_at: { type: string, format: date-time }
+        request_rules: { type: integer }
+        response_rules: { type: integer }
+        site_rules:
+          type: object
+          additionalProperties:
+            type: object
+            properties:
+              request_rules: { type: integer }
+              response_rules: { type: integer }
+              enabled_request_rules: { type: integer }
+              enabled_response_rules: { type: integer }
+        digest: { type: string }
+        source_digest: { type: string }
+        source_changed: { type: boolean }
+        categories: { $ref: "#/components/schemas/Categories" }
+        reload_attempts: { type: integer }
+        reload_successes: { type: integer }
+        reload_failures: { type: integer }
+        rollback_available: { type: boolean }
+        history_depth: { type: integer }
+        history_persistent: { type: boolean }
+    RateLimit:
+      type: object
+      properties:
+        enabled: { type: boolean }
+        configurable: { type: boolean }
+        backend: { type: string, description: "memory or redis" }
+        fallback: { type: boolean }
+        redis_errors: { type: integer }
+        profiles:
+          type: array
+          items:
+            type: object
+            properties:
+              name: { type: string }
+              path: { type: string }
+              methods: { type: [array, "null"], items: { type: string } }
+              navigation_only: { type: boolean }
+              requests_per_second: { type: number }
+              burst: { type: number }
+              ban_seconds: { type: integer }
+        skip_paths: { type: array, items: { type: string } }
+        active_bans:
+          type: array
+          items:
+            type: object
+            properties:
+              site: { type: string }
+              ip: { type: string }
+              profile: { type: string }
+              until: { type: string, format: date-time }
+              level: { type: integer }
+        ban_scope: { type: string }
+    Ban:
+      type: object
+      properties:
+        ip: { type: string }
+        reason: { type: string }
+        source: { type: string }
+        created_at: { type: string, format: date-time }
+        expires_at: { type: [string, "null"], format: date-time }
+    BanResult:
+      type: object
+      properties:
+        status: { type: string, enum: [banned, unbanned] }
+        ip: { type: string }
+    ChallengeSites:
+      type: object
+      properties:
+        sites:
+          type: object
+          additionalProperties:
+            type: object
+            properties:
+              configured: { type: [boolean, "null"] }
+              enabled: { type: boolean }
+              override: { type: [boolean, "null"] }
+    Maintenance:
+      type: object
+      required: [enabled, version]
+      properties:
+        enabled: { type: boolean }
+        version: { type: integer, minimum: 1 }
