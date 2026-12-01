@@ -19,9 +19,13 @@ jobs:
       - uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
+          working-directory: apps/engine
 
   check:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/engine
     services:
       redis:
         image: redis:7-alpine
@@ -54,6 +58,9 @@ jobs:
 
   container:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/engine
     steps:
       - uses: actions/checkout@v4
       - name: Build runtime image
