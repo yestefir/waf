@@ -1,13 +1,12 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-const STAGES: [&str; 10] = [
+const STAGES: [&str; 9] = [
     "client-ip",
     "request-limits",
     "rate-limit",
     "ip-filter",
     "reputation",
-    "ip-share",
     "rule-engine",
     "crawler",
     "maintenance",

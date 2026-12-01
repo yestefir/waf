@@ -9,7 +9,6 @@ mod geoip_rpc;
 mod identity_rpc;
 mod ingress;
 mod inspection_memory;
-mod ip_share;
 mod legacy_config;
 mod maintenance;
 mod modular_proxy;
@@ -24,7 +23,6 @@ mod reputation;
 mod request_spool;
 mod rest_api;
 mod rule_bank;
-mod server_auth;
 mod upstream;
 mod visitors;
 mod websocket;
@@ -82,15 +80,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             Some("crawler") => crawler::rpc::run(args).await,
             Some("reputation") => reputation::rpc::run(args).await,
             Some("postgres") => postgres::rpc::run(args).await,
-            Some("ip-share") => ip_share::rpc::run(args).await,
-            Some("server-auth") => server_auth::run(args).await,
             Some("rest-api") => rest_api::run(args).await,
             Some("audit") => audit::run(args).await,
             Some("events") => events::rpc::run(args).await,
             Some("geoip") => geoip_rpc::run(args).await,
             Some("identity") => identity_rpc::run(args).await,
             Some("admin") => admin_provider::run(args).await,
-            _ => Err("usage: waf --module <proxy|maintenance|challenge|challenge-agear|crawler|reputation|postgres|ip-share|server-auth|rest-api|admin|audit|events|geoip|identity> [--waf-describe]".into()),
+            _ => Err("usage: waf --module <proxy|maintenance|challenge|challenge-agear|crawler|reputation|postgres|rest-api|admin|audit|events|geoip|identity> [--waf-describe]".into()),
         };
     }
     if args.next_if(|arg| arg == "--migrate-settings").is_some() {
@@ -124,15 +120,7 @@ async fn serve(
     let identity =
         waf::identity::Service::open(&cfg.identity, waf::geoip::Resolver::open(&cfg.geoip)?)?
             .map(Arc::new);
-    let shared_ips = ip_share::Lists::open(&cfg.ip_share)?;
     let database_options = postgres::options(&cfg.postgres)?;
-    if shared_ips
-        .as_ref()
-        .is_some_and(|lists| lists.push_enabled())
-        && database_options.is_none()
-    {
-        return Err("ip_share.push.enabled requires postgres.url".into());
-    }
     let redis_state = cfg.redis.store()?;
     let crawler = crawler::Verifier::open(&cfg.crawler, redis_state.clone())?;
     let challenge = challenge::Challenge::open(&cfg, redis_state.clone())?;
@@ -144,9 +132,6 @@ async fn serve(
     if let Some(path) = check {
         info!(config = %path, "configuration and rules verified");
         return Ok(());
-    }
-    if let Some(lists) = &shared_ips {
-        lists.initialize_block_lists().await?;
     }
     let (database, mut database_writer) = database_options
         .map(|options| postgres::Database::start(options, &cfg.postgres))
@@ -195,7 +180,7 @@ async fn serve(
                 upstreams.clone(),
                 events.clone(),
             )
-            .with_ip_policy(reputation.clone(), shared_ips.clone(), crawler.clone())
+            .with_ip_policy(reputation.clone(), crawler.clone())
             .with_identity(identity.clone(), visitor_history.clone())
             .with_maintenance(maintenance.clone())
             .with_challenge(challenge.clone())
@@ -248,10 +233,6 @@ async fn serve(
                     .and_then(|runtime| runtime.clients.reputation.clone())
                     .map(reputation::Admin::Module)
                     .or_else(|| reputation.clone().map(reputation::Admin::Local)),
-                shared_ips: shared_ips.clone(),
-                ip_share_module: modular
-                    .as_ref()
-                    .and_then(|runtime| runtime.clients.ip_share.clone()),
                 maintenance: maintenance.clone(),
                 challenge,
                 proxy_modules: modular.as_ref().map(|runtime| runtime.clients.clone()),
@@ -272,13 +253,6 @@ async fn serve(
         let stop = shutdown.subscribe();
         tokio::spawn(async move { crawler.published.run(stop).await })
     });
-    let ip_share_push_task = shared_ips
-        .as_ref()
-        .filter(|lists| lists.push_enabled())
-        .cloned()
-        .zip(rule_database.clone())
-        .map(|(lists, database)| tokio::spawn(lists.run_push(database, shutdown.subscribe())));
-    let ip_share_task = shared_ips.map(|lists| tokio::spawn(lists.run(shutdown.subscribe())));
     let reputation_task =
         reputation.map(|store| tokio::spawn(store.run(events, shutdown.subscribe())));
     let rule_reload = tokio::spawn(rules.run(
@@ -340,12 +314,6 @@ async fn serve(
         tunnels.close();
         tunnels.wait().await;
         if let Some(task) = reputation_task {
-            task.await?;
-        }
-        if let Some(task) = ip_share_task {
-            task.await?;
-        }
-        if let Some(task) = ip_share_push_task {
             task.await?;
         }
         if let Some(task) = crawler_task {

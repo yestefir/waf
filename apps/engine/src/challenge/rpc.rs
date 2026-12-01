@@ -1071,14 +1071,9 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                             "adaptive-only site challenge requires challenge-agear",
                         ));
                     }
-                    let challenge = Challenge::build(
-                        &config,
-                        &[],
-                        &secret,
-                        None,
-                        redis.clone().map(Storage::Module),
-                    )
-                    .map_err(|error| Status::failed_precondition(error.to_string()))?;
+                    let challenge =
+                        Challenge::build(&config, &[], &secret, redis.clone().map(Storage::Module))
+                            .map_err(|error| Status::failed_precondition(error.to_string()))?;
                     service
                         .set(Service {
                             challenge,

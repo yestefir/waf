@@ -33,8 +33,6 @@ pub struct Config {
     #[serde(default)]
     pub reputation: Reputation,
     #[serde(default)]
-    pub ip_share: crate::ip_share::Config,
-    #[serde(default)]
     pub crawler: crate::crawler::Config,
     #[serde(default)]
     pub geoip: waf::geoip::Config,

@@ -32,7 +32,7 @@ use waf::{
     },
 };
 
-use crate::{config::Config, crawler::rpc::CheckResult, ip_share, reputation};
+use crate::{config::Config, crawler::rpc::CheckResult, reputation};
 
 const SERVICES: [(&str, &str); 5] = [
     ("client-ip", "^1.0.0"),
@@ -230,7 +230,6 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
     manifest
         .optional
         .insert("reputation".into(), "^1.0.0".into());
-    manifest.optional.insert("ip-share".into(), "^1.0.0".into());
     manifest.optional.insert("identity".into(), "^1.1.0".into());
     manifest.optional.insert("events".into(), "^1.0.0".into());
     manifest.optional.insert("postgres".into(), "^1.0.0".into());
@@ -262,11 +261,6 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
         "module": "reputation", "required": false, "version": "^1.0.0",
         "active_when_missing": true, "fallback_behavior": "omit_reputation",
         "capabilities_used": ["reputation.score", "reputation.strike"],
-    }));
-    dependencies.push(json!({
-        "module": "ip-share", "required": false, "version": "^1.0.0",
-        "active_when_missing": true, "fallback_behavior": "fail_open_for_shared_lists",
-        "capabilities_used": ["ipshare.inspect"],
     }));
     for (module, version, capability, fallback) in [
         (
@@ -355,11 +349,6 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                             config.reputation.enabled,
                             clients.reputation.is_some(),
                         ),
-                        (
-                            "ip-share",
-                            config.ip_share.enabled(),
-                            clients.ip_share.is_some(),
-                        ),
                     ] {
                         if enabled && !present {
                             return Err(Status::failed_precondition(format!(
@@ -386,11 +375,6 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                     if clients.reputation.is_some() && config.reputation.enabled {
                         return Err(Status::unknown(
                             "configure reputation in the module or the proxy",
-                        ));
-                    }
-                    if clients.ip_share.is_some() && config.ip_share.enabled() {
-                        return Err(Status::unknown(
-                            "configure IP share in the module or the proxy",
                         ));
                     }
                     let (ready, started) = oneshot::channel();
@@ -470,8 +454,6 @@ pub struct Clients {
     challenge: Option<Client>,
     crawler: Option<Client>,
     pub reputation: Option<Arc<reputation::rpc::Peer>>,
-    ip_share_runtime: Option<Client>,
-    pub ip_share: Option<Arc<ip_share::rpc::Peer>>,
     identity: Option<Client>,
     events: Option<Client>,
     postgres: Option<Client>,
@@ -707,7 +689,6 @@ impl Clients {
         let challenge = host.optional_service("challenge")?;
         let crawler = host.optional_service("crawler")?;
         let reputation = host.optional_service("reputation")?;
-        let ip_share = host.optional_service("ip-share")?;
         let identity = host.optional_service("identity")?;
         let events = host.optional_service("events")?;
         let postgres = host.optional_service("postgres")?;
@@ -724,7 +705,6 @@ impl Clients {
                 ("challenge", challenge.as_ref()),
                 ("crawler", crawler.as_ref()),
                 ("reputation", reputation.as_ref()),
-                ("ip-share", ip_share.as_ref()),
                 ("identity", identity.as_ref()),
                 ("events", events.as_ref()),
                 ("postgres", postgres.as_ref()),
@@ -737,38 +717,6 @@ impl Clients {
                 .await?;
             if !status.ready {
                 return Err(Status::unknown(format!("{id} not ready")));
-            }
-        }
-        if let Some(ip_share) = &ip_share {
-            let stop = host.context();
-            let deadline = Instant::now() + Duration::from_secs(120);
-            loop {
-                let status: Value = ip_share
-                    .call_with_timeout("ipshare.status", (), timeout)
-                    .await?;
-                if status["mode"].as_str() != Some("block") {
-                    break;
-                }
-                if status["enabled"].as_bool() != Some(true) {
-                    return Err(Status::failed_precondition(
-                        "ip-share block mode requires the list service and API key",
-                    ));
-                }
-                if status["healthy"].as_bool() == Some(true) {
-                    break;
-                }
-                if Instant::now() >= deadline {
-                    return Err(Status::unavailable(
-                        "IP share block lists did not synchronize",
-                    ));
-                }
-                tokio::select! {
-                    biased;
-                    () = stop.cancelled() => {
-                        return Err(Status::unavailable("proxy stopping"));
-                    }
-                    () = tokio::time::sleep(Duration::from_millis(250)) => {}
-                }
             }
         }
         let settings: RuleSettings = rules
@@ -795,8 +743,6 @@ impl Clients {
             crawler,
             reputation: reputation
                 .map(|client| Arc::new(reputation::rpc::Peer::new(client, timeout))),
-            ip_share_runtime: ip_share.clone(),
-            ip_share: ip_share.map(|client| Arc::new(ip_share::rpc::Peer::new(client, timeout))),
             identity,
             events,
             postgres,
@@ -1153,7 +1099,7 @@ impl Clients {
         .await
     }
 
-    pub async fn ready(&self, mode: crate::config::Mode) -> bool {
+    pub async fn ready(&self, _mode: crate::config::Mode) -> bool {
         if let Some(reputation) = &self.reputation
             && !reputation.ready().await
         {
@@ -1167,26 +1113,6 @@ impl Clients {
                 .await;
             if !status.is_ok_and(|status| status["ready"].as_bool() == Some(true)) {
                 return false;
-            }
-        }
-        if let Some(ip_share) = &self.ip_share_runtime {
-            let result = ip_share
-                .call_with_timeout::<_, ModuleStatus>("runtime.status", (), self.timeout)
-                .await;
-            if !result.is_ok_and(|status| status.ready) {
-                return false;
-            }
-            if mode == crate::config::Mode::Block {
-                let status = ip_share
-                    .call_with_timeout::<_, Value>("ipshare.status", (), self.timeout)
-                    .await;
-                if !status.is_ok_and(|status| {
-                    status["healthy"]
-                        .as_bool()
-                        .unwrap_or_else(|| status["enabled"].as_bool() == Some(false))
-                }) {
-                    return false;
-                }
             }
         }
         if let Some(identity) = &self.identity {

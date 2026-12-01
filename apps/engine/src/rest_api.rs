@@ -9,7 +9,7 @@ use std::{
     pin::Pin,
     sync::{Arc, RwLock},
     task::{Context, Poll},
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
@@ -22,11 +22,16 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use futures_util::{StreamExt, stream};
+use ring::{
+    digest::{SHA256, digest},
+    hmac,
+};
 use serde::{
     Deserialize, Deserializer, Serialize,
     de::{self, IgnoredAny, MapAccess, Visitor},
 };
 use serde_json::json;
+use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::{net::TcpListener, sync::Mutex, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
@@ -106,7 +111,9 @@ struct Backend {
 
 #[derive(Clone)]
 struct HttpState {
-    auth: Client,
+    access_key: String,
+    signing_key: Arc<hmac::Key>,
+    replay_nonces: Arc<Mutex<BTreeMap<String, Instant>>>,
     timeout: Duration,
     routes: BTreeMap<String, Route>,
     providers: Providers,
@@ -129,67 +136,6 @@ impl CachedReadiness {
         *response.status_mut() = self.status;
         *response.headers_mut() = self.headers.clone();
         response
-    }
-}
-
-#[derive(Default)]
-struct AuthDecision {
-    allowed: bool,
-    status: i64,
-    principal: String,
-}
-
-impl<'de> Deserialize<'de> for AuthDecision {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct AuthDecisionVisitor;
-
-        impl<'de> Visitor<'de> for AuthDecisionVisitor {
-            type Value = AuthDecision;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("an authorization decision")
-            }
-
-            fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                Ok(AuthDecision::default())
-            }
-
-            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-            where
-                A: MapAccess<'de>,
-            {
-                let mut decision = AuthDecision::default();
-                while let Some(key) = map.next_key::<String>()? {
-                    if module::go_json_field_eq(&key, "allowed") {
-                        let raw = map.next_value::<Box<serde_json::value::RawValue>>()?;
-                        if raw.get().trim() != "null" {
-                            decision.allowed =
-                                serde_json::from_str(raw.get()).map_err(de::Error::custom)?;
-                        }
-                    } else if module::go_json_field_eq(&key, "status") {
-                        let raw = map.next_value::<Box<serde_json::value::RawValue>>()?;
-                        if raw.get().trim() != "null" {
-                            decision.status =
-                                serde_json::from_str(raw.get()).map_err(de::Error::custom)?;
-                        }
-                    } else if module::go_json_field_eq(&key, "principal") {
-                        let raw = map.next_value::<Box<serde_json::value::RawValue>>()?;
-                        if raw.get().trim() != "null" {
-                            decision.principal =
-                                serde_json::from_str(raw.get()).map_err(de::Error::custom)?;
-                        }
-                    } else {
-                        map.next_value::<IgnoredAny>()?;
-                    }
-                }
-                Ok(decision)
-            }
-        }
-
-        deserializer.deserialize_any(AuthDecisionVisitor)
     }
 }
 
@@ -351,22 +297,12 @@ async fn dispatch(State(state): State<HttpState>, request: Request<Body>) -> Res
         method = "GET".into();
     }
     let context = CallContext::with_timeout(state.timeout);
-    if path == "/healthz" {
-        return if method == "GET" {
-            health().await
-        } else {
-            api_error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")
-        };
-    }
-    if path == "/readyz" {
-        if method != "GET" {
-            return api_error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
-        }
-        return ready(&state, &context).await;
+    if matches!(path.as_str(), "/healthz" | "/readyz") && method != "GET" {
+        return api_error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
     }
     let module_status = path == "/__waf/modules" && method == "GET";
     let route = state.routes.get(&format!("{} {path}", method)).cloned();
-    if route.is_none() && !module_status {
+    if route.is_none() && !module_status && !matches!(path.as_str(), "/healthz" | "/readyz") {
         let mut methods: Vec<_> = state
             .routes
             .values()
@@ -387,47 +323,15 @@ async fn dispatch(State(state): State<HttpState>, request: Request<Body>) -> Res
         }
         return api_error(StatusCode::NOT_FOUND, "not found");
     }
-    if headers.get_all(header::AUTHORIZATION).iter().count() > 1
-        || headers.get_all("x-waf-token").iter().count() > 1
-    {
-        return api_error(StatusCode::UNAUTHORIZED, "unauthorized");
-    }
-    let authorization = headers
-        .get(header::AUTHORIZATION)
-        .map(|value| go_lossy_utf8(value.as_bytes()))
-        .unwrap_or_default();
-    let legacy_token = headers
-        .get("x-waf-token")
-        .map(|value| go_lossy_utf8(value.as_bytes()))
-        .unwrap_or_default();
-    let decision: AuthDecision = match state
-        .auth
-        .call_with_context::<_, AuthDecision>(
-            &context,
-            "server-auth.authorize",
-            json!({ "authorization": authorization, "legacy_token": legacy_token,
-                "scope": route.as_ref().map(|r| r.scope.as_str()).unwrap_or("data.read") }),
-        )
-        .await
-    {
-        Ok(decision) => decision,
-        Err(_) => return api_error(StatusCode::SERVICE_UNAVAILABLE, "authorization unavailable"),
+    let (request, principal) = match verify_hmac_request(&state, request).await {
+        Ok(value) => value,
+        Err(response) => return response,
     };
-    if !decision.allowed {
-        return match decision.status {
-            401 => api_error(StatusCode::UNAUTHORIZED, "Unauthorized"),
-            403 => api_error(StatusCode::FORBIDDEN, "Forbidden"),
-            _ => api_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "invalid authorization response",
-            ),
-        };
+    if path == "/healthz" {
+        return health().await;
     }
-    if decision.status != 200 || decision.principal.is_empty() {
-        return api_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "invalid authorization response",
-        );
+    if path == "/readyz" {
+        return ready(&state, &context).await;
     }
     if module_status {
         return match state.host.statuses_with_context(&context).await {
@@ -458,7 +362,6 @@ async fn dispatch(State(state): State<HttpState>, request: Request<Body>) -> Res
         Some(client) => client,
         None => return api_error(StatusCode::SERVICE_UNAVAILABLE, "service unavailable"),
     };
-    let principal = &decision.principal;
     let mut forwarded = serde_json::Map::new();
     for name in [header::CONTENT_TYPE, header::ACCEPT] {
         if let Some(value) = headers.get(&name) {
@@ -547,17 +450,149 @@ async fn ready(state: &HttpState, context: &CallContext) -> Response {
     cached.response()
 }
 
+async fn verify_hmac_request(
+    state: &HttpState,
+    request: Request<Body>,
+) -> Result<(Request<Body>, String), Response> {
+    let headers = request.headers();
+    if headers.get_all(header::AUTHORIZATION).iter().count() != 1
+        || ["x-waf-date", "x-waf-nonce", "x-waf-content-sha256"]
+            .iter()
+            .any(|name| headers.get_all(*name).iter().count() != 1)
+        || headers.contains_key("x-waf-token")
+    {
+        return Err(api_error(StatusCode::UNAUTHORIZED, "unauthorized"));
+    }
+    let authorization = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("WAF-HMAC-SHA256 Credential="))
+        .and_then(|value| value.split_once(", Signature="));
+    let Some((access_key, signature)) = authorization else {
+        return Err(api_error(StatusCode::UNAUTHORIZED, "unauthorized"));
+    };
+    if access_key != state.access_key || !valid_hex(signature, 64) {
+        return Err(api_error(StatusCode::UNAUTHORIZED, "unauthorized"));
+    }
+    let (access_key, signature) = (access_key.to_owned(), signature.to_owned());
+    let date = headers
+        .get("x-waf-date")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<i64>().ok())
+        .ok_or_else(|| api_error(StatusCode::UNAUTHORIZED, "unauthorized"))?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or_default();
+    if date.abs_diff(now) > 300 {
+        return Err(api_error(StatusCode::UNAUTHORIZED, "expired signature"));
+    }
+    let nonce = headers
+        .get("x-waf-nonce")
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| valid_hex(value, 32))
+        .map(str::to_owned)
+        .ok_or_else(|| api_error(StatusCode::UNAUTHORIZED, "unauthorized"))?;
+    let expected_hash = headers
+        .get("x-waf-content-sha256")
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| valid_hex(value, 64))
+        .map(str::to_owned)
+        .ok_or_else(|| api_error(StatusCode::UNAUTHORIZED, "unauthorized"))?;
+    let (parts, body) = request.into_parts();
+    let body = match tokio::time::timeout(Duration::from_secs(10), to_bytes(body, 64 * 1024)).await
+    {
+        Ok(Ok(body)) => body,
+        Ok(Err(_)) => {
+            return Err(api_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "request body too large",
+            ));
+        }
+        Err(_) => {
+            return Err(api_error(
+                StatusCode::REQUEST_TIMEOUT,
+                "request body timeout",
+            ));
+        }
+    };
+    let body_hash = hex(digest(&SHA256, &body).as_ref());
+    if !bool::from(body_hash.as_bytes().ct_eq(expected_hash.as_bytes())) {
+        return Err(api_error(StatusCode::UNAUTHORIZED, "unauthorized"));
+    }
+    let target = parts
+        .uri
+        .path_and_query()
+        .map(|value| value.as_str())
+        .unwrap_or("/");
+    let canonical = format!(
+        "{}\n{}\n{}\n{}\n{}",
+        parts.method.as_str(),
+        target,
+        date,
+        nonce,
+        body_hash
+    );
+    let signature_bytes = decode_hex(&signature)
+        .ok_or_else(|| api_error(StatusCode::UNAUTHORIZED, "unauthorized"))?;
+    if hmac::verify(&state.signing_key, canonical.as_bytes(), &signature_bytes).is_err() {
+        return Err(api_error(StatusCode::UNAUTHORIZED, "unauthorized"));
+    }
+    let mut nonces = state.replay_nonces.lock().await;
+    nonces.retain(|_, created| created.elapsed() < Duration::from_secs(300));
+    if nonces.contains_key(&nonce) {
+        return Err(api_error(StatusCode::UNAUTHORIZED, "replayed request"));
+    }
+    if nonces.len() >= 100_000 {
+        return Err(api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "replay protection unavailable",
+        ));
+    }
+    nonces.insert(nonce, Instant::now());
+    Ok((Request::from_parts(parts, Body::from(body)), access_key))
+}
+
+fn valid_hex(value: &str, len: usize) -> bool {
+    value.len() == len
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
+fn decode_hex(value: &str) -> Option<Vec<u8>> {
+    if !value.len().is_multiple_of(2) || !valid_hex(value, value.len()) {
+        return None;
+    }
+    value
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|pair| Some((hex_digit(pair[0])? << 4) | hex_digit(pair[1])?))
+        .collect()
+}
+
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut result = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write;
+        let _ = write!(result, "{byte:02x}");
+    }
+    result
+}
+
 async fn ready_uncached(state: &HttpState, context: &CallContext) -> Response {
-    let statuses = match state.host.statuses_with_context(context).await {
-        Ok(s) => s,
+    match state.host.statuses_with_context(context).await {
+        Ok(_) => {}
         Err(_) => return api_error(StatusCode::SERVICE_UNAVAILABLE, "modules unavailable"),
     };
-    if !statuses
-        .iter()
-        .any(|s| s.manifest.id == "server-auth" && s.ready)
-    {
-        return api_error(StatusCode::SERVICE_UNAVAILABLE, "authorization unavailable");
-    }
     let providers: BTreeSet<_> = state.routes.values().map(|r| r.provider.clone()).collect();
     for (key, route) in &state.routes {
         let ready_key = format!("{} {}", route.method, route.path);
@@ -816,9 +851,6 @@ fn valid_endpoint(endpoint: &Endpoint) -> bool {
 pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
     let mut manifest = Manifest::new("rest-api", "1.0.0");
     manifest.description = "Authenticated HTTP gateway for WAF modules".into();
-    manifest
-        .requires
-        .insert("server-auth".into(), "^1.0.0".into());
     manifest.capabilities = vec![
         "rest-api.register".into(),
         "rest-api.call".into(),
@@ -826,8 +858,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
     ];
     manifest.requirements = Some(json!({
         "module": "rest-api", "name": "REST API gateway", "provides": manifest.capabilities,
-        "dependencies": [{"module":"server-auth","version":"^1.0.0","required":true,
-          "active_when_missing":false,"fallback_behavior":"abort","capabilities_used":["server-auth.authorize"]}],
+        "dependencies": [],
         "consumers": ["management providers"],
     }));
     module::run_with_args(manifest, args, |host| {
@@ -1122,9 +1153,20 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                 let default_provider = default_provider.clone();
                 let shutdown = start_shutdown.clone();
                 Box::pin(async move {
-                    let auth = host.service("server-auth")?;
+                    let access_key = env::var("WAF_ACCESS_KEY").unwrap_or_default();
+                    let secret_key = env::var("WAF_SECRET_KEY").unwrap_or_default();
+                    if !(16..=128).contains(&access_key.len())
+                        || !access_key.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+                        || !(32..=256).contains(&secret_key.len())
+                        || secret_key.trim() != secret_key
+                        || secret_key.bytes().any(|byte| byte.is_ascii_whitespace())
+                    {
+                        return Err(Status::failed_precondition("valid WAF_ACCESS_KEY and WAF_SECRET_KEY are required"));
+                    }
                     let http_state = HttpState {
-                        auth,
+                        access_key,
+                        signing_key: Arc::new(hmac::Key::new(hmac::HMAC_SHA256, secret_key.as_bytes())),
+                        replay_nonces: Arc::new(Mutex::default()),
                         timeout,
                         routes,
                         providers,

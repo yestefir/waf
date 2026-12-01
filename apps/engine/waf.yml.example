@@ -54,22 +54,6 @@ reputation:
   scan_interval_seconds: 30
   refresh_interval_seconds: 15
 
-ip_share:
-  mode: off
-  timeout_seconds: 5
-  pull_interval_seconds: 30
-  push:
-    enabled: false
-    interval_seconds: 30
-    batch_size: 500
-    ban_weight: 40
-    offender_weight: 30
-    offender_window_hours: 168
-    offender_min_events: 200
-    offender_min_days: 2
-    offender_scan_seconds: 600
-    offender_resend_hours: 24
-
 crawler:
   enabled: false
   verify_dns: true

@@ -161,7 +161,6 @@ struct Backends {
     challenge: Option<Client>,
     gear: Option<Client>,
     maintenance: Option<Client>,
-    ip_share: Option<Client>,
 }
 
 const ENDPOINTS: &[(&str, &str)] = &[
@@ -184,7 +183,6 @@ const ENDPOINTS: &[(&str, &str)] = &[
     ("GET", "/v1/defense"),
     ("GET", "/v1/migrations"),
     ("GET", "/v1/maintenance"),
-    ("GET", "/v1/ip-share"),
     ("PUT", "/internal/maintenance"),
     ("POST", "/internal/identity/link"),
     ("GET", "/metrics"),
@@ -203,7 +201,6 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
         ("challenge", "^1.3.0"),
         ("challenge-agear", "^1.1.0"),
         ("maintenance", "^1.2.0"),
-        ("ip-share", "^1.0.0"),
     ] {
         manifest.optional.insert(id.into(), version.into());
     }
@@ -222,7 +219,6 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
           {"module":"challenge","required":false,"version":"^1.3.0","active_when_missing":true,"fallback_behavior":"challenge_unavailable","capabilities_used":["challenge.status","challenge.vouch","challenge.sites","challenge.site.set"],"description":"Challenge status, per-site switches and identity vouching."},
           {"module":"challenge-agear","required":false,"version":"^1.1.0","active_when_missing":true,"fallback_behavior":"defense_disabled","capabilities_used":["challenge.status"],"description":"Adaptive defense status."},
           {"module":"maintenance","required":false,"version":"^1.2.0","active_when_missing":true,"fallback_behavior":"maintenance_unavailable","capabilities_used":["maintenance.state","maintenance.set"],"description":"Maintenance mode state."},
-          {"module":"ip-share","required":false,"version":"^1.0.0","active_when_missing":true,"fallback_behavior":"status_disabled","capabilities_used":["ipshare.status"],"description":"Optional IP-share status."}
         ],
         "consumers":["rest-api"]
     }));
@@ -268,7 +264,6 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                         challenge: host.optional_service("challenge")?,
                         gear: host.optional_service("challenge-agear")?,
                         maintenance: host.optional_service("maintenance")?,
-                        ip_share: host.optional_service("ip-share")?,
                     };
                     *backends
                         .write()
@@ -612,23 +607,6 @@ async fn dispatch(
             }
             (200, fallback)
         }
-        ("GET", "/v1/ip-share") => match services.ip_share.as_ref() {
-            Some(client) => match client
-                .call_with_context_timeout::<_, Value>(
-                    &context,
-                    "ipshare.status",
-                    json!({}),
-                    timeout,
-                )
-                .await
-            {
-                Ok(status) => (200, status),
-                Err(_) => {
-                    return make_response(503, json!({"error":"ip-share modülü yanıt vermiyor"}));
-                }
-            },
-            None => (200, json!({"enabled":false})),
-        },
         ("GET", "/v1/bans") => {
             return pass(
                 &context,

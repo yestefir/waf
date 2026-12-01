@@ -10,13 +10,13 @@ use axum::{
     Json, Router,
     body::{Body, Bytes, to_bytes},
     extract::{RawQuery, Request, State},
-    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header},
+    http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post, put},
 };
 use ring::{
-    digest::{Digest, SHA256, digest},
+    digest::{SHA256, digest},
     hmac,
 };
 use serde::Deserialize;
@@ -27,7 +27,7 @@ use crate::{
     challenge,
     config::{Config, Mode},
     events::{Filter, Store},
-    ip_share, maintenance,
+    maintenance,
     rate_limit::RateLimiter,
     reputation,
     rule_bank::RuleBank,
@@ -39,8 +39,6 @@ struct AdminState {
     signing_key: Arc<hmac::Key>,
     replay_nonces: Arc<Mutex<HashMap<String, Instant>>>,
     signed_body_limit: usize,
-    read_digest: Option<Digest>,
-    callback_digest: Option<Digest>,
     request_body_timeout: Duration,
     limiter: Arc<RateLimiter>,
     events: Arc<Store>,
@@ -48,8 +46,6 @@ struct AdminState {
     rules: Arc<RuleBank>,
     redis_state: Option<redis_state::Store>,
     reputation: Option<reputation::Admin>,
-    shared_ips: Option<Arc<ip_share::Lists>>,
-    ip_share_module: Option<Arc<ip_share::rpc::Peer>>,
     callback: Option<IdentityCallback>,
     maintenance: Option<Arc<maintenance::Maintenance>>,
     challenge: Option<Arc<challenge::Challenge>>,
@@ -83,8 +79,6 @@ pub struct Services {
     pub rules: Arc<RuleBank>,
     pub redis_state: Option<redis_state::Store>,
     pub reputation: Option<reputation::Admin>,
-    pub shared_ips: Option<Arc<ip_share::Lists>>,
-    pub ip_share_module: Option<Arc<ip_share::rpc::Peer>>,
     pub maintenance: Option<Arc<maintenance::Maintenance>>,
     pub challenge: Option<Arc<challenge::Challenge>>,
     pub proxy_modules: Option<Arc<crate::modular_proxy::Clients>>,
@@ -97,39 +91,14 @@ pub(crate) struct IdentityCallback {
 
 pub(crate) fn callback_options(cfg: &Config) -> Result<Option<IdentityCallback>, &'static str> {
     if cfg.data_api.enabled {
-        let read = std::env::var("WAF_READ_TOKEN")
-            .ok()
-            .filter(|token| !token.is_empty());
         let callback = std::env::var("WAF_CALLBACK_TOKEN")
             .ok()
             .filter(|token| !token.is_empty());
-        if read
+        if callback
             .as_deref()
             .is_some_and(|token| !valid_admin_token(token) || token == cfg.data_api.secret_key)
         {
-            return Err("WAF_READ_TOKEN must be a separate token of at least 32 bytes");
-        }
-        if callback.as_deref().is_some_and(|token| {
-            !valid_admin_token(token)
-                || token == cfg.data_api.secret_key
-                || read.as_deref() == Some(token)
-        }) {
             return Err("WAF_CALLBACK_TOKEN must be a separate token of at least 32 bytes");
-        }
-        if cfg.challenge.enabled() {
-            let challenge_write = std::env::var("WAF_CHALLENGE_WRITE_TOKEN")
-                .ok()
-                .filter(|token| !token.is_empty());
-            if challenge_write.as_deref().is_some_and(|token| {
-                !valid_admin_token(token)
-                    || token == cfg.data_api.secret_key
-                    || read.as_deref() == Some(token)
-                    || callback.as_deref() == Some(token)
-            }) {
-                return Err(
-                    "WAF_CHALLENGE_WRITE_TOKEN must be a separate token of at least 32 bytes",
-                );
-            }
         }
     }
     let hours = cfg.identity.link_trust_hours;
@@ -170,14 +139,6 @@ pub fn router(cfg: &Config, services: Services) -> Router {
         )),
         replay_nonces: Arc::new(Mutex::new(HashMap::new())),
         signed_body_limit: cfg.limits.max_body_bytes.min(usize::MAX as u64) as usize,
-        read_digest: std::env::var("WAF_READ_TOKEN")
-            .ok()
-            .filter(|token| !token.is_empty())
-            .map(|token| digest(&SHA256, token.as_bytes())),
-        callback_digest: std::env::var("WAF_CALLBACK_TOKEN")
-            .ok()
-            .filter(|token| !token.is_empty() && token != &cfg.data_api.secret_key)
-            .map(|token| digest(&SHA256, token.as_bytes())),
         request_body_timeout: Duration::from_secs(cfg.timeouts.request_body_seconds.max(1)),
         limiter: services.limiter,
         events: services.events,
@@ -185,8 +146,6 @@ pub fn router(cfg: &Config, services: Services) -> Router {
         rules: services.rules,
         redis_state: services.redis_state,
         reputation: services.reputation,
-        shared_ips: services.shared_ips,
-        ip_share_module: services.ip_share_module,
         callback: cfg.identity_callback.clone(),
         maintenance: services.maintenance,
         challenge: services.challenge,
@@ -203,7 +162,6 @@ pub fn router(cfg: &Config, services: Services) -> Router {
         .route("/v1/migrations", get(migrations))
         .route("/v1/history", get(history))
         .route("/v1/top-ips", get(top_ips))
-        .route("/v1/ip-share", get(ip_share_status))
         .route("/v1/bans", get(list_bans).post(add_ban).delete(remove_ban))
         .route("/v1/stats", get(stats))
         .route("/v1/maintenance", get(maintenance_state))
@@ -215,12 +173,12 @@ pub fn router(cfg: &Config, services: Services) -> Router {
         .route("/internal/identity/link", post(link_identity))
         .route("/internal/maintenance", put(set_maintenance))
         .route("/internal/challenge/sites", put(set_challenge_site))
-        .route_layer(middleware::from_fn_with_state(state.clone(), authorize))
         .route(
             "/healthz",
             get(|| async { Json(serde_json::json!({"status": "ok"})) }),
         )
         .route("/readyz", get(ready))
+        .route_layer(middleware::from_fn_with_state(state.clone(), authorize))
         .method_not_allowed_fallback(|| async {
             api_error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")
         })
@@ -460,74 +418,9 @@ fn public_address(text: &str) -> Option<IpAddr> {
 }
 
 async fn authorize(State(state): State<AdminState>, request: Request, next: Next) -> Response {
-    let signature_request = request
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.starts_with("WAF-HMAC-SHA256 "));
-    if signature_request {
-        match verify_signature(&state, request).await {
-            Ok(request) => return authorize_signed(state, request, next).await,
-            Err(response) => return response,
-        }
-    };
-    let Some((supplied, legacy)) = credential(request.headers()) else {
-        return api_error(StatusCode::UNAUTHORIZED, "unauthorized");
-    };
-    let supplied = digest(&SHA256, supplied);
-    let read = !legacy
-        && state
-            .read_digest
-            .as_ref()
-            .is_some_and(|expected| bool::from(supplied.as_ref().ct_eq(expected.as_ref())));
-    let callback = !legacy
-        && state
-            .callback_digest
-            .as_ref()
-            .is_some_and(|expected| bool::from(supplied.as_ref().ct_eq(expected.as_ref())));
-    let challenge_write = !legacy
-        && state
-            .challenge
-            .as_ref()
-            .is_some_and(|challenge| challenge.authorizes_write(&supplied));
-    if !read && !callback && !challenge_write {
-        return api_error(StatusCode::UNAUTHORIZED, "unauthorized");
-    }
-    authorize_routes(state, request, next, false, read, callback, challenge_write).await
-}
-
-async fn authorize_signed(state: AdminState, request: Request, next: Next) -> Response {
-    authorize_routes(state, request, next, true, false, false, false).await
-}
-
-async fn authorize_routes(
-    state: AdminState,
-    request: Request,
-    next: Next,
-    data: bool,
-    read: bool,
-    callback: bool,
-    challenge_write: bool,
-) -> Response {
-    let allowed = match request.uri().path() {
-        "/internal/challenge/sites" => {
-            challenge_write
-                || (callback
-                    && !state
-                        .challenge
-                        .as_ref()
-                        .is_some_and(|challenge| challenge.has_write_token()))
-        }
-        "/internal/maintenance" | "/internal/identity/link" => callback,
-        "/v1/bans" if matches!(*request.method(), Method::POST | Method::DELETE) => data,
-        _ => data || read,
-    };
-    if allowed {
-        next.run(request).await
-    } else if data || read || callback || challenge_write {
-        api_error(StatusCode::FORBIDDEN, "forbidden")
-    } else {
-        api_error(StatusCode::UNAUTHORIZED, "unauthorized")
+    match verify_signature(&state, request).await {
+        Ok(request) => next.run(request).await,
+        Err(response) => response,
     }
 }
 
@@ -696,53 +589,8 @@ async fn claim_nonce(state: &AdminState, access_key: &str, nonce: &str) -> Resul
     Ok(true)
 }
 
-fn credential(headers: &HeaderMap) -> Option<(&[u8], bool)> {
-    if headers.get_all(header::AUTHORIZATION).iter().count() > 1
-        || headers.get_all("x-waf-token").iter().count() > 1
-    {
-        return None;
-    }
-    let (token, legacy) = if let Some(value) = headers.get(header::AUTHORIZATION) {
-        let value = value.as_bytes();
-        let token = if value
-            .get(..7)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"Bearer "))
-        {
-            &value[7..]
-        } else {
-            value
-        };
-        (token, false)
-    } else {
-        (
-            headers
-                .get(HeaderName::from_static("x-waf-token"))?
-                .as_bytes(),
-            true,
-        )
-    };
-    (!token.is_empty() && token.len() <= 4096 && !token.iter().any(u8::is_ascii_whitespace))
-        .then_some((token, legacy))
-}
-
 async fn rate_limit(State(state): State<AdminState>) -> Response {
     private_json(state.limiter.status())
-}
-
-async fn ip_share_status(State(state): State<AdminState>) -> Response {
-    if let Some(module) = &state.ip_share_module {
-        return match module.status().await {
-            Ok(status) => private_json(status),
-            Err(_) => api_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "ip-share modülü yanıt vermiyor",
-            ),
-        };
-    }
-    private_json(state.shared_ips.as_ref().map_or_else(
-        || serde_json::json!({"enabled": false}),
-        |lists| lists.status(),
-    ))
 }
 
 async fn rule_categories(State(state): State<AdminState>) -> Response {
@@ -821,15 +669,7 @@ async fn readiness_snapshot(state: &AdminState) -> Result<CachedReadiness, Respo
     {
         return Ok(cached.clone());
     }
-    let (
-        rate_ready,
-        database,
-        redis,
-        reputation_ready,
-        challenge_ready,
-        shared_ips_ready,
-        proxy_modules_ready,
-    ) = tokio::join!(
+    let (rate_ready, database, redis, reputation_ready, challenge_ready, proxy_modules_ready) = tokio::join!(
         state.limiter.ready(),
         async {
             match state.events.database.as_deref() {
@@ -860,25 +700,6 @@ async fn readiness_snapshot(state: &AdminState) -> Result<CachedReadiness, Respo
             }
         },
         async {
-            if let Some(module) = &state.ip_share_module {
-                match module.status().await {
-                    Ok(status)
-                        if state.mode != Mode::Block
-                            || status["healthy"].as_bool() == Some(true) =>
-                    {
-                        "ok"
-                    }
-                    Ok(_) | Err(_) => "unavailable",
-                }
-            } else {
-                match state.shared_ips.as_ref() {
-                    Some(lists) if state.mode != Mode::Block || lists.healthy() => "ok",
-                    Some(_) => "unavailable",
-                    None => "disabled",
-                }
-            }
-        },
-        async {
             match state.proxy_modules.as_ref() {
                 Some(modules) if modules.ready(state.mode).await => "ok",
                 Some(_) => "unavailable",
@@ -898,7 +719,6 @@ async fn readiness_snapshot(state: &AdminState) -> Result<CachedReadiness, Respo
         && maintenance != "unavailable"
         && reputation_ready != "unavailable"
         && challenge_ready != "unavailable"
-        && shared_ips_ready != "unavailable"
         && proxy_modules_ready != "unavailable";
     let status = if ready {
         StatusCode::OK
@@ -923,7 +743,6 @@ async fn readiness_snapshot(state: &AdminState) -> Result<CachedReadiness, Respo
                 "rate_limit": if rate_degraded { "degraded" } else if rate_ready { "ok" } else { "unavailable" },
                 "reputation": reputation_ready,
                 "challenge": challenge_ready,
-                "ip_share": shared_ips_ready,
                 "protection_modules": proxy_modules_ready,
             },
             "rules": {"version": rules.version, "digest": rules.digest},

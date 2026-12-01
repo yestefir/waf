@@ -25,7 +25,7 @@ use base64::{
     },
 };
 use ring::{
-    digest::{Context, Digest, SHA256, digest},
+    digest::{Context, SHA256, digest},
     hmac,
     rand::{SecureRandom, SystemRandom},
 };
@@ -176,7 +176,6 @@ pub struct Challenge {
     use_static_paths: bool,
     sites: BTreeMap<String, SitePolicy>,
     overrides: SiteOverrides,
-    write_token: Option<Digest>,
     adaptive: Option<adaptive::Controller>,
     risk_based: bool,
     risky_ttl: i64,
@@ -607,29 +606,13 @@ impl Challenge {
         if secret.len() < 32 {
             return Err("challenge requires WAF_CHALLENGE_SECRET of at least 32 bytes".into());
         }
-        let write_token = match std::env::var("WAF_CHALLENGE_WRITE_TOKEN") {
-            Ok(token) if token.len() >= 32 && token != cfg.data_api.secret_key && HeaderValue::from_str(&token).is_ok() => {
-                Some(digest(&SHA256, token.as_bytes()))
-            }
-            Ok(token) if token.is_empty() => None,
-            Err(std::env::VarError::NotPresent) => None,
-            _ => return Err("challenge writes require a separate WAF_CHALLENGE_WRITE_TOKEN of at least 32 bytes".into()),
-        };
-        Self::build(
-            config,
-            &cfg.sites,
-            &secret,
-            write_token,
-            redis.map(Storage::Direct),
-        )
-        .map(Some)
+        Self::build(config, &cfg.sites, &secret, redis.map(Storage::Direct)).map(Some)
     }
 
     fn build(
         config: &Config,
         ingress_sites: &[crate::config::Site],
         secret: &str,
-        write_token: Option<Digest>,
         redis: Option<Storage>,
     ) -> Result<Arc<Self>, Box<dyn std::error::Error>> {
         if !(1..=20).contains(&config.difficulty)
@@ -721,7 +704,6 @@ impl Challenge {
             use_static_paths: config.exempt_paths.is_none(),
             sites,
             overrides,
-            write_token,
             adaptive: adaptive_config.enabled.then(|| adaptive::Controller::new(
                 adaptive_config,
             )),
@@ -942,18 +924,6 @@ impl Challenge {
             return Err(sites::rpc_status(error));
         }
         Ok(self.site_state(site, enabled))
-    }
-
-    pub fn has_write_token(&self) -> bool {
-        self.write_token.is_some()
-    }
-
-    pub fn authorizes_write(&self, supplied: &Digest) -> bool {
-        use subtle::ConstantTimeEq;
-
-        self.write_token
-            .as_ref()
-            .is_some_and(|expected| bool::from(expected.as_ref().ct_eq(supplied.as_ref())))
     }
 
     fn site_state(&self, site: &str, overridden: Option<bool>) -> SiteState {

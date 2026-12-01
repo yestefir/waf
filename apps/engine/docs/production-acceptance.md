@@ -27,7 +27,7 @@ Eşikler site sahibi tarafından ölçümden önce belirlenir; ölçüm sonrası
 - WAF ingress: `waf_ingress_responses_total`, `waf_ingress_request_duration_seconds`, `waf_ingress_active_requests`, `waf_ingress_active_connections` ve `waf_ingress_request_admission_rejected_total`.
 - Upstream ve edge: 5xx, timeout, bağlantı hatası, gecikme yüzdelikleri ve gerçek kullanıcı işlem başarısı.
 - Güvenlik kararı: kural/kategori bazında block ve monitor sayıları; özellikle canary örneklerindeki beklenmeyen block'lar.
-- Bağımlılıklar: `/readyz`, kimlik doğrulamalı `/v1/readyz`, PostgreSQL/Redis sağlık durumu ve DNS/GeoIP hata oranı.
+- Bağımlılıklar: proxy dinleyicisindeki `/__waf/ready`, HMAC imzalı yönetim `/readyz` ve ayrıntılı `/v1/readyz`, PostgreSQL/Redis sağlık durumu ve DNS/GeoIP hata oranı.
 
 Metrikler kullanıcı isteğinin son baytına kadar toplam süreyi tek başına kanıtlamaz; uygulama ve edge ölçümleriyle birlikte değerlendirin.
 

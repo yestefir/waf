@@ -30,7 +30,7 @@ use crate::{
     events::{Audit, Store},
     ingress::Peer,
     inspection_memory::InspectionMemory,
-    ip_share, maintenance,
+    maintenance,
     modular_proxy::{self, Admission, Clients, Inspection, SamplePhase},
     nextjs,
     path_policy::{InspectionPaths, ShieldViolation},
@@ -74,7 +74,6 @@ pub struct AppState {
     tunnels: TaskTracker,
     events: Arc<Store>,
     reputation: Option<Arc<reputation::Store>>,
-    shared_ips: Option<Arc<ip_share::Lists>>,
     crawler: Option<Arc<crawler::Verifier>>,
     identity: Option<Arc<identity::Service>>,
     visitor_history: Option<Arc<visitors::History>>,
@@ -133,7 +132,6 @@ impl AppState {
             tunnels,
             events,
             reputation: None,
-            shared_ips: None,
             crawler: None,
             identity: None,
             visitor_history: None,
@@ -206,11 +204,9 @@ impl AppState {
     pub fn with_ip_policy(
         mut self,
         reputation: Option<Arc<reputation::Store>>,
-        shared_ips: Option<Arc<ip_share::Lists>>,
         crawler: Option<Arc<crawler::Verifier>>,
     ) -> Self {
         self.reputation = reputation;
-        self.shared_ips = shared_ips;
         self.crawler = crawler;
         self
     }
@@ -440,17 +436,6 @@ pub async fn ready(State(state): State<Arc<AppState>>) -> (StatusCode, &'static 
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             "protection module unavailable\n",
-        );
-    }
-    if state.mode == Mode::Block
-        && state
-            .shared_ips
-            .as_ref()
-            .is_some_and(|lists| !lists.healthy())
-    {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "shared IP protection unavailable\n",
         );
     }
     if let Some(reputation) = &state.reputation
@@ -841,50 +826,6 @@ pub async fn handle(
                 Err(error) => return module_unavailable("reputation", error),
             }
         }
-        if !allowed_ip && let Some(shared) = &clients.ip_share {
-            let started = Instant::now();
-            let result = shared.inspect(&site.site.name, client_ip).await;
-            crate::proxy_metrics::observe("ip-share", started.elapsed(), result.is_err());
-            match result {
-                Ok(verdict) if !verdict.allowed && verdict.status == Some(403) => {
-                    if state.mode == Mode::Monitor {
-                        audit.record("ip-share", "attacker", "medium", "monitored", "");
-                        warn!(site = %audit.site, rule = "attacker", category = "ip-share", action = "monitored", "WAF policy matched");
-                        record_module_monitored(
-                            clients,
-                            &audit,
-                            "ip-share",
-                            "ip-share",
-                            "attacker",
-                            "ip-share:attacker",
-                        )
-                        .await;
-                    } else {
-                        if let Err(error) = clients
-                            .observe_challenge(&site.site.name, client_ip, "blocked")
-                            .await
-                        {
-                            warn!(code = %error.code(), "challenge observation failed");
-                        }
-                        return module_rejection(
-                            &audit,
-                            "ip-share",
-                            &modular_proxy::Decision {
-                                allowed: false,
-                                status: Some(StatusCode::FORBIDDEN.as_u16()),
-                                reason: Some("ip-share:attacker".into()),
-                                retry_after: None,
-                            },
-                            false,
-                            Some(clients),
-                        )
-                        .await;
-                    }
-                }
-                Ok(_) => {}
-                Err(error) => return module_unavailable("ip-share", error),
-            }
-        }
         let rule_settings = match clients.rule_scan_settings().await {
             Ok(settings) => settings,
             Err(status) => return module_unavailable("rule-engine", status),
@@ -962,17 +903,6 @@ pub async fn handle(
             }
         }
         if modules.is_some() {
-            if !allowed_ip
-                && let Some(shared_mode) = state
-                    .shared_ips
-                    .as_ref()
-                    .and_then(|lists| lists.attacker(client_ip, state.mode))
-            {
-                if shared_mode == Mode::Block {
-                    break 'checks Some(Detection::SharedIp);
-                }
-                Detection::SharedIp.apply(&audit, shared_mode, false).await;
-            }
             break 'checks None;
         }
         if !allowed_ip && ua.is_empty() && state.block_empty_user_agent {
@@ -1031,18 +961,6 @@ pub async fn handle(
                 RateDecision::Unavailable => {
                     return error(StatusCode::SERVICE_UNAVAILABLE, "rate limiter unavailable");
                 }
-            }
-        }
-        if !allowed_ip {
-            if let Some(mode) = state
-                .shared_ips
-                .as_ref()
-                .and_then(|lists| lists.attacker(client_ip, state.mode))
-            {
-                if mode == Mode::Block {
-                    break 'checks Some(Detection::SharedIp);
-                }
-                Detection::SharedIp.apply(&audit, mode, false).await;
             }
         }
         let original_scope = (&target_uri != request.uri()).then(|| {
@@ -3948,7 +3866,6 @@ enum Detection<'a> {
     Shield(ShieldViolation),
     Ip,
     Reputation,
-    SharedIp,
     MissingUserAgent,
     UnsupportedMethod,
     RequestTargetOverride,
@@ -3967,7 +3884,6 @@ impl Detection<'_> {
             ),
             Self::Ip => ("ip-blocklist", "ip_block", "medium"),
             Self::Reputation => ("reputation-ban", "reputation", "medium"),
-            Self::SharedIp => ("ip-share:attacker", "ip_share", "medium"),
             Self::NextJs(name) => (*name, nextjs::CATEGORY, "high"),
             Self::Shield(violation) => (violation.decision().0, "path_shield", "medium"),
             Self::MissingUserAgent => ("empty-user-agent", "bad_user_agent", "medium"),
@@ -4017,9 +3933,7 @@ impl Detection<'_> {
             return None;
         }
         let response = match self {
-            Self::Ip | Self::Reputation | Self::SharedIp => {
-                error(StatusCode::FORBIDDEN, "client IP blocked")
-            }
+            Self::Ip | Self::Reputation => error(StatusCode::FORBIDDEN, "client IP blocked"),
             Self::MissingUserAgent => error(StatusCode::FORBIDDEN, "user-agent required"),
             Self::UnsupportedMethod => error(StatusCode::FORBIDDEN, "HTTP method is not permitted"),
             Self::RequestTargetOverride => error(
