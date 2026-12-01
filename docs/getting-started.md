@@ -16,7 +16,6 @@ The setup script reads these `.env` values:
 |---|---|---|
 | `WAF_UPSTREAM_URL` | `http://host.docker.internal:3000` | Application behind the WAF |
 | `WAF_CONFIG` | `./apps/engine/waf.compose.yml` | Configuration file, for example for [several sites](multi-site.md) |
-| `WAF_SITES_DIR` | `./sites` | Directory with [site pages](multi-site.md#site-pages) |
 | `WAF_BIND` | `127.0.0.1` | Host address the WAF port is published on |
 | `WAF_PORT` | `8080` | Published WAF port |
 | `console_enabled` | `true` | Set to `false` and rerun the script to stop the console |

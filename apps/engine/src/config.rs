@@ -82,6 +82,11 @@ pub struct Config {
     /// Defaults to `managed` beside the configuration file.
     #[serde(default)]
     pub managed_dir: Option<PathBuf>,
+    /// Root of the per-host page directories: `<pages_dir>/<host>/challenge` and
+    /// `<pages_dir>/<host>/maintenance`, `_default` for a site without hosts.
+    /// Relative to the configuration file; unset turns the feature off.
+    #[serde(default)]
+    pub pages_dir: Option<PathBuf>,
 }
 
 #[derive(Default, Deserialize)]

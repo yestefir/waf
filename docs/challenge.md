@@ -190,9 +190,8 @@ may contain `index.html`, `src/styles.css`, `theme.css`, `src/runtime.js`,
 `src/pow.js` and `src/app.js`. Files you leave out come from the
 [next level](multi-site.md#site-pages), ending with the built-in page.
 
-The assembled page must stay under 256 KiB and contain `__WAF_TOKEN__`,
-`__WAF_DIFFICULTY__`, `__WAF_MODE__` and `__WAF_TARGET__`; `__WAF_RAY__` and
-`__WAF_RISK__` are optional. Markers for inlining are
-`/* __INJECT_STYLE__ */` (style sheet and `theme.css`) and
-`/* __INJECT_SCRIPT__ */` (the three scripts). The built-in scripts expect the
-element ids of the built-in `index.html`.
+The page is a [Liquid template](page-templates.md). It must print `{{ waf.token }}`,
+`{{ waf.difficulty }}`, `{{ waf.mode }}` and `{{ waf.target }}` and stay under
+256 KiB when rendered; `{{ waf.ray }}`, `{{ waf.risk }}`, `site` and `vars` are
+optional. The built-in scripts expect the element ids of the built-in
+`index.html`.

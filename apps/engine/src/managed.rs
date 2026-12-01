@@ -10,6 +10,7 @@ use crate::config::Site;
 
 mod diff;
 mod manager;
+pub mod pages;
 mod store;
 
 pub use diff::{Change, changes};
@@ -25,6 +26,10 @@ pub struct Document {
     #[serde(default)]
     pub note: String,
     pub sites: Vec<Site>,
+    /// The page files that were live with these sites; absent when pages were
+    /// not managed, in which case restoring leaves the live pages alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pages: Option<pages::Tree>,
 }
 
 /// Edits that are saved but not live.
@@ -35,6 +40,9 @@ pub struct Draft {
     pub base_revision: u64,
     pub updated_at: u64,
     pub sites: Vec<Site>,
+    /// A complete page set once any page was edited; absent means unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pages: Option<pages::Tree>,
 }
 
 pub(crate) fn now() -> u64 {

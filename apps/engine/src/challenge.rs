@@ -86,6 +86,11 @@ const BUILTIN_PAGE: page_assets::Builtin = &[
     ("src/pow.js", include_str!("../pages/challenge/src/pow.js")),
     ("src/app.js", include_str!("../pages/challenge/src/app.js")),
 ];
+/// A file of the built-in challenge page, as an editor's starting point.
+pub fn builtin_file(name: &str) -> Option<&'static str> {
+    page_assets::builtin_text(BUILTIN_PAGE, name)
+}
+
 const URL_SAFE_ALPHABET: Alphabet =
     match Alphabet::new("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_") {
         Ok(alphabet) => alphabet,
@@ -141,6 +146,9 @@ pub struct Config {
     enabled: bool,
     always_challenge: bool,
     pages_dir: Option<PathBuf>,
+    /// Per-host page directories found below the top-level `pages_dir`.
+    #[serde(skip)]
+    host_pages: BTreeMap<String, PathBuf>,
     difficulty: u32,
     mode: ProofMode,
     ttl_seconds: i64,
@@ -161,6 +169,7 @@ impl Default for Config {
             enabled: false,
             always_challenge: true,
             pages_dir: None,
+            host_pages: BTreeMap::new(),
             difficulty: 15,
             mode: ProofMode::Pow,
             ttl_seconds: 86_400,
@@ -176,7 +185,21 @@ impl Default for Config {
     }
 }
 
+impl Challenge {
+    /// Takes over what the previous generation remembers locally, so that tokens
+    /// it accepted cannot be replayed after new settings were applied.
+    pub fn adopt(&self, previous: &Challenge) {
+        let mut mine = self.local.lock().expect("challenge state");
+        let mut theirs = previous.local.lock().expect("challenge state");
+        std::mem::swap(&mut *mine, &mut *theirs);
+    }
+}
+
 impl Config {
+    pub fn set_host_pages(&mut self, dirs: BTreeMap<String, PathBuf>) {
+        self.host_pages = dirs;
+    }
+
     pub fn resolve(&mut self, base: &Path) {
         self.pages_dir = page_assets::resolve_dir(self.pages_dir.take(), base, "pages/challenge");
         for site in self.sites.values_mut() {
@@ -202,8 +225,12 @@ impl Config {
 pub struct Challenge {
     key: hmac::Key,
     prefix: String,
-    template: String,
-    site_templates: BTreeMap<String, String>,
+    template: setup::Page,
+    site_templates: BTreeMap<String, setup::Page>,
+    /// Pages of one host name, or of a site without hosts (`@<site>`).
+    host_templates: BTreeMap<String, setup::Page>,
+    /// Host names of each site, shown to the page as `site.hosts`.
+    site_hosts: BTreeMap<String, Vec<String>>,
     difficulty: u32,
     mode: ProofMode,
     ttl: i64,

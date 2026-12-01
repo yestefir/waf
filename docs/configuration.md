@@ -31,6 +31,7 @@ waf waf.yml           # start
 | `trusted_proxies` | `[]` | Networks of reverse proxies directly in front of the WAF |
 | `cloudflare_proxies` | `[]` | Cloudflare peers that connect directly to the WAF |
 | `metrics_listen` | unset | Loopback address for [ingress metrics](operations.md#metrics) |
+| `pages_dir` | unset | Root of the [per-host page directories](multi-site.md#pages-by-host-name): `<pages_dir>/<host>/challenge` and `<host>/maintenance` |
 | `managed_dir` | `managed` beside this file | Where [drafts, published sites and their history](site-settings.md) are kept; must be writable |
 
 Other sections: [`limits`](#limits), [`timeouts`](#timeouts),

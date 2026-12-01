@@ -25,6 +25,16 @@ impl Challenge {
             .or_default() += 1;
     }
 
+    /// Host pages come first, then the site's, then the global ones.
+    fn template_for(&self, scope: &Scope) -> &setup::Page {
+        let host = crate::config::normalize_host(scope.host());
+        self.host_templates
+            .get(&host)
+            .or_else(|| self.host_templates.get(&format!("@{}", scope.site)))
+            .or_else(|| self.site_templates.get(&scope.site))
+            .unwrap_or(&self.template)
+    }
+
     pub fn page(&self, scope: &Scope, ray: &str, assessment: &Assessment) -> Response<Body> {
         let Ok(target) = random_hex() else {
             self.record_rejection("entropy");
@@ -44,29 +54,32 @@ impl Challenge {
             difficulty,
             scope.fingerprint
         ));
-        let mut html = self
-            .site_templates
+        let hosts = self
+            .site_hosts
             .get(&scope.site)
-            .unwrap_or(&self.template)
-            .clone();
-        for (marker, value) in [
-            ("__WAF_TOKEN__", token.as_str()),
-            ("__WAF_DIFFICULTY__", &difficulty.to_string()),
-            ("__WAF_MODE__", mode),
-            ("__WAF_TARGET__", &target),
-            ("__WAF_RAY__", ray),
-            ("__WAF_RISK__", level),
-        ] {
-            let Some(next) = page_assets::replace(&html, marker, value, MAX_PAGE_BYTES) else {
+            .map_or(&[][..], Vec::as_slice);
+        let rendered = self.template_for(scope).render(&setup::Facts {
+            token: &token,
+            difficulty,
+            mode,
+            target: &target,
+            ray,
+            risk: level,
+            site: &scope.site,
+            host: scope.host(),
+            hosts,
+        });
+        let html = match rendered {
+            Ok(html) if html.len() <= MAX_PAGE_BYTES => html,
+            _ => {
                 self.record_rejection("page");
                 return reject(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "page",
                     "challenge unavailable",
                 );
-            };
-            html = next;
-        }
+            }
+        };
         self.pages.fetch_add(1, Relaxed);
         (
             StatusCode::SERVICE_UNAVAILABLE,

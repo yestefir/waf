@@ -55,6 +55,10 @@ when `tls.enabled`). Every request must be [signed](README.md#authentication).
 | [`GET /v1/config`](#site-settings) | Live sites and the draft |
 | [`GET /v1/config/revisions`](#site-settings) | Published revisions |
 | [`GET /v1/config/revision`](#site-settings) | One revision with its sites |
+| [`GET /v1/config/pages`](#pages-in-the-draft) | Page files, published and in the draft |
+| [`GET /v1/config/page`](#pages-in-the-draft) | One page file |
+| [`PUT /internal/config/page`](#pages-in-the-draft) | Save a page file in the draft |
+| [`DELETE /internal/config/page`](#pages-in-the-draft) | Remove a page file in the draft |
 | [`POST /internal/config/validate`](#site-settings) | Check sites without saving |
 | [`PUT /internal/config/draft`](#site-settings) | Save a draft |
 | [`DELETE /internal/config/draft`](#site-settings) | Discard the draft |
@@ -526,6 +530,8 @@ These endpoints answer `501` when the proxy runs on the
 - `draft` is `null` when nothing is being edited. `changes` lists sites
   that are `added`, `removed` or `changed`, with the names of the changed settings.
 - `pending_restart` lists listen addresses that no listener serves yet.
+- `pages.enabled` is `true` when [`pages_dir`](../configuration.md) is set, and
+  `draft.page_changes` lists [page files](#pages-in-the-draft) edited in the draft.
 
 A site has the keys of a [site in the configuration file](../configuration.md#sites).
 
@@ -568,14 +574,49 @@ leaves the live settings and the draft untouched.
 ### `GET /v1/config/revisions`
 
 ```json
-{"revisions": [{"revision": 3, "updated_at": 1796156536, "note": "add shop", "sites": 2}]}
+{"revisions": [{"revision": 3, "updated_at": 1796156536, "note": "add shop", "sites": 2, "pages": 3}]}
 ```
 
 Newest first. The last 100 revisions are kept.
 
 ### `GET /v1/config/revision?revision=<n>`
 
-Returns `{revision, updated_at, note, sites}`; `404` for an unknown revision.
+Returns `{revision, updated_at, note, sites, pages}`, where `pages` maps page paths to file text (absent when pages were not managed); `404` for an unknown revision.
+
+### Pages in the draft
+
+Challenge and maintenance [page files](../page-templates.md) are edited in the
+same draft as the sites. Saving a file changes nothing that is live; **publish**
+makes the sites and the pages live together, and a revision keeps both, so
+rollback restores both. Requires [`pages_dir`](../configuration.md); without it
+these calls answer `409`.
+
+A page is addressed as `<host>/<challenge|maintenance>/<file>`, for example
+`shop.example.com/maintenance/index.html`. The host is a lowercase host name or
+`_default`; the file is one of `index.html`, `theme.css`, `vars.json`,
+`src/styles.css`, `src/runtime.js`, `src/app.js` and, per kind, `src/pow.js`
+(challenge) or `src/api.js` (maintenance). Files are limited to 256 KiB, a page
+set to 256 files and 2 MiB.
+
+`GET /v1/config/pages` answers
+`{"published": [{"path", "size"}], "draft": [...] | null, "changes": [{"path", "kind"}]}`.
+`draft` is `null` until a page is edited; `kind` is `added`, `removed` or `changed`.
+
+`GET /v1/config/page?path=<path>[&source=published]` answers
+`{"path", "source": "draft" | "published", "content"}`, taken from the draft when
+pages were edited there.
+
+`PUT /internal/config/page` with `{"path": "...", "content": "..."}` saves one
+file in the draft. The first edit starts the page set from the live files. `index.html`
+must parse as a Liquid template, `vars.json` must be a JSON object; otherwise `422`.
+It answers like `GET /v1/config`, where `draft.page_changes` lists the edits.
+
+`DELETE /internal/config/page?path=<path>` removes a file from the draft
+(`404` if the draft does not have it).
+
+Publishing writes the files below `pages_dir`, applies the settings and, if the
+proxy cannot apply them, puts the previous files back. Other files in `pages_dir`
+are left alone.
 
 ### `POST /internal/config/rollback`
 

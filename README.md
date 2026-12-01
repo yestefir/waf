@@ -81,8 +81,6 @@ Ports are bound to loopback by default. Read
 | [`apps/engine`](apps/engine) | Rust WAF engine, default rules and challenge page |
 | [`apps/console`](apps/console) | Vue and Nuxt management console |
 | [`docs`](docs) | Documentation |
-| [`examples`](examples/multi-site) | Runnable example setups |
-| [`sites`](sites) | Your site pages for the Compose setup |
 | [`scripts`](scripts) | Compose setup scripts |
 
 GitHub Actions workflows live in `.github/`.

@@ -1,10 +1,10 @@
 (function (RT, PoW) {
   "use strict";
 
-  var TOKEN = "__WAF_TOKEN__";
-  var DIFFICULTY = __WAF_DIFFICULTY__;
-  var MODE = "__WAF_MODE__";
-  var TARGET = "__WAF_TARGET__";
+  var TOKEN = "{{ waf.token }}";
+  var DIFFICULTY = {{ waf.difficulty }};
+  var MODE = "{{ waf.mode }}";
+  var TARGET = "{{ waf.target }}";
   var isInitiallyVisible = (typeof document.visibilityState === "undefined" || document.visibilityState === "visible");
   var startedAt = isInitiallyVisible ? performance.now() : 0;
   var visibleAt = isInitiallyVisible ? startedAt : 0;

@@ -1,8 +1,8 @@
 # Multiple sites
 
 One WAF process can protect many applications. Each entry in `sites` is a site
-with its own upstream, host names and settings. A complete, runnable setup is in
-[`examples/multi-site`](../examples/multi-site/README.md).
+with its own upstream, host names and settings. Sites can also be edited while the proxy runs; see
+[site settings](site-settings.md).
 
 ## Routing
 
@@ -84,6 +84,8 @@ maintenance:
 Relative paths start at the configuration file. For every file, the WAF uses the
 first one it finds in:
 
+0. the page directory of the request's host name, see
+   [pages by host name](#pages-by-host-name);
 1. the site's `pages_dir`;
 2. the global `challenge.pages_dir` or `maintenance.pages_dir` (or the
    conventional `pages/challenge` and `pages` directories, when they hold an
@@ -91,6 +93,36 @@ first one it finds in:
 3. the built-in page.
 
 So a directory only needs the files it changes.
+
+### Pages by host name
+
+Set `pages_dir` at the top level of the configuration and keep one directory per
+host name below it. Subdomains are separate hosts, so each gets its own pages:
+
+```text
+/var/lib/waf/pages/
+  shop.example.com/
+    challenge/theme.css
+    maintenance/index.html
+  www.shop.example.com/
+    maintenance/theme.css
+  _default/                 # a site without hosts
+    maintenance/index.html
+```
+
+```yaml
+pages_dir: /var/lib/waf/pages
+```
+
+The directory name is the host name from `sites[].hosts`, in lowercase and
+without a port. The WAF picks the directory of the `Host` the visitor used, then
+falls back to the site's `pages_dir`, the global pages and the built-in page. A
+site without `hosts` uses `_default`. Only plain names (letters, digits, `.`, `-`
+and `_`) are looked up. Directories are read at startup and when settings are
+published; a host that has no directory yet keeps the other pages.
+
+Pages are [Liquid templates](page-templates.md) with variables such as
+`{{ site.host }}` and your own `vars.json`.
 
 ### Change colors only
 
@@ -147,7 +179,12 @@ The root Compose setup reads these optional `.env` values:
 | Variable | Default | Purpose |
 |---|---|---|
 | `WAF_CONFIG` | `./apps/engine/waf.compose.yml` | Your configuration file |
-| `WAF_SITES_DIR` | `./sites` | Mounted at `/etc/waf/sites` for page directories |
+
+The `waf-state` volume is mounted at `/var/lib/waf` and holds everything the WAF
+changes: `managed/` (sites, draft, history), `pages/<host>/` (the [page
+directories of each host name](#pages-by-host-name)) and
+`site-overrides.json`. The configuration file is mounted read-only at
+`/etc/waf/waf.yml`.
 
 Write paths with a leading `./` or as absolute paths. Keep the `console` site and
 the `data_api` block of the default file in your own configuration if you use the

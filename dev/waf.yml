@@ -12,6 +12,9 @@ mode: block
 # Drafts and published site settings made in the console.
 managed_dir: .state/managed
 
+# Page templates of each host: .state/pages/<host>/{challenge,maintenance}.
+pages_dir: .state/pages
+
 data_api:
   enabled: true
   listen: "127.0.0.1:9090"

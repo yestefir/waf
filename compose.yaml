@@ -14,7 +14,7 @@ services:
       WAF_CHALLENGE_SECRET: ${WAF_CHALLENGE_SECRET:-}
     volumes:
       - ${WAF_CONFIG:-./apps/engine/waf.compose.yml}:/etc/waf/waf.yml:ro
-      - ${WAF_SITES_DIR:-./sites}:/etc/waf/sites:ro
+      # Everything the WAF changes at runtime: managed/, pages/<host>/, site-overrides.json.
       - waf-state:/var/lib/waf
     ports:
       - "${WAF_BIND:-127.0.0.1}:${WAF_PORT:-8080}:8080"

@@ -193,3 +193,111 @@ async fn site_switches_are_shared_through_redis() {
     first.close().await;
     second.close().await;
 }
+
+#[tokio::test]
+async fn pages_follow_the_host_name() {
+    let directory = tempfile::tempdir().unwrap();
+    for (file, text) in [
+        ("shop.example.com/maintenance/index.html", "<h1>shop</h1>"),
+        ("www.shop.example.com/maintenance/index.html", "<h1>www</h1>"),
+        ("_default/maintenance/index.html", "<h1>fallback</h1>"),
+        ("../escape/maintenance/index.html", "<h1>escape</h1>"),
+    ] {
+        let path = directory.path().join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let ingress: Vec<crate::config::Site> = serde_yaml::from_str(
+        "[{name: shop, listen: ':80', upstream: 'http://app',
+           hosts: [shop.example.com, www.shop.example.com, blog.example.com, '../escape']},
+          {name: fallback, listen: ':80', upstream: 'http://app'}]",
+    )
+    .unwrap();
+    let mut config: Config = serde_yaml::from_str("{enabled: true}").unwrap();
+    config.set_host_pages(page_assets::host_dirs(
+        directory.path(),
+        &ingress,
+        "maintenance",
+    ));
+    let store = Maintenance::build(&config, &["shop".into(), "fallback".into()], "", None).unwrap();
+
+    async fn page(store: &Maintenance, site: &str, host: &str) -> String {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ACCEPT, "text/html".parse().unwrap());
+        headers.insert(header::HOST, host.parse().unwrap());
+        let response = store.gate(site, &Method::GET, &headers, 1).await.unwrap();
+        let body = to_bytes(response.into_body(), 512 * 1024).await.unwrap();
+        String::from_utf8(body.to_vec()).unwrap()
+    }
+    assert!(page(&store, "shop", "shop.example.com").await.contains("<h1>shop</h1>"));
+    assert!(page(&store, "shop", "Shop.Example.com:8080").await.contains("<h1>shop</h1>"));
+    assert!(page(&store, "shop", "www.shop.example.com").await.contains("<h1>www</h1>"));
+    assert!(page(&store, "fallback", "anything.test").await.contains("<h1>fallback</h1>"));
+    // A host without its own directory, and a host that is not a plain name,
+    // keep the built-in page.
+    let blog = page(&store, "shop", "blog.example.com").await;
+    assert!(!blog.contains("<h1>shop</h1>") && !blog.contains("escape"));
+    assert!(!page(&store, "shop", "../escape").await.contains("escape"));
+}
+
+#[tokio::test]
+async fn maintenance_pages_are_liquid_templates() {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(
+        directory.path().join("index.html"),
+        "<h1>{{ vars.title }} on {{ site.host }}</h1>         {% if user %}<form id=\"logoutForm\" action=\"{{ logout_path }}\">{{ user.name }}</form>         {% else %}<a href=\"/login\">sign in</a>{% endif %}</body>",
+    )
+    .unwrap();
+    std::fs::write(directory.path().join("vars.json"), "{\"title\": \"Shop\"}").unwrap();
+    let assets = page_assets::Assets::new(page::BUILTIN)
+        .overlay(directory.path(), page::OPTIONAL_FILES)
+        .unwrap();
+    let page = page::Page::load(&assets, "/auth/logout", "").unwrap();
+
+    async fn body(response: Response<Body>) -> String {
+        String::from_utf8(to_bytes(response.into_body(), 512 * 1024).await.unwrap().to_vec())
+            .unwrap()
+    }
+    let visitor = body(page.render("shop", "Shop.Example.com:80", None)).await;
+    assert!(visitor.contains("<h1>Shop on shop.example.com</h1>"));
+    assert!(visitor.contains("sign in") && !visitor.contains("logoutForm"));
+
+    let account = auth::User {
+        username: "<b>ada</b>".into(),
+        avatar_url: String::new(),
+    };
+    let signed_in = body(page.render("shop", "shop.example.com", Some(&account))).await;
+    // Account names are escaped before a page can print them.
+    assert!(signed_in.contains("&lt;b&gt;ada&lt;/b&gt;") && !signed_in.contains("<b>"));
+    assert!(signed_in.contains("action=\"/auth/logout\"") && signed_in.contains("</script>"));
+    assert!(!signed_in.contains("sign in"));
+
+    std::fs::write(directory.path().join("index.html"), "{% for i in (1..3) %}x{% endfor %}")
+        .unwrap();
+    assert!(page::Page::load(&assets, "/auth/logout", "").is_err());
+}
+
+#[tokio::test]
+async fn switches_survive_the_next_generation() {
+    let config: Config = serde_yaml::from_str("{enabled: true}").unwrap();
+    let before = Maintenance::build(&config, &sites(), "", None).unwrap();
+    assert!(before.set(None, switch(true, 5), None).await.is_ok());
+    assert!(before.set(Some("shop"), switch(true, 9), None).await.is_ok());
+
+    // Applying new settings builds a new store; the maintenance window continues.
+    let only_shop_and_blog = ["shop", "blog"].map(str::to_owned).to_vec();
+    let after = Maintenance::build(&config, &only_shop_and_blog, "", None).unwrap();
+    assert_eq!(after.active("shop", None).await, Ok(None));
+    after.adopt(&before);
+    assert_eq!(after.state().map(|state| state.version), Some(5));
+    // The site's own switch and the global one both carry over.
+    assert_eq!(
+        after
+            .current_state(Some("shop"), None)
+            .await
+            .map(|state| state.version),
+        Some(9)
+    );
+    assert!(matches!(after.active("shop", None).await, Ok(Some(_))));
+    assert_eq!(after.active("blog", None).await, Ok(Some(5)));
+}

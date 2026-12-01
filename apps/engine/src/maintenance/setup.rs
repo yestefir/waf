@@ -240,6 +240,18 @@ impl Maintenance {
                 .map_err(|error| format!("maintenance page of site {site}: {error}"))?;
             site_pages.insert(site.clone(), page);
         }
+        let mut host_pages = BTreeMap::new();
+        for (key, dir) in &config.host_pages {
+            let assets = match assets.clone().overlay(dir, page::OPTIONAL_FILES) {
+                Ok(assets) => assets,
+                // A directory without page files yet is not an error.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(format!("maintenance page of {key}: {error}").into()),
+            };
+            let page = page::Page::load(&assets, &config.logout_path, site_key)
+                .map_err(|error| format!("maintenance page of {key}: {error}"))?;
+            host_pages.insert(key.clone(), page);
+        }
         let excluded = config
             .sites
             .iter()
@@ -264,6 +276,7 @@ impl Maintenance {
             authorizer,
             page,
             site_pages,
+            host_pages,
         });
         if let Some(redis) = store
             .redis

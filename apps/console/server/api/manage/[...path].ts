@@ -6,6 +6,8 @@ const routes: Record<string, Partial<Record<WafMethod, string>>> = {
   'config': { GET: '/v1/config' },
   'config/revisions': { GET: '/v1/config/revisions' },
   'config/revision': { GET: '/v1/config/revision' },
+  'config/pages': { GET: '/v1/config/pages' },
+  'config/page': { GET: '/v1/config/page', PUT: '/internal/config/page', DELETE: '/internal/config/page' },
   'config/validate': { POST: '/internal/config/validate' },
   'config/draft': { PUT: '/internal/config/draft', DELETE: '/internal/config/draft' },
   'config/publish': { POST: '/internal/config/publish' },
@@ -34,7 +36,7 @@ export default defineEventHandler(async (event) => {
     body = raw
   }
   const query = new URLSearchParams(getQuery(event) as Record<string, string>).toString()
-  const { status, text } = await wafCall(credentials, method, query && method === 'GET' ? `${target}?${query}` : target, body)
+  const { status, text } = await wafCall(credentials, method, query && (method === 'GET' || method === 'DELETE') ? `${target}?${query}` : target, body)
   setResponseHeader(event, 'Cache-Control', 'no-store')
   setResponseStatus(event, status)
   setResponseHeader(event, 'Content-Type', 'application/json; charset=utf-8')

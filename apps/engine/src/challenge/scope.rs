@@ -1,6 +1,11 @@
 use super::*;
 
 impl Scope {
+    /// The authority the request was addressed to, as the client sent it.
+    pub(super) fn host(&self) -> &str {
+        self.origin.as_ref().map_or("", |(_, host)| host)
+    }
+
     pub fn new(
         site: &str,
         scheme: &str,

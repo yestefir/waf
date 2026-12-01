@@ -17,6 +17,7 @@
 | [Rules](rules.md) | Format, categories, exclusions, reload |
 | [Rate limiting](rate-limiting.md) | Profiles, bans, shared quotas |
 | [Browser challenge](challenge.md) | Proof of work, automation blocking, adaptive difficulty |
+| [Page templates](page-templates.md) | Liquid templates for the challenge and maintenance pages |
 | [Client policies](client-policies.md) | IP lists, reputation, crawlers, GeoIP, identity, maintenance |
 
 ## Running it

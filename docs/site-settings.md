@@ -46,6 +46,26 @@ On start, published sites **replace** the `sites` list in `waf.yml`; the file ke
 supplying everything else. To go back to the file, stop the proxy and remove
 `published.json` from the directory.
 
+## Pages
+
+With [`pages_dir`](configuration.md) set, the challenge and maintenance
+[page templates](page-templates.md) are part of the draft. Editing a page saves it
+in the draft only; publishing puts the sites and the pages live together as one
+revision, and restoring a revision brings back both. If the proxy cannot apply the
+settings, the previous page files come back. The page files are written below
+`pages_dir`; files there that are not page files are never touched. See
+[pages in the draft](api/management-api.md#pages-in-the-draft).
+
+In the console, the **Siteler** view has a *Sayfa şablonları* section: choose a host
+name (or `_default`), the challenge or maintenance page and a file, edit the text
+and save it to the draft. *Yerleşikten başla* loads the page the WAF ships so you
+can change it instead of starting from nothing. Removing a file in the draft
+brings the built-in file back after publishing.
+
+Applying settings keeps the maintenance switches and the challenge replay
+protection of the running proxy, so a publish never ends a maintenance window.
+With Redis they live there anyway.
+
 Per-site pages (`challenge.sites`, `maintenance.sites`) still come from the file.
 A site added in the console has no page settings of its own and uses the defaults;
 settings for a site that was removed are ignored.

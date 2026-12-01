@@ -36,6 +36,30 @@ impl Maintenance {
         Some(slot)
     }
 
+    /// Carries the switches of the previous generation over, so that applying
+    /// new settings does not end a maintenance window. With Redis the state
+    /// already lives there; a site that no longer exists is dropped.
+    pub fn adopt(&self, previous: &Maintenance) {
+        if self.redis.is_some() {
+            return;
+        }
+        let copy = |from: &Slot, to: &Slot| {
+            let state = from.cached.read().expect("maintenance state").state;
+            to.cached.write().expect("maintenance state").state = state;
+        };
+        copy(&previous.global, &self.global);
+        let slots = previous
+            .site_slots
+            .lock()
+            .expect("maintenance sites")
+            .clone();
+        for (site, slot) in slots {
+            if let Some(target) = self.slot(Some(&site)) {
+                copy(&slot, &target);
+            }
+        }
+    }
+
     /// Last known global state, without contacting Redis.
     pub fn state(&self) -> Option<State> {
         self.global.cached.read().expect("maintenance state").state

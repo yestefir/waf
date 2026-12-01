@@ -13,6 +13,9 @@ mode: block
 # Sites edited in the console and the challenge switches are kept here.
 managed_dir: /var/lib/waf/managed
 
+# Pages of each host name: /var/lib/waf/pages/<host>/{challenge,maintenance}.
+pages_dir: /var/lib/waf/pages
+
 # Off until switched on through the management API. The console is never closed.
 maintenance:
   enabled: true

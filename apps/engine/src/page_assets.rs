@@ -122,6 +122,58 @@ pub fn resolve_dir(
     }
 }
 
+/// The text of a file that is compiled into the binary.
+pub fn builtin_text(builtin: Builtin, name: &str) -> Option<&'static str> {
+    builtin
+        .iter()
+        .find(|(builtin, _)| *builtin == name)
+        .map(|(_, text)| *text)
+}
+
+/// Directory name for pages of a site that has no host names.
+pub const DEFAULT_HOST_DIR: &str = "_default";
+
+/// Page directories found below `root`, one per host name: `<root>/<host>/<kind>`.
+/// A site without hosts uses `<root>/_default/<kind>` and is keyed `@<site>`.
+/// Only directories that exist are returned, so a host without its own pages
+/// keeps using the site, global or built-in pages.
+pub fn host_dirs(
+    root: &Path,
+    sites: &[crate::config::Site],
+    kind: &str,
+) -> std::collections::BTreeMap<String, PathBuf> {
+    let mut dirs = std::collections::BTreeMap::new();
+    for site in sites {
+        let candidates: Vec<(String, &str)> = if site.hosts.is_empty() {
+            vec![(format!("@{}", site.name), DEFAULT_HOST_DIR)]
+        } else {
+            site.hosts
+                .iter()
+                .map(|host| (host.clone(), host.as_str()))
+                .collect()
+        };
+        for (key, name) in candidates {
+            if !safe_dir_name(name) {
+                continue;
+            }
+            let dir = root.join(name).join(kind);
+            if dir.is_dir() {
+                dirs.insert(key, dir);
+            }
+        }
+    }
+    dirs
+}
+
+/// Host names become directory names, so only plain DNS-style names qualify.
+pub(crate) fn safe_dir_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('.')
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+}
+
 pub fn replace(template: &str, marker: &str, value: &str, limit: usize) -> Option<String> {
     let repeats = template.matches(marker).count();
     let size = template.len() - repeats * marker.len();

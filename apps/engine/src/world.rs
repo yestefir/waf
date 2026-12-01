@@ -93,6 +93,8 @@ pub struct World {
     /// A router for every listen address.
     pub routers: BTreeMap<String, Router>,
     pub admin: Option<Router>,
+    maintenance: Option<Arc<Maintenance>>,
+    challenge: Option<Arc<Challenge>>,
     stop: watch::Sender<bool>,
     rule_reload: JoinHandle<()>,
 }
@@ -220,6 +222,8 @@ pub async fn build(
     Ok(World {
         routers,
         admin,
+        maintenance,
+        challenge,
         stop,
         rule_reload,
     })
@@ -316,6 +320,20 @@ impl Reloader {
     async fn apply(&self, cfg: Config) -> Result<ApplyReport, String> {
         let parts =
             open_parts(&cfg, &self.shared.redis_state).map_err(|error| error.to_string())?;
+        // What the running generation holds in memory carries over to the next one.
+        if let Some(previous) = self
+            .current
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            if let (Some(next), Some(old)) = (&parts.maintenance, &previous.maintenance) {
+                next.adopt(old);
+            }
+            if let (Some(next), Some(old)) = (&parts.challenge, &previous.challenge) {
+                next.adopt(old);
+            }
+        }
         let unused: Vec<String> = self
             .swaps
             .keys()

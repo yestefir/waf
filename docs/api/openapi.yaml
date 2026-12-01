@@ -612,6 +612,84 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
         "501": { $ref: "#/components/responses/NotImplemented" }
+  /v1/config/pages:
+    get:
+      tags: [config]
+      summary: Page files, published and in the draft
+      operationId: listPages
+      responses:
+        "200":
+          description: File list and the draft's page edits
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PageList" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "409": { description: pages_dir is not set }
+        "501": { $ref: "#/components/responses/NotImplemented" }
+  /v1/config/page:
+    get:
+      tags: [config]
+      summary: One page file
+      description: Taken from the draft when pages were edited there, otherwise as published.
+      operationId: getPage
+      parameters:
+        - { name: path, in: query, required: true, schema: { type: string }, example: shop.example.com/maintenance/index.html }
+        - { name: source, in: query, schema: { type: string, enum: [published] } }
+      responses:
+        "200":
+          description: The file
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PageFile" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { description: Unknown page file }
+        "409": { description: pages_dir is not set }
+        "501": { $ref: "#/components/responses/NotImplemented" }
+  /internal/config/page:
+    put:
+      tags: [config]
+      summary: Save a page file in the draft
+      description: Changes nothing that is live. index.html must be a valid Liquid template and vars.json a JSON object.
+      operationId: savePage
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [path, content]
+              properties:
+                path: { type: string, example: shop.example.com/maintenance/index.html }
+                content: { type: string }
+      responses:
+        "200":
+          description: Settings state with the draft
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ConfigState" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "409": { description: pages_dir is not set }
+        "422": { $ref: "#/components/responses/Invalid" }
+        "501": { $ref: "#/components/responses/NotImplemented" }
+    delete:
+      tags: [config]
+      summary: Remove a page file in the draft
+      operationId: removePage
+      parameters:
+        - { name: path, in: query, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Settings state with the draft
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ConfigState" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { description: Unknown page file }
+        "409": { description: pages_dir is not set }
+        "501": { $ref: "#/components/responses/NotImplemented" }
   /internal/config/validate:
     post:
       tags: [config]
@@ -1046,6 +1124,31 @@ components:
         updated_at: { type: integer }
         note: { type: string }
         sites: { type: array, items: { $ref: "#/components/schemas/Site" } }
+    PageList:
+      type: object
+      properties:
+        published: { type: array, items: { $ref: "#/components/schemas/PageInfo" } }
+        draft:
+          type: [array, "null"]
+          items: { $ref: "#/components/schemas/PageInfo" }
+        changes:
+          type: array
+          items:
+            type: object
+            properties:
+              path: { type: string }
+              kind: { type: string, enum: [added, removed, changed] }
+    PageInfo:
+      type: object
+      properties:
+        path: { type: string }
+        size: { type: integer }
+    PageFile:
+      type: object
+      properties:
+        path: { type: string }
+        source: { type: string, enum: [draft, published] }
+        content: { type: string }
     ConfigState:
       type: object
       required: [source, published, draft, pending_restart]

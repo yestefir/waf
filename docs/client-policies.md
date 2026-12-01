@@ -137,10 +137,10 @@ A simple page is built in. A page directory (`maintenance.pages_dir` or
 
 | File | Use |
 |---|---|
-| `index.html` | The page |
+| `index.html` | The page, a [Liquid template](page-templates.md#maintenance-page) |
 | `theme.css`, `src/styles.css` | Inlined at `/* __INJECT_STYLE__ */` |
 | `src/runtime.js`, `src/api.js`, `src/app.js` | Inlined at `/* __INJECT_SCRIPT__ */`; all three are needed if the marker is present |
-| `login.html` | Inserted at `__LOGIN_CONTENT__` for anonymous visitors; empty by default |
-| `profile.html` | Inserted instead for signed-in users; `__AVATAR__`, `__USERNAME__`, `__LOGOUT_PATH__` |
+| `vars.json` | Your own values, available as `vars` |
 
-`__TURNSTILE_SITE_KEY__` is replaced when present.
+Signed-in accounts, the logout path and the Turnstile site key are template
+variables; see [page templates](page-templates.md).

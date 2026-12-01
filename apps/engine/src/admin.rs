@@ -144,6 +144,12 @@ pub fn router(cfg: &Config, services: Services) -> Router {
         .route("/v1/config", get(get_config))
         .route("/v1/config/revisions", get(get_revisions))
         .route("/v1/config/revision", get(get_revision))
+        .route("/v1/config/pages", get(get_pages))
+        .route("/v1/config/page", get(get_page))
+        .route(
+            "/internal/config/page",
+            put(put_page).delete(delete_page),
+        )
         .route("/internal/config/validate", post(check_config))
         .route(
             "/internal/config/draft",

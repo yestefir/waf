@@ -166,3 +166,68 @@ pub(super) async fn rollback(State(state): State<AdminState>, request: Request) 
         Err(response) => response,
     }
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PageBody {
+    path: String,
+    content: String,
+}
+
+fn query_value(query: Option<&str>, name: &str) -> Option<String> {
+    url::form_urlencoded::parse(query?.as_bytes())
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.into_owned())
+}
+
+pub(super) async fn get_pages(State(state): State<AdminState>) -> Response {
+    match manager(&state) {
+        Ok(manager) => answer(manager.pages()),
+        Err(response) => response,
+    }
+}
+
+pub(super) async fn get_page(
+    State(state): State<AdminState>,
+    RawQuery(query): RawQuery,
+) -> Response {
+    let manager = match manager(&state) {
+        Ok(manager) => manager,
+        Err(response) => return response,
+    };
+    let Some(path) = query_value(query.as_deref(), "path") else {
+        return api_error(StatusCode::BAD_REQUEST, "path is required");
+    };
+    let source = query_value(query.as_deref(), "source");
+    if let Some(source) = &source
+        && !matches!(source.as_str(), "published" | "builtin")
+    {
+        return api_error(StatusCode::BAD_REQUEST, "source is published or builtin");
+    }
+    answer(manager.page(&path, source.as_deref()))
+}
+
+pub(super) async fn put_page(State(state): State<AdminState>, request: Request) -> Response {
+    let manager = match manager(&state) {
+        Ok(manager) => manager,
+        Err(response) => return response,
+    };
+    match body::<PageBody>(&state, request).await {
+        Ok(update) => answer(manager.save_page(&update.path, update.content).await),
+        Err(response) => response,
+    }
+}
+
+pub(super) async fn delete_page(
+    State(state): State<AdminState>,
+    RawQuery(query): RawQuery,
+) -> Response {
+    let manager = match manager(&state) {
+        Ok(manager) => manager,
+        Err(response) => return response,
+    };
+    match query_value(query.as_deref(), "path") {
+        Some(path) => answer(manager.remove_page(&path).await),
+        None => api_error(StatusCode::BAD_REQUEST, "path is required"),
+    }
+}

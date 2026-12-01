@@ -39,8 +39,10 @@ fn automation_is_recognised_from_request_headers() {
 
 #[test]
 fn builtin_challenge_page_assembles_with_every_marker() {
-    let html = load_template(&page_assets::Assets::new(BUILTIN_PAGE)).unwrap();
-    for marker in ["__WAF_RAY__", "__WAF_TARGET__", "webdriver: automated()"] {
+    let html = load_template(&page_assets::Assets::new(BUILTIN_PAGE))
+        .unwrap()
+        .source;
+    for marker in ["{{ waf.ray }}", "{{ waf.target }}", "webdriver: automated()"] {
         assert!(html.contains(marker), "missing {marker}");
     }
     assert!(!html.contains("__INJECT_"));
@@ -52,7 +54,7 @@ async fn each_site_gets_its_own_challenge_page() {
     for (file, text) in [
         (
             "shop/index.html",
-            "SHOP __WAF_TOKEN__ __WAF_DIFFICULTY__ __WAF_MODE__ __WAF_TARGET__",
+            "SHOP {{ waf.token }} {{ waf.difficulty }} {{ waf.mode }} {{ waf.target }}",
         ),
         ("blog/theme.css", ".blog-theme{}"),
     ] {
@@ -97,7 +99,7 @@ async fn each_site_gets_its_own_challenge_page() {
         pages.push(String::from_utf8(body.to_vec()).unwrap());
     }
     let [shop, blog, other] = pages.try_into().unwrap();
-    assert!(shop.starts_with("SHOP ") && !shop.contains("__WAF_"));
+    assert!(shop.starts_with("SHOP ") && !shop.contains("{{"));
     assert!(blog.contains(".blog-theme{}") && blog.contains("webdriver: automated()"));
     assert!(!other.contains(".blog-theme{}") && !other.starts_with("SHOP "));
 
@@ -150,7 +152,7 @@ async fn challenge_replay_is_shared_between_instances() {
     std::fs::create_dir_all(pages.join("src")).unwrap();
     std::fs::write(
         pages.join("index.html"),
-        "__WAF_TOKEN__ __WAF_DIFFICULTY__ __WAF_MODE__ __WAF_TARGET__",
+        "{{ waf.token }} {{ waf.difficulty }} {{ waf.mode }} {{ waf.target }}",
     )
     .unwrap();
     for script in ["runtime.js", "pow.js", "app.js"] {
@@ -170,4 +172,132 @@ async fn challenge_replay_is_shared_between_instances() {
     let replay = second.consume("single-use-proof", None).await.unwrap_err();
     assert_eq!(replay.0, StatusCode::FORBIDDEN);
     assert_eq!(replay.1, "replay");
+}
+
+#[tokio::test]
+async fn pages_follow_the_host_name() {
+    let directory = tempfile::tempdir().unwrap();
+    for (file, text) in [
+        (
+            "shop.example.com/challenge/index.html",
+            "SHOP {{ waf.token }} {{ waf.difficulty }} {{ waf.mode }} {{ waf.target }}",
+        ),
+        ("blog.example.com/challenge/theme.css", ".blog-theme{}"),
+        ("empty.example.com/challenge/.keep", ""),
+    ] {
+        let path = directory.path().join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let ingress: Vec<crate::config::Site> = serde_yaml::from_str(
+        "[{name: shop, listen: ':80', upstream: 'http://app',
+           hosts: [shop.example.com, blog.example.com, empty.example.com, plain.example.com]}]",
+    )
+    .unwrap();
+    let mut config: Config =
+        serde_yaml::from_str("{enabled: true, allow_local_replay_storage: true}").unwrap();
+    config.set_host_pages(page_assets::host_dirs(
+        directory.path(),
+        &ingress,
+        "challenge",
+    ));
+    let challenge = Challenge::build(
+        &config,
+        &ingress,
+        "host-pages-challenge-secret-with-sufficient-length",
+        None,
+    )
+    .unwrap();
+    let assessment = Assessment {
+        signal: RiskSignal {
+            observed_at: 0,
+            risk_at: 0,
+            revoked_before: 0,
+            vouched_at: 0,
+            banned: false,
+        },
+        level: risk::Level::Clean,
+        difficulty: 4,
+        mode: ProofMode::Pow,
+    };
+    let mut pages = Vec::new();
+    for host in [
+        "shop.example.com",
+        "Blog.Example.com:8443",
+        "empty.example.com",
+        "plain.example.com",
+    ] {
+        let scope = Scope::new(
+            "shop",
+            "https",
+            host,
+            &HeaderMap::new(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            "127.0.0.1",
+        );
+        let response = challenge.page(&scope, "0123456789abcdef", &assessment);
+        let body = to_bytes(response.into_body(), MAX_PAGE_BYTES)
+            .await
+            .unwrap();
+        pages.push(String::from_utf8(body.to_vec()).unwrap());
+    }
+    let [shop, blog, empty, plain] = pages.try_into().unwrap();
+    assert!(shop.starts_with("SHOP ") && !shop.contains("{{"));
+    assert!(blog.contains(".blog-theme{}") && !blog.starts_with("SHOP "));
+    // A directory without page files, or without a directory, keeps the built-in page.
+    for page in [&empty, &plain] {
+        assert!(!page.contains(".blog-theme{}") && !page.starts_with("SHOP "));
+    }
+}
+
+#[test]
+fn challenge_pages_are_liquid_templates() {
+    fn load(index: &str, vars: Option<&str>) -> Result<setup::Page, String> {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("index.html"), index).unwrap();
+        for script in ["runtime.js", "pow.js", "app.js"] {
+            std::fs::create_dir_all(directory.path().join("src")).unwrap();
+            std::fs::write(directory.path().join("src").join(script), "").unwrap();
+        }
+        if let Some(vars) = vars {
+            std::fs::write(directory.path().join("vars.json"), vars).unwrap();
+        }
+        let assets = page_assets::Assets::new(&[])
+            .overlay(directory.path(), &["vars.json", "index.html"])
+            .unwrap();
+        load_template(&assets).map_err(|error| error.to_string())
+    }
+    let required = "{{ waf.token }}{{ waf.difficulty }}{{ waf.mode }}{{ waf.target }}";
+
+    let page = load(
+        &format!(
+            "{required}|{{{{ vars.title }}}}|{{% if waf.risk == \"clean\" %}}calm{{% else %}}alert{{% endif %}}|{{{{ site.host }}}}|{{{{ site.hosts | join: ',' }}}}"
+        ),
+        Some("{\"title\": \"Shop\"}"),
+    )
+    .unwrap();
+    let hosts = ["shop.example.com".to_owned(), "a\"b".to_owned()];
+    let html = page
+        .render(&setup::Facts {
+            token: "tok",
+            difficulty: 7,
+            mode: "pow",
+            target: "tgt",
+            ray: "ray",
+            risk: "clean",
+            site: "shop",
+            host: "Shop.Example.com:8443",
+            hosts: &hosts,
+        })
+        .unwrap();
+    assert_eq!(html, "tok7powtgt|Shop|calm|shop.example.com|shop.example.com,");
+
+    // Without one of the four values a visitor could never finish the challenge.
+    let error = load("{{ waf.token }}{{ waf.mode }}{{ waf.target }}", None)
+        .err()
+        .unwrap();
+    assert!(error.contains("waf.difficulty"), "{error}");
+    // Loops are not available to pages.
+    assert!(load(&format!("{required}{{% for i in (1..9) %}}x{{% endfor %}}"), None).is_err());
+    assert!(load(&format!("{required}{{{{ unclosed"), None).is_err());
 }

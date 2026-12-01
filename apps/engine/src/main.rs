@@ -14,6 +14,7 @@ mod maintenance;
 mod managed;
 mod modular_proxy;
 mod page_assets;
+mod page_template;
 mod path_policy;
 mod postgres;
 mod postgres_rules;

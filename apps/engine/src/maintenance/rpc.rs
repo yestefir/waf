@@ -411,7 +411,7 @@ async fn check(store: &Maintenance, request: Check, context: &CallContext) -> Re
     }
     Ok(Gate {
         allowed: false,
-        page: Some(Page::capture(store.render(&request.site, access.user.as_ref())).await?),
+        page: Some(Page::capture(store.render(&request.site, "", access.user.as_ref())).await?),
     })
 }
 
@@ -526,7 +526,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                     .map_err(|error| Status::unknown(error.to_string()))?
                     .unwrap_or_default();
                 let site = request.site.as_deref().unwrap_or_default();
-                Page::capture(store.render(site, request.user.as_ref())).await
+                Page::capture(store.render(site, "", request.user.as_ref())).await
             }
         })?;
         let service = store.clone();

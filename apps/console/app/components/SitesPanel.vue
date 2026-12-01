@@ -8,10 +8,14 @@ type Published = { revision: number; updated_at: number; note: string; sites: Si
 type State = {
   source: 'file' | 'managed'
   published: Published
-  draft: null | { base_revision: number; updated_at: number; sites: Site[]; changes: Change[] }
+  draft: null | {
+    base_revision: number; updated_at: number; sites: Site[]; changes: Change[]
+    page_changes: { path: string; kind: 'added' | 'removed' | 'changed' }[]
+  }
   pending_restart: string[]
+  pages: { enabled: boolean }
 }
-type Revision = { revision: number; updated_at: number; note: string; sites: number }
+type Revision = { revision: number; updated_at: number; note: string; sites: number; pages: number }
 
 const methods = ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']
 const state = ref<State | null>(null)
@@ -58,9 +62,16 @@ const load = () => run(async () => adopt(await call<State>('config')))
 onMounted(load)
 
 const changes = computed(() => state.value?.draft?.changes ?? [])
+const pageChanges = computed(() => state.value?.draft?.page_changes ?? [])
+const allHosts = computed(() => sites.value.flatMap((site) => (Array.isArray(site.hosts) ? site.hosts : [])))
 const hasDraft = computed(() => state.value?.draft != null)
 const when = (seconds: number) => (seconds ? new Date(seconds * 1000).toLocaleString('tr-TR') : '—')
 const touch = () => { dirty.value = true }
+// A page edit returns the whole state; unsaved site edits stay as they are.
+function adoptPages(next: State) {
+  state.value = next
+  if (!dirty.value) sites.value = structuredClone(next.draft?.sites ?? next.published.sites)
+}
 const list = (value: unknown) => (Array.isArray(value) ? value.join(', ') : '')
 const split = (text: string) => text.split(/[,\s]+/).filter(Boolean)
 const lines = (value: unknown) => (Array.isArray(value) ? value.join('\n') : '')
@@ -150,7 +161,7 @@ const restore = (revision: number) => run(async () => {
       <p v-if="!history.length" class="sub">Henüz yayınlanmış revizyon yok.</p>
       <div v-for="item in history" :key="item.revision" class="revision">
         <span><b>#{{ item.revision }}</b> {{ item.note || 'Not yok' }}</span>
-        <span class="sub">{{ item.sites }} site · {{ when(item.updated_at) }}</span>
+        <span class="sub">{{ item.sites }} site<template v-if="item.pages"> · {{ item.pages }} sayfa dosyası</template> · {{ when(item.updated_at) }}</span>
         <button class="secondary-button small" :disabled="busy" @click="restore(item.revision)"><Undo2 :size="14" /> Geri yükle</button>
       </div>
     </div>
@@ -201,12 +212,18 @@ const restore = (revision: number) => run(async () => {
       </div>
     </div>
 
-    <div v-if="changes.length" class="diff">
+    <PagesPanel :state="state" :hosts="allHosts" @update="adoptPages" />
+
+    <div v-if="changes.length || pageChanges.length" class="diff">
       <b>Taslaktaki değişiklikler</b>
       <ul>
         <li v-for="change in changes" :key="`${change.site}-${change.kind}`">
           <span class="tag" :class="change.kind">{{ { added: 'eklendi', removed: 'silindi', changed: 'değişti' }[change.kind] }}</span>
           {{ change.site }}<template v-if="change.fields.length"> · {{ change.fields.join(', ') }}</template>
+        </li>
+        <li v-for="change in pageChanges" :key="change.path">
+          <span class="tag" :class="change.kind">{{ { added: 'eklendi', removed: 'silindi', changed: 'değişti' }[change.kind] }}</span>
+          sayfa · <code>{{ change.path }}</code>
         </li>
       </ul>
     </div>

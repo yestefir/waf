@@ -44,6 +44,9 @@ pub mod rpc;
 pub struct Config {
     enabled: bool,
     pages_dir: Option<PathBuf>,
+    /// Per-host page directories found below the top-level `pages_dir`.
+    #[serde(skip)]
+    host_pages: BTreeMap<String, PathBuf>,
     turnstile_site_key: String,
     logout_path: String,
     redis_url: String,
@@ -68,11 +71,17 @@ pub struct SitePolicy {
     pages_dir: Option<PathBuf>,
 }
 
+/// A file of the built-in maintenance page, as an editor's starting point.
+pub fn builtin_file(name: &str) -> Option<&'static str> {
+    page_assets::builtin_text(page::BUILTIN, name)
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
             enabled: false,
             pages_dir: None,
+            host_pages: BTreeMap::new(),
             turnstile_site_key: String::new(),
             logout_path: "/auth/logout".into(),
             redis_url: String::new(),
@@ -209,11 +218,17 @@ pub struct Maintenance {
     authorizer: Option<auth::Authorizer>,
     page: page::Page,
     site_pages: BTreeMap<String, page::Page>,
+    /// Pages of one host name, or of a site without hosts (`@<site>`).
+    host_pages: BTreeMap<String, page::Page>,
 }
 
 impl Config {
     pub fn enabled(&self) -> bool {
         self.enabled
+    }
+
+    pub fn set_host_pages(&mut self, dirs: BTreeMap<String, PathBuf>) {
+        self.host_pages = dirs;
     }
 
     pub fn resolve(&mut self, base: &Path) {

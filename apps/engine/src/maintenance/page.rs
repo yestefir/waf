@@ -8,6 +8,7 @@ use axum::{
 
 use super::auth::User;
 use crate::page_assets::{self, Assets};
+use crate::page_template::{self, Template};
 
 pub(super) const BUILTIN: page_assets::Builtin = &[
     (
@@ -21,72 +22,87 @@ pub(super) const BUILTIN: page_assets::Builtin = &[
 ];
 /// Files a maintenance page directory may add to the built-in ones.
 pub(super) const OPTIONAL_FILES: &[&str] = &[
-    "login.html",
-    "profile.html",
+    "vars.json",
     "src/runtime.js",
     "src/api.js",
     "src/app.js",
 ];
 
+/// A maintenance page: a Liquid template, the free-form `vars` that come with
+/// it, and the account settings it may print.
 pub(super) struct Page {
-    html: String,
-    login: String,
-    profile: String,
+    template: Template,
+    vars: liquid::Object,
     logout_path: String,
     site_key: String,
 }
 
 impl Page {
     pub(super) fn load(assets: &Assets, logout_path: &str, site_key: &str) -> io::Result<Self> {
-        let html = assets.assemble(&["src/runtime.js", "src/api.js", "src/app.js"])?;
-        if html.len() > 512 * 1024 {
+        let source = assets.assemble(&["src/runtime.js", "src/api.js", "src/app.js"])?;
+        if source.len() > 512 * 1024 {
             return Err(io::Error::other("maintenance page exceeds 512 KiB"));
         }
-        Ok(Self {
-            html,
-            login: assets.optional("login.html")?.unwrap_or_default(),
-            profile: assets.optional("profile.html")?.unwrap_or_default(),
-            logout_path: escape(if logout_path.is_empty() {
-                "/auth/logout"
+        let page = Self {
+            template: Template::parse(&source).map_err(io::Error::other)?,
+            vars: page_template::vars(assets).map_err(io::Error::other)?,
+            logout_path: if logout_path.is_empty() {
+                "/auth/logout".into()
             } else {
-                logout_path
-            }),
-            site_key: escape(site_key),
-        })
+                logout_path.into()
+            },
+            site_key: site_key.into(),
+        };
+        // Both views must render, so a mistake shows at load and not to a visitor.
+        let visitor = User {
+            username: "probe".into(),
+            avatar_url: String::new(),
+        };
+        for user in [None, Some(&visitor)] {
+            page.html("probe", "probe.test", user)
+                .map_err(io::Error::other)?;
+        }
+        Ok(page)
     }
 
-    pub(super) fn render(&self, user: Option<&User>) -> Response<Body> {
-        // A page without a profile fragment looks the same to signed-in users.
-        let user = user.filter(|_| !self.profile.is_empty());
-        let content = if let Some(user) = user {
-            let name = escape(&user.username);
+    fn html(&self, site: &str, host: &str, user: Option<&User>) -> Result<String, String> {
+        let mut globals = liquid::object!({
+            "site": {"name": site, "host": page_template::safe_host(host)},
+            "logout_path": page_template::escape(&self.logout_path),
+            "turnstile_site_key": page_template::escape(&self.site_key),
+            "vars": self.vars.clone(),
+        });
+        if let Some(user) = user {
+            let name = page_template::escape(&user.username);
             let initial = user
                 .username
                 .chars()
                 .next()
                 .map_or_else(|| "U".into(), |letter| letter.to_uppercase().to_string());
-            let avatar = if !user.avatar_url.is_empty() {
-                format!(
-                    r#"<img class="profile-avatar" src="{}" alt="{name}">"#,
-                    escape(&user.avatar_url)
-                )
-            } else {
-                format!(r#"<div class="profile-avatar">{}</div>"#, escape(&initial))
-            };
-            replace_many(
-                &self.profile,
-                &[
-                    ("__AVATAR__", &avatar),
-                    ("__USERNAME__", &name),
-                    ("__LOGOUT_PATH__", &self.logout_path),
-                ],
+            globals.insert(
+                "user".into(),
+                liquid::model::Value::Object(liquid::object!({
+                    "name": name,
+                    "initial": page_template::escape(&initial),
+                    "avatar_url": page_template::escape(&user.avatar_url),
+                })),
+            );
+        }
+        self.template.render(&globals)
+    }
+
+    pub(super) fn render(&self, site: &str, host: &str, user: Option<&User>) -> Response<Body> {
+        let Ok(mut html) = self.html(site, host, user) else {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                [(header::CACHE_CONTROL, "no-store")],
+                "maintenance page unavailable",
             )
-        } else {
-            self.login.clone()
+                .into_response();
         };
-        let html = self.html.replace("__LOGIN_CONTENT__", &content);
-        let mut html = html.replace("__TURNSTILE_SITE_KEY__", &self.site_key);
-        if user.is_some() {
+        // A page with a logout form gets the signed-in behavior: no status
+        // polling, and the form signs out without leaving the page.
+        if user.is_some() && html.contains("id=\"logoutForm\"") {
             if let Some(start) = html.find("<script>\n")
                 && let Some(end) = html[start..].find("</script>")
             {
@@ -109,38 +125,6 @@ impl Page {
         )
             .into_response()
     }
-}
-
-fn escape(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&#34;")
-        .replace('\'', "&#39;")
-}
-
-fn replace_many(template: &str, replacements: &[(&str, &str)]) -> String {
-    let mut output = String::with_capacity(template.len());
-    let mut remaining = template;
-    while !remaining.is_empty() {
-        let next = replacements
-            .iter()
-            .enumerate()
-            .filter_map(|(index, (needle, _))| {
-                remaining.find(needle).map(|position| (position, index))
-            })
-            .min_by_key(|(position, index)| (*position, *index));
-        let Some((position, index)) = next else {
-            output.push_str(remaining);
-            break;
-        };
-        let (needle, value) = replacements[index];
-        output.push_str(&remaining[..position]);
-        output.push_str(value);
-        remaining = &remaining[position + needle.len()..];
-    }
-    output
 }
 
 const LOGOUT_SCRIPT: &str = r#"<script>

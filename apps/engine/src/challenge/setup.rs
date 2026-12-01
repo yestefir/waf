@@ -89,6 +89,18 @@ impl Challenge {
                 .map_err(|error| format!("challenge page of site {site}: {error}"))?;
             site_templates.insert(site.clone(), template);
         }
+        let mut host_templates = BTreeMap::new();
+        for (key, dir) in &config.host_pages {
+            let assets = match assets.clone().overlay(dir, &[]) {
+                Ok(assets) => assets,
+                // A directory without page files yet is not an error.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(format!("challenge page of {key}: {error}").into()),
+            };
+            let template = load_template(&assets)
+                .map_err(|error| format!("challenge page of {key}: {error}"))?;
+            host_templates.insert(key.clone(), template);
+        }
         Ok(Arc::new(Self {
             key: hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes()),
             prefix: format!(
@@ -97,6 +109,11 @@ impl Challenge {
             ),
             template,
             site_templates,
+            host_templates,
+            site_hosts: ingress_sites
+                .iter()
+                .map(|site| (site.name.clone(), site.hosts.clone()))
+                .collect(),
             difficulty: config.difficulty,
             mode: config.mode,
             ttl: config.ttl_seconds,
@@ -139,39 +156,107 @@ impl Challenge {
 }
 
 /// Assembles one challenge page and checks that it can carry a proof request.
+/// A challenge page: a Liquid template and the free-form `vars` that come with it.
+pub(super) struct Page {
+    template: crate::page_template::Template,
+    vars: liquid::Object,
+    /// The assembled source, before rendering.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) source: String,
+}
+
+/// What a page may print about the challenge in front of it.
+pub(super) struct Facts<'a> {
+    pub token: &'a str,
+    pub difficulty: u32,
+    pub mode: &'a str,
+    pub target: &'a str,
+    pub ray: &'a str,
+    pub risk: &'a str,
+    pub site: &'a str,
+    pub host: &'a str,
+    pub hosts: &'a [String],
+}
+
+impl Page {
+    pub(super) fn render(&self, facts: &Facts) -> Result<String, String> {
+        let hosts: Vec<liquid::model::Value> = facts
+            .hosts
+            .iter()
+            .map(|host| liquid::model::Value::scalar(crate::page_template::safe_host(host)))
+            .collect();
+        let globals = liquid::object!({
+            "waf": {
+                "token": facts.token,
+                "difficulty": i64::from(facts.difficulty),
+                "mode": facts.mode,
+                "target": facts.target,
+                "ray": facts.ray,
+                "risk": facts.risk,
+            },
+            "site": {
+                "name": facts.site,
+                "host": crate::page_template::safe_host(facts.host),
+                "hosts": hosts,
+            },
+            "vars": self.vars.clone(),
+        });
+        self.template.render(&globals)
+    }
+}
+
 pub(super) fn load_template(
     assets: &page_assets::Assets,
-) -> Result<String, Box<dyn std::error::Error>> {
-    let template = assets.assemble(&PAGE_SCRIPTS)?;
-    let page_budget = [
-        ("__WAF_TOKEN__", 512usize),
-        ("__WAF_DIFFICULTY__", 2),
-        ("__WAF_TARGET__", 32),
-        ("__WAF_MODE__", 11),
-        ("__WAF_RAY__", 16),
-        ("__WAF_RISK__", 10),
-    ]
-    .into_iter()
-    .try_fold(template.len(), |budget, (marker, size)| {
-        budget.checked_add(
-            template
-                .matches(marker)
-                .count()
-                .checked_mul(size.saturating_sub(marker.len()))?,
-        )
-    });
-    if page_budget.is_none_or(|budget| budget > MAX_PAGE_BYTES) {
-        return Err("challenge page including token expansion exceeds 256 KiB".into());
-    }
-    for marker in [
-        "__WAF_TOKEN__",
-        "__WAF_DIFFICULTY__",
-        "__WAF_MODE__",
-        "__WAF_TARGET__",
+) -> Result<Page, Box<dyn std::error::Error>> {
+    let source = assets.assemble(&PAGE_SCRIPTS)?;
+    let template = crate::page_template::Template::parse(&source)?;
+    let page = Page {
+        template,
+        vars: crate::page_template::vars(assets)?,
+        source,
+    };
+    // A page that leaves out one of these cannot complete a challenge.
+    let probe = Facts {
+        token: "waf-probe-token",
+        difficulty: 17,
+        mode: "waf-probe-mode",
+        target: "waf-probe-target",
+        ray: "waf-probe-ray",
+        risk: "waf-probe-risk",
+        site: "probe",
+        host: "probe.test",
+        hosts: &[],
+    };
+    let html = page.render(&probe)?;
+    for (name, value) in [
+        ("waf.token", probe.token),
+        ("waf.difficulty", "17"),
+        ("waf.mode", probe.mode),
+        ("waf.target", probe.target),
     ] {
-        if !template.contains(marker) {
-            return Err(format!("challenge page missing {marker}").into());
+        if !html.contains(value) {
+            return Err(format!("challenge page does not print {{{{ {name} }}}}").into());
         }
     }
-    Ok(template)
+    // The longest values a request can produce must still fit.
+    let (token, target, mode, ray, risk) = (
+        "t".repeat(512),
+        "a".repeat(32),
+        "m".repeat(11),
+        "r".repeat(16),
+        "k".repeat(10),
+    );
+    let longest = page.render(&Facts {
+        token: &token,
+        difficulty: 20,
+        mode: &mode,
+        target: &target,
+        ray: &ray,
+        risk: &risk,
+        ..probe
+    })?;
+    if longest.len() > MAX_PAGE_BYTES {
+        return Err("challenge page including token expansion exceeds 256 KiB".into());
+    }
+    Ok(page)
 }

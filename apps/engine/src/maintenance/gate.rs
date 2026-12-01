@@ -25,7 +25,11 @@ impl Maintenance {
                     .is_ok_and(|value| value.to_ascii_lowercase().contains("text/html"))
             })
         {
-            return Some(self.render(site, access.user.as_ref()));
+            let host = headers
+                .get(header::HOST)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default();
+            return Some(self.render(site, host, access.user.as_ref()));
         }
         Some((StatusCode::SERVICE_UNAVAILABLE, [(header::CACHE_CONTROL, "no-store")],
             Json(serde_json::json!({"error": "maintenance mode", "reason": "maintenance", "version": version}))).into_response())
@@ -49,7 +53,20 @@ impl Maintenance {
         }
     }
 
-    pub(super) fn render(&self, site: &str, user: Option<&auth::User>) -> Response<Body> {
-        self.site_pages.get(site).unwrap_or(&self.page).render(user)
+    /// Host pages come first, then the site's, then the global ones. The module
+    /// does not know host names and passes an empty `host`.
+    pub(super) fn render(
+        &self,
+        site: &str,
+        host: &str,
+        user: Option<&auth::User>,
+    ) -> Response<Body> {
+        let host = crate::config::normalize_host(host);
+        self.host_pages
+            .get(&host)
+            .or_else(|| self.host_pages.get(&format!("@{site}")))
+            .or_else(|| self.site_pages.get(site))
+            .unwrap_or(&self.page)
+            .render(site, &host, user)
     }
 }
