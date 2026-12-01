@@ -11,6 +11,7 @@ mod ingress;
 mod inspection_memory;
 mod legacy_config;
 mod maintenance;
+mod managed;
 mod modular_proxy;
 mod page_assets;
 mod path_policy;
@@ -26,6 +27,7 @@ mod rule_bank;
 mod upstream;
 mod visitors;
 mod websocket;
+mod world;
 
 use std::{process::ExitCode, sync::Arc, time::Duration};
 
@@ -33,11 +35,10 @@ use axum::{
     Router,
     http::{StatusCode, header},
     response::IntoResponse,
-    routing::{any, get},
+    routing::get,
 };
-use config::{Config, Site};
+use config::Config;
 use ingress::{ConnectionPolicy, TlsListener};
-use proxy::AppState;
 use rate_limit::RateLimiter;
 use tokio::{net::TcpListener, sync::watch, task::JoinSet, time::timeout};
 use tokio_util::sync::CancellationToken;
@@ -103,12 +104,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     let cfg = Config::load(&path)?;
-    serve(cfg, check.then_some(path), None).await
+    serve(cfg, Some(path), check, None).await
 }
 
 async fn serve(
     cfg: Config,
-    check: Option<String>,
+    config_path: Option<String>,
+    check: bool,
     modular: Option<modular_proxy::Serving>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let metrics_listen = modular
@@ -116,34 +118,22 @@ async fn serve(
         .and_then(|runtime| runtime.metrics_listen.as_deref())
         .map(str::to_owned)
         .or_else(|| cfg.metrics_listen.clone());
-    let site_names: Vec<String> = cfg.sites.iter().map(|site| site.name.clone()).collect();
-    let maintenance = maintenance::Maintenance::open(&cfg.maintenance, &site_names)?;
+    let redis_state = cfg.redis.store()?;
+    let tls = ingress::load_tls(&cfg.tls)?;
+    let parts = world::open_parts(&cfg, &redis_state)?;
     let identity =
         waf::identity::Service::open(&cfg.identity, waf::geoip::Resolver::open(&cfg.geoip)?)?
             .map(Arc::new);
     let database_options = postgres::options(&cfg.postgres)?;
-    let redis_state = cfg.redis.store()?;
     let crawler = crawler::Verifier::open(&cfg.crawler, redis_state.clone())?;
-    let challenge = challenge::Challenge::open(&cfg, redis_state.clone())?;
-    let tls = ingress::load_tls(&cfg.tls)?;
-    let rules = Arc::new(
-        rule_bank::RuleBank::open(&cfg).map_err(|err| -> Box<dyn std::error::Error> { err })?,
-    );
     let limiter = Arc::new(RateLimiter::new(&cfg.rate_limit, &cfg.skip_paths)?);
-    if let Some(path) = check {
-        info!(config = %path, "configuration and rules verified");
+    if check {
+        info!(config = ?config_path, "configuration and rules verified");
         return Ok(());
     }
     let (database, mut database_writer) = database_options
         .map(|options| postgres::Database::start(options, &cfg.postgres))
         .unzip();
-    if let Some(database) = &database {
-        rules.initialize(database).await;
-    }
-    let rule_database = database.clone();
-    if let Some(maintenance) = &maintenance {
-        maintenance.refresh(None).await;
-    }
     let visitor_history = database
         .as_ref()
         .filter(|_| identity.is_some())
@@ -155,98 +145,77 @@ async fn serve(
     if let Some(store) = &reputation {
         store.refresh().await?;
     }
-    let (events, mut event_log) = events::Store::open(cfg.log.file.as_deref(), database).await?;
+    let (events, mut event_log) =
+        events::Store::open(cfg.log.file.as_deref(), database.clone()).await?;
     let events = Arc::new(events);
-    let mut groups: std::collections::BTreeMap<String, Vec<Site>> = Default::default();
-    for site in cfg.sites.iter().cloned() {
-        groups.entry(site.listen.clone()).or_default().push(site);
-    }
-    let proxy_timeouts = modular.as_ref().map(|runtime| runtime.timeouts);
-    let upstreams = Arc::new(upstream::Upstreams::new_with_timeouts(
-        &cfg,
-        proxy_timeouts.and_then(|timeouts| timeouts.response_header),
-        proxy_timeouts.and_then(|timeouts| timeouts.upload),
-    )?);
     let tunnels = TaskTracker::new();
+    let proxy_timeouts = modular.as_ref().map(|runtime| runtime.timeouts);
+    let shared = Arc::new(world::Shared {
+        redis_state,
+        identity,
+        crawler: crawler.clone(),
+        reputation: reputation.clone(),
+        visitor_history,
+        database,
+        events: events.clone(),
+        limiter,
+        tunnels: tunnels.clone(),
+        modular: modular.as_ref().map(|runtime| world::ModularParts {
+            clients: runtime.clients.clone(),
+            host: runtime.host.clone(),
+            admin_token: runtime.admin_token.clone(),
+            status_timeout: runtime.status_timeout,
+        }),
+        proxy_timeouts,
+        replay_nonces: Default::default(),
+    });
+    // Settings can be edited and applied only when the proxy is not run by the module runtime.
+    let manager = match (&config_path, &modular) {
+        (Some(path), None) => Some(managed::Manager::new(
+            cfg.managed_store(std::path::Path::new(path)),
+            path.into(),
+            &cfg,
+        )),
+        _ => None,
+    };
+    let mut first = world::build(&cfg, &shared, parts, manager.clone(), &[]).await?;
     let mut listeners = Vec::new();
-
-    for (listen, sites) in groups {
-        let state = Arc::new(
-            AppState::new(
-                &cfg,
-                sites,
-                rules.clone(),
-                limiter.clone(),
-                tunnels.clone(),
-                upstreams.clone(),
-                events.clone(),
-            )
-            .with_ip_policy(reputation.clone(), crawler.clone())
-            .with_identity(identity.clone(), visitor_history.clone())
-            .with_maintenance(maintenance.clone())
-            .with_challenge(challenge.clone())
-            .with_modules(modular.as_ref().map(|runtime| runtime.clients.clone())),
-        );
-        let mut app = Router::new()
-            .route("/__waf/health", any(proxy::health))
-            .route("/__waf/ready", get(proxy::ready))
-            .fallback(proxy::handle);
-        if let Some(runtime) = &modular {
-            let (host, token, timeout) = (
-                runtime.host.clone(),
-                runtime.admin_token.clone(),
-                runtime.status_timeout,
-            );
-            app = app.route(
-                "/__waf/modules",
-                any(
-                    move |axum::extract::State(state): axum::extract::State<Arc<AppState>>,
-                          request: axum::http::Request<axum::body::Body>| {
-                        let (host, token) = (host.clone(), token.clone());
-                        async move {
-                        proxy::modules_status(&state, request, host, token, timeout).await
-                        }
-                    },
-                ),
-            );
-        }
-        let app = app.with_state(state);
+    let mut swaps = std::collections::BTreeMap::new();
+    for (listen, router) in std::mem::take(&mut first.routers) {
         let bind_address = if listen.starts_with(':') {
             format!("0.0.0.0{listen}")
         } else {
             listen.clone()
         };
         let listener = TcpListener::bind(bind_address.as_str()).await?;
-        listeners.push((listener, app, tls.clone(), None));
+        let swap = world::Swap::new(router);
+        listeners.push((listener, swap.app(), tls.clone(), None));
+        swaps.insert(listen, swap);
     }
+    let mut admin_swap = None;
     let admin_address = cfg.data_api.address()?;
-    if let Some(addr) = admin_address {
+    if let (Some(addr), Some(router)) = (admin_address, first.admin.take()) {
         let listener = TcpListener::bind(addr).await?;
-        let app = admin::router(
-            &cfg,
-            admin::Services {
-                limiter,
-                events: events.clone(),
-                rules: rules.clone(),
-                redis_state,
-                reputation: modular
-                    .as_ref()
-                    .and_then(|runtime| runtime.clients.reputation.clone())
-                    .map(reputation::Admin::Module)
-                    .or_else(|| reputation.clone().map(reputation::Admin::Local)),
-                maintenance: maintenance.clone(),
-                challenge,
-                proxy_modules: modular.as_ref().map(|runtime| runtime.clients.clone()),
-            },
-        );
-        listeners.push((listener, app, tls.clone(), None));
+        let swap = world::Swap::new(router);
+        listeners.push((listener, swap.app(), tls.clone(), None));
+        admin_swap = Some(swap);
+    }
+    let reloader = world::Reloader::new(shared.clone(), swaps, admin_swap, manager.clone(), first);
+    if let Some(manager) = &manager {
+        manager.set_applier(reloader.applier());
     }
     if let Some(addr) = metrics_listen.as_deref() {
         let listener = TcpListener::bind(addr).await?;
         let app = Router::new()
             .route("/metrics", get(proxy_metrics))
-            .fallback(|| async { (StatusCode::NOT_FOUND, "404 page not found\n") });
-        listeners.push((listener, app, None, Some(1 << 20)));
+            .fallback(|| async {
+                (
+                    StatusCode::NOT_FOUND,
+                    "404 page not found
+",
+                )
+            });
+        listeners.push((listener, world::App::new(app), None, Some(1 << 20)));
     }
 
     let (shutdown, _) = watch::channel(false);
@@ -256,11 +225,6 @@ async fn serve(
     });
     let reputation_task =
         reputation.map(|store| tokio::spawn(store.run(events, shutdown.subscribe())));
-    let rule_reload = tokio::spawn(rules.run(
-        cfg.rule_reload_interval_seconds,
-        rule_database,
-        shutdown.subscribe(),
-    ));
     let mut servers = JoinSet::new();
     let handshake_timeout = Duration::from_secs(cfg.timeouts.tls_handshake_seconds);
     let connection_policy = ConnectionPolicy::new(
@@ -342,7 +306,7 @@ async fn serve(
             servers.abort_all();
         }
     }
-    rule_reload.abort();
+    reloader.retire();
     if let Some(result) = unexpected_exit {
         result??;
         return Err("listener stopped unexpectedly".into());

@@ -18,6 +18,9 @@ sites:
 rules_dir: /opt/waf/rules
 mode: block
 
+# Sites edited in the console and the challenge switches are kept here.
+managed_dir: /var/lib/waf/managed
+
 data_api:
   enabled: true
   listen: "127.0.0.1:9090"
@@ -41,6 +44,7 @@ maintenance:
 
 challenge:
   enabled: true
+  site_overrides_file: /var/lib/waf/site-overrides.json
   sites:
     shop:
       pages_dir: sites/shop/challenge

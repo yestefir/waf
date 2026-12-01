@@ -78,6 +78,10 @@ pub struct Config {
     pub data_api: DataApi,
     #[serde(default)]
     pub metrics_listen: Option<String>,
+    /// Where drafts, published site settings and their history are kept.
+    /// Defaults to `managed` beside the configuration file.
+    #[serde(default)]
+    pub managed_dir: Option<PathBuf>,
 }
 
 #[derive(Default, Deserialize)]
@@ -257,7 +261,7 @@ pub struct IpFilter {
     pub block_empty_user_agent: bool,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Site {
     pub name: String,
@@ -304,7 +308,7 @@ fn default_rule_reload_interval() -> u64 {
     30
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WsRoute {
     pub path: String,

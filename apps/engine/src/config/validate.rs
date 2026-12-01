@@ -11,12 +11,47 @@ pub(crate) fn valid_migration_table(value: &str) -> bool {
 
 impl Config {
     pub fn load(path: &str) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::load_with(path, None)
+    }
+
+    /// Loads the file. The sites come from the published settings when there
+    /// are some, or from `sites` when a candidate is being checked.
+    pub fn load_with(
+        path: &str,
+        sites: Option<Vec<Site>>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let selected = PathBuf::from(path);
         let raw = fs::read_to_string(&selected)?;
         let expanded = expand_env(&raw)?;
         let mut cfg: Self = serde_yaml::from_str(&expanded)?;
+        let sites = match sites {
+            Some(sites) => Some(sites),
+            None => cfg
+                .managed_store(&selected)
+                .published()
+                .map_err(|error| format!("managed settings: {error}"))?
+                .map(|document| document.sites),
+        };
+        if let Some(sites) = sites {
+            let names: std::collections::HashSet<&str> =
+                sites.iter().map(|site| site.name.as_str()).collect();
+            cfg.challenge.retain_sites(&names);
+            cfg.maintenance.retain_sites(&names);
+            cfg.sites = sites;
+        }
         cfg.validate(&selected)?;
         Ok(cfg)
+    }
+
+    pub fn managed_store(&self, config_path: &Path) -> crate::managed::Store {
+        let base = config_path.parent().unwrap_or_else(|| Path::new("."));
+        crate::managed::Store::new(
+            base.join(
+                self.managed_dir
+                    .as_deref()
+                    .unwrap_or_else(|| Path::new("managed")),
+            ),
+        )
     }
 
     pub(crate) fn validate(&mut self, path: &Path) -> Result<(), Box<dyn std::error::Error>> {

@@ -6,7 +6,7 @@ use regex::bytes::{RegexSet, RegexSetBuilder};
 use serde::{Deserialize, Deserializer, de};
 
 #[derive(Clone, Debug, Default)]
-pub struct AllowedPaths(Option<RegexSet>);
+pub struct AllowedPaths(Option<RegexSet>, Vec<String>);
 
 #[derive(Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -24,9 +24,10 @@ pub struct InspectionPaths {
 impl Default for InspectionPaths {
     fn default() -> Self {
         Self {
-            private: AllowedPaths(Some(
-                RegexSet::new([r"^/v1/"]).expect("valid default private path"),
-            )),
+            private: AllowedPaths(
+                Some(RegexSet::new([r"^/v1/"]).expect("valid default private path")),
+                vec![r"^/v1/".into()],
+            ),
             no_inspect: AllowedPaths::default(),
             static_paths: AllowedPaths::patterns([r"^/_next/static/", r"^/favicon\.ico$"]),
             shielded: AllowedPaths::default(),
@@ -208,9 +209,13 @@ fn under_domain(host: &str, domain: &str) -> bool {
 
 impl AllowedPaths {
     pub(crate) fn patterns<const N: usize>(patterns: [&str; N]) -> Self {
-        Self(Some(
-            RegexSet::new(patterns).expect("valid default path patterns"),
-        ))
+        Self(
+            Some(RegexSet::new(patterns).expect("valid default path patterns")),
+            patterns
+                .iter()
+                .map(|pattern| (*pattern).to_owned())
+                .collect(),
+        )
     }
 
     pub(crate) fn matches_decoded(&self, raw: &str) -> bool {
@@ -241,17 +246,24 @@ impl<'de> Deserialize<'de> for AllowedPaths {
         if patterns.is_empty() {
             return Ok(Self::default());
         }
-        let patterns = patterns
+        let translated = patterns
             .iter()
             .map(|pattern| crate::rules::go_regex_pattern(pattern))
             .collect::<Vec<_>>();
-        let compiled = RegexSetBuilder::new(patterns)
+        let compiled = RegexSetBuilder::new(translated)
             .unicode(true)
             .nest_limit(crate::rules::GO_REGEX_NEST_LIMIT)
             .size_limit(crate::rules::GO_REGEX_SIZE_LIMIT)
             .build()
             .map_err(de::Error::custom)?;
-        Ok(Self(Some(compiled)))
+        Ok(Self(Some(compiled), patterns))
+    }
+}
+
+/// Written as the patterns the operator gave, so a stored site loads back unchanged.
+impl serde::Serialize for AllowedPaths {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.1.serialize(serializer)
     }
 }
 

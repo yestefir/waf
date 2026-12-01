@@ -30,6 +30,7 @@ tags:
   - name: challenge
   - name: maintenance
   - name: identity
+  - name: config
 
 paths:
   /healthz:
@@ -552,6 +553,200 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "503": { $ref: "#/components/responses/Unavailable" }
 
+  /v1/config:
+    get:
+      tags: [config]
+      summary: Live sites and the draft
+      description: Answers 501 on the modular runtime.
+      operationId: getConfig
+      responses:
+        "200":
+          description: Settings state
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ConfigState" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "501": { $ref: "#/components/responses/NotImplemented" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /v1/config/revisions:
+    get:
+      tags: [config]
+      summary: Published revisions, newest first
+      operationId: listRevisions
+      responses:
+        "200":
+          description: Revisions
+          content:
+            application/json:
+              schema: 
+                type: object
+                required: [revisions]
+                properties:
+                  revisions:
+                    type: array
+                    items: { $ref: "#/components/schemas/RevisionSummary" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "501": { $ref: "#/components/responses/NotImplemented" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /v1/config/revision:
+    get:
+      tags: [config]
+      summary: One revision with its sites
+      operationId: getRevision
+      parameters:
+        - name: revision
+          in: query
+          required: true
+          schema: { type: integer, minimum: 1 }
+      responses:
+        "200":
+          description: The revision
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Revision" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: Unknown revision
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "501": { $ref: "#/components/responses/NotImplemented" }
+  /internal/config/validate:
+    post:
+      tags: [config]
+      summary: Check sites without saving them
+      operationId: validateConfig
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SitesBody" }
+      responses:
+        "200":
+          description: Valid; lists what would change
+          content:
+            application/json:
+              schema: 
+                type: object
+                required: [valid, changes]
+                properties:
+                  valid: { type: boolean }
+                  changes:
+                    type: array
+                    items: { $ref: "#/components/schemas/Change" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "422": { $ref: "#/components/responses/Invalid" }
+        "501": { $ref: "#/components/responses/NotImplemented" }
+  /internal/config/draft:
+    put:
+      tags: [config]
+      summary: Save the draft
+      description: The complete set of sites. It is validated first and changes nothing that is live.
+      operationId: saveDraft
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SitesBody" }
+      responses:
+        "200":
+          description: Settings state with the new draft
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ConfigState" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "422": { $ref: "#/components/responses/Invalid" }
+        "501": { $ref: "#/components/responses/NotImplemented" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+    delete:
+      tags: [config]
+      summary: Discard the draft
+      operationId: discardDraft
+      responses:
+        "200":
+          description: Settings state without a draft
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ConfigState" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "501": { $ref: "#/components/responses/NotImplemented" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /internal/config/publish:
+    post:
+      tags: [config]
+      summary: Make the draft live
+      operationId: publishDraft
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                note: { type: string, maxLength: 200 }
+                base_revision:
+                  type: integer
+                  minimum: 0
+                  description: The revision the editor saw; a different live revision answers 409
+      responses:
+        "200":
+          description: Settings state after publishing
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ConfigState" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "409":
+          description: No draft, or the published settings changed since the draft was started
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "422": { $ref: "#/components/responses/Invalid" }
+        "500":
+          description: The proxy could not apply the settings; nothing changed
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "501": { $ref: "#/components/responses/NotImplemented" }
+  /internal/config/rollback:
+    post:
+      tags: [config]
+      summary: Publish an earlier revision again as a new revision
+      operationId: rollbackConfig
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [revision]
+              additionalProperties: false
+              properties:
+                revision: { type: integer, minimum: 1 }
+      responses:
+        "200":
+          description: Settings state after restoring
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ConfigState" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: Unknown revision
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "500":
+          description: The proxy could not apply the settings; nothing changed
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "501": { $ref: "#/components/responses/NotImplemented" }
+
 components:
   securitySchemes:
     signature:
@@ -587,6 +782,16 @@ components:
           schema: { $ref: "#/components/schemas/Error" }
     Unavailable:
       description: Feature not configured or a dependency unavailable
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Invalid:
+      description: The sites do not pass validation; the message says why
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    NotImplemented:
+      description: Settings cannot be edited in this deployment (modular runtime)
       content:
         application/json:
           schema: { $ref: "#/components/schemas/Error" }
@@ -772,3 +977,100 @@ components:
               version: { type: integer, minimum: 0 }
               managed: { type: boolean }
               active: { type: boolean }
+    Site:
+      type: object
+      description: A site as in the configuration file (see docs/configuration.md#sites)
+      required: [name, listen, upstream]
+      properties:
+        name: { type: string }
+        listen: { type: string, examples: ["0.0.0.0:8080"] }
+        upstream: { type: string, format: uri }
+        mode: { type: [string, "null"], enum: [block, monitor, null] }
+        hosts: { type: array, items: { type: string } }
+        allowed_methods: { type: array, items: { type: string } }
+        allowed_paths:
+          type: array
+          items: { type: string }
+          description: Regular expressions; empty allows every path
+        nextjs_image_hosts: { type: array, items: { type: string } }
+        ws_upstream: { type: [string, "null"] }
+        ws_routes:
+          type: array
+          items:
+            type: object
+            required: [path]
+            properties:
+              path: { type: string }
+              strip_prefix: { type: string }
+        rules_overlay_dir: { type: [string, "null"] }
+        max_body_bytes: { type: [integer, "null"] }
+        max_action_bytes: { type: [integer, "null"] }
+        max_upload_bytes: { type: [integer, "null"] }
+        max_chunk_bytes: { type: [integer, "null"] }
+        chunk_paths: { type: [array, "null"], items: { type: string } }
+        max_concurrent_requests: { type: [integer, "null"] }
+        challenge: { type: boolean }
+        identity: { type: [boolean, "null"] }
+    SitesBody:
+      type: object
+      required: [sites]
+      additionalProperties: false
+      properties:
+        sites:
+          type: array
+          minItems: 1
+          items: { $ref: "#/components/schemas/Site" }
+    Change:
+      type: object
+      required: [site, kind, fields]
+      properties:
+        site: { type: string }
+        kind: { type: string, enum: [added, removed, changed] }
+        fields:
+          type: array
+          items: { type: string }
+          description: Settings that differ, for a changed site
+    RevisionSummary:
+      type: object
+      required: [revision, updated_at, note, sites]
+      properties:
+        revision: { type: integer }
+        updated_at: { type: integer, description: Unix seconds }
+        note: { type: string }
+        sites: { type: integer, description: Number of sites in the revision }
+    Revision:
+      type: object
+      required: [revision, updated_at, note, sites]
+      properties:
+        revision: { type: integer }
+        updated_at: { type: integer }
+        note: { type: string }
+        sites: { type: array, items: { $ref: "#/components/schemas/Site" } }
+    ConfigState:
+      type: object
+      required: [source, published, draft, pending_restart]
+      properties:
+        source:
+          type: string
+          enum: [file, managed]
+          description: file until the first publish
+        published:
+          type: object
+          required: [revision, updated_at, note, sites]
+          properties:
+            revision: { type: integer, description: 0 while the sites still come from the file }
+            updated_at: { type: integer }
+            note: { type: string }
+            sites: { type: array, items: { $ref: "#/components/schemas/Site" } }
+        draft:
+          type: [object, "null"]
+          required: [base_revision, updated_at, sites, changes]
+          properties:
+            base_revision: { type: integer }
+            updated_at: { type: integer }
+            sites: { type: array, items: { $ref: "#/components/schemas/Site" } }
+            changes: { type: array, items: { $ref: "#/components/schemas/Change" } }
+        pending_restart:
+          type: array
+          items: { type: string }
+          description: Listen addresses that no listener serves until a restart

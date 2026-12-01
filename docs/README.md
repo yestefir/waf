@@ -7,6 +7,7 @@
 | [Getting started](getting-started.md) | Installation, first configuration, monitor mode |
 | [Configuration reference](configuration.md) | Every setting, default and environment variable |
 | [Multiple sites](multi-site.md) | Host routing, per-site settings, pages and maintenance |
+| [Managing sites](site-settings.md) | Editing sites from the console or API: drafts, publishing, rollback |
 
 ## Protection
 

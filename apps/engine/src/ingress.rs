@@ -10,7 +10,6 @@ use std::{
 };
 
 use axum::{
-    Router,
     body::{Body, HttpBody},
     extract::ConnectInfo,
     response::Response,
@@ -85,7 +84,7 @@ impl ConnectionPolicy {
 
 pub async fn serve(
     mut listener: impl Listener<Addr = SocketAddr>,
-    app: Router,
+    app: crate::world::App,
     mut stop: watch::Receiver<bool>,
     policy: ConnectionPolicy,
 ) -> io::Result<()> {

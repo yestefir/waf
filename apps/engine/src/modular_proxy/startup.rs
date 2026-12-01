@@ -183,7 +183,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                         status_timeout: timeout,
                     };
                     *task.lock().await = Some(tokio::spawn(async move {
-                        if let Err(error) = crate::serve(config, None, Some(serving)).await {
+                        if let Err(error) = crate::serve(config, None, false, Some(serving)).await {
                             tracing::error!(%error, "proxy failed");
                             let startup_sender = startup
                                 .lock()

@@ -192,6 +192,11 @@ impl Config {
     pub fn enabled(&self) -> bool {
         self.enabled
     }
+
+    /// Drops the settings of sites that no longer exist.
+    pub fn retain_sites(&mut self, names: &std::collections::HashSet<&str>) {
+        self.sites.retain(|name, _| names.contains(name.as_str()));
+    }
 }
 
 pub struct Challenge {

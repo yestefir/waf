@@ -42,12 +42,17 @@ mod queries;
 use queries::*;
 mod controls;
 use controls::*;
+mod config;
+use config::*;
+
+/// Nonces of signed requests already seen, kept across settings changes.
+pub type ReplayNonces = Arc<Mutex<HashMap<String, Instant>>>;
 
 #[derive(Clone)]
 struct AdminState {
     access_key: String,
     signing_key: Arc<hmac::Key>,
-    replay_nonces: Arc<Mutex<HashMap<String, Instant>>>,
+    replay_nonces: ReplayNonces,
     signed_body_limit: usize,
     request_body_timeout: Duration,
     limiter: Arc<RateLimiter>,
@@ -60,6 +65,7 @@ struct AdminState {
     maintenance: Option<Arc<maintenance::Maintenance>>,
     challenge: Option<Arc<challenge::Challenge>>,
     proxy_modules: Option<Arc<crate::modular_proxy::Clients>>,
+    managed: Option<Arc<crate::managed::Manager>>,
     readiness: Arc<tokio::sync::Mutex<Option<CachedReadiness>>>,
 }
 
@@ -82,6 +88,8 @@ pub struct Services {
     pub maintenance: Option<Arc<maintenance::Maintenance>>,
     pub challenge: Option<Arc<challenge::Challenge>>,
     pub proxy_modules: Option<Arc<crate::modular_proxy::Clients>>,
+    pub managed: Option<Arc<crate::managed::Manager>>,
+    pub replay_nonces: ReplayNonces,
 }
 
 #[derive(Clone)]
@@ -96,7 +104,7 @@ pub fn router(cfg: &Config, services: Services) -> Router {
             hmac::HMAC_SHA256,
             cfg.data_api.secret_key.as_bytes(),
         )),
-        replay_nonces: Arc::new(Mutex::new(HashMap::new())),
+        replay_nonces: services.replay_nonces,
         signed_body_limit: cfg.limits.max_body_bytes.min(usize::MAX as u64) as usize,
         request_body_timeout: Duration::from_secs(cfg.timeouts.request_body_seconds.max(1)),
         limiter: services.limiter,
@@ -109,6 +117,7 @@ pub fn router(cfg: &Config, services: Services) -> Router {
         maintenance: services.maintenance,
         challenge: services.challenge,
         proxy_modules: services.proxy_modules,
+        managed: services.managed,
         readiness: Arc::new(tokio::sync::Mutex::new(None)),
     };
     Router::new()
@@ -132,6 +141,16 @@ pub fn router(cfg: &Config, services: Services) -> Router {
         .route("/internal/identity/link", post(link_identity))
         .route("/internal/maintenance", put(set_maintenance))
         .route("/internal/challenge/sites", put(set_challenge_site))
+        .route("/v1/config", get(get_config))
+        .route("/v1/config/revisions", get(get_revisions))
+        .route("/v1/config/revision", get(get_revision))
+        .route("/internal/config/validate", post(check_config))
+        .route(
+            "/internal/config/draft",
+            put(put_draft).delete(delete_draft),
+        )
+        .route("/internal/config/publish", post(publish_draft))
+        .route("/internal/config/rollback", post(rollback))
         .route(
             "/healthz",
             get(|| async { Json(serde_json::json!({"status": "ok"})) }),

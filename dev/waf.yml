@@ -1,0 +1,38 @@
+# Development setup: one dummy site behind the WAF, with every protection on.
+# Started by `node dev/dev.mjs`, which fills in the variables.
+sites:
+  - name: dummy
+    listen: "127.0.0.1:8080"
+    hosts: ["localhost", "dummy.localhost"]
+    upstream: "http://127.0.0.1:3100"
+
+rules_dir: ../apps/engine/rules
+mode: block
+
+# Drafts and published site settings made in the console.
+managed_dir: .state/managed
+
+data_api:
+  enabled: true
+  listen: "127.0.0.1:9090"
+  access_key: "${WAF_ACCESS_KEY}"
+  secret_key: "${WAF_SECRET_KEY}"
+
+identity:
+  enabled: true
+
+rate_limit:
+  requests_per_second: 20
+  burst: 40
+  profiles:
+    - {name: login, path: '^/login$', methods: [POST], requests_per_second: 0.2, burst: 5, ban_seconds: 60}
+
+maintenance:
+  enabled: true
+
+challenge:
+  enabled: true
+  allow_local_replay_storage: true
+  risk: {enabled: false}
+  sites:
+    dummy: {enabled: false}

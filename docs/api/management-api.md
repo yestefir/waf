@@ -52,6 +52,14 @@ when `tls.enabled`). Every request must be [signed](README.md#authentication).
 | [`GET /v1/maintenance`](#maintenance) | Global and site switches |
 | [`PUT /internal/maintenance`](#maintenance) | Change maintenance state |
 | [`POST /internal/identity/link`](#identity-link) | Vouch for a user's new address |
+| [`GET /v1/config`](#site-settings) | Live sites and the draft |
+| [`GET /v1/config/revisions`](#site-settings) | Published revisions |
+| [`GET /v1/config/revision`](#site-settings) | One revision with its sites |
+| [`POST /internal/config/validate`](#site-settings) | Check sites without saving |
+| [`PUT /internal/config/draft`](#site-settings) | Save a draft |
+| [`DELETE /internal/config/draft`](#site-settings) | Discard the draft |
+| [`POST /internal/config/publish`](#site-settings) | Make the draft live |
+| [`POST /internal/config/rollback`](#site-settings) | Publish an earlier revision again |
 
 ## Health and readiness
 
@@ -486,6 +494,97 @@ Unknown fields are rejected, so a misspelled `site` cannot switch every site.
 
 > `"enabled": true` takes the site, or all managed sites, out of service
 > immediately.
+
+## Site settings
+
+Sites, their hosts, upstreams, modes, allowed methods and paths and limits can
+be edited while the proxy runs. An edit is a **draft** first; it changes
+nothing until it is **published**. Every publish becomes a numbered revision
+that can be restored. See [Managing sites](../site-settings.md) for the
+workflow, what applies immediately and what does not.
+
+These endpoints answer `501` when the proxy runs on the
+[modular runtime](../modules.md), which has no live settings yet.
+
+### `GET /v1/config`
+
+```json
+{
+  "source": "managed",
+  "published": {"revision": 3, "updated_at": 1796156536, "note": "add shop", "sites": [ ... ]},
+  "draft": {
+    "base_revision": 3,
+    "updated_at": 1796156600,
+    "sites": [ ... ],
+    "changes": [{"site": "shop", "kind": "changed", "fields": ["upstream"]}]
+  },
+  "pending_restart": []
+}
+```
+
+- `source` is `file` until the first publish, then `managed`.
+- `draft` is `null` when nothing is being edited. `changes` lists sites
+  that are `added`, `removed` or `changed`, with the names of the changed settings.
+- `pending_restart` lists listen addresses that no listener serves yet.
+
+A site has the keys of a [site in the configuration file](../configuration.md#sites).
+
+### `POST /internal/config/validate`
+
+Checks sites with the rules used at startup and reports what would change.
+
+```json
+{"sites": [ ... ]}
+```
+
+```json
+{"valid": true, "changes": [{"site": "shop", "kind": "added", "fields": []}]}
+```
+
+Invalid sites answer `422` with the reason, for example
+`{"error": "duplicate or empty host \"shop.example.com\""}`.
+
+### `PUT /internal/config/draft`
+
+Saves the complete set of sites as the draft after validating it. It answers like
+`GET /v1/config`. An invalid draft is refused with `422` and nothing is saved.
+
+### `DELETE /internal/config/draft`
+
+Discards the draft and answers like `GET /v1/config`.
+
+### `POST /internal/config/publish`
+
+```json
+{"note": "add shop", "base_revision": 3}
+```
+
+`note` is optional (200 characters). `base_revision` is the revision the editor
+saw; if the published settings moved since, the answer is `409`. Without a draft
+the answer is `409` too. On success the new revision is live and the answer is
+like `GET /v1/config`. A configuration the proxy cannot apply answers `500` and
+leaves the live settings and the draft untouched.
+
+### `GET /v1/config/revisions`
+
+```json
+{"revisions": [{"revision": 3, "updated_at": 1796156536, "note": "add shop", "sites": 2}]}
+```
+
+Newest first. The last 100 revisions are kept.
+
+### `GET /v1/config/revision?revision=<n>`
+
+Returns `{revision, updated_at, note, sites}`; `404` for an unknown revision.
+
+### `POST /internal/config/rollback`
+
+```json
+{"revision": 2}
+```
+
+Publishes the sites of that revision as a new revision (`Restored revision 2`).
+An unknown revision answers `404`.
 
 ## Identity link
 

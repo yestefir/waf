@@ -15,6 +15,7 @@ services:
     volumes:
       - ${WAF_CONFIG:-./apps/engine/waf.compose.yml}:/etc/waf/waf.yml:ro
       - ${WAF_SITES_DIR:-./sites}:/etc/waf/sites:ro
+      - waf-state:/var/lib/waf
     ports:
       - "${WAF_BIND:-127.0.0.1}:${WAF_PORT:-8080}:8080"
     extra_hosts:
@@ -52,3 +53,6 @@ services:
       timeout: 5s
       retries: 8
       start_period: 20s
+
+volumes:
+  waf-state:

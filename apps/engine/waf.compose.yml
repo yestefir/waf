@@ -10,12 +10,18 @@ sites:
 rules_dir: /opt/waf/rules
 mode: block
 
+# Sites edited in the console and the challenge switches are kept here.
+managed_dir: /var/lib/waf/managed
+
 # Off until switched on through the management API. The console is never closed.
 maintenance:
   enabled: true
   sites:
     console:
       enabled: false
+
+challenge:
+  site_overrides_file: /var/lib/waf/site-overrides.json
 
 data_api:
   enabled: true

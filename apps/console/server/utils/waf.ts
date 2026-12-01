@@ -11,28 +11,39 @@ export type Overview = {
 
 const hex = (value: Buffer) => value.toString('hex')
 
-export async function wafRequest<T>(credentials: WafCredentials, path: string): Promise<T> {
+export type WafMethod = 'GET' | 'PUT' | 'POST' | 'DELETE'
+
+/** Sends one signed request to the management API and returns what it answered. */
+export async function wafCall(
+  credentials: WafCredentials,
+  method: WafMethod,
+  path: string,
+  body = '',
+): Promise<{ status: number; text: string }> {
   const config = useRuntimeConfig()
   const base = new URL(config.wafApiUrl)
   if (!['http:', 'https:'].includes(base.protocol)) {
     throw createError({ statusCode: 500, statusMessage: 'Invalid internal WAF API URL' })
   }
   const url = new URL(path, base)
-  if (url.origin !== base.origin || !url.pathname.startsWith('/v1/')) {
+  if (url.origin !== base.origin || !(url.pathname.startsWith('/v1/') || url.pathname.startsWith('/internal/'))) {
     throw createError({ statusCode: 500, statusMessage: 'Invalid WAF API target' })
   }
-  const method = 'GET'
-  const body = ''
   const timestamp = Math.floor(Date.now() / 1000).toString()
   const nonce = hex(randomBytes(16))
   const bodyHash = hex(createHash('sha256').update(body).digest())
-  const canonical = `${method}\n${url.pathname}${url.search}\n${timestamp}\n${nonce}\n${bodyHash}`
+  const canonical = `${method}
+${url.pathname}${url.search}
+${timestamp}
+${nonce}
+${bodyHash}`
   const signature = createHmac('sha256', credentials.secretKey).update(canonical).digest('hex')
   const controller = new AbortController()
-  const timeout = setTimeout(() => controller.abort(), 5000)
+  const timeout = setTimeout(() => controller.abort(), 15000)
   try {
     const response = await fetch(url, {
       method,
+      body: body === '' ? undefined : body,
       redirect: 'error',
       cache: 'no-store',
       signal: controller.signal,
@@ -41,17 +52,22 @@ export async function wafRequest<T>(credentials: WafCredentials, path: string): 
         'X-WAF-Date': timestamp,
         'X-WAF-Nonce': nonce,
         'X-WAF-Content-SHA256': bodyHash,
+        ...(body === '' ? {} : { 'Content-Type': 'application/json' }),
       },
     })
-    const text = await response.text()
-    if (!response.ok) throw createError({ statusCode: response.status, statusMessage: 'WAF API request failed' })
-    try {
-      return JSON.parse(text) as T
-    } catch {
-      throw createError({ statusCode: 502, statusMessage: 'WAF API returned invalid JSON' })
-    }
+    return { status: response.status, text: await response.text() }
   } finally {
     clearTimeout(timeout)
+  }
+}
+
+export async function wafRequest<T>(credentials: WafCredentials, path: string): Promise<T> {
+  const { status, text } = await wafCall(credentials, 'GET', path)
+  if (status < 200 || status >= 300) throw createError({ statusCode: status, statusMessage: 'WAF API request failed' })
+  try {
+    return JSON.parse(text) as T
+  } catch {
+    throw createError({ statusCode: 502, statusMessage: 'WAF API returned invalid JSON' })
   }
 }
 

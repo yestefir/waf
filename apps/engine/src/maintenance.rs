@@ -229,6 +229,11 @@ impl Config {
     pub fn site_names(&self) -> impl Iterator<Item = &str> {
         self.sites.keys().map(String::as_str)
     }
+
+    /// Drops the settings of sites that no longer exist.
+    pub fn retain_sites(&mut self, names: &std::collections::HashSet<&str>) {
+        self.sites.retain(|name, _| names.contains(name.as_str()));
+    }
 }
 
 impl Maintenance {}
