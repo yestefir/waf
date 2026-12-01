@@ -608,7 +608,7 @@ impl Challenge {
             return Err("challenge requires WAF_CHALLENGE_SECRET of at least 32 bytes".into());
         }
         let write_token = match std::env::var("WAF_CHALLENGE_WRITE_TOKEN") {
-            Ok(token) if token.len() >= 32 && token != cfg.data_api.token && HeaderValue::from_str(&token).is_ok() => {
+            Ok(token) if token.len() >= 32 && token != cfg.data_api.secret_key && HeaderValue::from_str(&token).is_ok() => {
                 Some(digest(&SHA256, token.as_bytes()))
             }
             Ok(token) if token.is_empty() => None,

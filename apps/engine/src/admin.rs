@@ -2,20 +2,23 @@ use std::{
     collections::HashMap,
     fmt::Write,
     net::IpAddr,
-    sync::Arc,
-    time::{Duration, Instant},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
     Json, Router,
-    body::{Bytes, to_bytes},
+    body::{Body, Bytes, to_bytes},
     extract::{RawQuery, Request, State},
     http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post, put},
 };
-use ring::digest::{Digest, SHA256, digest};
+use ring::{
+    digest::{Digest, SHA256, digest},
+    hmac,
+};
 use serde::Deserialize;
 use subtle::ConstantTimeEq;
 use waf::redis_state;
@@ -32,7 +35,10 @@ use crate::{
 
 #[derive(Clone)]
 struct AdminState {
-    token_digest: Digest,
+    access_key: String,
+    signing_key: Arc<hmac::Key>,
+    replay_nonces: Arc<Mutex<HashMap<String, Instant>>>,
+    signed_body_limit: usize,
     read_digest: Option<Digest>,
     callback_digest: Option<Digest>,
     request_body_timeout: Duration,
@@ -99,13 +105,13 @@ pub(crate) fn callback_options(cfg: &Config) -> Result<Option<IdentityCallback>,
             .filter(|token| !token.is_empty());
         if read
             .as_deref()
-            .is_some_and(|token| !valid_admin_token(token) || token == cfg.data_api.token)
+            .is_some_and(|token| !valid_admin_token(token) || token == cfg.data_api.secret_key)
         {
             return Err("WAF_READ_TOKEN must be a separate token of at least 32 bytes");
         }
         if callback.as_deref().is_some_and(|token| {
             !valid_admin_token(token)
-                || token == cfg.data_api.token
+                || token == cfg.data_api.secret_key
                 || read.as_deref() == Some(token)
         }) {
             return Err("WAF_CALLBACK_TOKEN must be a separate token of at least 32 bytes");
@@ -116,7 +122,7 @@ pub(crate) fn callback_options(cfg: &Config) -> Result<Option<IdentityCallback>,
                 .filter(|token| !token.is_empty());
             if challenge_write.as_deref().is_some_and(|token| {
                 !valid_admin_token(token)
-                    || token == cfg.data_api.token
+                    || token == cfg.data_api.secret_key
                     || read.as_deref() == Some(token)
                     || callback.as_deref() == Some(token)
             }) {
@@ -140,7 +146,7 @@ pub(crate) fn callback_options(cfg: &Config) -> Result<Option<IdentityCallback>,
         );
     }
     let token = std::env::var("WAF_CALLBACK_TOKEN").unwrap_or_default();
-    if !valid_admin_token(&token) || token == cfg.data_api.token {
+    if !valid_admin_token(&token) || token == cfg.data_api.secret_key {
         return Err(
             "identity callback requires a separate WAF_CALLBACK_TOKEN of at least 32 bytes",
         );
@@ -157,14 +163,20 @@ fn valid_admin_token(token: &str) -> bool {
 
 pub fn router(cfg: &Config, services: Services) -> Router {
     let state = AdminState {
-        token_digest: digest(&SHA256, cfg.data_api.token.as_bytes()),
+        access_key: cfg.data_api.access_key.clone(),
+        signing_key: Arc::new(hmac::Key::new(
+            hmac::HMAC_SHA256,
+            cfg.data_api.secret_key.as_bytes(),
+        )),
+        replay_nonces: Arc::new(Mutex::new(HashMap::new())),
+        signed_body_limit: cfg.limits.max_body_bytes.min(usize::MAX as u64) as usize,
         read_digest: std::env::var("WAF_READ_TOKEN")
             .ok()
             .filter(|token| !token.is_empty())
             .map(|token| digest(&SHA256, token.as_bytes())),
         callback_digest: std::env::var("WAF_CALLBACK_TOKEN")
             .ok()
-            .filter(|token| !token.is_empty() && token != &cfg.data_api.token)
+            .filter(|token| !token.is_empty() && token != &cfg.data_api.secret_key)
             .map(|token| digest(&SHA256, token.as_bytes())),
         request_body_timeout: Duration::from_secs(cfg.timeouts.request_body_seconds.max(1)),
         limiter: services.limiter,
@@ -182,6 +194,7 @@ pub fn router(cfg: &Config, services: Services) -> Router {
         readiness: Arc::new(tokio::sync::Mutex::new(None)),
     };
     Router::new()
+        .route("/v1/auth/verify", get(auth_verify))
         .route("/v1/rate-limit", get(rate_limit))
         .route("/v1/events", get(list_events))
         .route("/v1/rules", get(rule_categories))
@@ -243,6 +256,15 @@ async fn challenge_status(State(state): State<AdminState>) -> Response {
             "challenge yapılandırılmamış",
         ),
     }
+}
+
+async fn auth_verify(State(state): State<AdminState>) -> Response {
+    private_json(serde_json::json!({
+        "authenticated": true,
+        "api_version": "v1",
+        "access_key_id": state.access_key,
+        "permissions": ["data.read", "bans.write"],
+    }))
 }
 
 async fn defense_status(State(state): State<AdminState>) -> Response {
@@ -438,11 +460,21 @@ fn public_address(text: &str) -> Option<IpAddr> {
 }
 
 async fn authorize(State(state): State<AdminState>, request: Request, next: Next) -> Response {
+    let signature_request = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("WAF-HMAC-SHA256 "));
+    if signature_request {
+        match verify_signature(&state, request).await {
+            Ok(request) => return authorize_signed(state, request, next).await,
+            Err(response) => return response,
+        }
+    };
     let Some((supplied, legacy)) = credential(request.headers()) else {
         return api_error(StatusCode::UNAUTHORIZED, "unauthorized");
     };
     let supplied = digest(&SHA256, supplied);
-    let data = bool::from(supplied.as_ref().ct_eq(state.token_digest.as_ref()));
     let read = !legacy
         && state
             .read_digest
@@ -458,6 +490,25 @@ async fn authorize(State(state): State<AdminState>, request: Request, next: Next
             .challenge
             .as_ref()
             .is_some_and(|challenge| challenge.authorizes_write(&supplied));
+    if !read && !callback && !challenge_write {
+        return api_error(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    authorize_routes(state, request, next, false, read, callback, challenge_write).await
+}
+
+async fn authorize_signed(state: AdminState, request: Request, next: Next) -> Response {
+    authorize_routes(state, request, next, true, false, false, false).await
+}
+
+async fn authorize_routes(
+    state: AdminState,
+    request: Request,
+    next: Next,
+    data: bool,
+    read: bool,
+    callback: bool,
+    challenge_write: bool,
+) -> Response {
     let allowed = match request.uri().path() {
         "/internal/challenge/sites" => {
             challenge_write
@@ -478,6 +529,171 @@ async fn authorize(State(state): State<AdminState>, request: Request, next: Next
     } else {
         api_error(StatusCode::UNAUTHORIZED, "unauthorized")
     }
+}
+
+async fn verify_signature(state: &AdminState, request: Request) -> Result<Request, Response> {
+    let headers = request.headers();
+    let authorization = single_header(headers, header::AUTHORIZATION.as_str())
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("WAF-HMAC-SHA256 Credential="))
+        .and_then(|value| value.split_once(", Signature="));
+    let Some((access_key, signature)) = authorization else {
+        return Err(api_error(StatusCode::UNAUTHORIZED, "unauthorized"));
+    };
+    let (access_key, signature) = (access_key.to_owned(), signature.to_owned());
+    if access_key != state.access_key || !valid_hex(&signature, 64) {
+        return Err(api_error(StatusCode::UNAUTHORIZED, "unauthorized"));
+    }
+    let Some(date) = single_header(headers, "x-waf-date")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<i64>().ok())
+    else {
+        return Err(api_error(StatusCode::UNAUTHORIZED, "unauthorized"));
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or_default();
+    if date.abs_diff(now) > 300 {
+        return Err(api_error(StatusCode::UNAUTHORIZED, "expired signature"));
+    }
+    let Some(nonce) = single_header(headers, "x-waf-nonce")
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| valid_hex(value, 32))
+        .map(str::to_owned)
+    else {
+        return Err(api_error(StatusCode::UNAUTHORIZED, "unauthorized"));
+    };
+    let Some(expected_body_hash) = single_header(headers, "x-waf-content-sha256")
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| valid_hex(value, 64))
+        .map(str::to_owned)
+    else {
+        return Err(api_error(StatusCode::UNAUTHORIZED, "unauthorized"));
+    };
+    let (parts, body) = request.into_parts();
+    let body = match tokio::time::timeout(
+        state.request_body_timeout,
+        to_bytes(body, state.signed_body_limit),
+    )
+    .await
+    {
+        Ok(Ok(body)) => body,
+        Ok(Err(_)) => {
+            return Err(api_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "request body too large",
+            ));
+        }
+        Err(_) => {
+            return Err(api_error(
+                StatusCode::REQUEST_TIMEOUT,
+                "request body timeout",
+            ));
+        }
+    };
+    let body_hash = digest(&SHA256, &body);
+    let body_hash = hex(body_hash.as_ref());
+    if !bool::from(body_hash.as_bytes().ct_eq(expected_body_hash.as_bytes())) {
+        return Err(api_error(StatusCode::UNAUTHORIZED, "unauthorized"));
+    }
+    let target = parts
+        .uri
+        .path_and_query()
+        .map(|value| value.as_str())
+        .unwrap_or("/");
+    let canonical = format!(
+        "{}\n{}\n{}\n{}\n{}",
+        parts.method.as_str(),
+        target,
+        date,
+        nonce,
+        body_hash
+    );
+    let Some(signature_bytes) = decode_hex(&signature) else {
+        return Err(api_error(StatusCode::UNAUTHORIZED, "unauthorized"));
+    };
+    if hmac::verify(&state.signing_key, canonical.as_bytes(), &signature_bytes).is_err() {
+        return Err(api_error(StatusCode::UNAUTHORIZED, "unauthorized"));
+    }
+    match claim_nonce(state, &access_key, &nonce).await {
+        Ok(true) => {}
+        Ok(false) => return Err(api_error(StatusCode::UNAUTHORIZED, "replayed request")),
+        Err(()) => {
+            return Err(api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "replay protection unavailable",
+            ));
+        }
+    }
+    Ok(Request::from_parts(parts, Body::from(body)))
+}
+
+fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a HeaderValue> {
+    let name = HeaderName::from_bytes(name.as_bytes()).ok()?;
+    let values = headers.get_all(name);
+    if values.iter().count() == 1 {
+        values.iter().next()
+    } else {
+        None
+    }
+}
+
+fn valid_hex(value: &str, len: usize) -> bool {
+    value.len() == len
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
+fn decode_hex(value: &str) -> Option<Vec<u8>> {
+    if !value.len().is_multiple_of(2) || !valid_hex(value, value.len()) {
+        return None;
+    }
+    value
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|pair| Some((hex_digit(pair[0])? << 4) | hex_digit(pair[1])?))
+        .collect()
+}
+
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut result = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(result, "{byte:02x}");
+    }
+    result
+}
+
+async fn claim_nonce(state: &AdminState, access_key: &str, nonce: &str) -> Result<bool, ()> {
+    if let Some(redis) = &state.redis_state {
+        let key = format!("admin-api:nonce:{access_key}:{nonce}");
+        return redis
+            .set_if_absent(&key, "1", Duration::from_secs(300))
+            .await
+            .map_err(|_| ());
+    }
+    let Ok(mut entries) = state.replay_nonces.lock() else {
+        return Err(());
+    };
+    entries.retain(|_, created| created.elapsed() < Duration::from_secs(300));
+    if entries.len() >= 100_000 {
+        return Err(());
+    }
+    let key = format!("{access_key}:{nonce}");
+    if entries.contains_key(&key) {
+        return Ok(false);
+    }
+    entries.insert(key, Instant::now());
+    Ok(true)
 }
 
 fn credential(headers: &HeaderMap) -> Option<(&[u8], bool)> {

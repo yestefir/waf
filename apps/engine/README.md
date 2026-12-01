@@ -344,27 +344,32 @@ saklar; bu aralıktan daha eski bir retry yeniden kota tüketebilir.
 ### Yönetim API’si
 
 `data_api.enabled` açıkken WAF ayrı bir yönetim dinleyicisi açar. Varsayılan
-adres `127.0.0.1:9090` olur. Aşağıdaki yönetim uçları için
-`Authorization: Bearer <token>` veya eski `X-WAF-Token` başlığı gerekir.
+adres `127.0.0.1:9090` olur. `/v1/*` yönetim uçları Access Key/Secret Key
+imzası ister. Yönetim dinleyicisini internete açmayın; SSR konsolunu WAF ile
+aynı özel container ağına bağlayın ve yönetim portunu host portlarına
+eşlemeyin.
 `GET /healthz` yönetim sürecinin sağlık kontrolüdür. Yönetim dinleyicisi
 `tls.enabled` açıksa yapılandırılmış TLS sertifikasını kullanır; loopback
 dışına bağlamak için TLS zorunludur.
-`data_api.token` en az 32 baytlık bir sır olmalıdır. Tanımlanan `WAF_READ_TOKEN`
-ve `WAF_CALLBACK_TOKEN` değerleri de en az 32 bayt ve birbirinden ayrı olmalı;
-`data_api.token` ile paylaşılmamalıdır. `data_api.token` okuma ve ban yazma yetkisi
-verir. `WAF_READ_TOKEN` yalnızca Bearer ile okuma yetkisi verir. Bakım ve kimlik
-callback’leri `WAF_CALLBACK_TOKEN` ile çalışır. `WAF_CHALLENGE_WRITE_TOKEN`
-tanımlanmadıysa challenge yazma yetkisi callback tokenına da verilir. Ayrı
-challenge tokenı tanımlandığında en az 32 bayt olmalı ve `data_api.token`,
-`WAF_READ_TOKEN` ve `WAF_CALLBACK_TOKEN` değerlerinden farklı olmalıdır.
-Tanınmayan kimlik bilgisi
-`401`, tanınan fakat yetkisiz kimlik bilgisi `403` alır.
+`data_api.access_key` ve en az 32 baytlık `data_api.secret_key` yönetim API’si
+kimlik bilgileridir. İstekler HMAC-SHA256 ile imzalanır; imzada HTTP metodu,
+ham path ve query, Unix zamanı, tek kullanımlık nonce ve gövdenin SHA-256 özeti
+bulunur. İmzalar 5 dakikalık saat sapması içinde kabul edilir. Nonce tekrarları
+yerel olarak engellenir; Redis açıksa kontrol WAF replikaları arasında paylaşılır.
+İmza `Authorization: WAF-HMAC-SHA256 Credential=<access-key>, Signature=<hex>`
+iletilir; `X-WAF-Date`, `X-WAF-Nonce` ve `X-WAF-Content-SHA256` başlıkları da
+imzaya dahildir. `GET /v1/auth/verify` imzalı kimlik bilgilerini sınar ve API
+sürümü ile anahtar kimliğini döndürür. `WAF_READ_TOKEN` yalnızca okuma için
+Bearer token olarak kullanılabilir. Bakım ve
+kimlik callback’leri `WAF_CALLBACK_TOKEN` ile çalışır. Challenge yazma tokenı
+`WAF_CHALLENGE_WRITE_TOKEN` ile ayrılabilir.
 
 ```yaml
 data_api:
   enabled: true
   listen: "127.0.0.1:9090"
-  token: "${WAF_DATA_TOKEN}"
+  access_key: "${WAF_ACCESS_KEY}"
+  secret_key: "${WAF_SECRET_KEY}"
 ```
 
 - `GET /v1/rate-limit` profil, backend, fallback, Redis hata sayısı ve

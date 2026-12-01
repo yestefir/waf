@@ -176,7 +176,8 @@ impl RedisState {
 pub struct DataApi {
     pub enabled: bool,
     pub listen: String,
-    pub token: String,
+    pub access_key: String,
+    pub secret_key: String,
 }
 
 impl Default for DataApi {
@@ -184,7 +185,8 @@ impl Default for DataApi {
         Self {
             enabled: false,
             listen: "127.0.0.1:9090".into(),
-            token: String::new(),
+            access_key: String::new(),
+            secret_key: String::new(),
         }
     }
 }
@@ -194,13 +196,26 @@ impl DataApi {
         if !self.enabled {
             return Ok(None);
         }
-        if self.token.as_bytes().len() < 32
-            || self.token.trim() != self.token
-            || self.token.contains("${")
-            || self.token.bytes().any(|byte| byte.is_ascii_whitespace())
-            || http::HeaderValue::from_str(&self.token).is_err()
+        if !(16..=128).contains(&self.access_key.len())
+            || !self
+                .access_key
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
         {
-            return Err("data_api.enabled requires a 32-byte data_api.token".into());
+            return Err("data_api.enabled requires a 16..128 character access_key using letters, digits, _ or -".into());
+        }
+        if !(32..=256).contains(&self.secret_key.len())
+            || self.secret_key.trim() != self.secret_key
+            || self.secret_key.contains("${")
+            || self
+                .secret_key
+                .bytes()
+                .any(|byte| byte.is_ascii_whitespace())
+        {
+            return Err(
+                "data_api.enabled requires a secret_key of at least 32 bytes without whitespace"
+                    .into(),
+            );
         }
         let listen = self.listen.trim();
         let addr = if listen.starts_with(':') {

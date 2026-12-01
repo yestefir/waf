@@ -105,13 +105,22 @@ fn convert(
     let mut native_api = Mapping::new();
     native_api.insert("enabled".into(), api_enabled.into());
     copy(&mut api, &mut native_api, &[("listen", "listen")]);
+    if let Some(access_key) = api.remove("access_key") {
+        native_api.insert("access_key".into(), access_key);
+    } else if api_enabled {
+        native_api.insert("access_key".into(), "${WAF_ACCESS_KEY}".into());
+    }
     let data_token = api.remove("token");
     if api_enabled {
+        notices.insert(
+            "data_api: configure WAF_ACCESS_KEY and WAF_SECRET_KEY for the signed management API"
+                .into(),
+        );
         secret(
             &mut native_api,
-            "token",
+            "secret_key",
             data_token,
-            "WAF_DATA_TOKEN",
+            "WAF_SECRET_KEY",
             notices,
         );
     }

@@ -8,5 +8,13 @@
 /apps/engine/tests/acceptance/.env
 /apps/engine/tests/acceptance/waf.yml
 /apps/engine/tests/acceptance/dns-test.yaml
+/apps/console/node_modules/
+/apps/console/dist/
+/apps/console/.nuxt/
+/apps/console/.output/
+/apps/console/.data/
+/apps/console/.env
+/apps/console/.env.local
 *.pem
 *.key
+/apps/console/.nuxt

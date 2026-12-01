@@ -208,7 +208,12 @@ const FIELDS: &[(&str, &[&str], Kind)] = &[
     ),
     ("data_api.enabled", &["WAF_DATA_API_ENABLED"], Bool),
     ("data_api.listen", &["WAF_DATA_API_LISTEN"], Text),
-    ("data_api.token", &["WAF_DATA_TOKEN"], Secret),
+    ("data_api.access_key", &["WAF_ACCESS_KEY"], Text),
+    (
+        "data_api.secret_key",
+        &["WAF_SECRET_KEY", "WAF_DATA_TOKEN"],
+        Secret,
+    ),
     (
         "database.enabled",
         &["WAF_DB_ENABLED", "WAF_DATABASE_ENABLED"],

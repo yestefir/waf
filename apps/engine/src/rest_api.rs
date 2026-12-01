@@ -704,6 +704,7 @@ struct Route {
 fn default_routes(provider: &str) -> Vec<Route> {
     let mut routes: Vec<Route> = [
         "stats",
+        "auth/verify",
         "events",
         "history",
         "top-ips",

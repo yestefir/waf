@@ -166,6 +166,7 @@ struct Backends {
 
 const ENDPOINTS: &[(&str, &str)] = &[
     ("GET", "/readyz"),
+    ("GET", "/v1/auth/verify"),
     ("GET", "/v1/stats"),
     ("GET", "/v1/events"),
     ("GET", "/v1/history"),
@@ -312,6 +313,7 @@ async fn dispatch(
             .clone()
     };
     let (status, body) = match (request.method.as_str(), url.path()) {
+        ("GET", "/v1/auth/verify") => (200, json!({"authenticated":true,"api_version":"v1"})),
         ("GET", "/readyz") => {
             let mut checks = serde_json::Map::new();
             let mut ready = true;

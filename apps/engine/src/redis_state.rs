@@ -498,6 +498,29 @@ impl Store {
         self.set_inner(key, value, ttl, None).await
     }
 
+    pub async fn set_if_absent(
+        &self,
+        key: &str,
+        value: &str,
+        ttl: Duration,
+    ) -> Result<bool, Error> {
+        let key = self.key(key)?;
+        let ttl = ttl_ms(ttl)?;
+        validate_value(value)?;
+        let result: Option<String> = self
+            .query_with_context(
+                &redis::cmd("SET")
+                    .arg(key)
+                    .arg(value)
+                    .arg("PX")
+                    .arg(ttl)
+                    .arg("NX"),
+                None,
+            )
+            .await?;
+        Ok(result.is_some())
+    }
+
     pub async fn set_with_context(
         &self,
         key: &str,
