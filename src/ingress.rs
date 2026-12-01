@@ -61,6 +61,10 @@ impl ConnectionPolicy {
     ) -> Self {
         let header_timeout =
             read_header_timeout.or_else(|| duration(cfg.timeouts.read_header_seconds));
+        crate::proxy_metrics::configure_ingress(
+            cfg.limits.max_concurrent_requests,
+            cfg.limits.max_connections,
+        );
         Self {
             header_timeout,
             idle_timeout: idle_timeout.or_else(|| duration(cfg.timeouts.idle_seconds)),
@@ -122,6 +126,7 @@ pub async fn serve(
         let request_permits = request_permits.clone();
         connections.spawn(async move {
             let _permit = permit;
+            let _connection_metrics = crate::proxy_metrics::ConnectionGuard::opened();
             let handler = service_fn(move |request: hyper::Request<Incoming>| {
                 let is_head = request.method().as_str() == "HEAD";
                 let request_permits = request_permits.clone();
@@ -131,7 +136,10 @@ pub async fn serve(
                 let idle_tx = idle_tx.clone();
                 let active_responses = active_responses.clone();
                 async move {
+                    let request_started = tokio::time::Instant::now();
+                    let request_metrics = crate::proxy_metrics::request_started();
                     let Ok(permit) = request_permits.try_acquire_owned() else {
+                        crate::proxy_metrics::request_admission_rejected();
                         let mut response =
                             Response::new(Body::from("request capacity exhausted\n"));
                         *response.status_mut() = http::StatusCode::SERVICE_UNAVAILABLE;
@@ -139,6 +147,8 @@ pub async fn serve(
                             http::header::RETRY_AFTER,
                             http::HeaderValue::from_static("1"),
                         );
+                        request_metrics
+                            .finish(response.status().as_u16(), request_started.elapsed());
                         return Ok::<_, std::convert::Infallible>(response);
                     };
                     let permit = Arc::new(permit);
@@ -147,6 +157,7 @@ pub async fn serve(
                         idle_tx.send_replace(None);
                     }
                     let response = app.oneshot(request).await?;
+                    request_metrics.finish(response.status().as_u16(), request_started.elapsed());
                     if is_head || response.body().size_hint().exact() == Some(0) {
                         if let Some(idle_timeout) = idle_timeout {
                             mark_response_complete(&active_responses, &idle_tx, idle_timeout).await;

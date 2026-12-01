@@ -10,6 +10,38 @@ cargo run --locked -- --check waf.yml
 cargo run --locked --release -- waf.yml
 ```
 
+## Docker ile iki replica
+
+`deploy/compose.yaml`, iki WAF replica'sını aynı Redis kota deposu ve
+PostgreSQL'e bağlar; Nginx istekleri replica'lara dağıtır. Örneği hazırlayıp
+başlatın:
+
+```powershell
+Copy-Item deploy/.env.example deploy/.env
+Copy-Item deploy/waf.yml.example deploy/waf.yml
+docker compose --env-file deploy/.env -f deploy/compose.yaml config
+docker compose --env-file deploy/.env -f deploy/compose.yaml up -d --build --scale waf=2
+```
+
+`deploy/.env` içindeki PostgreSQL parolasını yalnızca harf ve rakamlardan
+oluşturun; parola bağlantı URL'sine doğrudan eklenir. Güvenli bir değer üretmek
+için `python -c "import secrets; print(secrets.token_hex(32))"` komutunu
+kullanabilirsiniz. `WAF_UPSTREAM`,
+konteyner içinden erişilebilir uygulamayı göstermelidir. Nginx örneği HTTP
+geliştirme kurulumu içindir ve varsayılan olarak yalnızca localhost'tan
+erişilir. `WAF_BIND_ADDRESS` ile dinleme adresini değiştirebilirsiniz. Üretimde
+bu ingress'e TLS ekleyin veya Nginx'i
+TLS sonlandıran ingress ile değiştirin; WAF'ın `trusted_proxies` listesi ve
+forwarding başlıkları doğrudan WAF'a bağlanan proxy zincirini yansıtmalıdır.
+TLS, örnek Nginx'in önünde sonlandırılırsa `nginx.conf` dış proxy'nin
+doğruladığı protokol bilgisini güvenli biçimde taşıyacak şekilde ayrıca
+düzenlenmelidir. Redis ve PostgreSQL volume'ları tekil örneklerdir; bu Compose
+dosyası WAF replica ölçeklemesini gösterir, veritabanı yüksek erişilebilirliğini
+sağlamaz. Nginx, Docker DNS'teki WAF replica adreslerini 10 saniyede bir
+yeniler. Challenge'ı açacaksanız sayfa varlıklarını
+`deploy/pages/challenge/` altına koyun ve `.env` içinde en az 32 baytlık
+`WAF_CHALLENGE_SECRET` belirleyin; klasör replica'lara salt okunur bağlanır.
+
 `--check` yapılandırmayı ve kural dosyalarını dinleyici açmadan doğrular.
 `GET /__waf/health` WAF sürecinin çalıştığını, `GET /__waf/ready`
 ise etkin koruma RPC'lerinin, bakım durumunun ve hız sınırı kararlarının
@@ -41,7 +73,9 @@ devam eder. Bir istek ve yanıtı aynı kural sürümüyle değerlendirilir.
   yükleme sırasıyla seçilir. Bir site gövde ve eşzamanlılık ayarlarını
   geçersiz kılabilir. HTTP/1.1 için yalnızca tek `Transfer-Encoding: chunked`
   kabul edilir; diğer kodlama zincirleri ve trailer alanları 400 alır.
-  Uzunluğu beyan edilmemiş gövdeler 413 alır.
+  HTTP/1.1 isteklerinde tek ve geçerli `Host` zorunludur; HTTP/2'de `Host`
+  varsa `:authority` ile aynı hedefi göstermelidir. Uzunluğu beyan edilmemiş
+  gövdeler 413 alır.
 - `trusted_proxies` içindeki eşlerde tekrarlanan `X-Forwarded-For` alanları
   tek zincirde birleştirilip sağdan sola, en fazla 32 atlama için çözülür;
   32 atlama içinde istemci adresi bulunamazsa zincir reddedilir.
@@ -64,15 +98,25 @@ devam eder. Bir istek ve yanıtı aynı kural sürümüyle değerlendirilir.
 - Siteye `allowed_paths: ['^/apps/', '^/status$']` eklenirse yalnızca bu
   desenlerle eşleşen kanonik yollar upstream'e ulaşır. Diğer yollar 404 alır.
   İç içe yüzde kodlamaları ve normalize edildiğinde traversal/ayraç oluşturan
-  yollar ile noktalı virgül içeren yollar, liste yapılandırılmamış olsa da
-  upstream'e gönderilmez. Desenler
+  yollar, nokta veya ASCII boşlukla biten segmentler ve noktalı virgül içeren
+  yollar, liste yapılandırılmamış olsa da upstream'e gönderilmez. Sonlu nokta/
+  boşluk segmentleri Windows upstream normalizasyonunun path politikasını
+  aşmasını önlemek için reddedilir. Desenler
   başlangıçta doğrulanır. Sağlık ve hazır olma uçları bu listeden bağımsız çalışır.
+- Her site varsayılan olarak `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`
+  ve `OPTIONS` yöntemlerine izin verir. `PROPFIND` gibi uzantı yöntemlerini
+  kullanan siteler `allowed_methods` listesine açıkça ekleyebilir. `CONNECT`,
+  `TRACE` ve `TRACK` yapılandırılsa bile reddedilir. Monitor kipinde izin dışı
+  yöntem kaydedilir ve upstream'e iletilir.
 - HTTP/1.1 WebSocket tünelleri açık kaldığı sürece site kotasında bir yer
   tutar. `ws_upstream` ayarlanırsa socket rotaları ve normal HTTP polling
   istekleri bu upstream'e gider. `ws_routes` varsayılan `/socket.io` rotasını
   değiştirir. Eşleşme yol segmenti sınırında yapılır, isteğe bağlı
-  `strip_prefix` uygulanır ve query korunur. Frame içeriği tünelde opak
-  aktarıldığından HTTP body kuralları WebSocket mesajlarını incelemez.
+  `strip_prefix` uygulanır ve query korunur. Tünel HTTP body işlem hattından
+  geçmez; text/binary WebSocket mesajları ayrı request/response kural
+  denetiminden geçer. Frame ve mesaj boyutları sınırlıdır. Block kipinde eşleşme
+  veya denetim hatası bağlantıyı kapatır; monitor kipinde eşleşme kaydedilip
+  mesaj aktarılır.
 - `mode: block` varsayılandır. `mode: monitor` kural, IP filtresi,
   reputation, paylaşılan IP ve hız kotası eşleşmelerini modüler ve yerel
   çalışma kiplerinde günlüğe kaydeder,
@@ -83,7 +127,8 @@ devam eder. Bir istek ve yanıtı aynı kural sürümüyle değerlendirilir.
   başvuruları normalleştirilir. UTF-16/UTF-32 JSON BOM ve byte-order imzalarıyla
   tanınır ve tarama metnine dönüştürülür. İstek taraması geçerli standard ve URL-safe
   Base64 içeriklerini (CR/LF satır bölünmeleri dahil) sınırlı pencerelerle
-  çözüp mevcut kurallara uygular. SSRF kuralları `file:` URI’lerini engeller;
+  çözer; Base64 içeriğindeki yüzde kodlamaları da istek kurallarıyla taranır.
+  SSRF kuralları `file:` URI’lerini engeller;
   `gopher`, `dict`, FTP/SFTP/TFTP, LDAP, SMB ve WebSocket URL’lerini özel hedef
   denetimi için normalize eder. PHP `php://filter`/`input`, `phar://` ve `zip://`
   dosya wrapper’ları ile `expect://` komut wrapper’ı da engellenir. DTD ve
@@ -117,7 +162,7 @@ devam eder. Bir istek ve yanıtı aynı kural sürümüyle değerlendirilir.
   geçici dosyada tutulur; denetim bitmeden upstream'e gönderilmez. Uzun veya sınırsız eşleşme
   genişliği olan kurallar tam gövde taraması gerektirir; gövde inceleme bütçesini
   aşarsa WAF 413 döndürür. Modüler rule-engine span bilgisi yoksa da aynı sınır
-  uygulanır. Düz gövde pencereleri, iki aşamalı yüzde çözümlemesinin en fazla
+  uygulanır. Düz gövde pencereleri, üç aşamalı yüzde çözümlemesinin en fazla
   beş katlık genişlemesini kapsar; daha geniş eşleşmeler tam tarama ister.
   Varsayılan SSRF kuralları private ve metadata URL hedeflerini path, query
   yanında JSON/form gövdelerinde de arar; kısa, oktal/hex IPv4, mapped IPv6
@@ -135,11 +180,14 @@ devam eder. Bir istek ve yanıtı aynı kural sürümüyle değerlendirilir.
   Şifreli, çakışan veya desteklenmeyen sıkıştırma reddedilir.
 - Next.js denetimi iç middleware başlıklarını, geliştirme uçlarını,
   GET/HEAD gövdelerini, action boyutunu ve görsel uçlarındaki özel ağ
-  hedeflerini kontrol eder. Görsel hedef alan adları 500 ms sınırla çözülür;
-  küresel yönlendirilemeyen IP döndüren veya çözülemeyen hedefler reddedilir.
-  Denetim uygulamanın sonraki DNS sorgusunu veya yönlendirmelerini sabitleyemez;
-  SSRF koruması için egress kısıtları ve uygulamada yönlendirme başına hedef
-  doğrulaması gerekir. Bu kontroller `nextjs` kategorisine bağlıdır.
+  hedeflerini kontrol eder. Uzak görsel URL'leri site ayarındaki
+  `nextjs_image_hosts` tam host listesinde olmalıdır; boş liste uzaktaki
+  hedefleri kapatır. Yalnız HTTP 80 ve HTTPS 443 portları kabul edilir.
+  Görsel hedef alan adları 500 ms sınırla çözülür;
+  özel veya çözülemeyen IP döndüren hedefler reddedilir. DNS sonucu Next.js'in
+  sonraki sorgusuna sabitlenemediğinden egress kısıtları ve uygulamada
+  yönlendirme başına hedef doğrulaması da gerekir.
+  Bu kontroller `nextjs` kategorisine bağlıdır.
 - `paths.shielded` ile seçilen yollar çapraz site isteğini, güvenilmeyen
   Origin/Referer değerlerini ve ikisi de bulunmayan güvenli olmayan HTTP
   yöntemlerini denetler.
@@ -316,6 +364,11 @@ eşleştirmesi için proxy’den rate-limit servisine aktarılır; bu seçim
 kimlik doğrulama veya erişim kontrolü yerine geçmez. Redis modülü bağlıysa
 `redis_on_failure: unavailable` varsayılanı kota isteğini 503 ile kapatır;
 `local` seçeneği yerel kotaya geçer. Redis modülü yoksa yerel kota kullanılır.
+Paylaşımlı kota Redis sunucu saati ve atomik token bucket ile tutulur; sabit
+pencere geçişlerinde kota iki katına çıkmaz. `ban_seconds` tüm replikalarda
+uygulanır ve 429 yanıtındaki `Retry-After` ban ile token dolum süresinin
+uzun olanını gösterir. Redis sonucu kota anahtarı başına en son 16 işlemi
+saklar; bu aralıktan daha eski bir retry yeniden kota tüketebilir.
 
 ### Yönetim API’si
 
@@ -329,9 +382,11 @@ dışına bağlamak için TLS zorunludur.
 ve `WAF_CALLBACK_TOKEN` değerleri de en az 32 bayt ve birbirinden ayrı olmalı;
 `data_api.token` ile paylaşılmamalıdır. `data_api.token` okuma ve ban yazma yetkisi
 verir. `WAF_READ_TOKEN` yalnızca Bearer ile okuma yetkisi verir. Bakım ve kimlik
-callback’leri `WAF_CALLBACK_TOKEN` ile çalışır. Challenge ayarları da aynı
-callback tokenını kullanabilir. `WAF_CHALLENGE_WRITE_TOKEN` tanımlanırsa
-challenge yazma yetkisi bu ayrı tokena verilir. Tanınmayan kimlik bilgisi
+callback’leri `WAF_CALLBACK_TOKEN` ile çalışır. `WAF_CHALLENGE_WRITE_TOKEN`
+tanımlanmadıysa challenge yazma yetkisi callback tokenına da verilir. Ayrı
+challenge tokenı tanımlandığında en az 32 bayt olmalı ve `data_api.token`,
+`WAF_READ_TOKEN` ve `WAF_CALLBACK_TOKEN` değerlerinden farklı olmalıdır.
+Tanınmayan kimlik bilgisi
 `401`, tanınan fakat yetkisiz kimlik bilgisi `403` alır.
 
 ```yaml
@@ -359,6 +414,11 @@ data_api:
   ile response kurallarının sayısını ayrı gösterir.
 - `GET /api/runtime/status` çalışma modu, etkin kategoriler ve challenge
   ile hız sınırı durumunu döndürür.
+- WAF veya proxy modülünün `metrics_listen` endpointi, koruma aşaması
+  metriklerine ek olarak yanıt durum sınıfını, yanıt başlığına kadar geçen
+  süreyi, etkin istek/
+  bağlantıları, yapılandırılmış sınırları ve eşzamanlılık nedeniyle reddedilen
+  istekleri sunar. Varsayılan dinleyici `127.0.0.1:9100` adresindedir.
 - `GET /api/migrations` uygulanan, bekleyen, checksum’ı değişen ve bu
   sürümün tanımadığı PostgreSQL migrasyonlarını gösterir.
 - `GET /readyz` yük dengeleyiciler için token gerektirmeden yalnızca hazır
@@ -583,12 +643,14 @@ tarayıcı doğrulaması açılır. `challenge.pages_dir` eski `index.html`
 `__waf_clearance` çerezi verir. Proof ve çerez site, host, şema, istemci
 IP’si ve User-Agent’a bağlıdır.
 
-Replikalar aynı anahtarı ve `redis` durum deposunu kullandığında proof
-yalnızca bir kez kullanılabilir. Redis ayarı boşsa tekrar denetimi
-süreç belleğinde çalışır. Yapılandırılmış depoya ulaşılamazsa proof
-reddedilir. PostgreSQL bağlıyken geçerli kimlik güven kaydı challenge
-muafiyeti sağlayabilir. Mevcut WAF kuralları ve shield başlık denetimleri
-uygulanmaya devam eder.
+Proof tekrar kullanımını replica'lar arasında engellemek için ortak Redis
+durum deposu gerekir. Redis yoksa challenge varsayılan olarak başlatılmaz.
+Yalnızca tek süreçli kurulumlarda `allow_local_replay_storage: true` ile
+süreç içi replay deposu seçilebilir; bu ayar birden fazla replica'da tokenın
+her replica'da bir kez kullanılmasına izin verir. Yapılandırılmış Redis'e
+ulaşılamazsa proof reddedilir. PostgreSQL bağlıyken geçerli kimlik güven
+kaydı challenge muafiyeti sağlayabilir. Mevcut WAF kuralları ve shield
+başlık denetimleri uygulanmaya devam eder.
 
 `always_challenge` açıkken genel GET trafiği doğrulanır. Statik ve
 muaf yollar ile public sayfaları okuyan doğrulanmış crawler’lar
@@ -623,11 +685,15 @@ ve `WAF_CHALLENGE_REPUTATION_TOKEN` eski uygulamayla aynı amaçla kullanılır.
 Servis kesintisinde `fail_mode: challenge` istemciyi `unknown` olarak
 değerlendirir. `fail_mode: allow` yerel risk sinyallerini kullanmaya devam eder.
 
-`challenge.adaptive.enabled` açıldığında her replika site bazında hareketli
-trafik penceresini izler. Engelleme sayısı, farklı istemci sayısı, engelleme
-oranı ve öğrenilen istek hızı seviyeyi belirler. Trafik sakinleştiğinde
-seviye `cooldown_seconds` aralığıyla bir kademe düşer. `GET /api/defense`
-geçerli seviyeyi, proof zorluğunu ve sayaçları gösterir.
+`challenge.adaptive.enabled` açıldığında site bazında hareketli trafik
+penceresi izlenir. Redis modülü yapılandırılmışsa istek ve engelleme toplamları
+ve adaptive gear kararı replikalar arasında ortak tutulur; Redis yoksa her
+replika kendi penceresini kullanır. Ortak kipte engellenen farklı istemci sayısı
+da sınırlı bir fingerprint kümesiyle paylaşılır. Trafik sakinleştiğinde seviye
+`cooldown_seconds` aralığıyla bir kademe düşer. `GET /api/defense` geçerli
+seviyeyi, proof zorluğunu ve sayaçları gösterir. Ortak pencere Redis kesilirse
+adaptive gear kararı hata verir; istek challenge denetimini tamamlayamadığı için
+upstream'e aktarılmaz.
 
 Ziyaretçi muafiyeti temiz istek sayısı, farklı beş dakikalık etkinlik
 aralıkları, ilk görülme zamanı ve yakın tarihli engellerle belirlenir.
@@ -675,16 +741,19 @@ başvurulan tarihsel bir kaynaktır; geliştirme hedefi birebir eşitlik değild
 | --- | --- | --- |
 | 1 | **İstemci IP’si.** Güvenilir proxy ve Cloudflare önceliği, birden çok forwarding alanı, hatalı zincir, IPv6 ve eşin güven sınırı. IP filtresi, kota ve upstream aynı adresi kullanır. | Tamamlandı |
 | 2 | **Proxy uyumluluğu.** Siteye özel `allowed_paths`, WebSocket route/upstream ve prefix davranışı, giriş TLS’i, bağlantı havuzu, okuma/yazma ve yükleme zaman aşımı. Kabulde SSE/WebSocket ve yükleme akışlarıyla eşzamanlılık sınırı korunur. | Uygulandı. Havuz, HTTP/1.1 boşta bekleme ve yazma davranışı farkları yukarıda belgeli. |
-| 3 | **Rota, kural ve gövde politikaları.** Private/shielded/static/no-inspect sınıfları, monitor/block, kategori ve hedef istisnaları, Next.js, site kural ekleri, geçersiz değişiklikte önceki seti koruyan canlı yenileme, JSON ve multipart akış denetimi. Kabulde erken upstream yanıtı, gövde sınırında bölünen metin ve büyük dosya belleği sınanır. | Monitor/block, istisnalar, no-inspect, site kural ekleri, canlı yenileme, Next.js, shield başlık denetimi, gövde, multipart ve doğrudan yüklenen ZIP taraması, JS/CSS/RSC yanıt taraması, SSE/NDJSON/JSON-seq kayıt taraması uygulandı. Clearance sürekli challenge politikasında shield erişimine bağlandı. Private/static sınıflarının kalan kullanım yerleri incelenecek. |
-| 4 | **Hız sınırı uyumluluğu.** Path/metot/başlık profilleri, statik okuma kotası, kademeli ban ve ban görünümü. Redis ve bellek kotaları ile belgelenen kesinti politikası iki replikada doğrulanır. | Monolitik ve modüler rate-limit servislerinde profiller ve statik kota; monolitik serviste kademeli ban; iki serviste yapılandırılabilir Redis kesinti politikası uygulandı. İki replika kabul doğrulaması açık. |
-| 5 | **Olaylar ve kalıcı durum.** Olay/audit şeması, PostgreSQL migrasyonları, saklama ve geçmiş sorguları, Redis durum sözleşmeleri, readiness ve Prometheus. Kabulde gerçek veritabanı, yeniden başlatma ve iki replika üzerinde olay görünürlüğü doğrulanır. | Olaylar, JSONL, PostgreSQL geçmişi ve saklama, paylaşılan sayaçlar, kalıcı kural sürümü, Redis durum deposu, bağımlılık readiness’i ve Prometheus uygulandı. |
+| 3 | **Rota, kural ve gövde politikaları.** Private/shielded/static/no-inspect sınıfları, monitor/block, kategori ve hedef istisnaları, Next.js, site kural ekleri, geçersiz değişiklikte önceki seti koruyan canlı yenileme, JSON ve multipart akış denetimi. Kabulde erken upstream yanıtı, gövde sınırında bölünen metin ve büyük dosya belleği sınanır. | Monitor/block, istisnalar, no-inspect, site kural ekleri, canlı yenileme, Next.js, shield başlık denetimi, gövde, multipart ve doğrudan yüklenen ZIP taraması, JS/CSS/RSC yanıt taraması, SSE/NDJSON/JSON-seq kayıt taraması uygulandı. Next.js uzak görselleri site bazlı tam host izin listesiyle sınırlandırıldı; XML XInclude denetimi eklendi. Clearance sürekli challenge politikasında shield erişimine bağlandı. Private yollar izinli yol ve SEO erişim kararlarında; static yollar challenge muafiyetinde kullanılıyor. Erken upstream yanıtı, gövde sınırı ve büyük dosya kabulü açık. |
+| 4 | **Hız sınırı ve kötüye kullanım koruması.** Path/metot/başlık profilleri, statik okuma kotası, paylaşımlı atomik kota, kademeli ban ve ban görünümü. Redis ve bellek kotaları ile belgelenen kesinti politikası iki replikada doğrulanır. | Monolitik ve modüler servislerde profiller ve statik kota; monolitikte kademeli ban; modüler Redis kotasında atomik token bucket ve iki serviste yapılandırılabilir kesinti politikası uygulandı. İki replika kabul doğrulaması açık. |
+| 5 | **Olaylar ve kalıcı durum.** Olay/audit şeması, PostgreSQL migrasyonları, saklama ve geçmiş sorguları, Redis durum sözleşmeleri, readiness ve Prometheus. Kabulde gerçek veritabanı, yeniden başlatma ve iki replika üzerinde olay görünürlüğü doğrulanır. | Olaylar, JSONL, PostgreSQL geçmişi ve saklama, paylaşılan sayaçlar, kalıcı kural sürümü, Redis durum deposu, bağımlılık readiness’i ve Prometheus uygulandı. Modüler PostgreSQL olayları geçici yazma hatalarında yeniden denenir; kalıcı kuyruk/JSONL kayıpları metriklerde görünür. İki replika kabulü açık. |
 | 6 | **Güven ve ziyaretçi kimliği.** IP itibarı ve otomatik/manuel ban, paylaşılan IP listeleri, doğrulanmış crawler, GeoIP, imzalı istemci beyanı ve doğrulama callback’i. Kabulde sahte kimlik reddi ve kesinti sonrası tutarlılık doğrulanır. | PostgreSQL banları, paylaşılan listeler, yerel ban/olay geçmişi kanıtı, crawler doğrulaması, GeoIP, modüler ip-filter ülke engeli, imzalı başlık, ilk görülme kaydı, kimlik callback’i ve kimlik veya temiz ziyaretçi geçmişine dayanan challenge muafiyeti eklendi. |
 | 7 | **Bakım, challenge ve adaptif savunma.** Harici sayfalar, bakım erişim akışı, proof/clearance, Redis nonce ve güven durumu, kalıcı ziyaretçi geçmişi. Kabulde tekrar kullanımın reddi, replika değişimi ve yetkisiz/izinli oturum davranışı sınanır. | Bakım erişimi, siteye özel politika, proof/clearance, paylaşılan tekrar denetimi, adaptif seviyeler, kalıcı ziyaretçi geçmişi, istemci riskine göre proof seçimi ve paylaşılan crawler kotaları eklendi. |
 | 8 | **Yönetim ve eski ayarlar.** Yetkili REST uçlarının yol, durum kodu, JSON ve yetkilendirme uyumu. Eski ayarların dönüştürülmesi, bilinmeyen anahtarların raporlanması ve Go API tüketicileriyle sözleşme testleri. | Yönetim uçları ve yetkiler Go HTTP istemcisiyle sınandı. `--migrate-settings` legacy YAML ve ortam değerlerini dönüştürür, karşılığı olmayan ayarları raporlar. |
-| 9 | **Bağımsız modüller ve dağıtım.** SDK/RPC sözleşmeleri, keşif, bağımlılık ve süreç gözetimi, Docker ve çoklu replika dağıtımı. Son kabulde temiz kurulum, Go/Rust trafik karşılaştırması, yük ölçümü, kademeli geçiş ve geri dönüş provası. | Go modüllerinin her biri için Rust’ta bağımsız servis kaynağı var: `proxy`, `maintenance`, `challenge`, `challenge-agear`, `crawler`, `reputation`, `ip-share`, `audit`, `server-auth`, `rest-api`, `postgres`, `events`, `geoip`, `identity`, `admin`, `client-ip`, `ip-filter`, `rate-limit`, `redis`, `request-limits` ve `rule-engine`. Yeni taşınan `events`, `geoip`, `identity` RPC’lerinin metadata’sı Go sözleşmeleriyle eşleşiyor. `rate-limit`, `redis`, `rule-engine`, `client-ip`, `ip-filter` ve `request-limits` için ayrı Rust modül binary’leri bulunuyor. Admin route’ları kayıtlı. Modüler RPC host her bağlantıda en fazla 64 çağrı kabul edip fazlasını hızlıca reddediyor. Modüler proxy identity assertion’ını çağırıyor ve blok olaylarını events/PostgreSQL servislerine aktarıyor. Kaynak eşleşmesi tek başına süreçler arası davranış eşitliğini kanıtlamıyor: Go/Rust RPC yanıtları, hata ve kesinti senaryoları ile proxy consumer zinciri modül modül karşılaştırılacak. SDK paketleme/dağıtımı, canlı PostgreSQL şema/veri uyumu, temiz kurulum, trafik, yük, çoklu replika ve geri dönüş doğrulamaları açık. |
+| 9 | **Bağımsız modüller ve dağıtım.** SDK/RPC sözleşmeleri, keşif, bağımlılık ve süreç gözetimi, Docker ve çoklu replika dağıtımı. Son kabulde temiz kurulum, Go/Rust trafik karşılaştırması, yük ölçümü, kademeli geçiş ve geri dönüş provası. | Go modüllerinin her biri için Rust’ta bağımsız servis kaynağı var: `proxy`, `maintenance`, `challenge`, `challenge-agear`, `crawler`, `reputation`, `ip-share`, `audit`, `server-auth`, `rest-api`, `postgres`, `events`, `geoip`, `identity`, `admin`, `client-ip`, `ip-filter`, `rate-limit`, `redis`, `request-limits` ve `rule-engine`. Yeni taşınan `events`, `geoip`, `identity` RPC’lerinin metadata’sı Go sözleşmeleriyle eşleşiyor. `rate-limit`, `redis`, `rule-engine`, `client-ip`, `ip-filter` ve `request-limits` için ayrı Rust modül binary’leri bulunuyor. Admin route’ları kayıtlı. Modüler RPC host her bağlantıda en fazla 64 çağrı kabul edip fazlasını hızlıca reddediyor. Modüler proxy identity assertion’ını çağırıyor ve blok olaylarını events/PostgreSQL servislerine aktarıyor. Dockerfile ve iki replica Compose örneği eklendi; CI imaj build’i, Compose ve Nginx yapılandırmasını doğruluyor. SDK paketleme/dağıtımı, canlı PostgreSQL şema/veri uyumu, temiz kurulum, gerçek trafik/yük, çoklu replika runtime davranışı ve geri dönüş provası açık. |
 
 Mevcut farklar arasında kısıtlı sitelerde hatalı yüzde kodlamasının 404 alması
 ve multipart sınırlarında CRLF zorunluluğu var.
+
+Gerçek trafik canary'si, bağımlılık kesintisi ve geri dönüş kabul adımları
+[üretim kabul kontrol listesinde](docs/production-acceptance.md) yer alıyor.
 
 ### Eski `settings.yml` dosyasını dönüştürme
 
@@ -725,13 +794,14 @@ başlatmada SDK, `config.yml` yoksa şablonu kopyalar.
   modülün verdiği eşzamanlı istek kotasını uygular.
 - `ipfilter.inspect` IP ve CIDR listelerini, User-Agent desenlerini ve
   boş User-Agent politikasını değerlendirir. İzin listesinin önceliği vardır.
-- `rate-limit` site ve istemci IP’si başına kota uygular. `redis` etkinse Go
-  ile aynı paylaşımlı sayaçları kullanır. Redis çağrısı başarısız olduğunda
-  yerel kota devrede kalır ve `rate-limit.status` hataları sayar.
-- `redis` anahtar okuma, yazma, silme, TTL’li atomik sayaç ve koşullu yazma
-  RPC’lerini sağlar. TCP bağlantısını `WAF_REDIS_URL` ortam değişkeninden
-  alır. Aynı kotayı paylaşacak replikalarda Redis adresi, namespace ve kota
-  ayarları aynı olmalıdır.
+- `rate-limit` site ve istemci IP’si başına kota uygular. `redis` etkinse
+  replikalar arasında atomik token bucket kullanır. Redis çağrısı başarısız
+  olduğunda yapılandırılmış kesinti politikası uygulanır ve
+  `rate-limit.status` hataları sayar.
+- `redis` anahtar okuma, yazma, silme, TTL’li atomik sayaç, koşullu yazma ve
+  token bucket kota RPC’lerini sağlar. TCP bağlantısını `WAF_REDIS_URL`
+  ortam değişkeninden alır. Aynı kotayı paylaşacak replikalarda Redis adresi,
+  namespace ve kota ayarları aynı olmalıdır.
 - `rule-engine` istek metadatasını ve sınırlı istek/yanıt gövde örneklerini
   denetler. Modülün `rules_dir` ayarı kendi dizinine göredir.
   `max_inspect_bytes` 32 KiB ile 256 KiB arasında olmalıdır; alt sınır küçük

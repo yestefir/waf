@@ -554,6 +554,7 @@ impl RuleEngine {
             && next_scope.permits_check(nextjs::CATEGORY, "nextjs-image-private-target")
             && nextjs::image_target_dns_denied(
                 uri.query().unwrap_or_default(),
+                &request.nextjs_image_hosts,
                 std::time::Duration::from_millis(500),
             )
             .await
@@ -580,7 +581,10 @@ impl RuleEngine {
             .filter(|value| !value.is_empty())
             .unwrap_or("text/plain");
         let media = content_type.to_ascii_lowercase();
-        if media.contains("xml") && waf::rules::xml_contains_unsupported_entities(&body) {
+        if media.contains("xml")
+            && (waf::rules::xml_contains_unsupported_entities(&body)
+                || waf::rules::xml_contains_xinclude(&body))
+        {
             return Ok(Decision::deny("protocol", "xml-entity-not-supported"));
         }
         if !body.is_empty() && media.contains("multipart/form-data") {
@@ -670,6 +674,7 @@ struct Inspection {
     window_continuation: bool,
     status: i64,
     rules_version: Option<u64>,
+    nextjs_image_hosts: Vec<String>,
 }
 
 impl<'de> Deserialize<'de> for Inspection {
@@ -705,6 +710,7 @@ impl<'de> Deserialize<'de> for Inspection {
                         "window_continuation",
                         "status",
                         "rules_version",
+                        "nextjs_image_hosts",
                     ]
                     .into_iter()
                     .find(|field| waf::module::go_json_field_eq(&key, field));
@@ -751,6 +757,11 @@ impl<'de> Deserialize<'de> for Inspection {
                         }
                         Some("rules_version") => {
                             request.rules_version = fields.next_value::<Option<u64>>()?;
+                        }
+                        Some("nextjs_image_hosts") => {
+                            request.nextjs_image_hosts = fields
+                                .next_value::<Option<Vec<String>>>()?
+                                .unwrap_or_default();
                         }
                         _ => {
                             let _: IgnoredAny = fields.next_value()?;

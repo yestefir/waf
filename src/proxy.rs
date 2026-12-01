@@ -532,7 +532,8 @@ pub async fn handle(
         .audit(&site.site.name, client_ip, &request)
         .with_challenge(state.challenge.as_deref());
     if (request.method() == Method::CONNECT
-        || matches!(request.method().as_str(), "TRACE" | "TRACK"))
+        || matches!(request.method().as_str(), "TRACE" | "TRACK")
+        || !method_allowed(&site.site, request.method()))
         && let Some(response) = Detection::UnsupportedMethod
             .apply(&audit, state.mode, false)
             .await
@@ -646,6 +647,11 @@ pub async fn handle(
         }
     };
     let media = media_type(request.headers());
+    if !request_host_supported(request.headers(), request.version())
+        || !request_authority_supported(request.uri(), request.headers(), request.version())
+    {
+        return error(StatusCode::BAD_REQUEST, "invalid request authority");
+    }
     if !request_framing_supported(request.headers(), request.version()) {
         return error(
             StatusCode::BAD_REQUEST,
@@ -748,8 +754,11 @@ pub async fn handle(
         Err(()) => return inspection_memory_unavailable(&audit).await,
     };
     let mut allowed_ip = modules.is_none() && contains(&state.allow, client_ip);
-    let modular_inspection =
-        modules.map(|_| Inspection::new(&site.site.name, client_ip, &request, &target_uri));
+    let modular_inspection = modules.map(|_| {
+        let mut inspection = Inspection::new(&site.site.name, client_ip, &request, &target_uri);
+        inspection.set_nextjs_image_hosts(&site.site.nextjs_image_hosts);
+        inspection
+    });
     let mut module_rule_settings: Option<(Option<usize>, Option<usize>, Option<u64>, bool)> = None;
     if let (Some(clients), Some(inspection)) = (modules, modular_inspection.as_ref()) {
         let filter = clients.filter(inspection).await;
@@ -884,6 +893,7 @@ pub async fn handle(
         request_inspection.set_rules_version(rule_settings.2);
         if &target_uri != request.uri() {
             let mut original = Inspection::new(&site.site.name, client_ip, &request, request.uri());
+            original.set_nextjs_image_hosts(&site.site.nextjs_image_hosts);
             original.set_rules_version(rule_settings.2);
             if let Some(response) = module_gate(
                 clients,
@@ -981,6 +991,7 @@ pub async fn handle(
                 && nextjs_scope.permits_check(nextjs::CATEGORY, "nextjs-image-private-target")
                 && nextjs::image_target_dns_denied(
                     target_uri.query().unwrap_or_default(),
+                    &site.site.nextjs_image_hosts,
                     Duration::from_millis(500),
                 )
                 .await
@@ -1735,21 +1746,38 @@ pub async fn handle(
                         Box::new(error(status, message))
                     })?;
             for member in members {
-                if let Some(rule) = rules.request_body(&member, "text/plain", scope_ref)
-                    && let Some(response) =
-                        Detection::Rule(rule).apply(audit_ref, mode, false).await
+                if member.unsafe_entry
+                    && let Some(response) = Detection::ArchiveExtractionRisk
+                        .apply(audit_ref, mode, false)
+                        .await
                 {
                     return Err(Box::new(response));
                 }
-                if let (Some(clients), Some(inspection)) = (modules, inspect) {
-                    let result = clients
-                        .windows(inspection, SamplePhase::Body, &member)
-                        .await;
-                    if let Some(response) =
-                        module_gate(clients, audit_ref, "rule-engine", mode, result, false, true)
-                            .await
+                for data in [
+                    Bytes::copy_from_slice(member.name.as_bytes()),
+                    member.content,
+                ] {
+                    if let Some(rule) = rules.request_body(&data, "text/plain", scope_ref)
+                        && let Some(response) =
+                            Detection::Rule(rule).apply(audit_ref, mode, false).await
                     {
                         return Err(Box::new(response));
+                    }
+                    if let (Some(clients), Some(inspection)) = (modules, inspect) {
+                        let result = clients.windows(inspection, SamplePhase::Body, &data).await;
+                        if let Some(response) = module_gate(
+                            clients,
+                            audit_ref,
+                            "rule-engine",
+                            mode,
+                            result,
+                            false,
+                            true,
+                        )
+                        .await
+                        {
+                            return Err(Box::new(response));
+                        }
                     }
                 }
             }
@@ -1789,7 +1817,8 @@ pub async fn handle(
             }
         }
         if (xml_body_route || media.contains("xml"))
-            && crate::rules::xml_contains_unsupported_entities(&bytes)
+            && (crate::rules::xml_contains_unsupported_entities(&bytes)
+                || crate::rules::xml_contains_xinclude(&bytes))
         {
             if let Some(response) = Detection::UnsafeXml.apply(&audit, state.mode, false).await {
                 return response;
@@ -1983,7 +2012,8 @@ pub async fn handle(
                 }
             } else {
                 if (xml_body_route || media.contains("xml"))
-                    && crate::rules::xml_contains_unsupported_entities(&decoded)
+                    && (crate::rules::xml_contains_unsupported_entities(&decoded)
+                        || crate::rules::xml_contains_xinclude(&decoded))
                     && let Some(response) =
                         Detection::UnsafeXml.apply(&audit, state.mode, false).await
                 {
@@ -2721,9 +2751,59 @@ pub async fn handle(
                         }
                     };
                     for member in members {
-                        if body_inspect::is_zip_candidate(&member) {
+                        if member.unsafe_entry
+                            && let Some(response) = Detection::ArchiveExtractionRisk
+                                .apply(&audit, state.mode, true)
+                                .await
+                        {
+                            return response;
+                        }
+                        let name = Bytes::copy_from_slice(member.name.as_bytes());
+                        if let Some(clients) = modules {
+                            let Some(mut inspection) = modular_inspection.clone() else {
+                                return module_unavailable(
+                                    "rule-engine",
+                                    tonic::Status::failed_precondition(
+                                        "missing inspection context",
+                                    ),
+                                );
+                            };
+                            inspection.set_rules_version(None);
+                            let result = clients
+                                .windows(
+                                    &inspection,
+                                    SamplePhase::Response(status, &target_uri, "text/plain"),
+                                    &name,
+                                )
+                                .await;
+                            if let Some(response) = module_gate(
+                                clients,
+                                &audit,
+                                "rule-engine",
+                                state.mode,
+                                result,
+                                true,
+                                false,
+                            )
+                            .await
+                            {
+                                return response;
+                            }
+                        } else if let Some(rule) = rules.response_body_media(
+                            i64::from(status.as_u16()),
+                            &name,
+                            "text/plain",
+                            &scope,
+                        ) && let Some(response) =
+                            Detection::Rule(rule).apply(&audit, state.mode, true).await
+                        {
+                            crate::proxy_metrics::block("rule-engine");
+                            return response;
+                        }
+                        if body_inspect::is_zip_candidate(&member.content) {
                             continue;
                         }
+                        let member = member.content;
                         if let Some(clients) = modules {
                             let Some(mut inspection) = modular_inspection.clone() else {
                                 return module_unavailable(
@@ -3153,6 +3233,9 @@ fn forwarded_proto(
 }
 
 fn request_framing_supported(headers: &HeaderMap, version: Version) -> bool {
+    if !request_connection_supported(headers) {
+        return false;
+    }
     let mut transfer_encodings = headers.get_all(header::TRANSFER_ENCODING).iter();
     if let Some(encoding) = transfer_encodings.next() {
         if version != Version::HTTP_11
@@ -3179,6 +3262,71 @@ fn request_framing_supported(headers: &HeaderMap, version: Version) -> bool {
         }
     }
     !headers.contains_key("trailer")
+}
+
+fn method_allowed(site: &Site, method: &Method) -> bool {
+    site.allowed_methods
+        .iter()
+        .any(|allowed| allowed == method.as_str())
+}
+
+fn request_connection_supported(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .flat_map(|value| value.as_bytes().split(|byte| *byte == b','))
+        .all(|token| {
+            let token = token.trim_ascii();
+            !token.is_empty() && HeaderName::from_bytes(token).is_ok()
+        })
+}
+
+fn request_host_supported(headers: &HeaderMap, version: Version) -> bool {
+    let mut values = headers.get_all(header::HOST).iter();
+    let Some(value) = values.next() else {
+        return version != Version::HTTP_11;
+    };
+    if values.next().is_some() {
+        return false;
+    }
+    let Ok(value) = value.to_str() else {
+        return false;
+    };
+    value.is_empty() || parse_host_authority(value).is_some()
+}
+
+fn parse_host_authority(value: &str) -> Option<http::uri::Authority> {
+    let authority = value.parse::<http::uri::Authority>().ok()?;
+    let host = authority.host();
+    let suffix = authority.as_str().get(host.len()..)?;
+    if authority.as_str().contains('@')
+        || (suffix.starts_with(':') && authority.port_u16().is_none())
+    {
+        return None;
+    }
+    Some(authority)
+}
+
+fn request_authority_supported(uri: &Uri, headers: &HeaderMap, version: Version) -> bool {
+    if version != Version::HTTP_2 {
+        return true;
+    }
+    let (Some(authority), Some(value)) = (uri.authority(), headers.get(header::HOST)) else {
+        return true;
+    };
+    let Ok(value) = value.to_str() else {
+        return false;
+    };
+    let Some(host) = parse_host_authority(value) else {
+        return false;
+    };
+    let default_port = match uri.scheme_str() {
+        Some("http") => Some(80),
+        Some("https") => Some(443),
+        _ => None,
+    };
+    authority.host().eq_ignore_ascii_case(host.host())
+        && authority.port_u16().or(default_port) == host.port_u16().or(default_port)
 }
 
 async fn inspection_memory_unavailable(audit: &Audit<'_>) -> Response<Body> {
@@ -3804,6 +3952,7 @@ enum Detection<'a> {
     MissingUserAgent,
     UnsupportedMethod,
     RequestTargetOverride,
+    ArchiveExtractionRisk,
     UnsafeXml,
     Rate(Limit<'a>),
 }
@@ -3824,6 +3973,7 @@ impl Detection<'_> {
             Self::MissingUserAgent => ("empty-user-agent", "bad_user_agent", "medium"),
             Self::UnsupportedMethod => ("unsupported-http-method", "protocol", "medium"),
             Self::RequestTargetOverride => ("request-target-override", "protocol", "medium"),
+            Self::ArchiveExtractionRisk => ("archive-extraction-risk", "path_traversal", "high"),
             Self::UnsafeXml => ("xml-entity-not-supported", "protocol", "high"),
             Self::Rate(violation) => (
                 if violation.banned {
@@ -3845,6 +3995,9 @@ impl Detection<'_> {
                 format!("profile={} level={}", violation.profile, violation.level)
             }
             Self::Shield(violation) => violation.decision().1.into(),
+            Self::ArchiveExtractionRisk => {
+                "archive entry path or link may escape its extraction root".into()
+            }
             _ if response => "response rule matched".into(),
             _ => String::new(),
         };
@@ -3872,6 +4025,11 @@ impl Detection<'_> {
             Self::RequestTargetOverride => error(
                 StatusCode::FORBIDDEN,
                 "request target override is not permitted",
+            ),
+            Self::ArchiveExtractionRisk if response => withheld_response(),
+            Self::ArchiveExtractionRisk => error(
+                StatusCode::FORBIDDEN,
+                "archive path escapes extraction root",
             ),
             Self::Rate(violation) => {
                 let mut response = error(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
@@ -3953,4 +4111,60 @@ fn unknown_host() -> Response<Body> {
         HeaderValue::from_static("nosniff"),
     );
     response
+}
+
+#[cfg(test)]
+mod authority_tests {
+    use super::*;
+
+    #[test]
+    fn host_field_cardinality_and_http11_requirement_are_enforced() {
+        let mut headers = HeaderMap::new();
+        assert!(!request_host_supported(&headers, Version::HTTP_11));
+        headers.insert(header::HOST, HeaderValue::from_static("one.example"));
+        assert!(request_host_supported(&headers, Version::HTTP_11));
+        headers.insert(header::HOST, HeaderValue::from_static("user@one.example"));
+        assert!(!request_host_supported(&headers, Version::HTTP_11));
+        headers.insert(header::HOST, HeaderValue::from_static("one.example:99999"));
+        assert!(!request_host_supported(&headers, Version::HTTP_11));
+        headers.insert(header::HOST, HeaderValue::from_static("one.example"));
+        headers.append(header::HOST, HeaderValue::from_static("two.example"));
+        assert!(!request_host_supported(&headers, Version::HTTP_11));
+    }
+
+    #[test]
+    fn site_method_policy_defaults_to_common_methods_and_allows_configured_extensions() {
+        let site: Site = serde_yaml::from_str(
+            "name: test\nlisten: 127.0.0.1:8080\nupstream: http://127.0.0.1:3000\n",
+        )
+        .unwrap();
+        assert!(method_allowed(&site, &Method::GET));
+        assert!(method_allowed(&site, &Method::PATCH));
+        assert!(!method_allowed(
+            &site,
+            &Method::from_bytes(b"PROPFIND").unwrap()
+        ));
+        let site: Site = serde_yaml::from_str(
+            "name: test\nlisten: 127.0.0.1:8080\nupstream: http://127.0.0.1:3000\nallowed_methods: [GET, PROPFIND]\n",
+        )
+        .unwrap();
+        assert!(method_allowed(
+            &site,
+            &Method::from_bytes(b"PROPFIND").unwrap()
+        ));
+    }
+
+    #[test]
+    fn http2_host_must_match_authority_after_scheme_normalization() {
+        let uri = "https://example.com/path".parse::<Uri>().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("EXAMPLE.COM:443"));
+        assert!(request_authority_supported(&uri, &headers, Version::HTTP_2));
+        headers.insert(header::HOST, HeaderValue::from_static("other.example"));
+        assert!(!request_authority_supported(
+            &uri,
+            &headers,
+            Version::HTTP_2
+        ));
+    }
 }

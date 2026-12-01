@@ -3,6 +3,7 @@ sites:
     listen: "127.0.0.1:8080"
     hosts: ["localhost", "example.test"]
     upstream: "http://127.0.0.1:3000"
+    allowed_methods: [GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS]
     # allowed_paths: ['^/apps/', '^/status$']
     # rules_overlay_dir: "site-rules/web"
     # identity: false
@@ -96,6 +97,7 @@ maintenance:
 
 challenge:
   enabled: false
+  allow_local_replay_storage: false
   always_challenge: true
   pages_dir: pages/challenge
   difficulty: 15

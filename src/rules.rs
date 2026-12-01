@@ -2637,7 +2637,7 @@ impl RuleSet {
             (Target::Path, decode(&decoded_path)),
         ];
         if let Some(query) = query {
-            inputs.push((Target::Query, decode(query)));
+            push_decoded_request_input(&mut inputs, Target::Query, query);
         }
         let mut raw_url_inputs = Vec::new();
         let mut names = headers.keys().collect::<Vec<_>>();
@@ -2654,11 +2654,15 @@ impl RuleSet {
                         .into_iter()
                         .map(|target_value| (Target::Headers, target_value)),
                 );
-                inputs.push((Target::Headers, decode(&format!("{canonical}: {value}"))));
+                push_decoded_request_input(
+                    &mut inputs,
+                    Target::Headers,
+                    &format!("{canonical}: {value}"),
+                );
             }
         }
         if let Some(body) = &body {
-            inputs.push((Target::Body, decode(body)));
+            push_decoded_request_input(&mut inputs, Target::Body, body);
         }
         let base64_inputs = inputs
             .iter()
@@ -2668,13 +2672,33 @@ impl RuleSet {
                     .map(|decoded| (*target, decoded))
             })
             .collect::<Vec<_>>();
+        let base64_url_inputs = base64_inputs
+            .iter()
+            .filter_map(|(target, value)| {
+                let decoded = decode_request_url_layers(value);
+                (decoded != *value).then_some((*target, decoded))
+            })
+            .collect::<Vec<_>>();
         inputs.extend(base64_inputs);
+        inputs.extend(base64_url_inputs);
         let scan_xss = self.requests.iter().any(|rule| {
             rule.category == "xss"
                 && inputs
                     .iter()
                     .any(|(target, _)| rule.targets(*target) && scope.permits(rule, Some(*target)))
         });
+        let sqli_targets = inputs
+            .iter()
+            .filter_map(|(target, value)| {
+                let enabled = self.requests.iter().any(|rule| {
+                    rule.category == "sql_injection"
+                        && rule.targets(*target)
+                        && scope.permits(rule, Some(*target))
+                });
+                (enabled && crate::libinjection::is_sqli(value.as_bytes()).unwrap_or(false))
+                    .then_some(*target)
+            })
+            .collect::<Vec<_>>();
         let xss_inputs = if scan_xss {
             inputs
                 .iter()
@@ -2724,6 +2748,10 @@ impl RuleSet {
                         && rule.matches_nonempty(value)
                 });
                 matches_input
+                    || (rule.category == "sql_injection"
+                        && sqli_targets.iter().any(|target| {
+                            rule.targets(*target) && scope.permits(rule, Some(*target))
+                        }))
                     || (rule.category == "xss"
                         && xss_inputs.iter().any(|(target, value)| {
                             rule.targets(*target)
@@ -2864,6 +2892,9 @@ impl RuleSet {
         }
         let scan_xss = body_rules.iter().any(|(_, rule)| rule.category == "xss");
         let scan_ssrf = body_rules.iter().any(|(_, rule)| rule.category == "ssrf");
+        let scan_sqli = body_rules
+            .iter()
+            .any(|(_, rule)| rule.category == "sql_injection");
         let xss_inputs = if scan_xss {
             xss_entity_targets(&decoded)
         } else {
@@ -2879,8 +2910,12 @@ impl RuleSet {
         if scan_ssrf {
             url_inputs.extend(ssrf_url_targets(&decoded));
         }
+        let sqli_match = scan_sqli
+            && (crate::libinjection::is_sqli(text.as_bytes()).unwrap_or(false)
+                || crate::libinjection::is_sqli(decoded.as_bytes()).unwrap_or(false));
         let mut matched = body_rules.iter().find_map(|(index, rule)| {
             (rule.matches_nonempty(&decoded)
+                || (rule.category == "sql_injection" && sqli_match)
                 || (rule.category == "xss"
                     && xss_inputs.iter().any(|input| rule.matches_nonempty(input)))
                 || (rule.category == "ssrf"
@@ -2902,11 +2937,14 @@ impl RuleSet {
                 } else {
                     Vec::new()
                 };
+                let sqli_match = scan_sqli
+                    && crate::libinjection::is_sqli(candidate.as_bytes()).unwrap_or(false);
                 for (index, rule) in &body_rules {
                     if matched.is_some_and(|matched| *index >= matched) {
                         continue;
                     }
                     if rule.matches_nonempty(candidate)
+                        || (rule.category == "sql_injection" && sqli_match)
                         || (rule.category == "xss"
                             && xss_inputs.iter().any(|input| rule.matches_nonempty(input)))
                         || (rule.category == "ssrf"
@@ -3234,6 +3272,171 @@ pub fn xml_contains_unsupported_entities(body: &[u8]) -> bool {
     false
 }
 
+pub fn xml_contains_xinclude(body: &[u8]) -> bool {
+    const XINCLUDE_NAMESPACE: &str = "http://www.w3.org/2001/XInclude";
+    let Some(source) = xml_source(body) else {
+        return true;
+    };
+    let source = source.as_ref();
+    let bytes = source.as_bytes();
+    let mut tags = Vec::<String>::new();
+    let mut position = 0;
+    while position < bytes.len() {
+        let rest = &bytes[position..];
+        let skipped = if rest.starts_with(b"<!--") {
+            find_xml_terminator(rest, b"-->")
+        } else if rest.starts_with(b"<![CDATA[") {
+            find_xml_terminator(rest, b"]]>")
+        } else if rest.starts_with(b"<?") {
+            find_xml_terminator(rest, b"?>")
+        } else {
+            None
+        };
+        if let Some(length) = skipped {
+            position += length;
+            continue;
+        }
+        if rest.starts_with(b"<!--") || rest.starts_with(b"<![CDATA[") || rest.starts_with(b"<?") {
+            return true;
+        }
+        if rest.first() != Some(&b'<') {
+            position += source[position..]
+                .chars()
+                .next()
+                .expect("XML content remains")
+                .len_utf8();
+            continue;
+        }
+        let start = position;
+        position += 1;
+        let mut quote = None;
+        let mut closed = false;
+        while position < bytes.len() {
+            let byte = bytes[position];
+            match quote {
+                Some(mark) if byte == mark => quote = None,
+                Some(_) => {}
+                None if matches!(byte, b'\'' | b'"') => quote = Some(byte),
+                None if byte == b'>' => {
+                    position += 1;
+                    closed = true;
+                    break;
+                }
+                _ => {}
+            }
+            position += 1;
+        }
+        if !closed {
+            return true;
+        }
+        tags.push(source[start..position].to_owned());
+    }
+
+    let mut namespace_scopes = Vec::<std::collections::HashSet<String>>::new();
+    for tag in &tags {
+        let Some((name, attributes)) = xml_tag_parts(tag) else {
+            continue;
+        };
+        if name.starts_with('/') {
+            namespace_scopes.pop();
+            continue;
+        }
+        if name.starts_with('!') || name.starts_with('?') {
+            continue;
+        }
+        let mut xinclude_prefixes = namespace_scopes.last().cloned().unwrap_or_default();
+        for (attribute, value) in xml_tag_attributes(attributes) {
+            let prefix = if attribute == "xmlns" {
+                Some("")
+            } else {
+                attribute.strip_prefix("xmlns:")
+            };
+            if let Some(prefix) = prefix {
+                if decode_xml_attribute_references(value) == XINCLUDE_NAMESPACE {
+                    xinclude_prefixes.insert(prefix.to_owned());
+                } else {
+                    xinclude_prefixes.remove(prefix);
+                }
+            }
+        }
+        let (prefix, local) = name.split_once(':').unwrap_or(("", name));
+        if local == "include" && xinclude_prefixes.contains(prefix) {
+            return true;
+        }
+        if !tag.trim_end().ends_with("/>") {
+            namespace_scopes.push(xinclude_prefixes);
+        }
+    }
+    false
+}
+
+fn decode_xml_attribute_references(value: &str) -> String {
+    let mut output = String::with_capacity(value.len());
+    let mut position = 0;
+    while position < value.len() {
+        let rest = &value[position..];
+        if let Some(after_ampersand) = rest.strip_prefix('&')
+            && let Some(end) = after_ampersand.find(';')
+        {
+            let reference = &after_ampersand[..end];
+            if let Some(character) = xml_character_reference(reference) {
+                output.push(character);
+                position += end + 2;
+                continue;
+            }
+        }
+        let character = rest.chars().next().expect("XML attribute remains");
+        output.push(character);
+        position += character.len_utf8();
+    }
+    output
+}
+
+fn xml_tag_parts(tag: &str) -> Option<(&str, &str)> {
+    let tag = tag.strip_prefix('<')?.strip_suffix('>')?.trim();
+    let end = tag.find(char::is_whitespace).unwrap_or(tag.len());
+    Some((tag[..end].trim_end_matches('/'), tag[end..].trim()))
+}
+
+fn xml_tag_attributes(mut attributes: &str) -> impl Iterator<Item = (&str, &str)> {
+    std::iter::from_fn(move || {
+        loop {
+            attributes = attributes.trim_start();
+            if attributes.is_empty() || attributes.starts_with('/') {
+                return None;
+            }
+            let name_end = attributes
+                .find(|character: char| character.is_whitespace() || matches!(character, '=' | '/'))
+                .unwrap_or(attributes.len());
+            if name_end == 0 {
+                attributes = &attributes[1..];
+                continue;
+            }
+            let name = &attributes[..name_end];
+            attributes = attributes[name_end..].trim_start();
+            let Some(rest) = attributes.strip_prefix('=') else {
+                continue;
+            };
+            attributes = rest.trim_start();
+            let Some(quote) = attributes
+                .chars()
+                .next()
+                .filter(|quote| matches!(quote, '\'' | '"'))
+            else {
+                continue;
+            };
+            attributes = &attributes[quote.len_utf8()..];
+            let Some(value_end) = attributes.find(quote) else {
+                attributes = "";
+                return None;
+            };
+            let value = &attributes[..value_end];
+            attributes = &attributes[value_end + quote.len_utf8()..];
+            return Some((name, value));
+        }
+    })
+}
+
 fn find_xml_terminator(source: &[u8], marker: &[u8]) -> Option<usize> {
     memchr::memmem::find(source, marker).map(|at| at + marker.len())
 }
@@ -3357,12 +3560,27 @@ fn xml_character_reference(value: &str) -> Option<char> {
 }
 
 pub fn decode(input: &str) -> String {
-    let once = percent_decode(input.replace('+', " ").as_bytes())
-        .decode_utf8_lossy()
-        .into_owned();
-    percent_decode(once.replace('+', " ").as_bytes())
+    let once = decode_percent_layer(input);
+    decode_percent_layer(&once)
+}
+
+fn decode_percent_layer(input: &str) -> String {
+    percent_decode(input.replace('+', " ").as_bytes())
         .decode_utf8_lossy()
         .into_owned()
+}
+
+fn decode_request_url_layers(input: &str) -> String {
+    decode_percent_layer(&decode(input))
+}
+
+fn push_decoded_request_input(inputs: &mut Vec<(Target, String)>, target: Target, input: &str) {
+    let decoded = decode(input);
+    let deeper = decode_percent_layer(&decoded);
+    inputs.push((target, decoded.clone()));
+    if deeper != decoded {
+        inputs.push((target, deeper));
+    }
 }
 
 fn base64_targets(input: &str, align_partial_prefix: bool) -> Vec<String> {
@@ -3588,7 +3806,7 @@ fn ssrf_url_targets(input: &str) -> Vec<String> {
     const MAX_URL_BYTES: usize = 4096;
     const MAX_URLS: usize = 256;
     const PRIVATE_TARGET: &str = "http://10.0.0.1/";
-    const URL_PREFIXES: [&[u8]; 12] = [
+    const URL_PREFIXES: [&[u8]; 13] = [
         b"http://",
         b"https://",
         b"ws://",
@@ -3601,6 +3819,7 @@ fn ssrf_url_targets(input: &str) -> Vec<String> {
         b"ldap://",
         b"ldaps://",
         b"smb://",
+        b"//",
     ];
 
     let bytes = input.as_bytes();
@@ -3619,9 +3838,54 @@ fn ssrf_url_targets(input: &str) -> Vec<String> {
         }) else {
             break;
         };
+        let authority_start = start + prefix.len();
+        let authority_end = input[authority_start..]
+            .char_indices()
+            .find(|(_, ch)| ch.is_ascii_whitespace() || matches!(ch, '/' | '?' | '#' | '\\'))
+            .map_or(input.len(), |(relative, _)| authority_start + relative);
+        let host_start = input[authority_start..authority_end]
+            .rfind('@')
+            .map_or(authority_start, |relative| authority_start + relative + 1);
+        let mut in_authority = true;
+        let mut in_brackets = false;
         let end = input[start..]
             .char_indices()
-            .find(|(_, ch)| {
+            .find(|(relative, ch)| {
+                let absolute = start + *relative;
+                if absolute < authority_start {
+                    return false;
+                }
+                if in_authority {
+                    if *ch == '[' && !in_brackets {
+                        if absolute < host_start {
+                            return false;
+                        }
+                        if absolute == host_start {
+                            in_brackets = true;
+                            return false;
+                        }
+                    }
+                    if in_brackets {
+                        if *ch == ']' {
+                            in_brackets = false;
+                            return false;
+                        }
+                        if matches!(*ch, '/' | '?' | '#' | '\\') || ch.is_ascii_whitespace() {
+                            in_brackets = false;
+                            in_authority = false;
+                        } else {
+                            return false;
+                        }
+                    }
+                    if *ch == ']' {
+                        if absolute < host_start {
+                            return false;
+                        }
+                    }
+                    if matches!(*ch, '/' | '?' | '#' | '\\') {
+                        in_authority = false;
+                    }
+                }
                 ch.is_ascii_whitespace()
                     || matches!(
                         ch,
@@ -3647,7 +3911,12 @@ fn ssrf_url_targets(input: &str) -> Vec<String> {
             targets.push(PRIVATE_TARGET.to_owned());
             break;
         }
-        if let Ok(mut url) = url::Url::parse(candidate)
+        let parsed = if candidate.starts_with("//") {
+            url::Url::parse(&format!("http:{candidate}"))
+        } else {
+            url::Url::parse(candidate)
+        };
+        if let Ok(mut url) = parsed
             && url.host().is_some()
         {
             let web_scheme = matches!(url.scheme(), "http" | "https");
@@ -3790,6 +4059,240 @@ impl<'de> de::Visitor<'de> for JsonArrayVisitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn default_rule_set() -> RuleSet {
+        let files = vec![
+            (
+                PathBuf::from("request.yaml"),
+                include_bytes!("../rules/request.yaml").to_vec(),
+            ),
+            (
+                PathBuf::from("response.yaml"),
+                include_bytes!("../rules/response.yaml").to_vec(),
+            ),
+        ];
+        let mut rules = RuleSet::default();
+        rules.extend(&files, &mut HashMap::new(), false).unwrap();
+        rules
+    }
+
+    #[test]
+    fn default_rule_corpus_allows_normal_web_flows_and_blocks_attacks() {
+        let rules = default_rule_set();
+        let categories = HashMap::new();
+        let headers = HeaderMap::new();
+        let benign_requests = [
+            ("GET", "/", "", "", ""),
+            (
+                "GET",
+                "/search",
+                "q=choose+your+plan&sort=updated_at",
+                "",
+                "",
+            ),
+            (
+                "POST",
+                "/api/orders",
+                "",
+                r#"{"product":"pro","note":"Please select a delivery window","quantity":2}"#,
+                "application/json",
+            ),
+            (
+                "POST",
+                "/api/comments",
+                "",
+                r#"{"text":"I compared union plans and chose the annual option."}"#,
+                "application/json",
+            ),
+            (
+                "POST",
+                "/api/comments",
+                "",
+                r#"{"text":"The extractvalue and updatexml functions process XML data."}"#,
+                "application/json",
+            ),
+            (
+                "POST",
+                "/api/comments",
+                "",
+                r#"{"text":"Command documentation lists bash, -c, and powershell flags."}"#,
+                "application/json",
+            ),
+            (
+                "POST",
+                "/api/comments",
+                "",
+                r#"{"text":"Pickle GLOBAL opcodes can refer to Python modules and functions."}"#,
+                "application/json",
+            ),
+            (
+                "POST",
+                "/api/comments",
+                "",
+                r#"{"text":"LDAP filter examples use (uid=*), and HTTP/1.1 is a protocol version."}"#,
+                "application/json",
+            ),
+            (
+                "POST",
+                "/api/comments",
+                "",
+                r#"{"text":"Node.js JSON serialization handles ordinary nested objects."}"#,
+                "application/json",
+            ),
+            (
+                "POST",
+                "/api/comments",
+                "",
+                r#"{"text":"The template displays {{customerName}}; the arithmetic result is 7 * 7."}"#,
+                "application/json",
+            ),
+            ("GET", "/search", "q=foo%20%27bar%27", "", ""),
+            ("GET", "/assets/app.js", "v=2026.11.30", "", ""),
+        ];
+        for (method, path, query, body, media) in benign_requests {
+            let method = Method::from_bytes(method.as_bytes()).unwrap();
+            let scope = Scope::new(&categories, &[], &method, path);
+            let uri = format!("{path}?{query}").parse().unwrap();
+            let matched = rules.request_sample(&uri, &headers, body.as_bytes(), media, &scope);
+            assert!(
+                matched.is_none(),
+                "benign {method} {uri} matched {:?}",
+                matched.map(|rule| &rule.name)
+            );
+        }
+
+        let attacks = [
+            (
+                "/search",
+                Some("q=1%20%3D%201%20OR%201"),
+                "",
+                "",
+                "sqli-union-select",
+            ),
+            (
+                "/search",
+                Some("q=1%27%20UNION%20SELECT%20password%20FROM%20users"),
+                "",
+                "",
+                "sqli-union-select",
+            ),
+            (
+                "/api/search",
+                None,
+                r#"{"filter":"extractvalue(1,concat(0x7e,version()))"}"#,
+                "application/json",
+                "sqli-error-based-xml",
+            ),
+            (
+                "/api/tools",
+                None,
+                r#"{"cmd":"powershell -EncodedCommand YwBhAGwAYwA="}"#,
+                "application/json",
+                "cmdi-shell-interpreter",
+            ),
+            (
+                "/api/import",
+                None,
+                r#"{"payload":"cos\nsystem\n(S'id'\ntR."}"#,
+                "application/json",
+                "deserialization-python-pickle",
+            ),
+            (
+                "/api/directory/search",
+                None,
+                r#"{"filter":"*)(|(uid=*))"}"#,
+                "application/json",
+                "ldap-filter-injection",
+            ),
+            (
+                "/api/proxy",
+                None,
+                r#"{"payload":"GET /admin HTTP/1.1\r\nHost: internal\r\n\r\n"}"#,
+                "application/json",
+                "http-request-smuggling",
+            ),
+            (
+                "/api/import",
+                None,
+                r#"{"payload":"_$$ND_FUNC$$_"}"#,
+                "application/json",
+                "deserialization-nodejs-function",
+            ),
+            (
+                "/api/import",
+                None,
+                r#"{"payload":"XyQkTkRfRlVOQyQkXw=="}"#,
+                "application/json",
+                "deserialization-nodejs-function",
+            ),
+            (
+                "/api/render",
+                None,
+                r#"{"template":"{{7*7}}"}"#,
+                "application/json",
+                "template-injection-expression",
+            ),
+            (
+                "/api/comments",
+                None,
+                r#"{"text":"<img src=x onerror=alert(1)>"}"#,
+                "application/json",
+                "xss-event-handler",
+            ),
+            (
+                "/api/import",
+                None,
+                r#"{"url":"http://127.0.0.1/admin"}"#,
+                "application/json",
+                "ssrf-local-target",
+            ),
+        ];
+        for (path, query, body, media, expected) in attacks {
+            let method = if body.is_empty() {
+                Method::GET
+            } else {
+                Method::POST
+            };
+            let scope = Scope::new(&categories, &[], &method, path);
+            let uri = match query {
+                Some(query) => format!("{path}?{query}").parse().unwrap(),
+                None => path.parse().unwrap(),
+            };
+            let matched = rules.request_sample(&uri, &headers, body.as_bytes(), media, &scope);
+            assert_eq!(matched.map(|rule| rule.name.as_str()), Some(expected));
+        }
+
+        let response_scope = Scope::new(&categories, &[], &Method::GET, "/api/orders");
+        assert_eq!(
+            rules
+                .response_body(
+                    500,
+                    b"SQLSTATE[42000]: syntax error at or near SELECT",
+                    &response_scope
+                )
+                .map(|rule| rule.name.as_str()),
+            Some("leak-sql-error")
+        );
+        assert_eq!(
+            rules
+                .response_body(
+                    200,
+                    b"AWS_SECRET_ACCESS_KEY=example-secret-value",
+                    &response_scope
+                )
+                .map(|rule| rule.name.as_str()),
+            Some("leak-dotenv")
+        );
+        assert!(
+            rules
+                .response_body(
+                    500,
+                    b"Request failed. Please try again later.",
+                    &response_scope
+                )
+                .is_none()
+        );
+    }
 
     #[test]
     fn exclusions_preserve_unrelated_inputs_and_response_scopes() {

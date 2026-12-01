@@ -37,6 +37,13 @@ pub enum Admin {
 }
 
 impl Admin {
+    pub async fn ready(&self) -> bool {
+        match self {
+            Self::Local(store) => store.ready().await,
+            Self::Module(peer) => peer.ready().await,
+        }
+    }
+
     pub async fn list(&self) -> Option<Vec<Ban>> {
         match self {
             Self::Local(store) => store.list().await.ok(),

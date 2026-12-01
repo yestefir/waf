@@ -53,7 +53,32 @@ pub enum ArchiveError {
     Limit,
 }
 
-pub fn zip_members(data: &[u8]) -> Result<Vec<Bytes>, ArchiveError> {
+pub struct ArchiveMember {
+    pub name: String,
+    pub content: Bytes,
+    pub unsafe_entry: bool,
+}
+
+fn archive_path_escapes_root(name: &str) -> bool {
+    let normalized = name.replace('\\', "/");
+    let bytes = normalized.as_bytes();
+    normalized.starts_with('/')
+        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+        || normalized.split('/').any(|part| {
+            let mut component = part;
+            loop {
+                if component == ".." {
+                    return true;
+                }
+                if !matches!(component.as_bytes().last(), Some(b' ' | b'.')) {
+                    return false;
+                }
+                component = &component[..component.len() - 1];
+            }
+        })
+}
+
+pub fn zip_members(data: &[u8]) -> Result<Vec<ArchiveMember>, ArchiveError> {
     if data.len() > MAX_ARCHIVE_INPUT_BYTES {
         return Err(ArchiveError::Limit);
     }
@@ -79,7 +104,20 @@ pub fn zip_members(data: &[u8]) -> Result<Vec<Bytes>, ArchiveError> {
         entries += zip.len();
         for index in 0..zip.len() {
             let mut file = zip.by_index(index).map_err(|_| ArchiveError::Invalid)?;
+            let name = file.name().map_err(|_| ArchiveError::Invalid)?.into_owned();
+            let name_bytes = name.len();
             if file.is_dir() {
+                if name_bytes > MAX_ARCHIVE_ENTRY_BYTES
+                    || name_bytes > MAX_ARCHIVE_EXPANDED_BYTES.saturating_sub(expanded)
+                {
+                    return Err(ArchiveError::Limit);
+                }
+                expanded += name_bytes;
+                members.push(ArchiveMember {
+                    unsafe_entry: archive_path_escapes_root(&name),
+                    name,
+                    content: Bytes::new(),
+                });
                 continue;
             }
             if file.encrypted() {
@@ -93,8 +131,10 @@ pub fn zip_members(data: &[u8]) -> Result<Vec<Bytes>, ArchiveError> {
             }
             let expected = usize::try_from(file.size()).map_err(|_| ArchiveError::Limit)?;
             let compressed = file.compressed_size();
-            if expected > MAX_ARCHIVE_ENTRY_BYTES
-                || expected > MAX_ARCHIVE_EXPANDED_BYTES.saturating_sub(expanded)
+            if name_bytes > MAX_ARCHIVE_ENTRY_BYTES
+                || expected > MAX_ARCHIVE_ENTRY_BYTES.saturating_sub(name_bytes)
+                || name_bytes.saturating_add(expected)
+                    > MAX_ARCHIVE_EXPANDED_BYTES.saturating_sub(expanded)
                 || (compressed == 0 && expected > 0)
                 || (compressed > 0 && file.size() > compressed.saturating_mul(MAX_ARCHIVE_RATIO))
             {
@@ -107,8 +147,10 @@ pub fn zip_members(data: &[u8]) -> Result<Vec<Bytes>, ArchiveError> {
                 if count == 0 {
                     break;
                 }
-                if count > MAX_ARCHIVE_ENTRY_BYTES.saturating_sub(content.len())
-                    || count > MAX_ARCHIVE_EXPANDED_BYTES.saturating_sub(expanded + content.len())
+                if count > MAX_ARCHIVE_ENTRY_BYTES.saturating_sub(name_bytes + content.len())
+                    || count
+                        > MAX_ARCHIVE_EXPANDED_BYTES
+                            .saturating_sub(expanded + name_bytes + content.len())
                 {
                     return Err(ArchiveError::Limit);
                 }
@@ -117,7 +159,7 @@ pub fn zip_members(data: &[u8]) -> Result<Vec<Bytes>, ArchiveError> {
             if content.len() != expected {
                 return Err(ArchiveError::Invalid);
             }
-            expanded += content.len();
+            expanded += name_bytes + content.len();
             let member = Bytes::from(content);
             let nested = zip_candidate(&member);
             if nested {
@@ -126,7 +168,11 @@ pub fn zip_members(data: &[u8]) -> Result<Vec<Bytes>, ArchiveError> {
                 }
                 pending.push((member.clone(), depth + 1));
             }
-            members.push(member);
+            members.push(ArchiveMember {
+                unsafe_entry: archive_path_escapes_root(&name) || file.is_symlink(),
+                name,
+                content: member,
+            });
         }
     }
     Ok(members)
@@ -250,7 +296,7 @@ pub async fn inspect_stream_async_with_length_and_sample_limit<
     let mut reader = body.into_data_stream();
     let mut scanner = boundary.map_or_else(
         || Scanner::Text(Window::streaming(sample_limit)),
-        |boundary| Scanner::Multipart(Multipart::new(boundary)),
+        |boundary| Scanner::Multipart(Box::new(Multipart::new(boundary))),
     );
     let mut received = 0;
     while let Some(item) = reader.next().await {
@@ -348,7 +394,7 @@ pub fn sniff_multipart_boundary(body: &[u8]) -> Option<String> {
 
 enum Scanner {
     Text(Window),
-    Multipart(Multipart),
+    Multipart(Box<Multipart>),
 }
 
 impl Scanner {
@@ -518,7 +564,8 @@ impl TextPart {
     ) -> Result<(), Failure<E>> {
         if let Some((structured, media)) = self.structured.take() {
             if media == "application/xml"
-                && crate::rules::xml_contains_unsupported_entities(&structured)
+                && (crate::rules::xml_contains_unsupported_entities(&structured)
+                    || crate::rules::xml_contains_xinclude(&structured))
             {
                 return Err(Failure::UnsafeXml);
             }

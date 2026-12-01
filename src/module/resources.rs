@@ -106,18 +106,16 @@ fn sample() -> Sample {
     use std::{process::Command, sync::LazyLock};
 
     static CLOCK_TICKS: LazyLock<f64> = LazyLock::new(|| {
-        {
-            let output = Command::new("getconf").arg("CLK_TCK").output().ok()?;
-            if !output.status.success() {
-                return None;
-            }
-            std::str::from_utf8(&output.stdout)
-                .ok()?
-                .trim()
-                .parse::<f64>()
-                .ok()
+        let Ok(output) = Command::new("getconf").arg("CLK_TCK").output() else {
+            return 0.0;
+        };
+        if !output.status.success() {
+            return 0.0;
         }
-        .unwrap_or_default()
+        std::str::from_utf8(&output.stdout)
+            .ok()
+            .and_then(|value| value.trim().parse::<f64>().ok())
+            .unwrap_or_default()
     });
     static PAGE_SIZE: LazyLock<libc::c_long> =
         LazyLock::new(|| unsafe { libc::sysconf(libc::_SC_PAGESIZE) });

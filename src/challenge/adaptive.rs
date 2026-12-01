@@ -295,13 +295,38 @@ impl Controller {
         let Some(monitor) = self.monitor(site) else {
             return;
         };
-        self.observe_on(&monitor, (!ip.is_empty()).then(|| ip.to_owned()), kind);
+        self.observe_on(
+            &monitor,
+            (!ip.is_empty()).then(|| ip.to_owned()),
+            kind,
+            true,
+        );
     }
 
-    fn observe_on(&self, monitor: &Monitor, ip: Option<String>, kind: Observation) {
+    pub fn observe_shared_raw(&self, site: &str, ip: &str, kind: Observation) {
+        let Some(monitor) = self.monitor(site) else {
+            return;
+        };
+        self.observe_on(
+            &monitor,
+            (!ip.is_empty()).then(|| ip.to_owned()),
+            kind,
+            false,
+        );
+    }
+
+    fn observe_on(
+        &self,
+        monitor: &Monitor,
+        ip: Option<String>,
+        kind: Observation,
+        update_monitor: bool,
+    ) {
         let monitor_now = now_ns();
         let blocked = matches!(kind, Observation::Blocked);
-        monitor.record(monitor_now, blocked, ip.as_deref(), &self.config);
+        if update_monitor {
+            monitor.record(monitor_now, blocked, ip.as_deref(), &self.config);
+        }
         if matches!(kind, Observation::Challenged) {
             return;
         }
@@ -382,6 +407,36 @@ impl Controller {
             return Decision::fixed(always, base);
         };
         monitor.evaluate(now, &self.config);
+        self.decision_for(&monitor.state.lock().expect("adaptive site"), always, base)
+    }
+
+    pub fn decide_shared(
+        &self,
+        site: &str,
+        always: bool,
+        base: u32,
+        total: u64,
+        blocked: u64,
+        offenders: usize,
+        rps: f64,
+        baseline: f64,
+        gear: usize,
+        attack_start_seconds: i64,
+        escalations: u64,
+    ) -> Decision {
+        let Some(monitor) = self.monitor(site) else {
+            return Decision::fixed(always, base);
+        };
+        monitor.sync_shared(
+            total,
+            blocked,
+            offenders,
+            rps,
+            baseline,
+            gear,
+            attack_start_seconds.saturating_mul(NS_PER_SECOND),
+            escalations,
+        );
         self.decision_for(&monitor.state.lock().expect("adaptive site"), always, base)
     }
 
@@ -603,6 +658,53 @@ impl Monitor {
         self.evaluate_at(now, Instant::now(), config);
     }
 
+    fn claim_shared_evaluation(&self, now: i64, interval: i64) -> bool {
+        let due = self.next_eval.load(Ordering::SeqCst);
+        due <= now
+            && self
+                .next_eval
+                .compare_exchange(
+                    due,
+                    now.wrapping_add(interval),
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                )
+                .is_ok()
+    }
+
+    fn retry_shared_evaluation(&self, now: i64) {
+        self.next_eval.fetch_min(now, Ordering::SeqCst);
+    }
+
+    fn sync_shared(
+        &self,
+        total: u64,
+        blocked: u64,
+        offenders: usize,
+        rps: f64,
+        baseline: f64,
+        gear: usize,
+        attack_start: i64,
+        escalations: u64,
+    ) {
+        let mut state = self.state.lock().expect("adaptive site");
+        state.window = Window {
+            total,
+            blocked,
+            offenders,
+            rps,
+        };
+        state.baseline = baseline;
+        state.gear = gear.min(3);
+        state.attack_start = attack_start;
+        state.escalations = escalations;
+        state.reason = if state.gear == 0 {
+            String::new()
+        } else {
+            "shared_adaptive_signal".into()
+        };
+    }
+
     fn evaluate_at(&self, now: i64, monotonic: Instant, config: &Config) {
         if now < self.next_eval.load(Ordering::SeqCst) {
             return;
@@ -648,6 +750,17 @@ impl MonitorState {
             .as_secs_f64()
             .max(1.0);
         window.rps = window.total as f64 / elapsed;
+        self.evaluate_window(now, monotonic, started, window, config);
+    }
+
+    fn evaluate_window(
+        &mut self,
+        now: i64,
+        monotonic: Instant,
+        started: Instant,
+        window: Window,
+        config: &Config,
+    ) {
         let ratio = window.blocked as f64 / window.total.max(1) as f64;
         let mut raw = 0;
         let mut reason = String::new();

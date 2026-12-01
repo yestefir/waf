@@ -74,6 +74,8 @@ pub struct Config {
     pub tls: Tls,
     #[serde(default)]
     pub data_api: DataApi,
+    #[serde(default)]
+    pub metrics_listen: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -250,6 +252,10 @@ pub struct Site {
     pub ws_routes: Vec<WsRoute>,
     #[serde(default)]
     pub hosts: Vec<String>,
+    #[serde(default = "default_allowed_methods")]
+    pub allowed_methods: Vec<String>,
+    #[serde(default)]
+    pub nextjs_image_hosts: Vec<String>,
     #[serde(default)]
     pub allowed_paths: AllowedPaths,
     #[serde(default)]
@@ -266,6 +272,13 @@ pub struct Site {
     #[serde(default)]
     pub challenge: bool,
     pub identity: Option<bool>,
+}
+
+fn default_allowed_methods() -> Vec<String> {
+    ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
 }
 
 fn default_rule_reload_interval() -> u64 {
@@ -482,6 +495,9 @@ impl Config {
         Ok(cfg)
     }
     pub(crate) fn validate(&mut self, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+        if let Some(address) = &self.metrics_listen {
+            validate_metrics_listen(address)?;
+        }
         self.trusted_domains.append(&mut self.paths.trusted_domains);
         self.postgres.url = self.postgres.url.trim().to_owned();
         self.identity_callback = crate::admin::callback_options(self)?;
@@ -523,6 +539,19 @@ impl Config {
         for site in &mut self.sites {
             if site.name.is_empty() || !names.insert(site.name.clone()) || site.listen.is_empty() {
                 return Err("unique site names and listen addresses required".into());
+            }
+            let mut allowed_methods = std::collections::HashSet::new();
+            for method in &site.allowed_methods {
+                if http::Method::from_bytes(method.as_bytes()).is_err()
+                    || matches!(method.as_str(), "CONNECT" | "TRACE" | "TRACK")
+                    || !allowed_methods.insert(method)
+                {
+                    return Err(format!(
+                        "site {}: invalid, reserved or duplicate allowed method {method:?}",
+                        site.name
+                    )
+                    .into());
+                }
             }
             let listen_address = if site.listen.starts_with(':') {
                 format!("0.0.0.0{}", site.listen)
@@ -583,6 +612,27 @@ impl Config {
             }
             for host in &mut site.hosts {
                 *host = normalize_host(host);
+            }
+            let mut image_hosts = std::collections::HashSet::new();
+            for host in &mut site.nextjs_image_hosts {
+                let parsed = url::Host::parse(host.trim()).map_err(|_| {
+                    format!(
+                        "site {}: invalid nextjs_image_hosts entry {host:?}",
+                        site.name
+                    )
+                })?;
+                *host = match parsed {
+                    url::Host::Domain(domain) => domain.trim_end_matches('.').to_ascii_lowercase(),
+                    url::Host::Ipv4(address) => address.to_string(),
+                    url::Host::Ipv6(address) => address.to_string(),
+                };
+                if host.is_empty() || !image_hosts.insert(host.clone()) {
+                    return Err(format!(
+                        "site {}: duplicate or empty nextjs_image_hosts entry {host:?}",
+                        site.name
+                    )
+                    .into());
+                }
             }
             let hosts = listens.entry(site.listen.clone()).or_default();
             if site.hosts.is_empty() {
@@ -718,6 +768,37 @@ impl Config {
             self.tls.key_file = config_dir.join(&self.tls.key_file);
         }
         Ok(())
+    }
+}
+
+fn validate_metrics_listen(address: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let (host, port) = if let Some(value) = address.strip_prefix('[') {
+        let (host, suffix) = value
+            .split_once(']')
+            .ok_or("metrics_listen: invalid address")?;
+        let port = suffix
+            .strip_prefix(':')
+            .ok_or("metrics_listen: invalid address")?;
+        (host, port)
+    } else {
+        let (host, port) = address
+            .rsplit_once(':')
+            .ok_or("metrics_listen: invalid address")?;
+        if host.contains(':') {
+            return Err("metrics_listen: IPv6 addresses must be bracketed".into());
+        }
+        (host, port)
+    };
+    port.parse::<u16>()
+        .map_err(|_| "metrics_listen: invalid port")?;
+    if host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
+    {
+        Ok(())
+    } else {
+        Err("metrics_listen must be a loopback address".into())
     }
 }
 

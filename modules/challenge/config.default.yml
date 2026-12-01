@@ -5,5 +5,6 @@ ttl_seconds: 86400
 adaptive: false
 trust_seconds: 1800
 max_replay_entries: 100000
+allow_local_replay_storage: false
 always_challenge: true
 sites: {}

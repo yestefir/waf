@@ -73,7 +73,11 @@ pub fn inspect(
     })
 }
 
-pub async fn image_target_dns_denied(query: &str, timeout: Duration) -> bool {
+pub async fn image_target_dns_denied(
+    query: &str,
+    allowed_hosts: &[String],
+    timeout: Duration,
+) -> bool {
     if image_target_denied(query) {
         return true;
     }
@@ -86,9 +90,26 @@ pub async fn image_target_dns_denied(query: &str, timeout: Duration) -> bool {
         return false;
     }
     let Ok(target) = Url::parse(&raw) else {
-        return false;
+        return true;
     };
-    let Some(Host::Domain(host)) = target.host() else {
+    let Some(host) = target.host() else {
+        return true;
+    };
+    if !matches!(target.scheme(), "http" | "https")
+        || !target.username().is_empty()
+        || target.password().is_some()
+        || target
+            .port()
+            .is_some_and(|port| port != if target.scheme() == "https" { 443 } else { 80 })
+        || !allowed_hosts.iter().any(|allowed| match host {
+            Host::Domain(value) => value.eq_ignore_ascii_case(allowed.trim_end_matches('.')),
+            Host::Ipv4(value) => value.to_string() == *allowed,
+            Host::Ipv6(value) => value.to_string() == allowed.trim_matches(['[', ']']),
+        })
+    {
+        return true;
+    }
+    let Host::Domain(host) = host else {
         return false;
     };
     let Some(port) = target.port_or_known_default() else {
@@ -132,7 +153,7 @@ fn image_target_denied(query: &str) -> bool {
         return false;
     }
     let Ok(target) = Url::parse(&raw) else {
-        return false;
+        return true;
     };
     let Some((scheme, _)) = raw.split_once(':') else {
         return true;

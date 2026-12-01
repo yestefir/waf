@@ -2,7 +2,11 @@ use std::{
     error::Error,
     ffi::OsString,
     net::IpAddr,
-    sync::{Arc, atomic::Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
 use serde::{
@@ -12,7 +16,7 @@ use serde::{
 use serde_json::{Value, json, value::RawValue};
 use tokio::sync::{Mutex, RwLock};
 use tonic::Status;
-use waf::module::{self, Hooks, Manifest};
+use waf::module::{self, CallContext, Client, Hooks, Manifest};
 
 use super::{Config, Controller, LABELS, Observation, now_ns, persistence::History};
 
@@ -118,7 +122,21 @@ impl ModuleConfig {
 struct Service {
     controller: Arc<Controller>,
     history: Option<Arc<History>>,
+    redis: Option<Client>,
+    shared_failed: AtomicBool,
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+#[derive(Deserialize)]
+struct SharedEvaluation {
+    total: u64,
+    blocked: u64,
+    offenders: usize,
+    rps: f64,
+    baseline: f64,
+    gear: usize,
+    attack_start: i64,
+    escalations: u64,
 }
 
 #[derive(Default)]
@@ -215,20 +233,56 @@ impl Service {
         })
     }
 
-    fn decide(&self, request: Request) -> Result<Gear, Status> {
+    async fn decide(&self, request: Request, context: &CallContext) -> Result<Gear, Status> {
         if request.site.is_empty() {
             return Err(Status::unknown("site is required"));
         }
         let ip = request.ip()?;
         let monitor = self.monitor(&request.site)?;
-        let (gear, decision) = {
+        let decision = if let Some(redis) = &self.redis {
+            if monitor.claim_shared_evaluation(now_ns(), self.controller.config.eval_interval_ns())
+            {
+                let evaluation = match self.shared_evaluation(redis, &request.site, context).await {
+                    Ok(evaluation) => {
+                        self.shared_failed.store(false, Ordering::Release);
+                        evaluation
+                    }
+                    Err(error) => {
+                        self.shared_failed.store(true, Ordering::Release);
+                        monitor.retry_shared_evaluation(now_ns());
+                        return Err(error);
+                    }
+                };
+                self.controller.decide_shared(
+                    &request.site,
+                    request.always_challenge,
+                    0,
+                    evaluation.total,
+                    evaluation.blocked,
+                    evaluation.offenders,
+                    evaluation.rps,
+                    evaluation.baseline,
+                    evaluation.gear,
+                    evaluation.attack_start,
+                    evaluation.escalations,
+                )
+            } else {
+                if self.shared_failed.load(Ordering::Acquire) {
+                    return Err(Status::unavailable("shared adaptive state unavailable"));
+                }
+                self.controller.decision_for(
+                    &monitor.state.lock().expect("adaptive site"),
+                    request.always_challenge,
+                    0,
+                )
+            }
+        } else {
             monitor.evaluate(now_ns(), &self.controller.config);
             let monitor = monitor.state.lock().expect("adaptive site");
-            let decision = self
-                .controller
-                .decision_for(&monitor, request.always_challenge, 0);
-            (monitor.gear, decision)
+            self.controller
+                .decision_for(&monitor, request.always_challenge, 0)
         };
+        let gear = monitor.state.lock().expect("adaptive site").gear;
         let known = ip.is_some() && self.controller.known_key(&request.client_ip, &decision);
         let exempt = decision.may_exempt && known;
         let reason = match (decision.required, exempt, gear) {
@@ -247,10 +301,36 @@ impl Service {
         })
     }
 
-    fn observe(&self, site: String, client_ip: String, kind: Observation) -> Result<(), Status> {
+    async fn observe(
+        &self,
+        site: String,
+        client_ip: String,
+        kind: Observation,
+        context: Option<&CallContext>,
+    ) -> Result<(), Status> {
         let monitor = self.monitor(&site)?;
         let ip = (!client_ip.is_empty()).then_some(client_ip.clone());
-        self.controller.observe_on(&monitor, ip, kind);
+        if self.redis.is_some() {
+            self.controller.observe_shared_raw(&site, &client_ip, kind);
+        } else {
+            self.controller.observe_on(&monitor, ip, kind, true);
+        }
+        if let Some(redis) = &self.redis {
+            if let Err(error) = self
+                .record_shared(
+                    redis,
+                    &site,
+                    &client_ip,
+                    Some(matches!(kind, Observation::Blocked)),
+                    context,
+                )
+                .await
+            {
+                self.shared_failed.store(true, Ordering::Release);
+                monitor.retry_shared_evaluation(now_ns());
+                return Err(error);
+            }
+        }
         if matches!(kind, Observation::Blocked)
             && !client_ip.is_empty()
             && let Some(history) = &self.history
@@ -260,12 +340,88 @@ impl Service {
         Ok(())
     }
 
-    fn dispatch(&self, method: &str, raw: Option<&RawValue>) -> Result<Value, Status> {
+    async fn record_shared(
+        &self,
+        redis: &Client,
+        site: &str,
+        client_ip: &str,
+        blocked: Option<bool>,
+        context: Option<&CallContext>,
+    ) -> Result<(), Status> {
+        let epoch = now_ns().div_euclid(super::BUCKET_NS);
+        let window_buckets = self.controller.config.window_ns() / super::BUCKET_NS + 1;
+        let payload = json!({
+            "key": format!("site:{}:{site}", site.len()),
+            "epoch": epoch,
+            "window_buckets": window_buckets,
+            "blocked": blocked.unwrap_or_default(),
+            "client_ip": if blocked == Some(true) { client_ip } else { "" },
+        });
+        match context {
+            Some(context) => {
+                redis
+                    .call_with_context_timeout::<_, Value>(
+                        context,
+                        "redis.adaptive.observe",
+                        payload,
+                        Duration::from_millis(500),
+                    )
+                    .await
+            }
+            None => {
+                redis
+                    .call_with_timeout::<_, Value>(
+                        "redis.adaptive.observe",
+                        payload,
+                        Duration::from_millis(500),
+                    )
+                    .await
+            }
+        }
+        .map(|_| ())
+    }
+
+    async fn shared_evaluation(
+        &self,
+        redis: &Client,
+        site: &str,
+        context: &CallContext,
+    ) -> Result<SharedEvaluation, Status> {
+        let config = &self.controller.config;
+        let window_buckets = config.window_ns() / super::BUCKET_NS + 1;
+        redis
+            .call_with_context_timeout(
+                context,
+                "redis.adaptive.evaluate",
+                json!({
+                    "key": format!("site:{}:{site}", site.len()),
+                    "epoch": now_ns().div_euclid(super::BUCKET_NS),
+                    "window_buckets": window_buckets,
+                    "cooldown_seconds": config.cooldown_seconds,
+                    "blocked_thresholds": config.blocked_thresholds,
+                    "offender_thresholds": config.offender_thresholds,
+                    "blocked_ratio": config.blocked_ratio,
+                    "rps_multipliers": config.rps_multipliers,
+                    "min_baseline_rps": config.min_baseline_rps,
+                }),
+                Duration::from_millis(500),
+            )
+            .await
+    }
+
+    async fn dispatch(
+        &self,
+        method: &str,
+        raw: Option<&RawValue>,
+        context: Option<&CallContext>,
+    ) -> Result<Value, Status> {
         match method {
             "challenge.gear" => {
                 let raw = raw.ok_or_else(|| Status::unknown("unexpected end of JSON input"))?;
                 let request = input::<Option<Request>>(raw)?.unwrap_or_default();
-                serde_json::to_value(self.decide(request)?)
+                let context =
+                    context.ok_or_else(|| Status::unknown("request context is missing"))?;
+                serde_json::to_value(self.decide(request, context).await?)
                     .map_err(|_| Status::internal("invalid gear response"))
             }
             "challenge.observe" => {
@@ -285,7 +441,8 @@ impl Service {
                         )));
                     }
                 };
-                self.observe(request.site, request.client_ip, kind)?;
+                self.observe(request.site, request.client_ip, kind, context)
+                    .await?;
                 Ok(json!({"recorded": true}))
             }
             "challenge.status" => {
@@ -309,6 +466,7 @@ impl Service {
                 }
                 let fields = status.as_object_mut().expect("adaptive status");
                 fields.remove("enabled");
+                fields.insert("shared_window_enabled".into(), json!(self.redis.is_some()));
                 if let Some(sites) = fields.get_mut("sites").and_then(Value::as_array_mut) {
                     for site in sites {
                         let fields = site.as_object_mut().expect("adaptive site status");
@@ -366,11 +524,12 @@ fn go_quote(value: &str) -> String {
 }
 
 pub(crate) async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
-    let mut manifest = Manifest::new("challenge-agear", "1.1.0");
-    manifest.description = "Adaptive challenge gear and visitor reputation (prototype)".into();
+    let mut manifest = Manifest::new("challenge-agear", "1.2.0");
+    manifest.description = "Adaptive challenge gear and shared visitor reputation".into();
     manifest.capabilities = METHODS.map(str::to_owned).into();
     manifest.subscriptions = vec!["request.blocked".into()];
     manifest.optional.insert("postgres".into(), "^1.0.0".into());
+    manifest.optional.insert("redis".into(), "^1.1.0".into());
     manifest.requirements = Some(json!({
         "module": "challenge-agear", "name": "Challenge Adaptive Gear", "provides": manifest.capabilities,
         "description": "Adaptive challenge difficulty gears (0-3) and visitor reputation tracking",
@@ -383,7 +542,11 @@ pub(crate) async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<
                 "active_when_missing": true, "fallback_behavior": "memory_only_history",
                 "capabilities_used": ["postgres.visitors.load-page", "postgres.visitors.changes-page",
                     "postgres.visitors.save", "postgres.visitors.purge"],
-                "description": "Optional shared visitor history. Without it known-visitor history lives in memory and is lost on restart; with it the history survives restarts and is shared by every instance."}
+                "description": "Optional shared visitor history. Without it known-visitor history lives in memory and is lost on restart; with it the history survives restarts and is shared by every instance."},
+            {"module": "redis", "required": false, "version": "^1.1.0",
+                "active_when_missing": true, "fallback_behavior": "replica_local_adaptive_window",
+                "capabilities_used": ["redis.adaptive.observe", "redis.adaptive.snapshot", "redis.adaptive.evaluate"],
+                "description": "Optional shared adaptive traffic window. Without Redis each instance evaluates only its local traffic; with Redis, request and blocked totals are aggregated across instances."}
         ],
         "subscribes": manifest.subscriptions, "consumers": ["challenge", "proxy", "rest-api"],
     }));
@@ -413,12 +576,14 @@ pub(crate) async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<
                         .clone()
                         .ok_or_else(|| Status::unknown("challenge-agear is not started"))?;
                     if method == "challenge.status" {
-                        return service.dispatch(method, None);
+                        return service.dispatch(method, None, Some(&context)).await;
                     }
                     if !payload_present {
                         return Err(Status::unknown("unexpected end of JSON input"));
                     }
-                    service.dispatch(method, Some(raw.as_ref()))
+                    service
+                        .dispatch(method, Some(raw.as_ref()), Some(&context))
+                        .await
                 }
             })?;
         }
@@ -432,6 +597,7 @@ pub(crate) async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<
                     let history = host
                         .optional_service("postgres")?
                         .map(|client| Arc::new(History::new(client)));
+                    let redis = host.optional_service("redis")?;
                     let mut controller = Controller::new(config);
                     controller.persistence = history.is_some();
                     let controller = Arc::new(controller);
@@ -449,6 +615,8 @@ pub(crate) async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<
                     *current = Some(Arc::new(Service {
                         controller,
                         history,
+                        redis,
+                        shared_failed: AtomicBool::new(false),
                         task: Mutex::new(task),
                     }));
                     Ok(())
@@ -475,7 +643,9 @@ pub(crate) async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<
                             && let Ok(event) = input::<Request>(&event.data)
                             && !event.site.is_empty()
                         {
-                            service.observe(event.site, event.client_ip, Observation::Blocked)?;
+                            service
+                                .observe(event.site, event.client_ip, Observation::Blocked, None)
+                                .await?;
                         }
                     }
                     Ok(())

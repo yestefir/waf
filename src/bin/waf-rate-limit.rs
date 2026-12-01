@@ -6,12 +6,13 @@ use std::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 use http::{HeaderName, Method};
 use percent_encoding::percent_decode_str;
 use regex::bytes::{Regex, RegexBuilder};
+use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Deserializer, Serialize, de::Visitor};
 use serde_json::{Value, json, value::RawValue};
 use tokio::time::MissedTickBehavior;
@@ -118,10 +119,6 @@ impl Quota {
 
     fn window_seconds(self) -> u64 {
         (self.burst / self.requests_per_second).ceil().max(1.0) as u64
-    }
-
-    fn limit(self) -> i64 {
-        self.burst.ceil() as i64
     }
 }
 
@@ -504,16 +501,16 @@ impl Limiter {
             return Ok(Decision::limited(retry));
         }
         if let Some(redis) = shared {
-            match SharedWindow::exceeded(redis, &key, quota, &context).await {
-                Ok(true) => {
+            match SharedQuota::check(redis, &key, quota, &context).await {
+                Ok(Some(retry_after)) => {
                     self.redis_ready.store(true, Ordering::Relaxed);
                     let mut buckets = self.shard(&key).lock().expect("rate limit shard");
                     if let Some(bucket) = buckets.get_mut(&key) {
                         bucket.last_ban = Some(Instant::now());
                     }
-                    return Ok(Decision::limited(quota.ban_seconds));
+                    return Ok(Decision::limited(retry_after));
                 }
-                Ok(false) => self.redis_ready.store(true, Ordering::Relaxed),
+                Ok(None) => self.redis_ready.store(true, Ordering::Relaxed),
                 Err(error)
                     if matches!(
                         error.code(),
@@ -563,7 +560,7 @@ impl Limiter {
         {
             Ok(status) if status["ready"] == true => {
                 if !self.redis_ready.swap(true, Ordering::Relaxed) {
-                    eprintln!("rate-limit: shared Redis counter restored");
+                    eprintln!("rate-limit: shared Redis quota restored");
                 }
             }
             Ok(_) => {
@@ -629,18 +626,15 @@ impl Limiter {
     }
 }
 
-struct SharedWindow;
+struct SharedQuota;
 
-impl SharedWindow {
-    async fn exceeded(
+impl SharedQuota {
+    async fn check(
         redis: &Client,
         key: &str,
         quota: Quota,
         context: &CallContext,
-    ) -> Result<bool, Status> {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| Status::internal("invalid system clock"))?;
+    ) -> Result<Option<u64>, Status> {
         let seconds = quota.window_seconds();
         let ttl_ms = seconds.saturating_mul(2000);
         if ttl_ms > REDIS_MAX_TTL_MS {
@@ -648,21 +642,40 @@ impl SharedWindow {
                 "shared rate limit window exceeds Redis TTL",
             ));
         }
-        let slot = now.as_secs() / seconds;
-        let reply: Increment = redis
+        let mut operation_id = [0; 16];
+        SystemRandom::new()
+            .fill(&mut operation_id)
+            .map_err(|_| Status::internal("secure random unavailable"))?;
+        let operation_id = operation_id
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let reply: QuotaDecision = redis
             .call_with_context(
                 context,
-                "redis.increment",
-                json!({"key": format!("ratelimit/{key}/{slot}"), "delta": 1, "ttl_ms": ttl_ms}),
+                "redis.quota.take",
+                json!({
+                    "key": key,
+                    "rate": quota.requests_per_second,
+                    "burst": quota.burst,
+                    "ban_seconds": quota.ban_seconds,
+                    "operation_id": operation_id
+                }),
             )
             .await?;
-        Ok(reply.value > quota.limit())
+        if reply.allowed {
+            Ok(None)
+        } else {
+            Ok(Some(reply.retry_after_ms.div_ceil(1000).max(1)))
+        }
     }
 }
 
 #[derive(Deserialize)]
-struct Increment {
-    value: i64,
+struct QuotaDecision {
+    allowed: bool,
+    #[serde(default)]
+    retry_after_ms: u64,
 }
 
 #[derive(Deserialize, Default, Serialize)]
@@ -691,13 +704,13 @@ impl Decision {
 async fn main() -> std::process::ExitCode {
     let mut manifest = Manifest::new("rate-limit", "1.2.0");
     manifest.description =
-        "Per-site/IP token-bucket rate limiter with optional counters shared through Redis".into();
+        "Per-site/IP token-bucket rate limiter with optional shared Redis quotas".into();
     manifest.capabilities = vec!["request.inspect".into(), "rate-limit.status".into()];
     manifest.optional.insert("redis".into(), "^1.0.0".into());
     manifest.requirements = Some(json!({
         "module": "rate-limit",
         "name": "Rate Limiter",
-        "description": "Per-site, per-IP and profile rate limiting with optional shared Redis counters",
+        "description": "Per-site, per-IP and profile rate limiting with optional shared Redis quotas",
         "provides": ["request.inspect"],
         "dependencies": [{
             "module": "redis", "required": false, "version": "^1.0.0", "active_when_missing": true,

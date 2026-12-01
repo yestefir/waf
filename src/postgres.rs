@@ -698,9 +698,12 @@ impl Database {
         Ok((persisted.max(0) as u64).wrapping_add(self.pending_requests.load(Relaxed)))
     }
 
-    pub fn enqueue(&self, event: Arc<Event>) {
+    pub fn enqueue(&self, event: Arc<Event>) -> bool {
         if self.queue.try_send(event).is_err() {
             self.counters.dropped.fetch_add(1, Relaxed);
+            false
+        } else {
+            true
         }
     }
 
@@ -1559,10 +1562,14 @@ impl Database {
                 () = stop.cancelled() => {
                     queue.close();
                     while let Some(event) = queue.recv().await {
-                        batch.push(event);
-                        if batch.len() == BATCH_SIZE {
-                            self.flush(&mut batch, false).await;
+                        if batch.len() == BATCH_SIZE && !self.flush(&mut batch, true).await {
+                            self.counters.dropped.fetch_add(1, Relaxed);
+                            while queue.recv().await.is_some() {
+                                self.counters.dropped.fetch_add(1, Relaxed);
+                            }
+                            break;
                         }
+                        batch.push(event);
                     }
                     self.flush(&mut batch, true).await;
                     while self.visitors.flush(&self.pool, &mut visitors).await {}
@@ -1571,7 +1578,7 @@ impl Database {
                     return;
                 }
                 _ = flush.tick() => {
-                    self.flush(&mut batch, false).await;
+                    let _ = self.flush(&mut batch, false).await;
                     self.visitors.flush(&self.pool, &mut visitors).await;
                 },
                 _ = purge.tick() => {
@@ -1582,11 +1589,11 @@ impl Database {
                     }
                 }
                 _ = health.tick() => self.fill_min_idle().await,
-                event = queue.recv() => {
+                event = queue.recv(), if batch.len() < BATCH_SIZE => {
                     let Some(event) = event else { return };
                     batch.push(event);
                     if batch.len() == BATCH_SIZE {
-                        self.flush(&mut batch, false).await;
+                        let _ = self.flush(&mut batch, false).await;
                     }
                 }
             }
@@ -1615,7 +1622,8 @@ impl Database {
         drop(held);
     }
 
-    async fn flush(&self, batch: &mut Vec<Arc<Event>>, final_flush: bool) {
+    async fn flush(&self, batch: &mut Vec<Arc<Event>>, final_flush: bool) -> bool {
+        let mut events_written = true;
         if !batch.is_empty() {
             let mut last_error = None;
             for attempt in 1..=FLUSH_ATTEMPTS {
@@ -1638,15 +1646,20 @@ impl Database {
                 }
             }
             if let Some(error) = last_error {
-                self.counters.dropped.fetch_add(batch.len() as u64, Relaxed);
                 tracing::warn!(%error, count = batch.len(), attempts = FLUSH_ATTEMPTS, "PostgreSQL event batch failed");
+                events_written = false;
+                if final_flush {
+                    self.counters.dropped.fetch_add(batch.len() as u64, Relaxed);
+                    batch.clear();
+                }
+            } else {
+                batch.clear();
             }
-            batch.clear();
         }
 
         let requests = self.pending_requests.swap(0, Relaxed);
         if requests == 0 {
-            return;
+            return events_written;
         }
         let deadline = time::Instant::now() + FLUSH_TIMEOUT;
         let mut last_error = None;
@@ -1685,6 +1698,7 @@ impl Database {
                 tracing::warn!(%error, requests, "PostgreSQL request counter flush failed; retrying later");
             }
         }
+        events_written
     }
 
     async fn flush_batch(&self, batch: &[Arc<Event>]) -> Result<(), sqlx::Error> {

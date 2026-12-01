@@ -14,12 +14,24 @@ patterns:
     description: Tırnak ve mantıksal karşılaştırma kullanarak SQL koşulunu manipüle etme denemesi.
     targets: [path, query, body]
     pattern: '(?i)[''\"]\s*(?:or|and)\s+[''\"]?[\w@]+[''\"]?\s*(?:=|<|>|like|ilike)\s*[''\"]?[\w@%_]+'
+  - name: sqli-boolean-tautology
+    category: sql_injection
+    severity: high
+    description: Sayısal doğru koşul ekleyerek SQL sorgusunu koşulsuz doğruya çevirme denemesi.
+    targets: [path, query, body]
+    pattern: '(?i)\b(?:or|and)(?:\s|/\*[\s\S]{0,64}?\*/)+\d+(?:\s|/\*[\s\S]{0,64}?\*/)*=(?:\s|/\*[\s\S]{0,64}?\*/)*\d+'
   - name: sqli-time-based
     category: sql_injection
     severity: high
     description: Veritabanı gecikme fonksiyonlarıyla zaman tabanlı SQL enjeksiyonu denemesi.
     targets: [path, query, body]
     pattern: '(?i)\b(sleep|benchmark|pg_sleep)\s*\(|\bwaitfor\s+delay\b'
+  - name: sqli-error-based-xml
+    category: sql_injection
+    severity: high
+    description: XML hata fonksiyonları üzerinden veritabanı çıktısı sızdırma denemesi.
+    targets: [path, query, body]
+    pattern: '(?i)\b(?:extractvalue|updatexml)\s*\([^,]{1,128},\s*concat\s*\('
   - name: sqli-stacked-query
     category: sql_injection
     severity: high
@@ -115,6 +127,18 @@ patterns:
     description: Sunucu şablon motoru ifadeleriyle nesne veya komut erişimi elde etme denemesi.
     targets: [query, body]
     pattern: '(?i)(?:\{\{|\$\{|<%)[\s\S]{0,160}(?:__class__|__mro__|__subclasses__|constructor|freemarker|ognl|jndi:)'
+  - name: template-injection-expression
+    category: template_injection
+    severity: high
+    description: Sunucu şablon sözdiziminde aritmetik ifade değerlendirterek SSTI sınama denemesi.
+    targets: [query, body]
+    pattern: '(?i)(?:\{\{\s*\d+\s*[*+]\s*\d+\s*\}\}|#\{\s*\d+\s*[*+]\s*\d+\s*\}|\$\{\s*\d+\s*[*+]\s*\d+\s*\}|<%=?\s*\d+\s*[*+]\s*\d+\s*%>)'
+  - name: log4shell-nested-jndi
+    category: template_injection
+    severity: high
+    description: İç içe şablon lookup ifadeleriyle JNDI protokolünü gizleme denemesi.
+    targets: [path, query, headers, body]
+    pattern: '(?i)(?:\$\{jndi:\s*(?:ldap|ldaps|rmi|dns|iiop|corba|nis):|\$\{(?:\$\{[^{}]{1,16}\}[a-z0-9]{0,4}){1,8}:\s*(?:ldap|ldaps|rmi|dns|iiop|corba|nis):)'
   - name: prototype-pollution-key
     category: prototype_pollution
     severity: high
@@ -127,6 +151,24 @@ patterns:
     description: Bilinen serileştirme formatı veya gadget zinciriyle nesne yükleme denemesi.
     targets: [query, body]
     pattern: '(?i)rO0AB|aced0005|O:\d+:"(?:php|stdClass)"|java\.lang\.(?:Runtime|ProcessBuilder|ObjectInputStream)'
+  - name: deserialization-python-pickle
+    category: deserialization
+    severity: high
+    description: Python pickle GLOBAL opcode ile komut veya kod çalıştırma denemesi.
+    targets: [query, body]
+    pattern: '(?s)c(?:os|posix)\r?\n(?:system|popen|execl|execv)\r?\n|csubprocess\r?\nPopen\r?\n|c(?:builtins|__builtin__)\r?\n(?:exec|eval)\r?\n'
+  - name: deserialization-nodejs-function
+    category: deserialization
+    severity: high
+    description: Node.js güvenli olmayan nesne çözümleme marker’larıyla kod çalıştırma denemesi.
+    targets: [query, body]
+    pattern: '_\$\$ND_FUNC\$\$_|__js_function'
+  - name: ldap-filter-injection
+    category: ldap_injection
+    severity: high
+    description: LDAP filtresini kapatıp mantıksal filtre ekleme denemesi.
+    targets: [query, body]
+    pattern: '(?i)\)\s*\(\s*[|&]\s*\(\s*[a-z][a-z0-9-]*\s*=\s*(?:\*|[^\s()]{1,64}\))'
 
   - name: traversal-dotdot
     category: path_traversal
@@ -181,6 +223,12 @@ patterns:
     description: Expect stream wrapper ile sistem komutu çalıştırma denemesi.
     targets: [path, query, body]
     pattern: '(?i)\bexpect://'
+  - name: cmdi-shell-interpreter
+    category: command_injection
+    severity: high
+    description: Kabuk yorumlayıcısını doğrudan komut veya kod çalıştırma bayrağıyla çağırma denemesi.
+    targets: [path, query, body]
+    pattern: '(?i)\b(?:sh|bash|dash|zsh|cmd(?:\.exe)?|powershell(?:\.exe)?|pwsh)\s+(?:-c(?:ommand)?|/c|-enc(?:odedcommand)?)\b'
 
   - name: header-crlf-injection
     category: header_injection
@@ -188,13 +236,19 @@ patterns:
     description: CRLF karakterleriyle yanıt başlığı veya cookie enjekte etme denemesi.
     targets: [query, headers, body]
     pattern: '(?i)(?:\r|\n)\s*(set-cookie|location|content-(type|length)|x-[a-z0-9-]+)\s*:'
+  - name: http-request-smuggling
+    category: protocol
+    severity: high
+    description: İstek verisi içine ikinci bir HTTP/1.x istek satırı yerleştirme denemesi.
+    targets: [query, body]
+    pattern: '(?i)\b(?:get|post|put|patch|delete|head|options|connect|trace|copy|move|lock|unlock)\s+\S+\s+http/1\.[01]\b'
 
   - name: ssrf-local-target
     category: ssrf
     severity: high
-    description: SSRF üzerinden localhost veya bulut metadata adreslerini hedefleme denemesi.
+    description: SSRF üzerinden localhost alt alan adları veya bulut metadata adreslerini hedefleme denemesi.
     targets: [path, query, body]
-    pattern: '(?i)https?://(?:[^/?#@]+@)?(?:localhost\.?|127\.0\.0\.1|0\.0\.0\.0|169\.254\.169\.254\.?|metadata\.google\.internal\.?)(?::\d+)?(?:[/\\?]|$)'
+    pattern: '(?i)https?://(?:[^/?#@]+@)?(?:(?:[a-z0-9-]+\.)*localhost\.?|127\.0\.0\.1|0\.0\.0\.0|169\.254\.169\.254\.?|metadata\.google\.internal\.?)(?::\d+)?(?:[/\\?]|$)'
   - name: ssrf-file-uri
     category: ssrf
     severity: high
@@ -206,19 +260,25 @@ patterns:
     severity: high
     description: SSRF üzerinden özel ağ veya carrier-grade NAT adreslerini, kısa IPv4 gösterimleri dahil, hedefleme denemesi.
     targets: [path, query, body]
-    pattern: '(?i)https?://(?:[^/?#@]+@)?(?:10(?:\.\d{1,3}){1,3}|192\.168(?:\.\d{1,3}){1,2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){1,2}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])(?:\.\d{1,3}){1,2})\.?(?::\d+)?(?:[/\\?]|$)'
+    pattern: '(?i)https?://(?:[^/?#@]+@)?(?:10(?:\.\d{1,3}){1,3}|192\.168(?:\.\d{1,3}){1,2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){1,2}|169\.254(?:\.\d{1,3}){2}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])(?:\.\d{1,3}){1,2})\.?(?::\d+)?(?:[/\\?]|$)'
   - name: ssrf-private-obfuscated-target
     category: ssrf
     severity: high
     description: SSRF üzerinden özel ağ adresini sekizlik veya onaltılık IPv4 bileşenleriyle hedefleme denemesi.
     targets: [path, query, body]
-    pattern: '(?i)https?://(?:[^/?#@]+@)?(?:(?:10|0+12|0x0*a)(?:\.(?:0x[0-9a-f]+|0[0-7]*|[1-9]\d*)){1,3}|(?:192|0+300|0xc0)\.(?:168|0+250|0xa8)(?:\.(?:0x[0-9a-f]+|0[0-7]*|[1-9]\d*)){1,2}|(?:172|0+254|0x0*ac)\.(?:1[6-9]|2\d|3[01]|0+(?:2[0-7]|3[0-7])|0x0*1[0-9a-f])(?:\.(?:0x[0-9a-f]+|0[0-7]*|[1-9]\d*)){1,2}|(?:100|0+144|0x0*64)\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7]|0+1[0-7][0-7]|0x0*[4-7][0-9a-f])(?:\.(?:0x[0-9a-f]+|0[0-7]*|[1-9]\d*)){1,2})\.?(?::\d+)?(?:[/\\?]|$)'
+    pattern: '(?i)https?://(?:[^/?#@]+@)?(?:(?:10|0+12|0x0*a)(?:\.(?:0x[0-9a-f]+|0[0-7]*|[1-9]\d*)){1,3}|(?:192|0+300|0xc0)\.(?:168|0+250|0xa8)(?:\.(?:0x[0-9a-f]+|0[0-7]*|[1-9]\d*)){1,2}|(?:172|0+254|0x0*ac)\.(?:1[6-9]|2\d|3[01]|0+(?:2[0-7]|3[0-7])|0x0*1[0-9a-f])(?:\.(?:0x[0-9a-f]+|0[0-7]*|[1-9]\d*)){1,2}|(?:169|0+251|0xa9)\.(?:254|0+376|0xfe)(?:\.(?:0x[0-9a-f]+|0[0-7]*|[1-9]\d*)){1,2}|(?:100|0+144|0x0*64)\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7]|0+1[0-7][0-7]|0x0*[4-7][0-9a-f])(?:\.(?:0x[0-9a-f]+|0[0-7]*|[1-9]\d*)){1,2})\.?(?::\d+)?(?:[/\\?]|$)'
   - name: ssrf-ipv6-private-target
     category: ssrf
     severity: high
     description: SSRF üzerinden yerel, özel veya link-local IPv6 adreslerini hedefleme denemesi.
     targets: [path, query, body]
     pattern: '(?i)https?://(?:[^/?#@]+@)?\[(?:::1|0:0:0:0:0:0:0:0{0,3}1|::ffff:(?:127(?:\.\d{1,3}){3}|10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])(?:\.\d{1,3}){2}|169\.254(?:\.\d{1,3}){2}|7f[0-9a-f]{2}:[0-9a-f]{1,4}|0a[0-9a-f]{2}:[0-9a-f]{1,4}|c0a8:[0-9a-f]{1,4}|ac1[0-9a-f]:[0-9a-f]{1,4}|64[4-7][0-9a-f]:[0-9a-f]{1,4}|a9fe:[0-9a-f]{1,4})|0:0:0:0:0:ffff:(?:127(?:\.\d{1,3}){3}|10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])(?:\.\d{1,3}){2}|169\.254(?:\.\d{1,3}){2}|7f[0-9a-f]{2}:[0-9a-f]{1,4}|0a[0-9a-f]{2}:[0-9a-f]{1,4}|c0a8:[0-9a-f]{1,4}|ac1[0-9a-f]:[0-9a-f]{1,4}|64[4-7][0-9a-f]:[0-9a-f]{1,4}|a9fe:[0-9a-f]{1,4})|fc[0-9a-f]{2}:|fd[0-9a-f]{2}:|fe80:)[^\]]*\]'
+  - name: ssrf-nat64-private-target
+    category: ssrf
+    severity: high
+    description: Well-known NAT64 adresiyle IPv4 loopback, özel, CGNAT veya link-local hedefini gizleme denemesi.
+    targets: [path, query, body]
+    pattern: '(?i)https?://(?:[^/?#@]+@)?\[64:ff9b::(?:0a[0-9a-f]{2}|c0a8|ac1[0-9a-f]|a9fe|7f[0-9a-f]{2}|64[4-7][0-9a-f]):[0-9a-f]{1,4}\](?::\d+)?(?:[/\\?]|$)'
   - name: ssrf-obfuscated-local-target
     category: ssrf
     severity: high
@@ -237,6 +297,13 @@ patterns:
     description: AWS IMDSv2 token veya metadata uç noktası hedefleme denemesi.
     targets: [path, query, body]
     pattern: '(?i)/latest/api/token|/latest/user-data|/latest/dynamic/instance-identity'
+
+  - name: xxe-external-entity
+    category: xxe
+    severity: high
+    description: Harici DTD veya entity bildirimiyle XML ayrıştırıcısından dosya ya da ağ kaynağı yükletme denemesi.
+    targets: [body]
+    pattern: '(?is)<!DOCTYPE\b[^>]{0,1000}\b(?:SYSTEM|PUBLIC)\b|<!ENTITY\s+[^>]{0,1000}\b(?:SYSTEM|PUBLIC)\b'
 
   - name: recon-source-map
     category: reconnaissance

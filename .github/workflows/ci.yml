@@ -1,0 +1,378 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  security-audit:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+  check:
+    runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all -- --check
+      - run: cargo check --locked --bins
+      - name: Verify default rule behavior corpus
+        run: cargo test --locked --lib default_rule_corpus_allows_normal_web_flows_and_blocks_attacks
+      - name: Verify request authority validation
+        run: cargo test --locked --bin waf proxy::authority_tests
+      - name: Verify shared adaptive Redis state
+        env:
+          WAF_TEST_REDIS_URL: redis://127.0.0.1:6379/
+        run: cargo test --locked --bin waf redis_state::tests::adaptive_state_is_shared_bounded_and_evaluates_atomically -- --ignored
+      - name: Verify challenge replay across replicas
+        env:
+          WAF_TEST_REDIS_URL: redis://127.0.0.1:6379/
+        run: cargo test --locked --bin waf challenge::tests::challenge_replay_is_shared_between_instances -- --ignored
+
+  container:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build runtime image
+        run: docker build --tag waf:ci .
+      - name: Validate Compose configuration
+        run: docker compose --env-file deploy/.env.example -f deploy/compose.yaml config > /dev/null
+      - name: Start and probe two WAF replicas
+        run: |
+          cp deploy/.env.example deploy/.env
+          cp deploy/waf.yml.example deploy/waf.yml
+          printf '\nWAF_IMAGE=waf:ci\n' >> deploy/.env
+          python - <<'PY'
+          from pathlib import Path
+
+          path = Path("deploy/waf.yml")
+          config = path.read_text()
+          replacements = [
+              (
+                  "rate_limit:\n  redis:\n",
+                  "rate_limit:\n  requests_per_second: 1000\n  burst: 1000\n  profiles:\n    - name: replica-smoke\n      path: ^/replica-limit$\n      methods: [GET]\n      requests_per_second: 0.01\n      burst: 1\n      ban_seconds: 1\n  redis:\n",
+              ),
+              (
+                  "postgres:\n",
+                  "reputation:\n  enabled: true\n\ncrawler:\n  enabled: true\n  verify_dns: true\n  dns_timeout: {secs: 0, nanos: 500000000}\n  refresh_ranges: false\n\npostgres:\n",
+              ),
+              (
+                  'trusted_proxies: ["172.30.0.254/32"]',
+                  'trusted_proxies: ["172.30.0.254/32", "127.0.0.1/32"]',
+              ),
+              (
+                  "limits:\n  max_connections: 2048\n",
+                  "limits:\n  max_connections: 2048\n  max_concurrent_requests: 16\n",
+              ),
+          ]
+          for original, replacement in replacements:
+              if config.count(original) != 1:
+                  raise SystemExit(f"example config must contain one section: {original.splitlines()[0]}")
+              config = config.replace(original, replacement, 1)
+          path.write_text(config)
+          PY
+          cat > deploy/dns-test.yaml <<'YAML'
+          services:
+            waf:
+              dns:
+                - 192.0.2.1
+          YAML
+          python - <<'PY' &
+          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+          from time import sleep
+
+          class Handler(BaseHTTPRequestHandler):
+              def respond(self, body=b"ok"):
+                  sleep(0.05)
+                  self.send_response(200)
+                  self.send_header("Content-Length", str(len(body)))
+                  self.send_header("Content-Type", "text/plain")
+                  self.end_headers()
+                  self.wfile.write(body)
+
+              def do_GET(self):
+                  if self.path == "/leak":
+                      self.respond(b"AWS_SECRET_ACCESS_KEY=example-secret-value")
+                  else:
+                      self.respond()
+
+              def do_POST(self):
+                  self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                  self.respond()
+
+              def log_message(self, *_):
+                  pass
+
+          ThreadingHTTPServer(("0.0.0.0", 3000), Handler).serve_forever()
+          PY
+          upstream_pid=$!
+          compose=(--project-name waf-ci --env-file deploy/.env -f deploy/compose.yaml -f deploy/dns-test.yaml)
+          trap 'kill "$upstream_pid" 2>/dev/null || true; docker compose "${compose[@]}" down --volumes --remove-orphans; rm -f deploy/.env deploy/waf.yml deploy/dns-test.yaml' EXIT
+          docker compose "${compose[@]}" config > /dev/null
+          upstream_ready=false
+          for attempt in {1..30}; do
+            if curl --fail --silent http://127.0.0.1:3000/ >/dev/null; then
+              upstream_ready=true
+              break
+            fi
+            sleep 1
+          done
+          test "$upstream_ready" = true
+          if ! docker compose "${compose[@]}" up -d --scale waf=2; then
+            docker compose "${compose[@]}" ps
+            docker compose "${compose[@]}" logs --no-color
+            exit 1
+          fi
+          mapfile -t replicas < <(docker compose "${compose[@]}" ps -q waf)
+          test "${#replicas[@]}" -eq 2
+          ready=false
+          for attempt in {1..120}; do
+            ready=true
+            for replica in "${replicas[@]}"; do
+              state=$(docker inspect --format '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' "$replica")
+              if [[ "$state" != 'running healthy' ]]; then
+                ready=false
+                if [[ "$state" == exited* || "$state" == 'running unhealthy' ]]; then
+                  docker compose "${compose[@]}" ps
+                  docker compose "${compose[@]}" logs --no-color
+                  exit 1
+                fi
+              fi
+            done
+            [[ "$ready" == true ]] && break
+            sleep 2
+          done
+          if [[ "$ready" != true ]]; then
+            docker compose "${compose[@]}" ps
+            docker compose "${compose[@]}" logs --no-color
+            exit 1
+          fi
+          for replica in "${replicas[@]}"; do
+            docker exec "$replica" curl --fail --silent --show-error \
+              -H 'Host: example.test' http://127.0.0.1:8080/__waf/ready
+          done
+          for replica in "${replicas[@]}"; do
+            dns_failure_status=$(docker exec "$replica" curl --silent --show-error \
+              --connect-timeout 2 --max-time 5 --output /dev/null --write-out '%{http_code}' \
+              -H 'Host: example.test' \
+              -H 'User-Agent: Googlebot/2.1 (+http://www.google.com/bot.html)' \
+              -H 'X-Forwarded-For: 198.51.100.123' \
+              http://127.0.0.1:8080/dns-outage)
+            printf 'DNS outage crawler decision: replica=%s status=%s\n' "$replica" "$dns_failure_status"
+            test "$dns_failure_status" = 200
+          done
+          first_status=$(docker exec "${replicas[0]}" curl --silent --show-error \
+            --output /dev/null --write-out '%{http_code}' \
+            -H 'Host: example.test' -H 'X-Forwarded-For: 198.51.100.123' \
+            http://127.0.0.1:8080/replica-limit)
+          second_status=$(docker exec "${replicas[1]}" curl --silent --show-error \
+            --output /dev/null --write-out '%{http_code}' \
+            -H 'Host: example.test' -H 'X-Forwarded-For: 198.51.100.123' \
+            http://127.0.0.1:8080/replica-limit)
+          printf 'replica response status: first=%s second=%s\n' "$first_status" "$second_status"
+          test "$first_status" != 429
+          test "$second_status" = 429
+          docker compose "${compose[@]}" stop postgres
+          for replica in "${replicas[@]}"; do
+            db_readiness=""
+            for attempt in {1..15}; do
+              db_readiness=$(docker exec "$replica" curl --silent --show-error \
+                --connect-timeout 2 --max-time 5 --output /dev/null --write-out '%{http_code}' \
+                -H 'Host: example.test' http://127.0.0.1:8080/__waf/ready)
+              [[ "$db_readiness" == 503 ]] && break
+              sleep 1
+            done
+            test "$db_readiness" = 503
+          done
+          sleep 2
+          for replica in "${replicas[@]}"; do
+            db_failure_status=$(docker exec "$replica" curl --silent --show-error \
+              --connect-timeout 2 --max-time 5 --output /dev/null --write-out '%{http_code}' \
+              -H 'Host: example.test' -H 'X-Forwarded-For: 198.51.100.123' \
+              http://127.0.0.1:8080/)
+            test "$db_failure_status" = 403
+          done
+          docker compose "${compose[@]}" start postgres
+          postgres_id=$(docker compose "${compose[@]}" ps -q postgres)
+          postgres_healthy=false
+          for attempt in {1..60}; do
+            if [[ $(docker inspect --format '{{.State.Health.Status}}' "$postgres_id") == healthy ]]; then
+              postgres_healthy=true
+              break
+            fi
+            sleep 1
+          done
+          test "$postgres_healthy" = true
+          for replica in "${replicas[@]}"; do
+            recovered_ready=""
+            recovered_request=""
+            for attempt in {1..15}; do
+              recovered_ready=$(docker exec "$replica" curl --silent --show-error \
+                --connect-timeout 2 --max-time 5 --output /dev/null --write-out '%{http_code}' \
+                -H 'Host: example.test' http://127.0.0.1:8080/__waf/ready)
+              recovered_request=$(docker exec "$replica" curl --silent --show-error \
+                --connect-timeout 2 --max-time 5 --output /dev/null --write-out '%{http_code}' \
+                -H 'Host: example.test' -H 'X-Forwarded-For: 198.51.100.123' \
+                http://127.0.0.1:8080/)
+              [[ "$recovered_ready" == 200 && "$recovered_request" == 200 ]] && break
+              sleep 1
+            done
+            test "$recovered_ready" = 200
+            test "$recovered_request" = 200
+          done
+          docker compose "${compose[@]}" stop redis
+          failure_status=$(docker exec "${replicas[0]}" curl --silent --show-error \
+            --connect-timeout 2 --max-time 5 --output /dev/null --write-out '%{http_code}' \
+            -H 'Host: example.test' -H 'X-Forwarded-For: 198.51.100.123' \
+            http://127.0.0.1:8080/)
+          printf 'Redis failure response status: %s\n' "$failure_status"
+          test "$failure_status" = 503
+          docker compose "${compose[@]}" start redis
+          redis_id=$(docker compose "${compose[@]}" ps -q redis)
+          redis_healthy=false
+          for attempt in {1..30}; do
+            if [[ $(docker inspect --format '{{.State.Health.Status}}' "$redis_id") == healthy ]]; then
+              redis_healthy=true
+              break
+            fi
+            sleep 1
+          done
+          test "$redis_healthy" = true
+          for replica in "${replicas[@]}"; do
+            recovered_status=""
+            for attempt in {1..10}; do
+              recovered_status=$(docker exec "$replica" curl --silent --show-error \
+                --connect-timeout 2 --max-time 5 --output /dev/null --write-out '%{http_code}' \
+                -H 'Host: example.test' -H 'X-Forwarded-For: 198.51.100.123' \
+                http://127.0.0.1:8080/replica-limit)
+              [[ "$recovered_status" == 429 ]] && break
+              sleep 1
+            done
+            printf 'Redis recovery response status: replica=%s status=%s\n' "$replica" "$recovered_status"
+            test "$recovered_status" = 429
+          done
+          ingress_ready=""
+          for attempt in {1..10}; do
+            ingress_ready=$(curl --silent --show-error --max-time 5 \
+              --output /dev/null --write-out '%{http_code}' \
+              -H 'Host: example.test' http://127.0.0.1:8080/__waf/ready)
+            [[ "$ingress_ready" == 200 ]] && break
+            sleep 1
+          done
+          printf 'Ingress readiness after Redis recovery: %s\n' "$ingress_ready"
+          test "$ingress_ready" = 200
+          benign_response_headers=$(mktemp)
+          benign_response_body=$(mktemp)
+          benign_request=$(curl --silent --show-error --dump-header "$benign_response_headers" \
+            --output "$benign_response_body" --write-out '%{http_code}' \
+            -H 'Host: example.test' \
+            'http://127.0.0.1:8080/search?q=choose+your+plan&sort=updated_at')
+          sqli_request=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
+            -G --data-urlencode 'q=1 UNION SELECT password FROM users' \
+            -H 'Host: example.test' http://127.0.0.1:8080/search)
+          benign_body=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
+            -H 'Host: example.test' -H 'Content-Type: application/json' \
+            --data-binary '{"text":"I compared union plans and chose the annual option."}' \
+            http://127.0.0.1:8080/api/comments)
+          xss_body=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
+            -H 'Host: example.test' -H 'Content-Type: application/json' \
+            --data-binary '{"text":"<img src=x onerror=alert(1)>"}' \
+            http://127.0.0.1:8080/api/comments)
+          ssrf_body=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
+            -H 'Host: example.test' -H 'Content-Type: application/json' \
+            --data-binary '{"url":"http://127.0.0.1/admin"}' \
+            http://127.0.0.1:8080/api/import)
+          leaked_response=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
+            -H 'Host: example.test' http://127.0.0.1:8080/leak)
+          leaked_response_header=$(curl --silent --show-error --include \
+            -H 'Host: example.test' http://127.0.0.1:8080/leak | \
+            grep -i '^x-waf-response-blocked:' | tr -d '\r' || true)
+          printf 'Default rules through ingress: benign_get=%s sqli_get=%s benign_json=%s xss_json=%s ssrf_json=%s leaked_response=%s\n' \
+            "$benign_request" "$sqli_request" "$benign_body" "$xss_body" "$ssrf_body" "$leaked_response"
+          if [[ "$benign_request" != 200 ]]; then
+            printf 'Benign GET response headers:\n'
+            cat "$benign_response_headers"
+            printf 'Benign GET response body:\n'
+            cat "$benign_response_body"
+            docker exec "${replicas[0]}" curl --fail --silent --show-error \
+              http://127.0.0.1:9100/metrics | grep -E 'waf_ingress_(request_admission_rejected_total|responses_total)' || true
+            curl --silent --show-error --include -H 'Host: example.test' \
+              'http://127.0.0.1:8080/search?q=choose+your+plan&sort=updated_at'
+          fi
+          rm -f "$benign_response_headers" "$benign_response_body"
+          test "$benign_request" = 200
+          test "$sqli_request" = 403
+          test "$benign_body" = 200
+          test "$xss_body" = 403
+          test "$ssrf_body" = 403
+          test "$leaked_response" = 500
+          test "${leaked_response_header,,}" = 'x-waf-response-blocked: 1'
+          python - <<'PY'
+          from concurrent.futures import ThreadPoolExecutor, as_completed
+          from time import perf_counter
+          from urllib.error import HTTPError
+          from urllib.request import Request, urlopen
+
+          url = "http://127.0.0.1:8080/load-test"
+          def request(_):
+              started = perf_counter()
+              try:
+                  with urlopen(Request(url, headers={"Host": "example.test"}), timeout=10) as response:
+                      status = response.status
+                      response.read()
+              except HTTPError as response:
+                  status = response.code
+                  response.read()
+              return status, perf_counter() - started
+
+          started = perf_counter()
+          with ThreadPoolExecutor(max_workers=64) as pool:
+              results = list(as_completed(pool.submit(request, index) for index in range(256)))
+              results = [future.result() for future in results]
+          elapsed = perf_counter() - started
+          statuses = {status: sum(item[0] == status for item in results) for status in {200, 503}}
+          durations = sorted(item[1] for item in results)
+          p95 = durations[int(len(durations) * 0.95) - 1]
+          print(f"load results: requests={len(results)} throughput={len(results) / elapsed:.1f}/s p95={p95:.3f}s status_200={statuses[200]} status_503={statuses[503]}")
+          assert len(results) == 256
+          assert statuses[200] > 0 and statuses[503] > 0
+          assert p95 < 5
+          PY
+          metrics=""
+          for replica in "${replicas[@]}"; do
+            sample=$(docker exec "$replica" curl --fail --silent --show-error http://127.0.0.1:9100/metrics)
+            grep -q '^waf_ingress_request_duration_seconds_count ' <<< "$sample"
+            grep -q '^waf_ingress_active_connections ' <<< "$sample"
+            grep -Fq 'waf_ingress_limit{resource="requests"} 16' <<< "$sample"
+            metrics+="$sample"$'\n'
+          done
+          saturated=$(awk '/^waf_ingress_request_admission_rejected_total\{reason="request_limit"\}/ { total += $NF } END { print total + 0 }' <<< "$metrics")
+          test "$saturated" -gt 0
+          server_errors=$(awk '/^waf_ingress_responses_total\{status_class="5xx"\}/ { total += $NF } END { print total + 0 }' <<< "$metrics")
+          test "$server_errors" -ge "$saturated"
+          printf 'metrics admission rejections across replicas: %s\n' "$saturated"
+      - name: Validate Nginx configuration
+        run: docker run --rm -v "$PWD/deploy/nginx.conf:/etc/nginx/conf.d/default.conf:ro" nginx:stable-alpine nginx -t

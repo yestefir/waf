@@ -55,7 +55,6 @@ struct ModuleConfig {
     max_buffered_body_bytes: Option<i64>,
     response_scan_bytes: Option<i64>,
     admin_token_env: Option<String>,
-    metrics_listen: Option<String>,
     #[serde(flatten)]
     config: Config,
 }
@@ -194,45 +193,11 @@ impl ModuleConfig {
             self.config.limits.response_inspection_bytes = usize::try_from(bytes.max(0))?;
         }
         self.config.validate(&directory.join("config.yml"))?;
-        if let Some(address) = &self.metrics_listen {
-            validate_metrics_listen(address)?;
-        }
         let timeout = self.inspect_timeout.as_deref().map_or(
             Ok::<Duration, Box<dyn Error>>(Duration::from_secs(1)),
             |input| parse_duration(input).ok_or_else(|| "invalid inspect_timeout".into()),
         )?;
         Ok((timeout, timeouts))
-    }
-}
-
-fn validate_metrics_listen(address: &str) -> Result<(), Box<dyn Error>> {
-    let (host, port) = if let Some(value) = address.strip_prefix('[') {
-        let (host, suffix) = value
-            .split_once(']')
-            .ok_or("metrics_listen: invalid address")?;
-        let port = suffix
-            .strip_prefix(':')
-            .ok_or("metrics_listen: invalid address")?;
-        (host, port)
-    } else {
-        let (host, port) = address
-            .rsplit_once(':')
-            .ok_or("metrics_listen: invalid address")?;
-        if host.contains(':') {
-            return Err("metrics_listen: IPv6 addresses must be bracketed".into());
-        }
-        (host, port)
-    };
-    port.parse::<u16>()
-        .map_err(|_| "metrics_listen: invalid port")?;
-    if host.eq_ignore_ascii_case("localhost")
-        || host
-            .parse::<IpAddr>()
-            .is_ok_and(|address| address.is_loopback())
-    {
-        Ok(())
-    } else {
-        Err("metrics_listen must be a loopback address".into())
     }
 }
 
@@ -344,7 +309,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
             .as_deref()
             .and_then(|name| std::env::var(name).ok())
             .filter(|token| !token.is_empty());
-        let metrics_listen = config.metrics_listen.clone();
+        let metrics_listen = config.config.metrics_listen.clone();
         let config = Arc::new(Mutex::new(Some(config.config)));
         let task = Arc::new(Mutex::new(None::<tokio::task::JoinHandle<()>>));
         let start_task = task.clone();
@@ -368,6 +333,39 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                         return Err(Status::failed_precondition(
                             "identity.enabled requires the identity module",
                         ));
+                    }
+                    for (name, enabled, present) in [
+                        (
+                            "maintenance",
+                            config.maintenance.enabled(),
+                            clients.maintenance.is_some(),
+                        ),
+                        (
+                            "challenge",
+                            config.challenge.enabled(),
+                            clients.challenge.is_some(),
+                        ),
+                        (
+                            "crawler",
+                            config.crawler.enabled(),
+                            clients.crawler.is_some(),
+                        ),
+                        (
+                            "reputation",
+                            config.reputation.enabled,
+                            clients.reputation.is_some(),
+                        ),
+                        (
+                            "ip-share",
+                            config.ip_share.enabled(),
+                            clients.ip_share.is_some(),
+                        ),
+                    ] {
+                        if enabled && !present {
+                            return Err(Status::failed_precondition(format!(
+                                "{name} is enabled in proxy config but its module is missing"
+                            )));
+                        }
                     }
                     if clients.maintenance.is_some() && config.maintenance.enabled() {
                         return Err(Status::unknown(
@@ -637,6 +635,8 @@ pub struct Inspection<'a> {
     uri: String,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     header: Headers,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    nextjs_image_hosts: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     rules_version: Option<u64>,
 }
@@ -652,12 +652,17 @@ impl<'a> Inspection<'a> {
                 .map_or("/", |uri| uri.as_str())
                 .into(),
             header: encode_headers(request.headers(), |_| true),
+            nextjs_image_hosts: Vec::new(),
             rules_version: None,
         }
     }
 
     pub fn set_rules_version(&mut self, version: Option<u64>) {
         self.rules_version = version;
+    }
+
+    pub fn set_nextjs_image_hosts(&mut self, hosts: &[String]) {
+        self.nextjs_image_hosts = hosts.to_vec();
     }
 
     pub fn response(
@@ -676,6 +681,7 @@ impl<'a> Inspection<'a> {
                 .map_or("/", |uri| uri.as_str())
                 .to_owned(),
             header: Headers::default(),
+            nextjs_image_hosts: Vec::new(),
             rules_version: version,
         }
     }
@@ -865,16 +871,23 @@ impl Clients {
         {
             tracing::warn!(code = %error.code(), "event write failed");
         }
-        if let Some(postgres) = &self.postgres
-            && let Err(error) = postgres
+        if let Some(postgres) = &self.postgres {
+            match postgres
                 .call_with_timeout::<_, Value>(
                     "postgres.events.add",
                     json!({"event":event}),
                     self.timeout,
                 )
                 .await
-        {
-            tracing::warn!(code = %error.code(), "PostgreSQL event write failed");
+            {
+                Ok(result) if result["queued"] == false => {
+                    tracing::warn!("PostgreSQL event queue full; event dropped")
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(code = %error.code(), "PostgreSQL event write failed")
+                }
+            }
         }
         if emit
             && let Err(error) = self.host.emit(
@@ -1018,6 +1031,7 @@ impl Clients {
             method: method.into(),
             uri: uri.to_string(),
             header: Headers::default(),
+            nextjs_image_hosts: Vec::new(),
             rules_version: None,
         };
         let mut input =

@@ -154,6 +154,7 @@ struct Response {
 #[derive(Clone, Default)]
 struct Backends {
     postgres: Option<Client>,
+    events: Option<Client>,
     reputation: Option<Client>,
     rules: Option<Client>,
     rate: Option<Client>,
@@ -194,6 +195,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
     manifest.requires.insert("rest-api".into(), "^1.0.0".into());
     for (id, version) in [
         ("postgres", "^1.0.0"),
+        ("events", "^1.1.0"),
         ("reputation", "^1.0.0"),
         ("rule-engine", "^1.1.0"),
         ("rate-limit", "^1.2.0"),
@@ -211,7 +213,8 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
         "provides":["rest-api.handle"],
         "dependencies":[
           {"module":"rest-api","required":true,"version":"^1.0.0","capabilities_used":["rest-api.register"],"description":"Owns HTTP and authorisation; this module is only a provider."},
-          {"module":"postgres","required":false,"version":"^1.0.0","active_when_missing":true,"fallback_behavior":"empty_history","capabilities_used":["postgres.events.history","postgres.events.top-ips","postgres.events.stats","postgres.requests.stats","postgres.migrations","postgres.identity.link"],"description":"Events, request totals, migrations. Without it history endpoints return empty lists and totals are zero."},
+          {"module":"postgres","required":false,"version":"^1.0.0","active_when_missing":true,"fallback_behavior":"empty_history","capabilities_used":["postgres.events.history","postgres.events.top-ips","postgres.events.stats","postgres.requests.stats","postgres.write-stats","postgres.migrations","postgres.identity.link"],"description":"Events, request totals, write statistics and migrations. Without it history endpoints return empty lists and totals are zero."},
+          {"module":"events","required":false,"version":"^1.1.0","active_when_missing":true,"fallback_behavior":"no_event_log_stats","capabilities_used":["events.write-stats"],"description":"Event ring and JSONL write statistics."},
           {"module":"reputation","required":false,"version":"^1.0.0","active_when_missing":true,"fallback_behavior":"bans_unavailable","capabilities_used":["reputation.bans.list","reputation.bans.add","reputation.bans.remove"],"description":"Ban management; 503 when missing."},
           {"module":"rule-engine","required":false,"version":"^1.1.0","active_when_missing":true,"fallback_behavior":"rules_unavailable","capabilities_used":["rules.status","rules.categories","rules.runtime"],"description":"Rule and runtime status; readiness is false without it."},
           {"module":"rate-limit","required":false,"version":"^1.2.0","active_when_missing":true,"fallback_behavior":"rate_limit_disabled","capabilities_used":["rate-limit.status"],"description":"Rate limiter status."},
@@ -257,6 +260,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                 Box::pin(async move {
                     let services = Backends {
                         postgres: host.optional_service("postgres")?,
+                        events: host.optional_service("events")?,
                         reputation: host.optional_service("reputation")?,
                         rules: host.optional_service("rule-engine")?,
                         rate: host.optional_service("rate-limit")?,
@@ -901,6 +905,28 @@ async fn dispatch(
                 }
             }
             .unwrap_or(json!({"total_events":0,"by_category":{}}));
+            let writes = optional_call(
+                &context,
+                services.postgres.as_ref(),
+                "postgres.write.stats",
+                json!({}),
+                timeout,
+            )
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(json!({}));
+            let event_log = optional_call(
+                &context,
+                services.events.as_ref(),
+                "events.write.stats",
+                json!({}),
+                timeout,
+            )
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(json!({}));
             let rules = optional_call(
                 &context,
                 services.rules.as_ref(),
@@ -935,9 +961,16 @@ async fn dispatch(
             .flatten()
             .unwrap_or(json!({}));
             let mut body = format!(
-                "# TYPE waf_requests_total counter\nwaf_requests_total {}\n# TYPE waf_events_total counter\nwaf_events_total {}\n",
+                "# TYPE waf_requests_total counter\nwaf_requests_total {}\n# TYPE waf_events_total counter\nwaf_events_total {}\n# TYPE waf_event_log_dropped_total counter\nwaf_event_log_dropped_total {}\n# TYPE waf_event_log_write_errors_total counter\nwaf_event_log_write_errors_total {}\n# TYPE waf_db_written_total counter\nwaf_db_written_total {}\n# TYPE waf_db_dropped_total counter\nwaf_db_dropped_total {}\n# TYPE waf_db_write_errors_total counter\nwaf_db_write_errors_total {}\n# TYPE waf_db_request_write_errors_total counter\nwaf_db_request_write_errors_total {}\n# TYPE waf_db_request_dropped_total counter\nwaf_db_request_dropped_total {}\n",
                 counter_value(&requests),
-                counter_value(&events["total_events"])
+                counter_value(&events["total_events"]),
+                counter_value(&event_log["log_dropped"]),
+                counter_value(&event_log["log_write_errors"]),
+                counter_value(&writes["db_written"]),
+                counter_value(&writes["db_dropped"]),
+                counter_value(&writes["db_write_errors"]),
+                counter_value(&writes["db_request_write_errors"]),
+                counter_value(&writes["db_request_dropped"])
             );
             if let Some(challenge) = optional_call(
                 &context,

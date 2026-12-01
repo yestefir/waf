@@ -119,6 +119,7 @@ pub struct Config {
     trust_seconds: i64,
     #[serde(deserialize_with = "default_on_null")]
     max_replay_entries: usize,
+    allow_local_replay_storage: bool,
     exempt_paths: Option<AllowedPaths>,
     sites: BTreeMap<String, SitePolicy>,
     site_overrides_file: PathBuf,
@@ -137,6 +138,7 @@ impl Default for Config {
             ttl_seconds: 86_400,
             trust_seconds: 1_800,
             max_replay_entries: 100_000,
+            allow_local_replay_storage: false,
             exempt_paths: None,
             sites: BTreeMap::new(),
             site_overrides_file: "site-overrides.json".into(),
@@ -636,6 +638,14 @@ impl Challenge {
             || config.max_replay_entries > 1_000_000
         {
             return Err("invalid challenge difficulty, TTL or replay limit".into());
+        }
+        if redis.is_none() && !config.allow_local_replay_storage {
+            return Err("challenge requires shared Redis replay storage; set allow_local_replay_storage: true only for a single process".into());
+        }
+        if redis.is_none() {
+            tracing::warn!(
+                "challenge replay protection is process-local; tokens may be reused across replicas"
+            );
         }
         let mut adaptive_config = config.adaptive.clone();
         adaptive_config.normalize();
@@ -1735,5 +1745,58 @@ mod tests {
         assert_eq!(local.risk.len(), MAX_LOCAL_RISK);
         assert!(!local.risk.contains_key(&ip(0).to_string()));
         assert_eq!(local.revoked_before, 20_000);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a writable Redis endpoint in WAF_TEST_REDIS_URL"]
+    async fn challenge_replay_is_shared_between_instances() {
+        let endpoint = std::env::var("WAF_TEST_REDIS_URL").expect("set WAF_TEST_REDIS_URL");
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let namespace = format!("waf-challenge-replay:{}:{stamp}:", std::process::id());
+        let timeout = Duration::from_secs(2);
+        let first_store = redis_state::Store::new(&endpoint, &namespace, timeout).unwrap();
+        let second_store = redis_state::Store::new(&endpoint, &namespace, timeout).unwrap();
+        first_store.ping().await.unwrap();
+
+        let directory = tempfile::tempdir().unwrap();
+        let pages = directory.path().join("pages");
+        std::fs::create_dir_all(pages.join("src")).unwrap();
+        std::fs::write(
+            pages.join("index.html"),
+            "__WAF_TOKEN__ __WAF_DIFFICULTY__ __WAF_MODE__ __WAF_TARGET__",
+        )
+        .unwrap();
+        for script in ["runtime.js", "pow.js", "app.js"] {
+            std::fs::write(pages.join("src").join(script), "").unwrap();
+        }
+
+        let mut config = Config::default();
+        config.pages_dir = pages;
+        config.site_overrides_file = directory.path().join("site-overrides.json");
+        let secret = format!("challenge-replay-secret-{stamp}-with-sufficient-length");
+        let first = Challenge::build(
+            &config,
+            &[],
+            &secret,
+            None,
+            Some(Storage::Direct(first_store)),
+        )
+        .unwrap();
+        let second = Challenge::build(
+            &config,
+            &[],
+            &secret,
+            None,
+            Some(Storage::Direct(second_store)),
+        )
+        .unwrap();
+
+        assert!(first.consume("single-use-proof", None).await.is_ok());
+        let replay = second.consume("single-use-proof", None).await.unwrap_err();
+        assert_eq!(replay.0, StatusCode::FORBIDDEN);
+        assert_eq!(replay.1, "replay");
     }
 }
