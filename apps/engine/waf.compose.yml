@@ -1,0 +1,17 @@
+sites:
+  - name: default
+    listen: "0.0.0.0:8080"
+    upstream: "${WAF_UPSTREAM_URL}"
+  - name: console
+    listen: "0.0.0.0:8080"
+    hosts: ["${CONSOLE_HOST}"]
+    upstream: "http://127.0.0.1:3000"
+
+rules_dir: /opt/waf/rules
+mode: block
+
+data_api:
+  enabled: true
+  listen: "127.0.0.1:9090"
+  access_key: "${WAF_ACCESS_KEY}"
+  secret_key: "${WAF_SECRET_KEY}"

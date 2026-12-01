@@ -5,6 +5,12 @@
 </p>
 
 Vue 3 + Nuxt SSR management UI. Start it with `npm install`, then `npm run dev`.
+For the complete WAF and console stack, use the root Compose setup:
+`scripts/up.ps1` on Windows or `scripts/up.sh` on Linux/macOS. The console
+shares the WAF container's network namespace, so it can call the loopback-only
+management API without publishing that API port. Browser access is proxied by
+the WAF listener on `CONSOLE_HOST`; set `console_enabled=false` in the root
+`.env` and rerun the setup script to stop the console.
 
 O3 Orbit is the primary logo. The matching mark and favicon are in
 `public/brand/o3-orbit-mark.svg`; `o3-shield.svg` and `o3-gateway.svg` are

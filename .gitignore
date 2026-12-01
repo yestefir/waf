@@ -1,4 +1,6 @@
 /target/
+/.env
+/data/
 /apps/engine/target/
 /apps/engine/waf.yml
 /apps/engine/core.yml

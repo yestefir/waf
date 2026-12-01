@@ -1,0 +1,51 @@
+name: o3
+
+services:
+  waf:
+    image: ghcr.io/yestefir/o3:${O3_VERSION:-0.1.0-alpha.1}
+    build:
+      context: ./apps/engine
+    restart: unless-stopped
+    environment:
+      WAF_ACCESS_KEY: ${WAF_ACCESS_KEY:?Run scripts/up.ps1 or scripts/up.sh first}
+      WAF_SECRET_KEY: ${WAF_SECRET_KEY:?Run scripts/up.ps1 or scripts/up.sh first}
+      WAF_UPSTREAM_URL: ${WAF_UPSTREAM_URL:-http://host.docker.internal:3000}
+      CONSOLE_HOST: ${CONSOLE_HOST:-console.localhost}
+    volumes:
+      - ./apps/engine/waf.compose.yml:/etc/waf/waf.yml:ro
+    ports:
+      - "${WAF_BIND:-127.0.0.1}:${WAF_PORT:-8080}:8080"
+    extra_hosts:
+      - host.docker.internal:host-gateway
+    healthcheck:
+      test: [CMD-SHELL, "curl --fail --silent http://127.0.0.1:9090/healthz >/dev/null"]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+      start_period: 15s
+
+  console:
+    image: ghcr.io/yestefir/o3-console:${O3_VERSION:-0.1.0-alpha.1}
+    profiles: [console]
+    build:
+      context: ./apps/console
+    restart: unless-stopped
+    network_mode: service:waf
+    depends_on:
+      waf:
+        condition: service_healthy
+    environment:
+      NUXT_WAF_API_URL: http://127.0.0.1:9090
+      NUXT_SESSION_PASSWORD: ${NUXT_SESSION_PASSWORD:?Run scripts/up.ps1 or scripts/up.sh first}
+      NITRO_HOST: 0.0.0.0
+      NITRO_PORT: 3000
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:3000/api/auth/session').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+      interval: 15s
+      timeout: 5s
+      retries: 8
+      start_period: 20s
