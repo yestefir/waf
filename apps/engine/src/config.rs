@@ -659,6 +659,13 @@ impl Config {
                 }
             }
         }
+        if let Some(site) = self
+            .maintenance
+            .site_names()
+            .find(|site| !names.contains(*site))
+        {
+            return Err(format!("maintenance.sites: unknown site {site:?}").into());
+        }
         for hosts in listens.values() {
             let mut seen = std::collections::HashSet::new();
             for host in hosts {

@@ -70,7 +70,7 @@ struct Settings {
 impl Settings {
     fn into_config(self) -> Config {
         let mut config = Config {
-            pages_dir: self.pages_dir.into(),
+            pages_dir: Some(self.pages_dir.into()),
             difficulty: u32::try_from(self.difficulty).unwrap_or(0),
             ttl_seconds: self.ttl_seconds,
             trust_seconds: self.trust_seconds,

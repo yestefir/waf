@@ -175,13 +175,14 @@ impl AppState {
 
     async fn local_maintenance(
         &self,
+        site: &str,
         method: &Method,
         headers: &HeaderMap,
         path: &str,
         bypass: impl std::future::Future<Output = bool>,
     ) -> Option<Response<Body>> {
         let store = self.maintenance.as_ref()?;
-        let Some(current) = store.current_state(None).await else {
+        let Ok(active) = store.active(site, None).await else {
             return Some(
                 (
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -191,9 +192,9 @@ impl AppState {
                     .into_response(),
             );
         };
-        if current.enabled
+        if let Some(version) = active
             && !store.exempt(method.as_str(), path)
-            && let Some(response) = store.gate(method, headers, current.version).await
+            && let Some(response) = store.gate(site, method, headers, version).await
             && !bypass.await
         {
             return Some(response);
@@ -606,6 +607,7 @@ pub async fn handle(
     if remote_crawler.is_none()
         && let Some(response) = state
             .local_maintenance(
+                &site.site.name,
                 request.method(),
                 request_headers,
                 target_uri.path(),
@@ -1055,6 +1057,7 @@ pub async fn handle(
     if let Some(verdict) = &crawler_verdict
         && let Some(response) = state
             .local_maintenance(
+                &site.site.name,
                 request.method(),
                 request.headers(),
                 target_uri.path(),

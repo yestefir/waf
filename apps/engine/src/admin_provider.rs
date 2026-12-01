@@ -628,14 +628,27 @@ async fn dispatch(
             .await;
         }
         ("GET", "/v1/maintenance") => {
-            return pass(
-                &context,
-                services.maintenance.as_ref(),
-                "maintenance.state",
-                timeout,
-                json!({"error":"maintenance state unavailable"}),
-            )
-            .await;
+            let Some(client) = services.maintenance.as_ref() else {
+                return make_response(503, json!({"error":"maintenance state unavailable"}));
+            };
+            let payload = match url.query_pairs().find(|(name, _)| name == "site") {
+                Some((_, site)) => json!({"site":site}),
+                None => json!({}),
+            };
+            match client
+                .call_with_context_timeout::<_, Box<RawValue>>(
+                    &context,
+                    "maintenance.state",
+                    payload,
+                    timeout,
+                )
+                .await
+            {
+                Ok(value) => return make_raw_response(200, value),
+                Err(_) => {
+                    return make_response(503, json!({"error":"maintenance state unavailable"}));
+                }
+            }
         }
         ("GET", "/v1/migrations") => match services.postgres.as_ref() {
             Some(client) => {
@@ -1113,7 +1126,8 @@ async fn dispatch(
             let Some(client) = services.maintenance.as_ref() else {
                 return make_response(503, json!({"error":"maintenance state unavailable"}));
             };
-            let input = match strict_json(&request.body, &["enabled", "version"], &["enabled"]) {
+            let fields = ["site", "enabled", "version"];
+            let input = match strict_json(&request.body, &fields, &["enabled"]) {
                 Ok(v) => v,
                 Err(_) => {
                     return make_response(
@@ -1122,21 +1136,29 @@ async fn dispatch(
                     );
                 }
             };
-            if input["enabled"].as_bool().is_none() || input["version"].as_u64().unwrap_or(0) == 0 {
+            if input["enabled"].as_bool().is_none()
+                || input["version"].as_u64().unwrap_or(0) == 0
+                || input.get("site").is_some_and(|site| !site.is_string())
+            {
                 return make_response(400, json!({"error":"enabled ve pozitif version gerekli"}));
             }
             let state = json!({"enabled":input["enabled"],"version":input["version"]});
+            let mut update = state.clone();
+            if let Some(site) = input.get("site") {
+                update["site"] = site.clone();
+            }
             if let Err(error) = client
-                .call_with_context_timeout::<_, Value>(
-                    &context,
-                    "maintenance.set",
-                    state.clone(),
-                    timeout,
-                )
+                .call_with_context_timeout::<_, Value>(&context, "maintenance.set", update, timeout)
                 .await
             {
-                if error.message().contains("stale maintenance version") {
-                    return make_response(409, json!({"error":"stale maintenance version"}));
+                for (status, message) in [
+                    (409, "stale maintenance version"),
+                    (404, "unknown maintenance site"),
+                    (400, "site is excluded from maintenance"),
+                ] {
+                    if error.message().contains(message) {
+                        return make_response(status, json!({"error":message}));
+                    }
                 }
                 return make_response(503, json!({"error":"maintenance state unavailable"}));
             }
@@ -1344,14 +1366,7 @@ async fn pass(
         .await
     {
         Ok(value) => make_raw_response(200, value),
-        Err(_) => {
-            let message = if method == "maintenance.state" {
-                "maintenance state unavailable"
-            } else {
-                "waf data unavailable"
-            };
-            make_response(503, json!({"error":message}))
-        }
+        Err(_) => make_response(503, json!({"error":"waf data unavailable"})),
     }
 }
 

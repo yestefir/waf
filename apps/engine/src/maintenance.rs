@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex as StdMutex, RwLock,
@@ -22,10 +22,11 @@ use tokio::{
 };
 use waf::{modruntime::parse_duration, module::CallContext};
 
-use crate::path_policy::AllowedPaths;
+use crate::{page_assets, path_policy::AllowedPaths};
 
 const STATE_CACHE_TTL: Duration = Duration::from_secs(1);
 const STATE_TIMEOUT: Duration = Duration::from_millis(300);
+const MAX_SITES: usize = 256;
 
 mod auth;
 mod page;
@@ -48,13 +49,23 @@ pub struct Config {
     login_pages: AllowedPaths,
     auth_paths: AllowedPaths,
     static_paths: AllowedPaths,
+    sites: BTreeMap<String, SitePolicy>,
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SitePolicy {
+    /// `false` keeps the site online even while every other site is in maintenance.
+    enabled: Option<bool>,
+    /// Page files that replace the default maintenance page for this site.
+    pages_dir: Option<PathBuf>,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
             enabled: false,
-            pages_dir: Some(PathBuf::from("pages")),
+            pages_dir: None,
             turnstile_site_key: String::new(),
             logout_path: "/auth/logout".into(),
             redis_url: String::new(),
@@ -72,6 +83,7 @@ impl Default for Config {
                 r"^/auth/maintenance/two-factor/",
             ]),
             static_paths: AllowedPaths::default(),
+            sites: BTreeMap::new(),
         }
     }
 }
@@ -93,6 +105,41 @@ struct Cached {
 pub enum SetError {
     Stale,
     Unavailable,
+    UnknownSite,
+    ExcludedSite,
+}
+
+/// One switch: the global one, or the one of a single site.
+struct Slot {
+    state_key: String,
+    version_key: String,
+    cached: RwLock<Cached>,
+}
+
+impl Slot {
+    fn new(state_key: String, version_key: String, shared: bool) -> Arc<Self> {
+        Arc::new(Self {
+            state_key,
+            version_key,
+            cached: RwLock::new(Cached {
+                state: (!shared).then(State::default),
+                stale: false,
+                loaded_at: None,
+                retry_at: None,
+            }),
+        })
+    }
+}
+
+/// A site's switch and what it means for traffic.
+#[derive(Serialize)]
+pub struct SiteView {
+    pub enabled: bool,
+    pub version: u64,
+    /// `false` when the configuration excludes the site from maintenance.
+    pub managed: bool,
+    /// Whether visitors of the site currently get the maintenance response.
+    pub active: bool,
 }
 
 struct RedisState {
@@ -113,8 +160,6 @@ struct RedisState {
     read_timeout: Option<Duration>,
     write_timeout: Option<Duration>,
     client: redis::Client,
-    state_key: String,
-    version_key: String,
 }
 
 struct RedisPoolSlot {
@@ -431,7 +476,7 @@ impl RedisState {
         self.warming.store(false, Ordering::Release);
     }
 
-    async fn load_state(&self, operation_deadline: Instant) -> Option<State> {
+    async fn load_state(&self, slot: &Slot, operation_deadline: Instant) -> Option<State> {
         for attempt in 0..=self.max_retries {
             if Instant::now() >= operation_deadline {
                 return None;
@@ -453,8 +498,8 @@ impl RedisState {
                 }
                 continue;
             };
-            let state_key = self.state_key.clone();
-            let version_key = self.version_key.clone();
+            let state_key = slot.state_key.clone();
+            let version_key = slot.version_key.clone();
             let result: Result<(Option<String>, Option<String>), redis::RedisError> = lease
                 .execute(move |connection| {
                     redis::cmd("MGET")
@@ -500,12 +545,19 @@ impl RedisState {
 
 pub struct Maintenance {
     redis: Option<Arc<RedisState>>,
-    cached: RwLock<Cached>,
+    global: Arc<Slot>,
+    site_slots: StdMutex<BTreeMap<String, Arc<Slot>>>,
+    /// Sites served by this process; empty in the module, which accepts any name.
+    sites: Vec<String>,
+    excluded: HashSet<String>,
+    state_key: String,
+    version_key: String,
     login_pages: AllowedPaths,
     auth_paths: AllowedPaths,
     static_paths: AllowedPaths,
     authorizer: Option<auth::Authorizer>,
-    page: Option<page::Page>,
+    page: page::Page,
+    site_pages: BTreeMap<String, page::Page>,
 }
 
 impl Config {
@@ -514,14 +566,17 @@ impl Config {
     }
 
     pub fn resolve(&mut self, base: &Path) {
-        if self.pages_dir.is_none() {
-            self.pages_dir = Some(PathBuf::from("pages"));
+        self.pages_dir = page_assets::resolve_dir(self.pages_dir.take(), base, "pages");
+        for site in self.sites.values_mut() {
+            if let Some(dir) = &mut site.pages_dir {
+                *dir = base.join(&*dir);
+            }
         }
-        if let Some(dir) = self.pages_dir.as_mut()
-            && dir.is_relative()
-        {
-            *dir = base.join(&*dir);
-        }
+    }
+
+    /// Site names that have settings of their own.
+    pub fn site_names(&self) -> impl Iterator<Item = &str> {
+        self.sites.keys().map(String::as_str)
     }
 }
 
@@ -532,7 +587,10 @@ impl Maintenance {
         }
     }
 
-    pub fn open(config: &Config) -> Result<Option<Arc<Self>>, Box<dyn std::error::Error>> {
+    pub fn open(
+        config: &Config,
+        sites: &[String],
+    ) -> Result<Option<Arc<Self>>, Box<dyn std::error::Error>> {
         if !config.enabled {
             return Ok(None);
         }
@@ -543,11 +601,12 @@ impl Maintenance {
         let auth_token = std::env::var("WAF_MAINTENANCE_AUTH_TOKEN").unwrap_or_default();
         let proxy_token = std::env::var("WAF_MAINTENANCE_PROXY_TOKEN").unwrap_or_default();
         let authorizer = auth::Authorizer::open(config, &auth_token, &proxy_token)?;
-        Self::build(config, &site_key, authorizer).map(Some)
+        Self::build(config, sites, &site_key, authorizer).map(Some)
     }
 
     fn build(
         config: &Config,
+        sites: &[String],
         site_key: &str,
         authorizer: Option<auth::Authorizer>,
     ) -> Result<Arc<Self>, Box<dyn std::error::Error>> {
@@ -739,29 +798,52 @@ impl Maintenance {
                 read_timeout: response_timeout,
                 write_timeout,
                 client,
-                state_key: config.state_key.clone(),
-                version_key: config.version_key.clone(),
             }))
         };
-        let state = redis.is_none().then(State::default);
-        let page = config
-            .pages_dir
-            .as_ref()
-            .map(|dir| page::Page::load(dir, &config.logout_path, site_key))
-            .transpose()?;
+        let mut assets = page_assets::Assets::new(page::BUILTIN);
+        if let Some(dir) = &config.pages_dir {
+            assets = assets
+                .overlay(dir, page::OPTIONAL_FILES)
+                .map_err(|error| format!("maintenance.pages_dir: {error}"))?;
+        }
+        let page = page::Page::load(&assets, &config.logout_path, site_key)
+            .map_err(|error| format!("maintenance page: {error}"))?;
+        let mut site_pages = BTreeMap::new();
+        for (site, policy) in &config.sites {
+            let Some(dir) = &policy.pages_dir else {
+                continue;
+            };
+            let page = assets
+                .clone()
+                .overlay(dir, page::OPTIONAL_FILES)
+                .and_then(|assets| page::Page::load(&assets, &config.logout_path, site_key))
+                .map_err(|error| format!("maintenance page of site {site}: {error}"))?;
+            site_pages.insert(site.clone(), page);
+        }
+        let excluded = config
+            .sites
+            .iter()
+            .filter(|(_, policy)| policy.enabled == Some(false))
+            .map(|(site, _)| site.clone())
+            .collect();
         let store = Arc::new(Self {
+            global: Slot::new(
+                config.state_key.clone(),
+                config.version_key.clone(),
+                redis.is_some(),
+            ),
             redis,
-            cached: RwLock::new(Cached {
-                state,
-                stale: false,
-                loaded_at: None,
-                retry_at: None,
-            }),
+            site_slots: StdMutex::new(BTreeMap::new()),
+            sites: sites.to_vec(),
+            excluded,
+            state_key: config.state_key.clone(),
+            version_key: config.version_key.clone(),
             login_pages: config.login_pages.clone(),
             auth_paths: config.auth_paths.clone(),
             static_paths: config.static_paths.clone(),
             authorizer,
             page,
+            site_pages,
         });
         if let Some(redis) = store
             .redis
@@ -774,22 +856,131 @@ impl Maintenance {
         Ok(store)
     }
 
+    /// Whether `site` names a site this store can switch.
+    pub fn accepts(&self, site: &str) -> bool {
+        if self.sites.is_empty() {
+            !site.is_empty()
+                && site.len() <= 128
+                && !site.chars().any(|c| c.is_control() || c.is_whitespace())
+        } else {
+            self.sites.iter().any(|known| known == site)
+        }
+    }
+
+    /// The global switch (`None`) or the switch of one site.
+    fn slot(&self, site: Option<&str>) -> Option<Arc<Slot>> {
+        let Some(site) = site else {
+            return Some(self.global.clone());
+        };
+        if !self.accepts(site) {
+            return None;
+        }
+        let mut slots = self.site_slots.lock().expect("maintenance sites");
+        if let Some(slot) = slots.get(site) {
+            return Some(slot.clone());
+        }
+        if self.sites.is_empty() && slots.len() >= MAX_SITES {
+            return None;
+        }
+        let slot = Slot::new(
+            format!("{}:site:{site}", self.state_key),
+            format!("{}:site:{site}", self.version_key),
+            self.redis.is_some(),
+        );
+        slots.insert(site.to_owned(), slot.clone());
+        Some(slot)
+    }
+
+    /// Last known global state, without contacting Redis.
     pub fn state(&self) -> Option<State> {
-        self.cached.read().expect("maintenance state").state
+        self.global.cached.read().expect("maintenance state").state
     }
 
-    pub async fn current_state(&self, operation_deadline: Option<Instant>) -> Option<State> {
-        self.refresh(operation_deadline).await;
-        self.state()
+    pub async fn current_state(
+        &self,
+        site: Option<&str>,
+        operation_deadline: Option<Instant>,
+    ) -> Option<State> {
+        let slot = self.slot(site)?;
+        self.refresh_inner(&slot, operation_deadline, None).await;
+        slot.cached.read().expect("maintenance state").state
     }
 
-    pub async fn current_state_with_context(&self, context: &CallContext) -> Option<State> {
-        self.refresh_with_context(context).await;
-        self.state()
+    pub async fn current_state_with_context(
+        &self,
+        site: Option<&str>,
+        context: &CallContext,
+    ) -> Option<State> {
+        let slot = self.slot(site)?;
+        self.refresh_inner(&slot, context.deadline(), Some(context))
+            .await;
+        slot.cached.read().expect("maintenance state").state
     }
 
+    /// The version in force when `site` is in maintenance, because of the global
+    /// switch or its own. `Err` means a switch could not be read.
+    pub async fn active(
+        &self,
+        site: &str,
+        context: Option<&CallContext>,
+    ) -> Result<Option<u64>, ()> {
+        if self.excluded.contains(site) {
+            return Ok(None);
+        }
+        let global = self.read(None, context).await.ok_or(())?;
+        if global.enabled {
+            return Ok(Some(global.version));
+        }
+        if !self.accepts(site) {
+            return Ok(None);
+        }
+        let own = self.read(Some(site), context).await.ok_or(())?;
+        Ok(own.enabled.then_some(own.version))
+    }
+
+    async fn read(&self, site: Option<&str>, context: Option<&CallContext>) -> Option<State> {
+        match context {
+            Some(context) => self.current_state_with_context(site, context).await,
+            None => self.current_state(site, None).await,
+        }
+    }
+
+    /// Every site that is configured or has been switched, for the management API.
+    pub async fn site_views(&self, context: Option<&CallContext>) -> BTreeMap<String, SiteView> {
+        let mut names: std::collections::BTreeSet<String> = self.sites.iter().cloned().collect();
+        names.extend(self.excluded.iter().cloned());
+        names.extend(self.site_pages.keys().cloned());
+        names.extend(
+            self.site_slots
+                .lock()
+                .expect("maintenance sites")
+                .keys()
+                .cloned(),
+        );
+        let global = self.read(None, context).await;
+        let mut views = BTreeMap::new();
+        for site in names {
+            let Some(own) = self.read(Some(&site), context).await else {
+                continue;
+            };
+            let managed = !self.excluded.contains(&site);
+            let active = managed && (own.enabled || global.is_some_and(|state| state.enabled));
+            views.insert(
+                site,
+                SiteView {
+                    enabled: own.enabled,
+                    version: own.version,
+                    managed,
+                    active,
+                },
+            );
+        }
+        views
+    }
+
+    /// Health of the global switch, as reported by readiness checks.
     pub fn status(&self) -> &'static str {
-        let current = self.cached.read().expect("maintenance state");
+        let current = self.global.cached.read().expect("maintenance state");
         if current.state.is_none() {
             "unavailable"
         } else if current.stale {
@@ -799,16 +990,23 @@ impl Maintenance {
         }
     }
 
+    /// Loads the global switch and those of the configured sites, so that a later
+    /// Redis outage leaves every site with a last known state.
     pub async fn refresh(&self, operation_deadline: Option<Instant>) {
-        self.refresh_inner(operation_deadline, None).await;
-    }
-
-    async fn refresh_with_context(&self, context: &CallContext) {
-        self.refresh_inner(context.deadline(), Some(context)).await;
+        self.refresh_inner(&self.global, operation_deadline, None)
+            .await;
+        for site in self
+            .sites
+            .iter()
+            .filter(|site| !self.excluded.contains(*site))
+        {
+            self.current_state(Some(site), operation_deadline).await;
+        }
     }
 
     async fn refresh_inner(
         &self,
+        slot: &Slot,
         operation_deadline: Option<Instant>,
         context: Option<&CallContext>,
     ) {
@@ -817,7 +1015,7 @@ impl Maintenance {
         };
         let now = Instant::now();
         {
-            let cached = self.cached.read().expect("maintenance state");
+            let cached = slot.cached.read().expect("maintenance state");
             if let Some(loaded_at) = cached.loaded_at
                 && (now.duration_since(loaded_at) < STATE_CACHE_TTL
                     || cached.retry_at.is_some_and(|retry_at| now < retry_at))
@@ -839,12 +1037,12 @@ impl Maintenance {
                         std::future::pending::<()>().await;
                     }
                 } => None,
-                next = redis.load_state(state_deadline) => next,
+                next = redis.load_state(slot, state_deadline) => next,
             }
         } else {
-            redis.load_state(state_deadline).await
+            redis.load_state(slot, state_deadline).await
         };
-        let mut cached = self.cached.write().expect("maintenance state");
+        let mut cached = slot.cached.write().expect("maintenance state");
         if let Some(state) = next {
             cached.state = Some(state);
             cached.stale = false;
@@ -857,27 +1055,34 @@ impl Maintenance {
 
     pub async fn set(
         &self,
+        site: Option<&str>,
         next: State,
         operation_deadline: Option<Instant>,
     ) -> Result<(), SetError> {
-        self.set_inner(next, operation_deadline, None).await
+        self.set_inner(site, next, operation_deadline, None).await
     }
 
     pub async fn set_with_context(
         &self,
+        site: Option<&str>,
         next: State,
         context: &CallContext,
     ) -> Result<(), SetError> {
-        self.set_inner(next, context.deadline(), Some(context))
+        self.set_inner(site, next, context.deadline(), Some(context))
             .await
     }
 
     async fn set_inner(
         &self,
+        site: Option<&str>,
         next: State,
         operation_deadline: Option<Instant>,
         context: Option<&CallContext>,
     ) -> Result<(), SetError> {
+        if site.is_some_and(|site| self.excluded.contains(site)) {
+            return Err(SetError::ExcludedSite);
+        }
+        let slot = self.slot(site).ok_or(SetError::UnknownSite)?;
         if let Some(redis) = &self.redis {
             let mut answer: Option<bool> = None;
             for attempt in 0..=redis.max_retries {
@@ -934,8 +1139,8 @@ impl Maintenance {
                     }
                     continue;
                 };
-                let state_key = redis.state_key.clone();
-                let version_key = redis.version_key.clone();
+                let state_key = slot.state_key.clone();
+                let version_key = slot.version_key.clone();
                 let execution = lease.execute(move |connection| {
                     let script = redis::Script::new(SET_STATE);
                     let mut command = script.prepare_invoke();
@@ -1013,7 +1218,7 @@ impl Maintenance {
                 return Err(SetError::Stale);
             }
         } else {
-            let mut cached = self.cached.write().expect("maintenance state");
+            let mut cached = slot.cached.write().expect("maintenance state");
             if cached
                 .state
                 .is_some_and(|current| current.version > next.version)
@@ -1028,7 +1233,7 @@ impl Maintenance {
             };
             return Ok(());
         }
-        let mut cached = self.cached.write().expect("maintenance state");
+        let mut cached = slot.cached.write().expect("maintenance state");
         cached.state = Some(next);
         cached.stale = false;
         if self.redis.is_some() {
@@ -1045,6 +1250,7 @@ impl Maintenance {
 
     pub async fn gate(
         &self,
+        site: &str,
         method: &Method,
         headers: &HeaderMap,
         version: u64,
@@ -1060,7 +1266,7 @@ impl Maintenance {
                     .is_ok_and(|value| value.to_ascii_lowercase().contains("text/html"))
             })
         {
-            return Some(self.render(access.user.as_ref()));
+            return Some(self.render(site, access.user.as_ref()));
         }
         Some((StatusCode::SERVICE_UNAVAILABLE, [(header::CACHE_CONTROL, "no-store")],
             Json(serde_json::json!({"error": "maintenance mode", "reason": "maintenance", "version": version}))).into_response())
@@ -1084,18 +1290,8 @@ impl Maintenance {
         }
     }
 
-    fn render(&self, user: Option<&auth::User>) -> Response<Body> {
-        self.page
-            .as_ref()
-            .and_then(|page| page.render(user))
-            .unwrap_or_else(|| {
-                (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    [(header::CACHE_CONTROL, "no-store")],
-                    "maintenance page is not configured\n",
-                )
-                    .into_response()
-            })
+    fn render(&self, site: &str, user: Option<&auth::User>) -> Response<Body> {
+        self.site_pages.get(site).unwrap_or(&self.page).render(user)
     }
 }
 
@@ -1396,4 +1592,134 @@ fn redis_retry_delay(attempt: usize, min: Duration, max: Duration) -> Duration {
     };
     let delay = min_ns.saturating_add(random % width).min(max_ns);
     Duration::from_nanos(delay.min(i64::MAX as u128) as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::to_bytes;
+
+    fn switch(enabled: bool, version: u64) -> State {
+        State { enabled, version }
+    }
+
+    async fn page_for(store: &Maintenance, site: &str) -> String {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ACCEPT, "text/html".parse().unwrap());
+        let response = store.gate(site, &Method::GET, &headers, 1).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = to_bytes(response.into_body(), 512 * 1024).await.unwrap();
+        String::from_utf8(body.to_vec()).unwrap()
+    }
+
+    fn sites() -> Vec<String> {
+        ["shop", "blog", "console"].map(str::to_owned).to_vec()
+    }
+
+    #[tokio::test]
+    async fn sites_are_switched_and_themed_independently() {
+        let directory = tempfile::tempdir().unwrap();
+        for (file, text) in [
+            ("shop/index.html", "<h1>shop is closed</h1>"),
+            ("blog/theme.css", ".blog-theme{}"),
+        ] {
+            let path = directory.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let mut config: Config = serde_yaml::from_str(
+            "{enabled: true, sites: {shop: {pages_dir: shop}, blog: {pages_dir: blog},
+              console: {enabled: false}}}",
+        )
+        .unwrap();
+        config.resolve(directory.path());
+        let store = Maintenance::build(&config, &sites(), "", None).unwrap();
+        for site in ["shop", "blog", "console"] {
+            assert_eq!(store.active(site, None).await, Ok(None), "{site}");
+        }
+
+        assert!(store.set(Some("shop"), switch(true, 7), None).await.is_ok());
+        assert_eq!(store.active("shop", None).await, Ok(Some(7)));
+        assert_eq!(store.active("blog", None).await, Ok(None));
+        // Versions are tracked per switch.
+        assert!(
+            store
+                .set(Some("blog"), switch(false, 1), None)
+                .await
+                .is_ok()
+        );
+        assert!(matches!(
+            store.set(Some("shop"), switch(false, 6), None).await,
+            Err(SetError::Stale)
+        ));
+
+        assert!(store.set(None, switch(true, 3), None).await.is_ok());
+        assert_eq!(store.active("blog", None).await, Ok(Some(3)));
+        assert_eq!(store.active("console", None).await, Ok(None));
+        assert!(matches!(
+            store.set(Some("console"), switch(true, 1), None).await,
+            Err(SetError::ExcludedSite)
+        ));
+        assert!(matches!(
+            store.set(Some("missing"), switch(true, 1), None).await,
+            Err(SetError::UnknownSite)
+        ));
+        let views = store.site_views(None).await;
+        assert_eq!(views.len(), 3);
+        assert!(views["shop"].enabled && views["shop"].active);
+        assert!(!views["blog"].enabled && views["blog"].active);
+        assert!(!views["console"].managed && !views["console"].active);
+
+        assert_eq!(page_for(&store, "shop").await, "<h1>shop is closed</h1>");
+        let blog = page_for(&store, "blog").await;
+        assert!(blog.contains(".blog-theme{}") && blog.contains("This site is under maintenance"));
+        assert!(!blog.contains("__"), "{blog}");
+        assert!(!page_for(&store, "console").await.contains(".blog-theme{}"));
+    }
+
+    #[tokio::test]
+    async fn works_without_page_files_and_rejects_mistyped_directories() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config: Config = serde_yaml::from_str("enabled: true").unwrap();
+        config.resolve(directory.path());
+        let store = Maintenance::build(&config, &[], "", None).unwrap();
+        assert!(page_for(&store, "any").await.contains("<h1>"));
+        // Without a site list, as in the module, any plain name can be switched.
+        assert!(store.accepts("any") && !store.accepts("") && !store.accepts("a b"));
+
+        let mut config: Config =
+            serde_yaml::from_str("{enabled: true, sites: {shop: {pages_dir: typo}}}").unwrap();
+        config.resolve(directory.path());
+        let error = Maintenance::build(&config, &sites(), "", None)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("site shop"), "{error}");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a writable Redis endpoint in WAF_TEST_REDIS_URL"]
+    async fn site_switches_are_shared_through_redis() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let mut config: Config = serde_yaml::from_str("enabled: true").unwrap();
+        config.redis_url = std::env::var("WAF_TEST_REDIS_URL").expect("set WAF_TEST_REDIS_URL");
+        config.state_key = format!("waf-test:{stamp}:state");
+        config.version_key = format!("waf-test:{stamp}:version");
+        let first = Maintenance::build(&config, &sites(), "", None).unwrap();
+        let second = Maintenance::build(&config, &sites(), "", None).unwrap();
+        assert!(first.set(Some("shop"), switch(true, 2), None).await.is_ok());
+        second.refresh(None).await;
+        assert_eq!(second.site_slots.lock().unwrap().len(), 3);
+        assert_eq!(second.active("shop", None).await, Ok(Some(2)));
+        assert_eq!(second.active("blog", None).await, Ok(None));
+        assert!(matches!(
+            second.set(Some("shop"), switch(false, 1), None).await,
+            Err(SetError::Stale)
+        ));
+        first.close().await;
+        second.close().await;
+    }
 }

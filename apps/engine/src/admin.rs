@@ -301,14 +301,41 @@ async fn set_challenge_site(State(state): State<AdminState>, request: Request) -
     }
 }
 
-async fn maintenance_state(State(state): State<AdminState>) -> Response {
-    match state.maintenance.as_ref().and_then(|store| store.state()) {
-        Some(current) => private_json(current),
-        None => api_error(
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[derive(Default)]
+struct MaintenanceUpdate {
+    site: Option<String>,
+    enabled: bool,
+    version: u64,
+}
+
+async fn maintenance_state(State(state): State<AdminState>, RawQuery(query): RawQuery) -> Response {
+    let unavailable = || {
+        api_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "maintenance state unavailable",
-        ),
+        )
+    };
+    let Some(store) = state.maintenance.as_ref() else {
+        return unavailable();
+    };
+    let site = url::form_urlencoded::parse(query.as_deref().unwrap_or_default().as_bytes())
+        .find_map(|(name, value)| (name == "site").then(|| value.into_owned()));
+    if site.as_deref().is_some_and(|site| !store.accepts(site)) {
+        return api_error(StatusCode::NOT_FOUND, "unknown maintenance site");
     }
+    let Some(current) = store.current_state(site.as_deref(), None).await else {
+        return unavailable();
+    };
+    if site.is_some() {
+        return private_json(current);
+    }
+    private_json(serde_json::json!({
+        "enabled": current.enabled,
+        "version": current.version,
+        "sites": store.site_views(None).await,
+    }))
 }
 
 async fn set_maintenance(State(state): State<AdminState>, request: Request) -> Response {
@@ -327,13 +354,17 @@ async fn set_maintenance(State(state): State<AdminState>, request: Request) -> R
     let Ok(body) = bounded_body(request, 64 * 1024, state.request_body_timeout).await else {
         return invalid();
     };
-    let Ok(next) = serde_json::from_slice::<maintenance::State>(&body) else {
+    let Ok(update) = serde_json::from_slice::<MaintenanceUpdate>(&body) else {
         return invalid();
+    };
+    let next = maintenance::State {
+        enabled: update.enabled,
+        version: update.version,
     };
     if next.version == 0 {
         return invalid();
     }
-    match store.set(next, None).await {
+    match store.set(update.site.as_deref(), next, None).await {
         Ok(()) => private_json(next),
         Err(maintenance::SetError::Stale) => {
             api_error(StatusCode::CONFLICT, "stale maintenance version")
@@ -342,6 +373,12 @@ async fn set_maintenance(State(state): State<AdminState>, request: Request) -> R
             StatusCode::SERVICE_UNAVAILABLE,
             "maintenance state unavailable",
         ),
+        Err(maintenance::SetError::UnknownSite) => {
+            api_error(StatusCode::NOT_FOUND, "unknown maintenance site")
+        }
+        Err(maintenance::SetError::ExcludedSite) => {
+            api_error(StatusCode::BAD_REQUEST, "site is excluded from maintenance")
+        }
     }
 }
 

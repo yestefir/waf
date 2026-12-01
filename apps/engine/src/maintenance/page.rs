@@ -1,4 +1,4 @@
-use std::{io, path::Path};
+use std::io;
 
 use axum::{
     body::Body,
@@ -7,7 +7,26 @@ use axum::{
 };
 
 use super::auth::User;
-use crate::page_assets::{assemble, read};
+use crate::page_assets::{self, Assets};
+
+pub(super) const BUILTIN: page_assets::Builtin = &[
+    (
+        "index.html",
+        include_str!("../../pages/maintenance/index.html"),
+    ),
+    (
+        "src/styles.css",
+        include_str!("../../pages/maintenance/src/styles.css"),
+    ),
+];
+/// Files a maintenance page directory may add to the built-in ones.
+pub(super) const OPTIONAL_FILES: &[&str] = &[
+    "login.html",
+    "profile.html",
+    "src/runtime.js",
+    "src/api.js",
+    "src/app.js",
+];
 
 pub(super) struct Page {
     html: String,
@@ -18,20 +37,15 @@ pub(super) struct Page {
 }
 
 impl Page {
-    pub(super) fn load(dir: &Path, logout_path: &str, site_key: &str) -> io::Result<Self> {
-        let html = assemble(dir, &["src/runtime.js", "src/api.js", "src/app.js"])?;
-        if html.len() > 512 * 1024
-            || !html.contains("__LOGIN_CONTENT__")
-            || !html.contains("__TURNSTILE_SITE_KEY__")
-        {
-            return Err(io::Error::other(
-                "invalid maintenance index size or placeholders",
-            ));
+    pub(super) fn load(assets: &Assets, logout_path: &str, site_key: &str) -> io::Result<Self> {
+        let html = assets.assemble(&["src/runtime.js", "src/api.js", "src/app.js"])?;
+        if html.len() > 512 * 1024 {
+            return Err(io::Error::other("maintenance page exceeds 512 KiB"));
         }
         Ok(Self {
             html,
-            login: read(dir, "login.html")?,
-            profile: read(dir, "profile.html")?,
+            login: assets.optional("login.html")?.unwrap_or_default(),
+            profile: assets.optional("profile.html")?.unwrap_or_default(),
             logout_path: escape(if logout_path.is_empty() {
                 "/auth/logout"
             } else {
@@ -41,7 +55,9 @@ impl Page {
         })
     }
 
-    pub(super) fn render(&self, user: Option<&User>) -> Option<Response<Body>> {
+    pub(super) fn render(&self, user: Option<&User>) -> Response<Body> {
+        // A page without a profile fragment looks the same to signed-in users.
+        let user = user.filter(|_| !self.profile.is_empty());
         let content = if let Some(user) = user {
             let name = escape(&user.username);
             let initial = user
@@ -78,22 +94,20 @@ impl Page {
             }
             html = html.replacen("</body>", LOGOUT_SCRIPT, 1);
         }
-        Some(
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                [
-                    (header::CACHE_CONTROL, "no-store, no-cache, must-revalidate"),
-                    (header::PRAGMA, "no-cache"),
-                    (
-                        header::HeaderName::from_static("x-robots-tag"),
-                        "noindex, nofollow, noarchive",
-                    ),
-                    (header::CONTENT_TYPE, "text/html; charset=utf-8"),
-                ],
-                html,
-            )
-                .into_response(),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [
+                (header::CACHE_CONTROL, "no-store, no-cache, must-revalidate"),
+                (header::PRAGMA, "no-cache"),
+                (
+                    header::HeaderName::from_static("x-robots-tag"),
+                    "noindex, nofollow, noarchive",
+                ),
+                (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            ],
+            html,
         )
+            .into_response()
     }
 }
 

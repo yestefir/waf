@@ -1180,6 +1180,7 @@ impl Clients {
             client,
             "maintenance.check",
             json!({
+                "site": request.site,
                 "method": request.method,
                 "uri": request.uri,
                 "header": request.header.get("Cookie").map(|cookie| json!({"Cookie": cookie})),

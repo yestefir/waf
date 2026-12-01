@@ -37,6 +37,8 @@ pub(super) struct SitePolicy {
     pub enabled: Option<bool>,
     pub always_challenge: Option<bool>,
     pub exempt_paths: Option<AllowedPaths>,
+    /// Page files that replace the default challenge page for this site.
+    pub pages_dir: Option<PathBuf>,
 }
 
 #[derive(Serialize)]

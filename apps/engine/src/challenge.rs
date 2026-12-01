@@ -58,6 +58,20 @@ const SKEW_MS: i64 = 60_000;
 const REPLAY_TTL: Duration = Duration::from_secs(360);
 const MAX_LOCAL_RISK: usize = 10_000;
 const MAX_PAGE_BYTES: usize = 256 * 1024;
+const PAGE_SCRIPTS: [&str; 3] = ["src/runtime.js", "src/pow.js", "src/app.js"];
+const BUILTIN_PAGE: page_assets::Builtin = &[
+    ("index.html", include_str!("../pages/challenge/index.html")),
+    (
+        "src/styles.css",
+        include_str!("../pages/challenge/src/styles.css"),
+    ),
+    (
+        "src/runtime.js",
+        include_str!("../pages/challenge/src/runtime.js"),
+    ),
+    ("src/pow.js", include_str!("../pages/challenge/src/pow.js")),
+    ("src/app.js", include_str!("../pages/challenge/src/app.js")),
+];
 const URL_SAFE_ALPHABET: Alphabet =
     match Alphabet::new("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_") {
         Ok(alphabet) => alphabet,
@@ -112,7 +126,7 @@ impl ProofMode {
 pub struct Config {
     enabled: bool,
     always_challenge: bool,
-    pages_dir: PathBuf,
+    pages_dir: Option<PathBuf>,
     difficulty: u32,
     mode: ProofMode,
     ttl_seconds: i64,
@@ -132,7 +146,7 @@ impl Default for Config {
         Self {
             enabled: false,
             always_challenge: true,
-            pages_dir: "pages/challenge".into(),
+            pages_dir: None,
             difficulty: 15,
             mode: ProofMode::Pow,
             ttl_seconds: 86_400,
@@ -150,8 +164,11 @@ impl Default for Config {
 
 impl Config {
     pub fn resolve(&mut self, base: &Path) {
-        if self.pages_dir.is_relative() {
-            self.pages_dir = base.join(&self.pages_dir);
+        self.pages_dir = page_assets::resolve_dir(self.pages_dir.take(), base, "pages/challenge");
+        for site in self.sites.values_mut() {
+            if let Some(dir) = &mut site.pages_dir {
+                *dir = base.join(&*dir);
+            }
         }
         if self.site_overrides_file.is_relative() {
             self.site_overrides_file = base.join(&self.site_overrides_file);
@@ -167,6 +184,7 @@ pub struct Challenge {
     key: hmac::Key,
     prefix: String,
     template: String,
+    site_templates: BTreeMap<String, String>,
     difficulty: u32,
     mode: ProofMode,
     ttl: i64,
@@ -222,6 +240,7 @@ impl Local {
 }
 
 pub struct Scope {
+    site: String,
     fingerprint: String,
     origin: Option<(String, String)>,
     secure: bool,
@@ -273,6 +292,7 @@ impl Scope {
         }
         hash.update(ua);
         Self {
+            site: site.to_owned(),
             fingerprint: hex(hash.finish().as_ref()),
             origin,
             secure: scheme.eq_ignore_ascii_case("https"),
@@ -647,41 +667,36 @@ impl Challenge {
                     .get_or_insert(true);
             }
         }
+        // The module does not know the proxy's sites and passes none.
+        if let Some((site, _)) = sites.iter().find(|(name, policy)| {
+            policy.pages_dir.is_some()
+                && !ingress_sites.is_empty()
+                && !ingress_sites.iter().any(|site| &site.name == *name)
+        }) {
+            return Err(format!("challenge.sites: unknown site {site:?}").into());
+        }
         let overrides = SiteOverrides::open(redis.clone(), config.site_overrides_file.clone())
             .map_err(|error| format!("challenge site overrides: {error}"))?;
-        let template = page_assets::assemble(
-            &config.pages_dir,
-            &["src/runtime.js", "src/pow.js", "src/app.js"],
-        )?;
-        let page_budget = [
-            ("__WAF_TOKEN__", 512usize),
-            ("__WAF_DIFFICULTY__", 2),
-            ("__WAF_TARGET__", 32),
-            ("__WAF_MODE__", 11),
-            ("__WAF_RAY__", 16),
-            ("__WAF_RISK__", 10),
-        ]
-        .into_iter()
-        .try_fold(template.len(), |budget, (marker, size)| {
-            budget.checked_add(
-                template
-                    .matches(marker)
-                    .count()
-                    .checked_mul(size.saturating_sub(marker.len()))?,
-            )
-        });
-        if page_budget.is_none_or(|budget| budget > MAX_PAGE_BYTES) {
-            return Err("challenge page including token expansion exceeds 256 KiB".into());
+        let mut assets = page_assets::Assets::new(BUILTIN_PAGE);
+        if let Some(dir) = &config.pages_dir {
+            assets = assets
+                .overlay(dir, &[])
+                .map_err(|error| format!("challenge.pages_dir: {error}"))?;
         }
-        for marker in [
-            "__WAF_TOKEN__",
-            "__WAF_DIFFICULTY__",
-            "__WAF_MODE__",
-            "__WAF_TARGET__",
-        ] {
-            if !template.contains(marker) {
-                return Err(format!("challenge page missing {marker}").into());
-            }
+        let template =
+            load_template(&assets).map_err(|error| format!("challenge page: {error}"))?;
+        let mut site_templates = BTreeMap::new();
+        for (site, policy) in &sites {
+            let Some(dir) = &policy.pages_dir else {
+                continue;
+            };
+            let template = assets
+                .clone()
+                .overlay(dir, &[])
+                .map_err(Into::into)
+                .and_then(|assets| load_template(&assets))
+                .map_err(|error| format!("challenge page of site {site}: {error}"))?;
+            site_templates.insert(site.clone(), template);
         }
         Ok(Arc::new(Self {
             key: hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes()),
@@ -690,6 +705,7 @@ impl Challenge {
                 hex(digest(&SHA256, secret.as_bytes()).as_ref())
             ),
             template,
+            site_templates,
             difficulty: config.difficulty,
             mode: config.mode,
             ttl: config.ttl_seconds,
@@ -978,7 +994,11 @@ impl Challenge {
             difficulty,
             scope.fingerprint
         ));
-        let mut html = self.template.clone();
+        let mut html = self
+            .site_templates
+            .get(&scope.site)
+            .unwrap_or(&self.template)
+            .clone();
         for (marker, value) in [
             ("__WAF_TOKEN__", token.as_str()),
             ("__WAF_DIFFICULTY__", &difficulty.to_string()),
@@ -1638,6 +1658,42 @@ pub fn automated_client(headers: &HeaderMap) -> bool {
         })
 }
 
+/// Assembles one challenge page and checks that it can carry a proof request.
+fn load_template(assets: &page_assets::Assets) -> Result<String, Box<dyn std::error::Error>> {
+    let template = assets.assemble(&PAGE_SCRIPTS)?;
+    let page_budget = [
+        ("__WAF_TOKEN__", 512usize),
+        ("__WAF_DIFFICULTY__", 2),
+        ("__WAF_TARGET__", 32),
+        ("__WAF_MODE__", 11),
+        ("__WAF_RAY__", 16),
+        ("__WAF_RISK__", 10),
+    ]
+    .into_iter()
+    .try_fold(template.len(), |budget, (marker, size)| {
+        budget.checked_add(
+            template
+                .matches(marker)
+                .count()
+                .checked_mul(size.saturating_sub(marker.len()))?,
+        )
+    });
+    if page_budget.is_none_or(|budget| budget > MAX_PAGE_BYTES) {
+        return Err("challenge page including token expansion exceeds 256 KiB".into());
+    }
+    for marker in [
+        "__WAF_TOKEN__",
+        "__WAF_DIFFICULTY__",
+        "__WAF_MODE__",
+        "__WAF_TARGET__",
+    ] {
+        if !template.contains(marker) {
+            return Err(format!("challenge page missing {marker}").into());
+        }
+    }
+    Ok(template)
+}
+
 fn matches_ip(value: &str, ip: IpAddr) -> bool {
     value
         .parse::<IpAddr>()
@@ -1761,21 +1817,83 @@ mod tests {
     }
 
     #[test]
-    fn bundled_challenge_page_assembles_with_every_marker() {
-        let pages = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("pages/challenge");
-        let html =
-            page_assets::assemble(&pages, &["src/runtime.js", "src/pow.js", "src/app.js"]).unwrap();
-        for marker in [
-            "__WAF_TOKEN__",
-            "__WAF_DIFFICULTY__",
-            "__WAF_MODE__",
-            "__WAF_TARGET__",
-            "__WAF_RAY__",
-        ] {
+    fn builtin_challenge_page_assembles_with_every_marker() {
+        let html = load_template(&page_assets::Assets::new(BUILTIN_PAGE)).unwrap();
+        for marker in ["__WAF_RAY__", "__WAF_TARGET__", "webdriver: automated()"] {
             assert!(html.contains(marker), "missing {marker}");
         }
         assert!(!html.contains("__INJECT_"));
-        assert!(html.contains("webdriver: automated()"));
+    }
+
+    #[tokio::test]
+    async fn each_site_gets_its_own_challenge_page() {
+        let directory = tempfile::tempdir().unwrap();
+        for (file, text) in [
+            (
+                "shop/index.html",
+                "SHOP __WAF_TOKEN__ __WAF_DIFFICULTY__ __WAF_MODE__ __WAF_TARGET__",
+            ),
+            ("blog/theme.css", ".blog-theme{}"),
+        ] {
+            let path = directory.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let mut config: Config = serde_yaml::from_str(
+            "{enabled: true, allow_local_replay_storage: true,
+              sites: {shop: {pages_dir: shop}, blog: {pages_dir: blog}}}",
+        )
+        .unwrap();
+        config.resolve(directory.path());
+        let secret = "per-site-challenge-secret-with-sufficient-length";
+        let challenge = Challenge::build(&config, &[], secret, None).unwrap();
+        let assessment = Assessment {
+            signal: RiskSignal {
+                observed_at: 0,
+                risk_at: 0,
+                revoked_before: 0,
+                vouched_at: 0,
+                banned: false,
+            },
+            level: risk::Level::Clean,
+            difficulty: 4,
+            mode: ProofMode::Pow,
+        };
+        let mut pages = Vec::new();
+        for site in ["shop", "blog", "other"] {
+            let scope = Scope::new(
+                site,
+                "https",
+                "example.test",
+                &HeaderMap::new(),
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                "127.0.0.1",
+            );
+            let response = challenge.page(&scope, "0123456789abcdef", &assessment);
+            let body = to_bytes(response.into_body(), MAX_PAGE_BYTES)
+                .await
+                .unwrap();
+            pages.push(String::from_utf8(body.to_vec()).unwrap());
+        }
+        let [shop, blog, other] = pages.try_into().unwrap();
+        assert!(shop.starts_with("SHOP ") && !shop.contains("__WAF_"));
+        assert!(blog.contains(".blog-theme{}") && blog.contains("webdriver: automated()"));
+        assert!(!other.contains(".blog-theme{}") && !other.starts_with("SHOP "));
+
+        let ingress: Vec<crate::config::Site> =
+            serde_yaml::from_str("[{name: shop, listen: ':80', upstream: 'http://app'}]").unwrap();
+        let error = Challenge::build(&config, &ingress, secret, None)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("unknown site \"blog\""), "{error}");
+
+        config.sites.get_mut("shop").unwrap().pages_dir = Some(directory.path().join("missing"));
+        let error = Challenge::build(&config, &[], secret, None)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("site shop"), "{error}");
     }
 
     #[test]
@@ -1819,7 +1937,7 @@ mod tests {
         }
 
         let mut config = Config::default();
-        config.pages_dir = pages;
+        config.pages_dir = Some(pages);
         config.site_overrides_file = directory.path().join("site-overrides.json");
         let secret = format!("challenge-replay-secret-{stamp}-with-sufficient-length");
         let first =

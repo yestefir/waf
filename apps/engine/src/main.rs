@@ -116,7 +116,8 @@ async fn serve(
         .and_then(|runtime| runtime.metrics_listen.as_deref())
         .map(str::to_owned)
         .or_else(|| cfg.metrics_listen.clone());
-    let maintenance = maintenance::Maintenance::open(&cfg.maintenance)?;
+    let site_names: Vec<String> = cfg.sites.iter().map(|site| site.name.clone()).collect();
+    let maintenance = maintenance::Maintenance::open(&cfg.maintenance, &site_names)?;
     let identity =
         waf::identity::Service::open(&cfg.identity, waf::geoip::Resolver::open(&cfg.geoip)?)?
             .map(Arc::new);

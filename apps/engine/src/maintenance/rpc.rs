@@ -59,6 +59,7 @@ struct Settings {
     login_pages: Option<AllowedPaths>,
     auth_paths: Option<AllowedPaths>,
     static_paths: Option<AllowedPaths>,
+    sites: Option<std::collections::BTreeMap<String, super::SitePolicy>>,
 }
 
 impl Settings {
@@ -92,6 +93,7 @@ impl Settings {
         config.login_pages = self.login_pages.take().unwrap_or(defaults.login_pages);
         config.auth_paths = self.auth_paths.take().unwrap_or(defaults.auth_paths);
         config.static_paths = self.static_paths.take().unwrap_or(defaults.static_paths);
+        config.sites = self.sites.take().unwrap_or_default();
         config.resolve(directory);
         let redis_url_env = self.redis_url_env.take().unwrap_or_default();
         let turnstile_site_key_env = self.turnstile_site_key_env.take().unwrap_or_default();
@@ -114,7 +116,7 @@ impl Settings {
         } else {
             auth::Authorizer::open(&config, &auth_token, &proxy_token)?
         };
-        Maintenance::build(&config, &config.turnstile_site_key, authorizer)
+        Maintenance::build(&config, &[], &config.turnstile_site_key, authorizer)
     }
 }
 
@@ -128,6 +130,7 @@ fn apply_env(name: &str, fallback: &mut String) {
 
 #[derive(Default)]
 struct Check {
+    site: String,
     method: String,
     uri: String,
     header: Option<Headers>,
@@ -135,7 +138,14 @@ struct Check {
 
 #[derive(Default)]
 struct PageRequest {
+    site: Option<String>,
     user: Option<auth::User>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct StateRequest {
+    site: Option<String>,
 }
 
 #[derive(Default)]
@@ -223,6 +233,8 @@ impl<'de> Deserialize<'de> for PageRequest {
                         } else {
                             request.user = None;
                         }
+                    } else if module::go_json_field_eq(&key, "site") {
+                        request.site = map.next_value()?;
                     } else {
                         map.next_value::<IgnoredAny>()?;
                     }
@@ -242,6 +254,7 @@ struct Authorize {
 
 #[derive(Default)]
 struct SetRequest {
+    site: Option<String>,
     enabled: bool,
     version: u64,
 }
@@ -321,6 +334,8 @@ impl<'de> Deserialize<'de> for SetRequest {
                             map.next_value::<Box<RawValue>>()?.as_ref(),
                             &mut request.version,
                         )?;
+                    } else if module::go_json_field_eq(&key, "site") {
+                        request.site = map.next_value()?;
                     } else {
                         map.next_value::<IgnoredAny>()?;
                     }
@@ -351,11 +366,24 @@ where
     Ok(())
 }
 
-async fn state(store: &Maintenance, context: &CallContext) -> Result<State, Status> {
-    store
-        .current_state_with_context(context)
+/// The switch of one site, or the global switch followed by every known site.
+async fn state(
+    store: &Maintenance,
+    site: Option<&str>,
+    context: &CallContext,
+) -> Result<serde_json::Value, Status> {
+    let current = store
+        .current_state_with_context(site, context)
         .await
-        .ok_or_else(|| Status::unknown("maintenance state unavailable"))
+        .ok_or_else(|| Status::unknown("maintenance state unavailable"))?;
+    let mut value = json!(current);
+    if site.is_none() {
+        let sites = store.site_views(Some(context)).await;
+        if !sites.is_empty() {
+            value["sites"] = json!(sites);
+        }
+    }
+    Ok(value)
 }
 
 async fn check(store: &Maintenance, request: Check, context: &CallContext) -> Result<Gate, Status> {
@@ -363,7 +391,11 @@ async fn check(store: &Maintenance, request: Check, context: &CallContext) -> Re
         .uri
         .parse::<Uri>()
         .map_err(|error| Status::unknown(error.to_string()))?;
-    if !state(store, context).await?.enabled || store.exempt(&request.method, uri.path()) {
+    let active = store
+        .active(&request.site, Some(context))
+        .await
+        .map_err(|()| Status::unknown("maintenance state unavailable"))?;
+    if active.is_none() || store.exempt(&request.method, uri.path()) {
         return Ok(Gate {
             allowed: true,
             page: None,
@@ -379,7 +411,7 @@ async fn check(store: &Maintenance, request: Check, context: &CallContext) -> Re
     }
     Ok(Gate {
         allowed: false,
-        page: Some(Page::capture(store.render(access.user.as_ref())).await?),
+        page: Some(Page::capture(store.render(&request.site, access.user.as_ref())).await?),
     })
 }
 
@@ -416,6 +448,7 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                     let request = serde_json::from_str::<module::Request>(raw.get())
                         .map_err(|error| Status::unknown(error.to_string()))?;
                     let request = Check {
+                        site: request.site,
                         method: request.method,
                         uri: request.uri,
                         header: Some(
@@ -432,12 +465,15 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
         )?;
         let service = store.clone();
         let running = lifecycle.clone();
-        host.handle_raw_with_context("maintenance.state", move |context, _| {
+        host.handle_raw_with_context("maintenance.state", move |context, raw| {
             let store = service.clone();
             let lifecycle = running.clone();
             async move {
                 let _active = enter(&lifecycle).await?;
-                state(&store, &context).await
+                let request = serde_json::from_str::<Option<StateRequest>>(raw.get())
+                    .map_err(|error| Status::unknown(error.to_string()))?
+                    .unwrap_or_default();
+                state(&store, request.site.as_deref(), &context).await
             }
         })?;
         let service = store.clone();
@@ -460,12 +496,16 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                         version: request.version,
                     };
                     store
-                        .set_with_context(next, &context)
+                        .set_with_context(request.site.as_deref(), next, &context)
                         .await
                         .map_err(|error| match error {
                             SetError::Stale => Status::unknown("stale maintenance version"),
                             SetError::Unavailable => {
                                 Status::unknown("maintenance state unavailable")
+                            }
+                            SetError::UnknownSite => Status::unknown("unknown maintenance site"),
+                            SetError::ExcludedSite => {
+                                Status::unknown("site is excluded from maintenance")
                             }
                         })?;
                     Ok(json!({}))
@@ -485,7 +525,8 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
                 let request = serde_json::from_str::<Option<PageRequest>>(raw.get())
                     .map_err(|error| Status::unknown(error.to_string()))?
                     .unwrap_or_default();
-                Page::capture(store.render(request.user.as_ref())).await
+                let site = request.site.as_deref().unwrap_or_default();
+                Page::capture(store.render(site, request.user.as_ref())).await
             }
         })?;
         let service = store.clone();
@@ -533,4 +574,56 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Err
         })
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn module_calls_switch_and_gate_one_site() {
+        let directory = tempfile::tempdir().unwrap();
+        let settings: Settings =
+            serde_yaml::from_str("{pages_dir: '', sites: {console: {enabled: false}}}").unwrap();
+        let store = settings.build(directory.path()).unwrap();
+        let context = CallContext::with_timeout(std::time::Duration::from_secs(5));
+        let request: SetRequest =
+            serde_json::from_value(json!({"site": "shop", "enabled": true, "version": 4})).unwrap();
+        let next = State {
+            enabled: request.enabled,
+            version: request.version,
+        };
+        assert!(
+            store
+                .set_with_context(request.site.as_deref(), next, &context)
+                .await
+                .is_ok()
+        );
+        for (site, allowed) in [
+            ("shop", false),
+            ("blog", true),
+            ("console", true),
+            ("", true),
+        ] {
+            let gate = check(
+                &store,
+                Check {
+                    site: site.into(),
+                    method: "GET".into(),
+                    uri: "/".into(),
+                    header: None,
+                },
+                &context,
+            )
+            .await
+            .unwrap();
+            assert_eq!(gate.allowed, allowed, "{site}");
+        }
+        let own = state(&store, Some("shop"), &context).await.unwrap();
+        assert_eq!(own, json!({"enabled": true, "version": 4}));
+        let all = state(&store, None, &context).await.unwrap();
+        assert_eq!(all["enabled"], false);
+        assert_eq!(all["sites"]["shop"]["active"], true);
+        assert_eq!(all["sites"]["console"]["managed"], false);
+    }
 }
