@@ -661,7 +661,7 @@ eksik anahtarı boş değere sahip anahtardan ayırır.
 `redis.url` boşsa `/v1/readyz` içindeki `checks.redis` değeri `disabled`
 olur. Bağlantı kesildiğinde `degraded` olur. Hız sınırı
 `rate_limit.redis` ile ayrı yapılandırılır. Durum deposuna Rust bileşenleri
-kütüphane üzerinden erişir. Go modül RPC taşıması yol haritasının 9. aşamasındadır.
+kütüphane üzerinden erişir.
 
 Kapatma sinyali bütün dinleyicilerde yeni istek kabulünü durdurur. Devam eden
 isteklere `timeouts.shutdown_seconds` kadar süre tanınır.
@@ -674,28 +674,13 @@ durum deposunun atomik güncelleme ve süre davranışını sınar.
 
 ## Genel koruma yol haritası
 
-Öncelik genel WAF koruması, güvenli hata davranışı, kaynak sınırları,
-gözlemlenebilirlik ve gerçek istek akışlarında doğrulamadır. `../waf-old`
-yalnızca mevcut yetenekleri ve geriye dönük beklentileri anlamak için
-başvurulan tarihsel bir kaynaktır; geliştirme hedefi birebir eşitlik değildir.
+## Yol haritası ve üretim kabulü
 
-| Sıra | Kapsam ve kabul ölçütü | Durum |
-| --- | --- | --- |
-| 1 | **İstemci IP’si.** Güvenilir proxy ve Cloudflare önceliği, birden çok forwarding alanı, hatalı zincir, IPv6 ve eşin güven sınırı. IP filtresi, kota ve upstream aynı adresi kullanır. | Tamamlandı |
-| 2 | **Proxy uyumluluğu.** Siteye özel `allowed_paths`, WebSocket route/upstream ve prefix davranışı, giriş TLS’i, bağlantı havuzu, okuma/yazma ve yükleme zaman aşımı. Kabulde SSE/WebSocket ve yükleme akışlarıyla eşzamanlılık sınırı korunur. | Uygulandı. Havuz, HTTP/1.1 boşta bekleme ve yazma davranışı farkları yukarıda belgeli. |
-| 3 | **Rota, kural ve gövde politikaları.** Private/shielded/static/no-inspect sınıfları, monitor/block, kategori ve hedef istisnaları, Next.js, site kural ekleri, geçersiz değişiklikte önceki seti koruyan canlı yenileme, JSON ve multipart akış denetimi. Kabulde erken upstream yanıtı, gövde sınırında bölünen metin ve büyük dosya belleği sınanır. | Monitor/block, istisnalar, no-inspect, site kural ekleri, canlı yenileme, Next.js, shield başlık denetimi, gövde, multipart ve doğrudan yüklenen ZIP taraması, JS/CSS/RSC yanıt taraması, SSE/NDJSON/JSON-seq kayıt taraması uygulandı. Next.js uzak görselleri site bazlı tam host izin listesiyle sınırlandırıldı; XML XInclude denetimi eklendi. Clearance sürekli challenge politikasında shield erişimine bağlandı. Private yollar izinli yol ve SEO erişim kararlarında; static yollar challenge muafiyetinde kullanılıyor. Erken upstream yanıtı, gövde sınırı ve büyük dosya kabulü açık. |
-| 4 | **Hız sınırı ve kötüye kullanım koruması.** Path/metot/başlık profilleri, statik okuma kotası, paylaşımlı atomik kota, kademeli ban ve ban görünümü. Redis ve bellek kotaları ile belgelenen kesinti politikası iki replikada doğrulanır. | Monolitik ve modüler servislerde profiller ve statik kota; monolitikte kademeli ban; modüler Redis kotasında atomik token bucket ve iki serviste yapılandırılabilir kesinti politikası uygulandı. İki replika kabul doğrulaması açık. |
-| 5 | **Olaylar ve kalıcı durum.** Olay/audit şeması, PostgreSQL migrasyonları, saklama ve geçmiş sorguları, Redis durum sözleşmeleri, readiness ve Prometheus. Kabulde gerçek veritabanı, yeniden başlatma ve iki replika üzerinde olay görünürlüğü doğrulanır. | Olaylar, JSONL, PostgreSQL geçmişi ve saklama, paylaşılan sayaçlar, kalıcı kural sürümü, Redis durum deposu, bağımlılık readiness’i ve Prometheus uygulandı. Modüler PostgreSQL olayları geçici yazma hatalarında yeniden denenir; kalıcı kuyruk/JSONL kayıpları metriklerde görünür. İki replika kabulü açık. |
-| 6 | **Güven ve ziyaretçi kimliği.** IP itibarı ve otomatik/manuel ban, doğrulanmış crawler, GeoIP, imzalı istemci beyanı ve doğrulama callback’i. Kabulde sahte kimlik reddi ve kesinti sonrası tutarlılık doğrulanır. | PostgreSQL banları, yerel ban/olay geçmişi kanıtı, crawler doğrulaması, GeoIP, modüler ip-filter ülke engeli, imzalı başlık, ilk görülme kaydı, kimlik callback’i ve kimlik veya temiz ziyaretçi geçmişine dayanan challenge muafiyeti eklendi. |
-| 7 | **Bakım, challenge ve adaptif savunma.** Harici sayfalar, bakım erişim akışı, proof/clearance, Redis nonce ve güven durumu, kalıcı ziyaretçi geçmişi. Kabulde tekrar kullanımın reddi, replika değişimi ve yetkisiz/izinli oturum davranışı sınanır. | Bakım erişimi, siteye özel politika, proof/clearance, paylaşılan tekrar denetimi, adaptif seviyeler, kalıcı ziyaretçi geçmişi, istemci riskine göre proof seçimi ve paylaşılan crawler kotaları eklendi. |
-| 8 | **Yönetim ve eski ayarlar.** Yetkili REST uçlarının yol, durum kodu, JSON ve yetkilendirme uyumu. Eski ayarların dönüştürülmesi, bilinmeyen anahtarların raporlanması ve Go API tüketicileriyle sözleşme testleri. | Yönetim uçları ve yetkiler Go HTTP istemcisiyle sınandı. `--migrate-settings` legacy YAML ve ortam değerlerini dönüştürür, karşılığı olmayan ayarları raporlar. |
-| 9 | **Bağımsız modüller ve dağıtım.** SDK/RPC sözleşmeleri, keşif, bağımlılık ve süreç gözetimi, Docker ve çoklu replika dağıtımı. Son kabulde temiz kurulum, Go/Rust trafik karşılaştırması, yük ölçümü, kademeli geçiş ve geri dönüş provası. | Rust modülleri `proxy`, `maintenance`, `challenge`, `challenge-agear`, `crawler`, `reputation`, `audit`, `rest-api`, `postgres`, `events`, `geoip`, `identity`, `admin`, `client-ip`, `ip-filter`, `rate-limit`, `redis`, `request-limits` ve `rule-engine` içerir. Yeni taşınan `events`, `geoip`, `identity` RPC’lerinin metadata’sı Go sözleşmeleriyle eşleşiyor. `rate-limit`, `redis`, `rule-engine`, `client-ip`, `ip-filter` ve `request-limits` için ayrı Rust modül binary’leri bulunuyor. Admin route’ları kayıtlı. Modüler RPC host her bağlantıda en fazla 64 çağrı kabul edip fazlasını hızlıca reddediyor. Modüler proxy identity assertion’ını çağırıyor ve blok olaylarını events/PostgreSQL servislerine aktarıyor. Dockerfile ve iki replica Compose örneği eklendi; CI imaj build’i, Compose ve Nginx yapılandırmasını doğruluyor. SDK paketleme/dağıtımı, canlı PostgreSQL şema/veri uyumu, temiz kurulum, gerçek trafik/yük, çoklu replika runtime davranışı ve geri dönüş provası açık. |
-
-Mevcut farklar arasında kısıtlı sitelerde hatalı yüzde kodlamasının 404 alması
-ve multipart sınırlarında CRLF zorunluluğu var.
-
-Gerçek trafik canary'si, bağımlılık kesintisi ve geri dönüş kabul adımları
-[üretim kabul kontrol listesinde](docs/production-acceptance.md) yer alıyor.
+Kalan işler canlı trafik ve yanlış pozitif kabulü, bağımlılık kesintilerinin çoklu
+replikada doğrulanması ve dağıtım/rollback provasına odaklanıyor. Güncel işler
+[genel koruma yol haritasında](docs/security-roadmap.md), canlıya geçiş adımları
+[üretim kabul kontrol listesinde](docs/production-acceptance.md) tutulur.
+Derleme ve CI sonuçları tek başına üretime hazır olunduğunu göstermez.
 
 ### Eski `settings.yml` dosyasını dönüştürme
 
