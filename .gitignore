@@ -5,7 +5,8 @@
 /apps/engine/modules/*/config.yml
 /apps/engine/modules/*.exe
 /apps/engine/modules/*.module
-/apps/engine/deploy/.env
-/apps/engine/deploy/waf.yml
+/apps/engine/tests/acceptance/.env
+/apps/engine/tests/acceptance/waf.yml
+/apps/engine/tests/acceptance/dns-test.yaml
 *.pem
 *.key

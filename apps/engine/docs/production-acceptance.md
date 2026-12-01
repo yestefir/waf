@@ -18,7 +18,7 @@ Eşikler site sahibi tarafından ölçümden önce belirlenir; ölçüm sonrası
 
 1. **Staging:** Üretimle aynı TLS sonlandırma, proxy zinciri, kurallar, Redis/PostgreSQL şeması ve DNS koşullarını kurun. Temiz kurulum ve migration'ı yedeklenmiş bir kopyada doğrulayın.
 2. **Trafik gölgeleme:** Anonimleştirilmiş gerçek örnekleri ve sentetik saldırı vakalarını mevcut koruma ile Rust WAF'a karşı çalıştırın. Rust kararlarını önce monitor modunda inceleyin; hassas veri içeren ham kayıtları tutmayın.
-3. **Canary:** Harici yük dengeleyicide düşük ve ölçülebilir bir trafik dilimini Rust WAF'a yönlendirin. `deploy/compose.yaml` içindeki yerel Nginx örneği ağırlıklı canary sağlamaz; bunu üretimde varmış gibi kabul etmeyin. Ayrı staging hostu veya mevcut edge/load balancer kuralını kullanın.
+3. **Canary:** Harici yük dengeleyicide düşük ve ölçülebilir bir trafik dilimini Rust WAF'a yönlendirin. Ayrı staging hostu veya mevcut edge/load balancer kuralını kullanın.
 4. **Yük ve dayanıklılık:** Normal ve tepe profillerinde latency, hata, kapasite reddi ve upstream davranışını gözleyin. Test ortamında Redis, PostgreSQL ve DNS erişimini ayrı ayrı kesip readiness, istek kararı, alarm ve toparlanmayı kaydedin.
 5. **Genişletme:** Her trafik artışından sonra önceden belirlenmiş gözlem süresini tamamlayın. Herhangi bir kabul eşiği aşılırsa trafiği artırmayın.
 

@@ -1,7 +1,6 @@
 .git
 .github
 target
-deploy/.env
-deploy/waf.yml
+tests/
 *.pem
 *.key

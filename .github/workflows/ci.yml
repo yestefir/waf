@@ -66,16 +66,16 @@ jobs:
       - name: Build runtime image
         run: docker build --tag waf:ci .
       - name: Validate Compose configuration
-        run: docker compose --env-file deploy/.env.example -f deploy/compose.yaml config > /dev/null
+        run: docker compose --env-file tests/acceptance/.env.fixture -f tests/acceptance/compose.yaml config > /dev/null
       - name: Start and probe two WAF replicas
         run: |
-          cp deploy/.env.example deploy/.env
-          cp deploy/waf.yml.example deploy/waf.yml
-          printf '\nWAF_IMAGE=waf:ci\n' >> deploy/.env
+          cp tests/acceptance/.env.fixture tests/acceptance/.env
+          cp tests/acceptance/waf.yml.fixture tests/acceptance/waf.yml
+          printf '\nWAF_IMAGE=waf:ci\n' >> tests/acceptance/.env
           python - <<'PY'
           from pathlib import Path
 
-          path = Path("deploy/waf.yml")
+          path = Path("tests/acceptance/waf.yml")
           config = path.read_text()
           replacements = [
               (
@@ -101,7 +101,7 @@ jobs:
               config = config.replace(original, replacement, 1)
           path.write_text(config)
           PY
-          cat > deploy/dns-test.yaml <<'YAML'
+          cat > tests/acceptance/dns-test.yaml <<'YAML'
           services:
             waf:
               dns:
@@ -136,8 +136,8 @@ jobs:
           ThreadingHTTPServer(("0.0.0.0", 3000), Handler).serve_forever()
           PY
           upstream_pid=$!
-          compose=(--project-name waf-ci --env-file deploy/.env -f deploy/compose.yaml -f deploy/dns-test.yaml)
-          trap 'kill "$upstream_pid" 2>/dev/null || true; docker compose "${compose[@]}" down --volumes --remove-orphans; rm -f deploy/.env deploy/waf.yml deploy/dns-test.yaml' EXIT
+          compose=(--project-name waf-ci --env-file tests/acceptance/.env -f tests/acceptance/compose.yaml -f tests/acceptance/dns-test.yaml)
+          trap 'kill "$upstream_pid" 2>/dev/null || true; docker compose "${compose[@]}" down --volumes --remove-orphans; rm -f tests/acceptance/.env tests/acceptance/waf.yml tests/acceptance/dns-test.yaml' EXIT
           docker compose "${compose[@]}" config > /dev/null
           upstream_ready=false
           for attempt in {1..30}; do
@@ -382,4 +382,4 @@ jobs:
           test "$server_errors" -ge "$saturated"
           printf 'metrics admission rejections across replicas: %s\n' "$saturated"
       - name: Validate Nginx configuration
-        run: docker run --rm -v "$PWD/deploy/nginx.conf:/etc/nginx/conf.d/default.conf:ro" nginx:stable-alpine nginx -t
+        run: docker run --rm -v "$PWD/tests/acceptance/nginx.conf:/etc/nginx/conf.d/default.conf:ro" nginx:stable-alpine nginx -t

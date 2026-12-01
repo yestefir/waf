@@ -16,7 +16,7 @@ services:
     environment:
       POSTGRES_DB: waf
       POSTGRES_USER: waf
-      POSTGRES_PASSWORD: ${WAF_POSTGRES_PASSWORD:?Set WAF_POSTGRES_PASSWORD in deploy/.env}
+      POSTGRES_PASSWORD: ${WAF_POSTGRES_PASSWORD:?Set WAF_POSTGRES_PASSWORD in tests/acceptance/.env}
     volumes:
       - postgres-data:/var/lib/postgresql/data
     healthcheck:
@@ -29,7 +29,7 @@ services:
   waf:
     image: ${WAF_IMAGE:-waf:latest}
     build:
-      context: ..
+      context: ../..
       dockerfile: Dockerfile
     command: ["/etc/waf/waf.yml"]
     restart: unless-stopped
@@ -41,7 +41,7 @@ services:
       postgres:
         condition: service_healthy
     environment:
-      WAF_UPSTREAM: ${WAF_UPSTREAM:?Set WAF_UPSTREAM in deploy/.env}
+      WAF_UPSTREAM: ${WAF_UPSTREAM:?Set WAF_UPSTREAM in tests/acceptance/.env}
       WAF_RULES_DIR: /opt/waf/rules
       WAF_REDIS_URL: redis://redis:6379/0
       WAF_POSTGRES_URL: postgres://waf:${WAF_POSTGRES_PASSWORD}@postgres:5432/waf
@@ -50,7 +50,6 @@ services:
       - "host.docker.internal:host-gateway"
     volumes:
       - ./waf.yml:/etc/waf/waf.yml:ro
-      - ./pages/challenge:/opt/waf/pages/challenge:ro
     expose: ["8080"]
     healthcheck:
       test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:8080/__waf/ready", "-H", "Host: example.test"]
