@@ -1747,22 +1747,10 @@ mod tests {
         config.pages_dir = pages;
         config.site_overrides_file = directory.path().join("site-overrides.json");
         let secret = format!("challenge-replay-secret-{stamp}-with-sufficient-length");
-        let first = Challenge::build(
-            &config,
-            &[],
-            &secret,
-            None,
-            Some(Storage::Direct(first_store)),
-        )
-        .unwrap();
-        let second = Challenge::build(
-            &config,
-            &[],
-            &secret,
-            None,
-            Some(Storage::Direct(second_store)),
-        )
-        .unwrap();
+        let first =
+            Challenge::build(&config, &[], &secret, Some(Storage::Direct(first_store))).unwrap();
+        let second =
+            Challenge::build(&config, &[], &secret, Some(Storage::Direct(second_store))).unwrap();
 
         assert!(first.consume("single-use-proof", None).await.is_ok());
         let replay = second.consume("single-use-proof", None).await.unwrap_err();
