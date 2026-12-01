@@ -18,7 +18,8 @@ services:
     extra_hosts:
       - host.docker.internal:host-gateway
     healthcheck:
-      test: [CMD-SHELL, "curl --fail --silent http://127.0.0.1:9090/healthz >/dev/null"]
+      # The management API requires signed requests, so probe the proxy listener.
+      test: [CMD-SHELL, "curl --fail --silent http://127.0.0.1:8080/__waf/health >/dev/null"]
       interval: 10s
       timeout: 3s
       retries: 12
