@@ -1,0 +1,20 @@
+/* Colors of the shop's challenge page. */
+:root {
+  --background: #fdf6ee;
+  --surface-1: #ffffff;
+  --surface-2: #fbeedd;
+  --surface-3: #f5e1c6;
+  --text-strong: #3b2412;
+  --text-default: #5a3d28;
+  --text-muted: #8a6f5a;
+  --text-subtle: #ab9482;
+  --border-subtle: rgba(80, 45, 15, 0.10);
+  --border-default: rgba(80, 45, 15, 0.18);
+  --btn-bg: #b4531f;
+  --btn-hover: #9a4519;
+  --btn-text: #ffffff;
+}
+
+.card {
+  box-shadow: 0 24px 60px rgba(80, 45, 15, 0.15);
+}

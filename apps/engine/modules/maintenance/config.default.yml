@@ -1,4 +1,5 @@
-pages_dir: pages
+# Empty uses the pages directory next to this file, or the built-in page.
+pages_dir: ''
 turnstile_site_key: ''
 turnstile_site_key_env: WAF_TURNSTILE_SITE_KEY
 logout_path: /auth/logout
@@ -15,3 +16,5 @@ access_cookie: access_token
 login_pages: ['^/auth/login$']
 auth_paths: ['^/auth/(?:login|refresh|logout)$', '^/auth/two-factor/', '^/auth/maintenance/(?:login|refresh)$', '^/auth/maintenance/two-factor/']
 static_paths: ['^/_next/static/', '^/favicon\.ico$']
+# Per site: {enabled: false} keeps a site online; pages_dir replaces its page.
+sites: {}

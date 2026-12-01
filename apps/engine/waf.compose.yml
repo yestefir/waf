@@ -10,6 +10,13 @@ sites:
 rules_dir: /opt/waf/rules
 mode: block
 
+# Off until switched on through the management API. The console is never closed.
+maintenance:
+  enabled: true
+  sites:
+    console:
+      enabled: false
+
 data_api:
   enabled: true
   listen: "127.0.0.1:9090"

@@ -1,0 +1,9 @@
+/* The blog keeps the built-in page and changes only its colors. */
+:root {
+  --background: #f4f6f1;
+  --surface: #ffffff;
+  --border: #d9e0cf;
+  --text: #1f2a17;
+  --muted: #55634a;
+  --accent: #4d7c2a;
+}

@@ -1,4 +1,5 @@
-pages_dir: pages
+# Empty uses the pages directory next to this file, or the built-in page.
+pages_dir: ''
 secret: ''
 difficulty: 15
 ttl_seconds: 86400
