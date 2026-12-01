@@ -103,6 +103,11 @@ devam eder. Bir istek ve yanıtı aynı kural sürümüyle değerlendirilir.
   boşluk segmentleri Windows upstream normalizasyonunun path politikasını
   aşmasını önlemek için reddedilir. Desenler
   başlangıçta doğrulanır. Sağlık ve hazır olma uçları bu listeden bağımsız çalışır.
+- Her site varsayılan olarak `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`
+  ve `OPTIONS` yöntemlerine izin verir. `PROPFIND` gibi uzantı yöntemlerini
+  kullanan siteler `allowed_methods` listesine açıkça ekleyebilir. `CONNECT`,
+  `TRACE` ve `TRACK` yapılandırılsa bile reddedilir. Monitor kipinde izin dışı
+  yöntem kaydedilir ve upstream'e iletilir.
 - HTTP/1.1 WebSocket tünelleri açık kaldığı sürece site kotasında bir yer
   tutar. `ws_upstream` ayarlanırsa socket rotaları ve normal HTTP polling
   istekleri bu upstream'e gider. `ws_routes` varsayılan `/socket.io` rotasını

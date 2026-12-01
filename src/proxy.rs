@@ -532,7 +532,8 @@ pub async fn handle(
         .audit(&site.site.name, client_ip, &request)
         .with_challenge(state.challenge.as_deref());
     if (request.method() == Method::CONNECT
-        || matches!(request.method().as_str(), "TRACE" | "TRACK"))
+        || matches!(request.method().as_str(), "TRACE" | "TRACK")
+        || !method_allowed(&site.site, request.method()))
         && let Some(response) = Detection::UnsupportedMethod
             .apply(&audit, state.mode, false)
             .await
@@ -3263,6 +3264,12 @@ fn request_framing_supported(headers: &HeaderMap, version: Version) -> bool {
     !headers.contains_key("trailer")
 }
 
+fn method_allowed(site: &Site, method: &Method) -> bool {
+    site.allowed_methods
+        .iter()
+        .any(|allowed| allowed == method.as_str())
+}
+
 fn request_connection_supported(headers: &HeaderMap) -> bool {
     headers
         .get_all(header::CONNECTION)
@@ -4123,6 +4130,28 @@ mod authority_tests {
         headers.insert(header::HOST, HeaderValue::from_static("one.example"));
         headers.append(header::HOST, HeaderValue::from_static("two.example"));
         assert!(!request_host_supported(&headers, Version::HTTP_11));
+    }
+
+    #[test]
+    fn site_method_policy_defaults_to_common_methods_and_allows_configured_extensions() {
+        let site: Site = serde_yaml::from_str(
+            "name: test\nlisten: 127.0.0.1:8080\nupstream: http://127.0.0.1:3000\n",
+        )
+        .unwrap();
+        assert!(method_allowed(&site, &Method::GET));
+        assert!(method_allowed(&site, &Method::PATCH));
+        assert!(!method_allowed(
+            &site,
+            &Method::from_bytes(b"PROPFIND").unwrap()
+        ));
+        let site: Site = serde_yaml::from_str(
+            "name: test\nlisten: 127.0.0.1:8080\nupstream: http://127.0.0.1:3000\nallowed_methods: [GET, PROPFIND]\n",
+        )
+        .unwrap();
+        assert!(method_allowed(
+            &site,
+            &Method::from_bytes(b"PROPFIND").unwrap()
+        ));
     }
 
     #[test]

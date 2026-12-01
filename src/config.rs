@@ -252,6 +252,8 @@ pub struct Site {
     pub ws_routes: Vec<WsRoute>,
     #[serde(default)]
     pub hosts: Vec<String>,
+    #[serde(default = "default_allowed_methods")]
+    pub allowed_methods: Vec<String>,
     #[serde(default)]
     pub nextjs_image_hosts: Vec<String>,
     #[serde(default)]
@@ -270,6 +272,13 @@ pub struct Site {
     #[serde(default)]
     pub challenge: bool,
     pub identity: Option<bool>,
+}
+
+fn default_allowed_methods() -> Vec<String> {
+    ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
 }
 
 fn default_rule_reload_interval() -> u64 {
@@ -530,6 +539,19 @@ impl Config {
         for site in &mut self.sites {
             if site.name.is_empty() || !names.insert(site.name.clone()) || site.listen.is_empty() {
                 return Err("unique site names and listen addresses required".into());
+            }
+            let mut allowed_methods = std::collections::HashSet::new();
+            for method in &site.allowed_methods {
+                if http::Method::from_bytes(method.as_bytes()).is_err()
+                    || matches!(method.as_str(), "CONNECT" | "TRACE" | "TRACK")
+                    || !allowed_methods.insert(method)
+                {
+                    return Err(format!(
+                        "site {}: invalid, reserved or duplicate allowed method {method:?}",
+                        site.name
+                    )
+                    .into());
+                }
             }
             let listen_address = if site.listen.starts_with(':') {
                 format!("0.0.0.0{}", site.listen)

@@ -266,7 +266,7 @@ Varsayılan kural seti için CI, gerçek iki-replica ingress üzerinden normal G
 - Upstream'e yeniden çerçevelemeden önce yinelenen Content-Length, Content-Length/Transfer-Encoding çakışmaları ve boş/geçersiz `Connection` tokenları reddediliyor.
 - Response kuralı etkin ve upstream yanıtı kodlanmışsa block kipinde içerik incelemeden geçirilmez; monitor kipinde atlanan tarama kaydedilir.
 - SSE yanıtlarında ham frame yanında `data:` alanlarından EventSource'un ürettiği birleştirilmiş event verisi de kayıt sınırı içinde taranır.
-- CONNECT tüneli, TRACE/TRACK yöntemleri ve origin’in WAF denetlediği hedefi değiştirebilecek method/path override başlıkları varsayılan olarak engellenir; monitor kipinde olay kaydedilir.
+- CONNECT tüneli, TRACE/TRACK yöntemleri ve origin’in WAF denetlediği hedefi değiştirebilecek method/path override başlıkları varsayılan olarak engellenir; site başına açık yöntem allowlist'i yaygın yedi HTTP yöntemini kabul edip uzantı yöntemlerini reddeder; monitor kipinde olay kaydedilir.
 - Proxy ingress, bağlantı ve çalışan istek/yanıt sayılarını süreç genelinde sınırlar; idle timeout ilk isteği bekleyen HTTP/2 bağlantılarını da kapsar.
 - Path allowlist ve shield korumaları çift decode ile farklı route’a dönüşebilecek iç içe yüzde kodlamalarını, traversal yollarını ve Windows upstream normalizasyonunda değişebilecek nokta/ASCII boşluk sonlu segmentleri reddeder.
 - Gövde regex'lerinin azami eşleşme genişliği hesaplanır; uzun/sınırsız veya modülde bilinmeyen genişlik tek örnek olarak taranır, inceleme bütçesini aşan gövde reddedilir ve modül rule snapshot değişimi pencere taramasını fail-closed durdurur.
