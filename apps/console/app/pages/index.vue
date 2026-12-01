@@ -157,7 +157,7 @@ onBeforeUnmount(() => {
         </form>
         <div class="credential-note"><LockKeyhole :size="15" /><span>Secret Key tarayıcıda saklanmaz. SSR sunucusunda imzalanır ve şifreli, HttpOnly oturumda tutulur.</span></div>
       </div>
-      <div class="login-footer"><span>O3 WAF</span><a href="https://github.com/yestefir/o3/issues"><CircleHelp :size="14" /> Yardım</a></div>
+      <div class="login-footer"><span>O3 WAF</span><a href="https://github.com/yestefir/webxtra/issues"><CircleHelp :size="14" /> Yardım</a></div>
     </section>
   </main>
 
