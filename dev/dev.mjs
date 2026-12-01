@@ -1,6 +1,7 @@
 // Starts the dummy site, the WAF and the console for local development.
 //   node dev/dev.mjs            build if needed and run everything
 //   node dev/dev.mjs --no-console
+//   DEV_PORT_OFFSET=100 node dev/dev.mjs   run beside another copy on shifted ports
 // Stop with Ctrl+C. Keys and the data directory live in dev/.state (ignored by git).
 import { spawn, spawnSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
@@ -14,6 +15,10 @@ const engine = join(root, 'apps', 'engine')
 const consoleDir = join(root, 'apps', 'console')
 const state = join(here, '.state')
 const withConsole = !process.argv.includes('--no-console')
+// The default ports are 8080 (site behind the WAF), 9090 (management API), 3100
+// (dummy site) and 5173 (console); DEV_PORT_OFFSET moves all four.
+const offset = Number(process.env.DEV_PORT_OFFSET || 0)
+const ports = { waf: 8080 + offset, api: 9090 + offset, dummy: 3100 + offset, console: 5173 + offset }
 const exe = process.platform === 'win32' ? '.exe' : ''
 // Set CARGO_TARGET_DIR to build somewhere other than apps/engine/target.
 const targetDir = process.env.CARGO_TARGET_DIR || join(engine, 'target')
@@ -45,7 +50,11 @@ const env = {
   WAF_SECRET_KEY: keys.secretKey,
   WAF_CHALLENGE_SECRET: keys.challengeSecret,
   WAF_ASSERTION_SECRET: keys.assertionSecret ?? 'dev-assertion-secret-0123456789abcdef',
-  NUXT_WAF_API_URL: 'http://127.0.0.1:9090',
+  DEV_WAF_PORT: String(ports.waf),
+  DEV_API_PORT: String(ports.api),
+  DEV_DUMMY_PORT: String(ports.dummy),
+  DUMMY_PORT: String(ports.dummy),
+  NUXT_WAF_API_URL: `http://127.0.0.1:${ports.api}`,
   NUXT_SESSION_PASSWORD: keys.sessionPassword,
 }
 const children = []
@@ -72,12 +81,12 @@ process.on('SIGTERM', () => stop())
 
 run('dummy site', process.execPath, [join(here, 'dummy-site', 'server.mjs')], { env })
 run('waf', join(targetDir, 'debug', `waf${exe}`), [join(here, 'waf.yml')], { cwd: state, env })
-if (withConsole) run('console', 'npm run dev', [], { cwd: consoleDir, env, shell: true })
+if (withConsole) run('console', `npm run dev -- --port ${ports.console}`, [], { cwd: consoleDir, env, shell: true })
 
 console.log(`
-  Site behind the WAF   http://localhost:8080        (upstream: http://127.0.0.1:3100)
-  Management API        http://127.0.0.1:9090
-  Console               http://127.0.0.1:5173
+  Site behind the WAF   http://localhost:${ports.waf}        (upstream: http://127.0.0.1:${ports.dummy})
+  Management API        http://127.0.0.1:${ports.api}
+  Console               http://127.0.0.1:${ports.console}
   Access key            ${keys.accessKey}
   Secret key            ${keys.secretKey}
 `)

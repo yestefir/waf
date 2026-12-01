@@ -2,9 +2,9 @@
 # Started by `node dev/dev.mjs`, which fills in the variables.
 sites:
   - name: dummy
-    listen: "127.0.0.1:8080"
+    listen: "127.0.0.1:${DEV_WAF_PORT}"
     hosts: ["localhost", "dummy.localhost"]
-    upstream: "http://127.0.0.1:3100"
+    upstream: "http://127.0.0.1:${DEV_DUMMY_PORT}"
 
 rules_dir: ../apps/engine/rules
 mode: block
@@ -17,7 +17,7 @@ pages_dir: .state/pages
 
 data_api:
   enabled: true
-  listen: "127.0.0.1:9090"
+  listen: "127.0.0.1:${DEV_API_PORT}"
   access_key: "${WAF_ACCESS_KEY}"
   secret_key: "${WAF_SECRET_KEY}"
 
