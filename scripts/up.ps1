@@ -41,16 +41,17 @@ $secretKey = Get-Setting 'WAF_SECRET_KEY'
 $sessionPassword = Get-Setting 'NUXT_SESSION_PASSWORD'
 $consoleEnabled = (Get-Setting 'console_enabled').ToLowerInvariant()
 $consoleHost = Get-Setting 'CONSOLE_HOST'
-$o3Version = Get-Setting 'O3_VERSION'
+$webxtraVersion = Get-Setting 'WEBXTRA_VERSION'
+if ([string]::IsNullOrWhiteSpace($webxtraVersion)) { $webxtraVersion = Get-Setting 'O3_VERSION' }
 $upstreamUrl = Get-Setting 'WAF_UPSTREAM_URL'
 $wafBind = Get-Setting 'WAF_BIND'
 $wafPort = Get-Setting 'WAF_PORT'
-if ([string]::IsNullOrWhiteSpace($accessKey)) { $accessKey = "o3_$(New-HexSecret 24)" }
+if ([string]::IsNullOrWhiteSpace($accessKey)) { $accessKey = "webxtra_$(New-HexSecret 24)" }
 if ([string]::IsNullOrWhiteSpace($secretKey)) { $secretKey = New-HexSecret 32 }
 if ([string]::IsNullOrWhiteSpace($sessionPassword)) { $sessionPassword = New-HexSecret 32 }
 if ([string]::IsNullOrWhiteSpace($consoleEnabled)) { $consoleEnabled = 'true' }
 if ([string]::IsNullOrWhiteSpace($consoleHost)) { $consoleHost = 'console.localhost' }
-if ([string]::IsNullOrWhiteSpace($o3Version)) { $o3Version = '0.1.0-alpha.1' }
+if ([string]::IsNullOrWhiteSpace($webxtraVersion)) { $webxtraVersion = '0.1.0-alpha.1' }
 if ([string]::IsNullOrWhiteSpace($upstreamUrl)) { $upstreamUrl = 'http://host.docker.internal:3000' }
 if ([string]::IsNullOrWhiteSpace($wafBind)) { $wafBind = '127.0.0.1' }
 if ([string]::IsNullOrWhiteSpace($wafPort)) { $wafPort = '8080' }
@@ -66,7 +67,7 @@ Set-Setting 'WAF_SECRET_KEY' $secretKey
 Set-Setting 'NUXT_SESSION_PASSWORD' $sessionPassword
 Set-Setting 'CONSOLE_HOST' $consoleHost
 Set-Setting 'console_enabled' $consoleEnabled
-Set-Setting 'O3_VERSION' $o3Version
+Set-Setting 'WEBXTRA_VERSION' $webxtraVersion
 Set-Setting 'WAF_UPSTREAM_URL' $upstreamUrl
 Set-Setting 'WAF_BIND' $wafBind
 Set-Setting 'WAF_PORT' $wafPort
@@ -81,7 +82,7 @@ if ($consoleEnabled -eq 'true') {
     & docker compose --env-file $envFile --profile console rm --stop --force console
 }
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-Write-Host "O3 WAF: http://localhost:$wafPort"
-if ($consoleEnabled -eq 'true') { Write-Host "O3 Console: http://$consoleHost`:$wafPort" }
-else { Write-Host 'O3 Console: disabled' }
+Write-Host "Webxtra WAF: http://localhost:$wafPort"
+if ($consoleEnabled -eq 'true') { Write-Host "Webxtra Console: http://$consoleHost`:$wafPort" }
+else { Write-Host 'Webxtra Console: disabled' }
 Write-Host 'Credentials are saved in .env.'

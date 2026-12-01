@@ -43,17 +43,18 @@ secret_key="$(read_value WAF_SECRET_KEY)"
 session_password="$(read_value NUXT_SESSION_PASSWORD)"
 console_enabled="$(read_value console_enabled | tr '[:upper:]' '[:lower:]')"
 console_host="$(read_value CONSOLE_HOST)"
-o3_version="$(read_value O3_VERSION)"
+webxtra_version="$(read_value WEBXTRA_VERSION)"
+[[ -n "$webxtra_version" ]] || webxtra_version="$(read_value O3_VERSION)"
 upstream_url="$(read_value WAF_UPSTREAM_URL)"
 waf_bind="$(read_value WAF_BIND)"
 waf_port="$(read_value WAF_PORT)"
 
-[[ -n "$access_key" ]] || access_key="o3_$(random_hex 24)"
+[[ -n "$access_key" ]] || access_key="webxtra_$(random_hex 24)"
 [[ -n "$secret_key" ]] || secret_key="$(random_hex 32)"
 [[ -n "$session_password" ]] || session_password="$(random_hex 32)"
 [[ -n "$console_enabled" ]] || console_enabled=true
 [[ -n "$console_host" ]] || console_host=console.localhost
-[[ -n "$o3_version" ]] || o3_version=0.1.0-alpha.1
+[[ -n "$webxtra_version" ]] || webxtra_version=0.1.0-alpha.1
 [[ -n "$upstream_url" ]] || upstream_url=http://host.docker.internal:3000
 [[ -n "$waf_bind" ]] || waf_bind=127.0.0.1
 [[ -n "$waf_port" ]] || waf_port=8080
@@ -69,7 +70,7 @@ write_value WAF_SECRET_KEY "$secret_key"
 write_value NUXT_SESSION_PASSWORD "$session_password"
 write_value CONSOLE_HOST "$console_host"
 write_value console_enabled "$console_enabled"
-write_value O3_VERSION "$o3_version"
+write_value WEBXTRA_VERSION "$webxtra_version"
 write_value WAF_UPSTREAM_URL "$upstream_url"
 write_value WAF_BIND "$waf_bind"
 write_value WAF_PORT "$waf_port"
@@ -77,10 +78,10 @@ write_value WAF_PORT "$waf_port"
 docker compose --env-file "$env_file" up --build -d waf
 if [[ "$console_enabled" == true ]]; then
   docker compose --env-file "$env_file" --profile console up --build -d console
-printf '\nO3 WAF: http://localhost:%s\nO3 Console: http://%s:%s\n' \
+printf '\nWebxtra WAF: http://localhost:%s\nWebxtra Console: http://%s:%s\n' \
     "$waf_port" "$console_host" "$waf_port"
 else
   docker compose --env-file "$env_file" --profile console rm --stop --force console
-  printf '\nO3 WAF: http://localhost:%s\nO3 Console: disabled\n' "$waf_port"
+  printf '\nWebxtra WAF: http://localhost:%s\nWebxtra Console: disabled\n' "$waf_port"
 fi
 printf 'Credentials are saved in .env.\n'

@@ -1,20 +1,16 @@
-# O3 WAF
+# Webxtra WAF
 
 <p align="center">
-  <img src="apps/console/public/brand/o3-orbit.svg" alt="O3 WAF" width="360">
+  <img src="apps/console/public/brand/webxtra.svg" alt="Webxtra WAF" width="360">
 </p>
 
-O3, web uygulamalarını koruyan Rust tabanlı bir WAF projesidir. Motor ve teknik
+Webxtra, web uygulamalarını koruyan Rust tabanlı bir WAF projesidir. Motor ve teknik
 belgeler [`apps/engine`](apps/engine), Vue/Nuxt yönetim konsolu
 [`apps/console`](apps/console) altındadır.
 
-## Logo seçenekleri
+## Logo
 
-O3 Orbit ana logodur. Shield ve Gateway alternatif tasarım konseptleridir.
-
-| Orbit · Ana logo | Shield | Gateway |
-| --- | --- | --- |
-| <img src="apps/console/public/brand/o3-orbit.svg" alt="O3 Orbit" width="240"> | <img src="apps/console/public/brand/o3-shield.svg" alt="O3 Shield" width="240"> | <img src="apps/console/public/brand/o3-gateway.svg" alt="O3 Gateway" width="240"> |
+Webxtra logosu, W ve X harflerini tek bir güvenlik işaretinde birleştirir.
 
 ## Docker Compose ile kurulum
 

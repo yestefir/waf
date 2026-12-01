@@ -1,7 +1,7 @@
-# O3 WAF Console
+# Webxtra WAF Console
 
 <p align="center">
-  <img src="public/brand/o3-orbit.svg" alt="O3 WAF" width="360">
+  <img src="public/brand/webxtra.svg" alt="Webxtra WAF" width="360">
 </p>
 
 Vue 3 + Nuxt SSR management UI. Start it with `npm install`, then `npm run dev`.
@@ -12,9 +12,7 @@ management API without publishing that API port. Browser access is proxied by
 the WAF listener on `CONSOLE_HOST`; set `console_enabled=false` in the root
 `.env` and rerun the setup script to stop the console.
 
-O3 Orbit is the primary logo. The matching mark and favicon are in
-`public/brand/o3-orbit-mark.svg`; `o3-shield.svg` and `o3-gateway.svg` are
-alternate concepts.
+Webxtra uses a geometric W and X mark in the console and favicon.
 
 The browser submits credentials only to the console server. Nuxt keeps them in
 an encrypted, `HttpOnly`, `SameSite=Strict` session cookie and signs WAF API

@@ -1,8 +1,8 @@
-name: o3
+name: webxtra
 
 services:
   waf:
-    image: ghcr.io/yestefir/o3:${O3_VERSION:-0.1.0-alpha.1}
+    image: ghcr.io/yestefir/webxtra:${WEBXTRA_VERSION:-0.1.0-alpha.1}
     build:
       context: ./apps/engine
     restart: unless-stopped
@@ -25,7 +25,7 @@ services:
       start_period: 15s
 
   console:
-    image: ghcr.io/yestefir/o3-console:${O3_VERSION:-0.1.0-alpha.1}
+    image: ghcr.io/yestefir/webxtra-console:${WEBXTRA_VERSION:-0.1.0-alpha.1}
     profiles: [console]
     build:
       context: ./apps/console

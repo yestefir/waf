@@ -1,6 +1,6 @@
-# O3 WAF Güvenlik ve Üretim Yol Haritası
+# Webxtra WAF Güvenlik ve Üretim Yol Haritası
 
-O3, web uygulamalarını genel saldırılara karşı güvenilir biçimde korumayı hedefler. İşler gerçek güvenlik etkisine, ölçülebilir kanıta ve güvenli geri dönüşe göre önceliklendirilir.
+Webxtra, web uygulamalarını genel saldırılara karşı güvenilir biçimde korumayı hedefler. İşler gerçek güvenlik etkisine, ölçülebilir kanıta ve güvenli geri dönüşe göre önceliklendirilir.
 
 ## Açık işler
 
