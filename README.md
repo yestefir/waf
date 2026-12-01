@@ -8,10 +8,6 @@ Webxtra, web uygulamalarını koruyan Rust tabanlı bir WAF projesidir. Motor ve
 belgeler [`apps/engine`](apps/engine), Vue/Nuxt yönetim konsolu
 [`apps/console`](apps/console) altındadır.
 
-## Logo
-
-Webxtra logosu, W ve X harflerini tek bir güvenlik işaretinde birleştirir.
-
 ## Docker Compose ile kurulum
 
 Docker ve Docker Compose kurulu sistemlerde depoyu indirin, ardından platformunuza
