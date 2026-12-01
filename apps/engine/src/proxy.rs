@@ -391,19 +391,18 @@ impl AppState {
 }
 
 pub async fn health(State(state): State<Arc<AppState>>, request: Request<Body>) -> Response<Body> {
-    let Some(site) = state.site(&request) else {
-        return unknown_host();
+    // Liveness probes address the listener, which need not match any site's hosts.
+    let body = match state.site(&request) {
+        Some(site) => serde_json::json!({"status": "ok", "site": site.site.name}),
+        None => serde_json::json!({"status": "ok"}),
     };
-    let body = serde_json::to_string(&serde_json::json!({
-        "status": "ok",
-        "site": site.site.name,
-    }))
-    .unwrap_or_default()
-    .replace('&', "\\u0026")
-    .replace('<', "\\u003c")
-    .replace('>', "\\u003e")
-    .replace('\u{2028}', "\\u2028")
-    .replace('\u{2029}', "\\u2029");
+    let body = serde_json::to_string(&body)
+        .unwrap_or_default()
+        .replace('&', "\\u0026")
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029");
     let mut response = Response::new(Body::from(format!("{body}\n")));
     response.headers_mut().insert(
         header::CONTENT_TYPE,
