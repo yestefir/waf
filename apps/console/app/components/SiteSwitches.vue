@@ -6,6 +6,9 @@ type ChallengeSite = { configured: boolean | null; enabled: boolean; override: b
 type MaintenanceSite = { active: boolean; enabled: boolean; managed: boolean; version: number }
 type Maintenance = { enabled: boolean; version: number; sites?: Record<string, MaintenanceSite> }
 
+const props = defineProps<{ site?: string }>()
+const emit = defineEmits<{ changed: [] }>()
+
 const challenge = ref<Record<string, ChallengeSite>>({})
 const maintenance = ref<Maintenance | null>(null)
 const busy = ref('')
@@ -40,6 +43,7 @@ async function act(key: string, action: () => Promise<unknown>) {
   try {
     await action()
     await load()
+    emit('changed')
   } catch (reason) {
     error.value = (reason as Error).message
   } finally {
@@ -61,7 +65,21 @@ const challengeLabel = (item: ChallengeSite) =>
 </script>
 
 <template>
-  <section class="panel switches">
+  <section v-if="props.site" class="live">
+    <p v-if="error" class="msg bad"><TriangleAlert :size="15" /> {{ error }}</p>
+    <div class="line">
+      <div><b>Doğrulama (challenge)</b><span class="sub">{{ challenge[props.site] ? challengeLabel(challenge[props.site]!) : 'Bu site için kullanılamıyor' }}</span></div>
+      <span v-if="challenge[props.site]">
+        <button v-if="challenge[props.site]!.override !== null" class="text-button" :disabled="busy !== ''" @click="setChallenge(props.site, null)">Dosyaya dön</button>
+        <button class="toggle" :class="{ on: challenge[props.site]!.enabled }" :disabled="busy !== ''" :aria-pressed="challenge[props.site]!.enabled" @click="setChallenge(props.site, !challenge[props.site]!.enabled)"><span></span></button>
+      </span>
+    </div>
+    <div class="line">
+      <div><b>Bakım modu</b><span class="sub">{{ maintenance?.sites?.[props.site] ? (maintenance.sites[props.site]!.active ? 'Yayında: ziyaretçiler bakım sayfasını görür' : 'Kapalı') : 'Bu site için kullanılamıyor' }}</span></div>
+      <button v-if="maintenance?.sites?.[props.site]" class="toggle" :class="{ on: maintenance.sites[props.site]!.enabled }" :disabled="busy !== '' || !maintenance.sites[props.site]!.managed" :aria-pressed="maintenance.sites[props.site]!.enabled" @click="setMaintenance(props.site, !maintenance.sites[props.site]!.enabled)"><span></span></button>
+    </div>
+  </section>
+  <section v-else class="panel switches">
     <div class="panel-heading">
       <div>
         <h2>Site anahtarları</h2>
@@ -116,6 +134,9 @@ const challengeLabel = (item: ChallengeSite) =>
 
 <style scoped>
 .sub { color: var(--muted); font-size: 12px }
+.live { display: grid }
+.line { display: flex; justify-content: space-between; align-items: center; gap: 14px; padding: 12px 0; border-bottom: 1px solid var(--line) }
+.line > div { display: grid; gap: 2px }
 .switches { margin-top: 18px; padding: 20px 22px }
 table { width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 13px }
 th { text-align: left; color: var(--muted); font-weight: 500; font-size: 12px; padding: 8px 0; border-bottom: 1px solid var(--line) }

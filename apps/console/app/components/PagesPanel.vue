@@ -9,7 +9,7 @@ type PageList = { published: Info[]; draft: Info[] | null; changes: Change[] }
 type PageFile = { path: string; source: 'draft' | 'published' | 'builtin'; content: string }
 type State = { pages: { enabled: boolean }; draft: null | { page_changes: PageChange[] } } & Record<string, any>
 
-const props = defineProps<{ state: State | null; hosts: string[] }>()
+const props = defineProps<{ state: State | null; hosts: string[]; restrict?: boolean }>()
 const emit = defineEmits<{ update: [state: State] }>()
 
 type Kind = 'challenge' | 'maintenance'
@@ -97,6 +97,10 @@ const load = () => run(async () => {
   await open()
 })
 onMounted(load)
+// Inside a site, only that site's host names are offered.
+watch(() => props.hosts, (hosts) => {
+  if (props.restrict && hosts.length && !hosts.includes(host.value)) host.value = hosts[0]!
+}, { immediate: true })
 watch(() => props.state?.pages.enabled, load)
 watch(kind, () => {
   if (!filesOf(kind.value).includes(file.value)) file.value = 'index.html'
@@ -134,7 +138,7 @@ const label = { added: 'yeni', removed: 'silinecek', changed: 'değişti' }
   <section class="pages">
     <div class="row-head">
       <b>Sayfa şablonları</b>
-      <span class="sub">Liquid · site ayarlarıyla aynı taslakta, birlikte yayınlanır</span>
+      <span class="sub">Liquid · taslağa kaydedilir, site ayarlarıyla birlikte yayınlanır</span>
     </div>
 
     <p v-if="state && !state.pages.enabled" class="msg warn">
@@ -147,8 +151,11 @@ const label = { added: 'yeni', removed: 'silinecek', changed: 'değişti' }
 
       <div class="pick">
         <label>Host adı
-          <input v-model.trim="host" list="page-hosts" placeholder="shop.example.com veya _default" :class="{ invalid: host && !hostValid }" />
-          <datalist id="page-hosts"><option v-for="item in suggestions" :key="item" :value="item" /></datalist>
+          <select v-if="restrict" v-model="host"><option v-for="item in hosts" :key="item" :value="item">{{ item === '_default' ? '_default (tüm diğer hostlar)' : item }}</option></select>
+          <template v-else>
+            <input v-model.trim="host" list="page-hosts" placeholder="shop.example.com veya _default" :class="{ invalid: host && !hostValid }" />
+            <datalist id="page-hosts"><option v-for="item in suggestions" :key="item" :value="item" /></datalist>
+          </template>
         </label>
         <div class="seg" role="tablist">
           <button v-for="item in kinds" :key="item.id" :class="{ active: kind === item.id }" @click="kind = item.id">{{ item.label }}</button>
@@ -190,17 +197,17 @@ const label = { added: 'yeni', removed: 'silinecek', changed: 'değişti' }
 </template>
 
 <style scoped>
-.pages { margin-top: 22px; padding-top: 18px; border-top: 1px solid var(--line); display: grid; gap: 12px }
+.pages { display: grid; gap: 12px }
 .row-head, .bar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap }
 .row-head { justify-content: space-between }
 .sub { color: var(--muted); font-size: 12px; margin: 0 }
 .pick { display: flex; gap: 14px; align-items: flex-end; flex-wrap: wrap }
 .pick label { display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: var(--muted); min-width: 260px }
-input, textarea {
+input, select, textarea {
   border: 1px solid var(--line); background: var(--surface-2); color: var(--text);
   border-radius: 6px; padding: 9px 11px; font: 13px var(--mono); outline: none; min-width: 0;
 }
-input:focus, textarea:focus { border-color: var(--blue) }
+input:focus, select:focus, textarea:focus { border-color: var(--blue) }
 input.invalid { border-color: var(--red) }
 textarea { width: 100%; resize: vertical; line-height: 1.5; tab-size: 2; white-space: pre; overflow: auto }
 .seg { display: flex; gap: 6px }
