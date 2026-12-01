@@ -20,3 +20,6 @@
 *.pem
 *.key
 /apps/console/.nuxt
+
+# Local tool settings
+/.opencode/
