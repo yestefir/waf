@@ -195,7 +195,8 @@ pub async fn buffer_body_prefix(
     body: Body,
     limit: usize,
 ) -> Result<(Bytes, Body, bool), io::Error> {
-    let mut input = body.into_data_stream();
+    // The replay below polls this stream again after it may already have ended.
+    let mut input = body.into_data_stream().fuse();
     let probe_limit = limit.saturating_add(1);
     let mut prefix = Vec::with_capacity(probe_limit);
     let mut tail = None;
@@ -280,4 +281,26 @@ pub async fn send(
             body_complete,
         })
         .map_err(SendError::Upstream)
+}
+
+#[cfg(test)]
+mod body_prefix_tests {
+    use super::*;
+
+    /// The proxy wraps every request body in `limit_request_body`, whose stream
+    /// panics when polled again after it has ended.
+    #[tokio::test]
+    async fn replaying_a_fully_buffered_body_does_not_poll_the_ended_stream() {
+        for (size, limit) in [(0, 4096), (1, 4096), (4096, 4096), (4097, 4096), (9000, 4)] {
+            let payload = vec![b'a'; size];
+            let (body, _) = limit_request_body(Body::from(payload.clone()), 1 << 20);
+            let (prefix, replay, exceeded) = buffer_body_prefix(body, limit).await.unwrap();
+            assert_eq!(exceeded, size > limit, "size={size} limit={limit}");
+            assert_eq!(prefix.len(), size.min(limit + 1));
+            // The proxy probes the same body more than once before forwarding it.
+            let (_, replay, _) = buffer_body_prefix(replay, limit).await.unwrap();
+            let forwarded = axum::body::to_bytes(replay, usize::MAX).await.unwrap();
+            assert_eq!(forwarded.as_ref(), payload, "size={size} limit={limit}");
+        }
+    }
 }
