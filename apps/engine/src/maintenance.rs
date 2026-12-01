@@ -255,11 +255,12 @@ impl RedisPoolLease {
                             "Redis connection deadline exceeded",
                         )));
                     }
-                    let result = self.client.get_connection_with_timeouts(
-                        dial_timeout,
-                        self.read_timeout,
-                        self.write_timeout,
-                    );
+                    // One limit covers dialing, TLS and connection setup. Setup stays
+                    // bounded by the read timeout when dialing has no limit.
+                    let result = match dial_timeout.or(self.read_timeout) {
+                        Some(timeout) => self.client.get_connection_with_timeout(timeout),
+                        None => self.client.get_connection(),
+                    };
                     match result {
                         Ok(candidate) => {
                             candidate.set_read_timeout(self.read_timeout)?;
@@ -1695,6 +1696,76 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(error.contains("site shop"), "{error}");
+    }
+
+    /// Answers like a Redis server holding no switches, or accepts and stays silent.
+    fn fake_redis(answer: bool) -> u16 {
+        use std::io::{BufRead, BufReader, Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let mut writer = stream.try_clone().unwrap();
+                    let mut reader = BufReader::new(stream);
+                    let mut line = String::new();
+                    // Each command is an array of bulk strings.
+                    while reader.read_line(&mut line).is_ok_and(|read| read > 0) {
+                        let parts: usize = line.trim().trim_start_matches('*').parse().unwrap();
+                        let mut command = Vec::new();
+                        for _ in 0..parts {
+                            line.clear();
+                            reader.read_line(&mut line).unwrap();
+                            let length: usize =
+                                line.trim().trim_start_matches('$').parse().unwrap();
+                            let mut value = vec![0; length + 2];
+                            reader.read_exact(&mut value).unwrap();
+                            value.truncate(length);
+                            command.push(String::from_utf8_lossy(&value).into_owned());
+                        }
+                        line.clear();
+                        if answer {
+                            let reply: &[u8] = if command[0] == "MGET" {
+                                b"*2\r\n$-1\r\n$-1\r\n"
+                            } else {
+                                b"+OK\r\n"
+                            };
+                            if writer.write_all(reply).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn redis_state_is_read_and_a_silent_server_does_not_hang() {
+        let mut config: Config = serde_yaml::from_str("enabled: true").unwrap();
+        config.redis_url = format!(
+            "redis://:secret@127.0.0.1:{}/1?protocol=2",
+            fake_redis(true)
+        );
+        let store = Maintenance::build(&config, &sites(), "", None).unwrap();
+        assert_eq!(store.active("shop", None).await, Ok(None));
+        assert_eq!(store.status(), "ok");
+        store.close().await;
+
+        // Without a dial limit and without a caller deadline, as for a switch update.
+        config.redis_url = format!(
+            "redis://:secret@127.0.0.1:{}/?protocol=2&dial_timeout=-1&read_timeout=200ms&max_retries=-1",
+            fake_redis(false)
+        );
+        let store = Maintenance::build(&config, &sites(), "", None).unwrap();
+        let started = Instant::now();
+        let update = store.set(None, switch(true, 1), None);
+        let result = tokio::time::timeout(Duration::from_secs(20), update).await;
+        assert!(matches!(result, Ok(Err(SetError::Unavailable))));
+        assert!(started.elapsed() < Duration::from_secs(10));
+        store.close().await;
     }
 
     #[tokio::test]

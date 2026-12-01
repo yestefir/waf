@@ -113,8 +113,9 @@ maintenance:
 
 With `maintenance.redis_url`, replicas share the switches and see changes within
 about a second, and they survive restarts. Without it they are held in memory and
-**a restart reopens all sites**. `dial_timeout`, `read_timeout` and
-`write_timeout` in the URL set socket timeouts. During a Redis outage the last
+**a restart reopens all sites**. In the URL, `dial_timeout` limits
+connecting, including TLS and authentication, and `read_timeout` and
+`write_timeout` limit later commands. During a Redis outage the last
 known state applies; before the first state is read the proxy answers `503`.
 Configure either the built-in maintenance setting or the maintenance module.
 

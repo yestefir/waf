@@ -26,7 +26,7 @@ Site-specific topology and service configuration belong to the deployment.
 | `pages/` | Built-in challenge and maintenance pages |
 | `modules/`, `config/` | Module manifests and configuration templates |
 | `tests/` | Integration tests and the acceptance Compose setup |
-| `vendor/` | Patched third-party crates under their own licenses |
+| `vendor/` | libinjection and patched SQLx crates, under their own licenses |
 | `waf.yml.example` | Example configuration |
 | `waf.compose.yml` | Configuration used by the root Compose setup |
 

@@ -26,7 +26,7 @@ percent-encoding = "2"
 prost = "0.14"
 regex = "1"
 regex-syntax = "0.8.12"
-redis = { path = "vendor/redis", default-features = false, features = ["connection-manager", "script", "tokio-rustls-comp"] }
+redis = { version = "1.8.2", default-features = false, features = ["connection-manager", "script", "tokio-rustls-comp"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "http2", "gzip", "brotli", "zstd", "deflate"] }
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
