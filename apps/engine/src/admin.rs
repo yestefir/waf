@@ -66,6 +66,7 @@ struct AdminState {
     challenge: Option<Arc<challenge::Challenge>>,
     proxy_modules: Option<Arc<crate::modular_proxy::Clients>>,
     managed: Option<Arc<crate::managed::Manager>>,
+    site_tls: Arc<crate::site_tls::Runtime>,
     readiness: Arc<tokio::sync::Mutex<Option<CachedReadiness>>>,
 }
 
@@ -90,6 +91,7 @@ pub struct Services {
     pub proxy_modules: Option<Arc<crate::modular_proxy::Clients>>,
     pub managed: Option<Arc<crate::managed::Manager>>,
     pub replay_nonces: ReplayNonces,
+    pub site_tls: Arc<crate::site_tls::Runtime>,
 }
 
 #[derive(Clone)]
@@ -118,6 +120,7 @@ pub fn router(cfg: &Config, services: Services) -> Router {
         challenge: services.challenge,
         proxy_modules: services.proxy_modules,
         managed: services.managed,
+        site_tls: services.site_tls,
         readiness: Arc::new(tokio::sync::Mutex::new(None)),
     };
     Router::new()
@@ -142,6 +145,7 @@ pub fn router(cfg: &Config, services: Services) -> Router {
         .route("/internal/maintenance", put(set_maintenance))
         .route("/internal/challenge/sites", put(set_challenge_site))
         .route("/v1/config", get(get_config))
+        .route("/v1/config/tls", get(get_tls_status))
         .route("/v1/config/revisions", get(get_revisions))
         .route("/v1/config/revision", get(get_revision))
         .route("/v1/config/pages", get(get_pages))

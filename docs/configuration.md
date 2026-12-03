@@ -135,6 +135,79 @@ part of the declared length.
 | `tls.cert_file` | | PEM certificate chain |
 | `tls.key_file` | | PEM private key |
 
+Set `sites[].tls.mode` to `http`, `automatic` or `manual` to select how visitors
+connect to an individual site. Sites on a shared listener must all use HTTP or
+all use HTTPS. Automatic and manual HTTPS sites can share an HTTPS listener.
+Webxtra selects the certificate by the requested TLS server name (SNI).
+
+For a manual certificate, specify both PEM paths on the site:
+
+```yaml
+tls:
+  mode: manual
+  cert_file: certs/shop/fullchain.pem
+  key_file: certs/shop/privkey.pem
+```
+
+These paths refer to files on the Webxtra server and are relative to `waf.yml`
+unless absolute. The certificate must cover the site's configured hostnames.
+Leave both paths empty to use the enabled global TLS certificate. Sites without
+a TLS setting inherit the global mode. In the console, the **SSL/TLS** tab shows
+the published site's certificate status, expiry time and latest ACME error.
+Publish again after replacing a site's manual PEM files to load the new pair on
+the existing HTTPS listener. Changing between HTTP and HTTPS on a bound address
+and adding a new listener require a restart.
+
+### Automatic HTTPS with Let's Encrypt
+
+Set `tls.mode: automatic` on each site that should obtain and renew its own
+certificates. The earlier `automatic_https: true` setting continues to work on
+sites without an explicit `tls` setting. Webxtra requests a certificate for each
+explicit DNS name in `hosts`. IP addresses, wildcard names and hostless sites
+cannot use this mode.
+
+```yaml
+sites:
+  - name: shop
+    listen: "0.0.0.0:443"
+    hosts: ["shop.example.com", "www.shop.example.com"]
+    upstream: "http://127.0.0.1:3000"
+    tls: {mode: automatic}
+
+acme:
+  email: "admin@example.com"
+  accept_terms: true
+  state_dir: "/var/lib/waf/acme"
+  http_listen: "0.0.0.0:80"
+  staging: false
+```
+
+Point each hostname's DNS records to this server and make public ports 80 and
+443 reachable. Webxtra uses a dedicated HTTP listener for HTTP-01. It answers
+active validation requests and redirects other GET and HEAD requests for sites
+with a valid certificate to HTTPS. Before issuance, HTTPS for that hostname
+becomes available when the certificate is activated. Keep `state_dir` writable
+by Webxtra, private to its service account and persistent across restarts. A
+relative state directory is resolved beside `waf.yml`.
+
+Use `staging: true` to try the public validation flow before requesting a trusted
+certificate. Staging and production use separate storage and accounts. Staging
+certificates are not trusted by browsers. `accept_terms` confirms acceptance of
+the [Let's Encrypt Subscriber Agreement](https://letsencrypt.org/repository/).
+
+For Docker, you can listen on `0.0.0.0:8081` for HTTP and `0.0.0.0:8443` for
+HTTPS inside the container and publish `80:8081` and `443:8443`. Persist the state
+under `/var/lib/waf`. Automatic HTTPS manages the selected site listeners. The
+global `tls` section still supplies manual TLS for the management API and other
+listeners.
+
+The engine serves a stored, valid certificate during renewal. New connections
+receive the new certificate as soon as it has been validated and saved. Existing
+TLS connections stay open. Check the WAF log for issuance and retry status.
+In the console, choose **Otomatik HTTPS (Let’s Encrypt)** in the site's
+**SSL/TLS** tab and publish its draft. Adding hostnames to an existing HTTPS
+listener takes effect on publish. Server-level `acme` changes require a restart.
+
 `--check` verifies that the certificate and key load and match. The WAF offers
 HTTP/2 and HTTP/1.1; WebSocket tunnels use the HTTP/1.1 upgrade.
 

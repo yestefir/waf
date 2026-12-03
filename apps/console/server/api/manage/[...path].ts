@@ -4,6 +4,7 @@ import { sessionCredentials, wafCall, type WafMethod } from '../../utils/waf'
 // The console talks to the management API only through these routes.
 const routes: Record<string, Partial<Record<WafMethod, string>>> = {
   'config': { GET: '/v1/config' },
+  'config/tls': { GET: '/v1/config/tls' },
   'config/revisions': { GET: '/v1/config/revisions' },
   'config/revision': { GET: '/v1/config/revision' },
   'config/pages': { GET: '/v1/config/pages' },

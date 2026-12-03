@@ -500,6 +500,17 @@ fn user_form(mut sites: Vec<Site>, config_dir: &std::path::Path) -> Vec<Site> {
         {
             site.rules_overlay_dir = Some(relative.to_path_buf());
         }
+        if let Some(crate::config::SiteTls::Manual {
+            cert_file,
+            key_file,
+        }) = &mut site.tls
+        {
+            for path in [cert_file, key_file].into_iter().flatten() {
+                if let Ok(relative) = path.strip_prefix(config_dir) {
+                    *path = relative.to_path_buf();
+                }
+            }
+        }
     }
     sites
 }

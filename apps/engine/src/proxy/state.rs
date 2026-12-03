@@ -10,6 +10,9 @@ impl AppState {
         upstreams: Arc<Upstreams>,
         events: Arc<Store>,
     ) -> Self {
+        let ingress_tls = sites
+            .first()
+            .is_some_and(|site| crate::site_tls::enabled(site, &cfg.tls));
         let sites = sites
             .into_iter()
             .map(|site| SiteRuntime {
@@ -33,7 +36,7 @@ impl AppState {
             request_spool: RequestSpoolBudget::new(cfg.limits.max_request_spool_bytes),
             upstream_timeout: Duration::from_secs(cfg.timeouts.upstream_seconds.max(1)),
             read_seconds: cfg.timeouts.read_seconds,
-            ingress_tls: cfg.tls.enabled,
+            ingress_tls,
             upstreams,
             limiter,
             rules,

@@ -1,3 +1,4 @@
+mod acme;
 mod admin;
 mod admin_provider;
 mod audit;
@@ -25,6 +26,7 @@ mod reputation;
 mod request_spool;
 mod rest_api;
 mod rule_bank;
+mod site_tls;
 mod upstream;
 mod visitors;
 mod websocket;
@@ -121,6 +123,7 @@ async fn serve(
         .or_else(|| cfg.metrics_listen.clone());
     let redis_state = cfg.redis.store()?;
     let tls = ingress::load_tls(&cfg.tls)?;
+    let site_tls_plan = site_tls::Plan::load(&cfg)?;
     let parts = world::open_parts(&cfg, &redis_state)?;
     let identity =
         waf::identity::Service::open(&cfg.identity, waf::geoip::Resolver::open(&cfg.geoip)?)?
@@ -132,6 +135,7 @@ async fn serve(
         info!(config = ?config_path, "configuration and rules verified");
         return Ok(());
     }
+    let site_tls = site_tls::Runtime::new(&cfg, site_tls_plan)?;
     let (database, mut database_writer) = database_options
         .map(|options| postgres::Database::start(options, &cfg.postgres))
         .unzip();
@@ -169,6 +173,7 @@ async fn serve(
         }),
         proxy_timeouts,
         replay_nonces: Default::default(),
+        site_tls: site_tls.clone(),
     });
     // Settings can be edited and applied only when the proxy is not run by the module runtime.
     let manager = match (&config_path, &modular) {
@@ -190,7 +195,8 @@ async fn serve(
         };
         let listener = TcpListener::bind(bind_address.as_str()).await?;
         let swap = world::Swap::new(router);
-        listeners.push((listener, swap.app(), tls.clone(), None));
+        let acceptor = site_tls.acceptor(&listen)?;
+        listeners.push((listener, swap.app(), acceptor, None));
         swaps.insert(listen, swap);
     }
     let mut admin_swap = None;
@@ -200,6 +206,10 @@ async fn serve(
         let swap = world::Swap::new(router);
         listeners.push((listener, swap.app(), tls.clone(), None));
         admin_swap = Some(swap);
+    }
+    if let Some(acme) = &site_tls.acme {
+        let listener = TcpListener::bind(acme.http_listen()).await?;
+        listeners.push((listener, world::App::new(acme.http_router()), None, None));
     }
     let reloader = world::Reloader::new(shared.clone(), swaps, admin_swap, manager.clone(), first);
     if let Some(manager) = &manager {
@@ -256,6 +266,15 @@ async fn serve(
             }
         });
     }
+    let acme_task = site_tls.acme.clone().map(|acme| {
+        let mut stop = shutdown.subscribe();
+        tokio::spawn(async move {
+            tokio::select! {
+                () = acme.run() => {},
+                _ = stop.changed() => {},
+            }
+        })
+    });
 
     let module_stop = modular.map(|runtime| {
         let ready = runtime
@@ -283,6 +302,9 @@ async fn serve(
             task.await?;
         }
         if let Some(task) = crawler_task {
+            task.await?;
+        }
+        if let Some(task) = acme_task {
             task.await?;
         }
         tokio::join!(

@@ -74,6 +74,7 @@ pub struct Config {
     pub upstream_pool: UpstreamPool,
     #[serde(default)]
     pub tls: Tls,
+    pub acme: Option<crate::acme::Settings>,
     #[serde(default)]
     pub data_api: DataApi,
     #[serde(default)]
@@ -248,12 +249,23 @@ pub enum Mode {
     Monitor,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Tls {
     pub enabled: bool,
     pub cert_file: PathBuf,
     pub key_file: PathBuf,
+}
+
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SiteTls {
+    Http,
+    Automatic,
+    Manual {
+        cert_file: Option<PathBuf>,
+        key_file: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -280,6 +292,10 @@ pub struct Site {
     pub ws_routes: Vec<WsRoute>,
     #[serde(default)]
     pub hosts: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub automatic_https: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<SiteTls>,
     #[serde(default = "default_allowed_methods")]
     pub allowed_methods: Vec<String>,
     #[serde(default)]

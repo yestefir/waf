@@ -130,7 +130,7 @@ const publish = () => run(async () => {
   note.value = ''
   showDiff.value = false
   notice.value = next.pending_restart.length
-    ? `Yayınlandı. Yeni dinleme adresleri için yeniden başlatma gerekli: ${next.pending_restart.join(', ')}`
+    ? `Yayınlandı. Yeniden başlatma bekleyen dinleyiciler: ${next.pending_restart.join(', ')}`
     : `Revizyon ${next.published.revision} canlıda.`
   await loadLive()
 })
@@ -166,7 +166,7 @@ const restore = (revision: number) => run(async () => {
     <p v-if="error" class="msg bad"><TriangleAlert :size="15" /> {{ error }}</p>
     <p v-if="notice" class="msg good">{{ notice }}</p>
     <p v-if="state?.pending_restart.length" class="msg warn">
-      <TriangleAlert :size="15" /> Bu dinleme adresleri henüz hizmet vermiyor, yeniden başlatma gerekli:
+      <TriangleAlert :size="15" /> Bu dinleyicilerdeki değişiklikler yeniden başlatınca uygulanacak.
       {{ state.pending_restart.join(', ') }}
     </p>
 

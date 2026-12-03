@@ -296,6 +296,7 @@ impl Config {
             return Err("configured timeout is out of range".into());
         }
         let config_dir = path.parent().unwrap_or_else(|| Path::new("."));
+        crate::acme::validate(self, config_dir)?;
         self.maintenance.resolve(config_dir);
         self.challenge.resolve(config_dir);
         if let Some(root) = self.pages_dir.take().filter(|dir| !dir.as_os_str().is_empty()) {
@@ -342,6 +343,7 @@ impl Config {
             self.tls.cert_file = config_dir.join(&self.tls.cert_file);
             self.tls.key_file = config_dir.join(&self.tls.key_file);
         }
+        crate::site_tls::validate(self, config_dir)?;
         Ok(())
     }
 }

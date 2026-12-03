@@ -76,6 +76,10 @@ pub(super) async fn get_config(State(state): State<AdminState>) -> Response {
     }
 }
 
+pub(super) async fn get_tls_status(State(state): State<AdminState>) -> Response {
+    private_json(state.site_tls.status()).into_response()
+}
+
 pub(super) async fn get_revisions(State(state): State<AdminState>) -> Response {
     match manager(&state) {
         Ok(manager) => answer(manager.revisions()),

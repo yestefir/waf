@@ -67,6 +67,7 @@ pub struct Shared {
     pub proxy_timeouts: Option<ProxyTimeoutOverrides>,
     /// Shared so a replayed management request is still refused after a change.
     pub replay_nonces: admin::ReplayNonces,
+    pub site_tls: Arc<crate::site_tls::Runtime>,
 }
 
 /// What opening the configuration produces, before anything is served.
@@ -210,6 +211,7 @@ pub async fn build(
                     .map(|modular| modular.clients.clone()),
                 managed: manager,
                 replay_nonces: shared.replay_nonces.clone(),
+                site_tls: shared.site_tls.clone(),
             },
         )
     });
@@ -318,6 +320,7 @@ impl Reloader {
     }
 
     async fn apply(&self, cfg: Config) -> Result<ApplyReport, String> {
+        let (tls_plan, pending) = self.shared.site_tls.prepare(&cfg)?;
         let parts =
             open_parts(&cfg, &self.shared.redis_state).map_err(|error| error.to_string())?;
         // What the running generation holds in memory carries over to the next one.
@@ -343,11 +346,12 @@ impl Reloader {
         let world = build(&cfg, &self.shared, parts, self.manager.clone(), &unused)
             .await
             .map_err(|error| error.to_string())?;
-        let mut pending_restart = Vec::new();
+        self.shared.site_tls.apply(tls_plan, &pending);
         for (listen, router) in &world.routers {
-            match self.swaps.get(listen) {
-                Some(swap) => swap.replace(router.clone()),
-                None => pending_restart.push(listen.clone()),
+            if !pending.contains(listen)
+                && let Some(swap) = self.swaps.get(listen)
+            {
+                swap.replace(router.clone());
             }
         }
         if let (Some(swap), Some(router)) = (&self.admin, &world.admin) {
@@ -361,11 +365,13 @@ impl Reloader {
         {
             previous.retire();
         }
-        if pending_restart.is_empty() {
+        if pending.is_empty() {
             info!("site settings applied");
         } else {
-            warn!(listen = ?pending_restart, "site settings applied; new listen addresses need a restart");
+            warn!(listen = ?pending, "site settings applied; some listeners need a restart");
         }
-        Ok(ApplyReport { pending_restart })
+        Ok(ApplyReport {
+            pending_restart: pending.into_iter().collect(),
+        })
     }
 }

@@ -9,6 +9,7 @@ const emit = defineEmits<{ touch: []; back: []; remove: []; pages: [state: any];
 const methods = ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']
 const tabs = [
   { id: 'general', label: 'Genel' },
+  { id: 'tls', label: 'SSL/TLS' },
   { id: 'protection', label: 'Koruma' },
   { id: 'pages', label: 'Sayfalar' },
   { id: 'advanced', label: 'Gelişmiş' },
@@ -64,6 +65,8 @@ const pageHosts = computed(() => (props.site.hosts?.length ? [...props.site.host
       </label>
     </div>
 
+    <SiteTlsSettings v-if="tab === 'tls'" :site="site" @change="emit('touch')" />
+
     <div v-show="tab === 'protection'" class="stack">
       <div>
         <h4>Anlık anahtarlar</h4>
@@ -112,7 +115,7 @@ const pageHosts = computed(() => (props.site.hosts?.length ? [...props.site.host
 .sub { color: var(--muted); font-size: 12px; margin: 2px 0 0 }
 h4 { margin: 0 0 4px; font-size: 13px }
 h4 small, label small { color: var(--muted); font-weight: 400; font-size: 11px; margin-left: 6px }
-.tabs { display: flex; gap: 6px; border-bottom: 1px solid var(--line); padding-bottom: 10px }
+.tabs { display: flex; flex-wrap: wrap; gap: 6px; border-bottom: 1px solid var(--line); padding-bottom: 10px }
 .tabs button { padding: 7px 16px; border: 1px solid transparent; border-radius: 6px; background: transparent; color: var(--muted); font-size: 13px }
 .tabs button.active { background: var(--surface-2); border-color: var(--line); color: var(--blue); font-weight: 600 }
 .stack { display: grid; gap: 22px }
