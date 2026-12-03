@@ -114,11 +114,19 @@
     store.set({ status: "success", progress: 100, showSpinner: false, showRetry: false, message: "Doğrulandı! Yönlendiriliyorsunuz…" });
   }
 
-  // The card fades out before the page is reloaded, instead of jumping to it.
-  function leave() {
-    var calm = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    if (!calm) document.documentElement.classList.add("leaving");
-    setTimeout(function () { location.reload(); }, calm ? 0 : 450);
+  async function leave() {
+    var reducedMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (!reducedMotion && typeof document.body.animate === "function") {
+      try {
+        await document.body.animate([
+          { filter: "blur(0px)", opacity: 1 },
+          { filter: "blur(16px)", opacity: 0 }
+        ], { duration: 450, easing: "ease-in-out", fill: "forwards" }).finished;
+      } catch (_) {
+        // A canceled animation must still continue to the requested page.
+      }
+    }
+    location.reload();
   }
 
   function fail(msg, waitSeconds) {
@@ -220,7 +228,7 @@
       });
       if (res.ok) {
         succeed();
-        setTimeout(leave, 400);
+        await leave();
       } else {
         var errData = null;
         try { errData = await res.json(); } catch (_) {}

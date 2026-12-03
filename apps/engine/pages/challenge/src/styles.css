@@ -229,24 +229,6 @@ body {
   cursor: wait;
 }
 
-.card,
-.foot {
-  transition: opacity .45s ease, transform .45s ease;
-}
-
-.leaving .card,
-.leaving .foot {
-  opacity: 0;
-  transform: translateY(-6px) scale(.98);
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .card,
-  .foot {
-    transition: none;
-  }
-}
-
 .foot {
   margin-top: 20px;
   display: flex;
