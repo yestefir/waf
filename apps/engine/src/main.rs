@@ -147,6 +147,10 @@ async fn serve(
         .as_ref()
         .filter(|_| cfg.reputation.enabled)
         .map(|db| Arc::new(reputation::Store::new(db.clone(), cfg.reputation.clone())));
+    // Waits for the schema, which the reputation store needs right away.
+    if let Some(database) = &database {
+        parts.rules.initialize(database).await;
+    }
     if let Some(store) = &reputation {
         store.refresh().await?;
     }
