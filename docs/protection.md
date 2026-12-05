@@ -91,15 +91,38 @@ The decompressor's working memory counts against the inspection memory quota.
   `expect://`.
 - **SQL injection** rules cover path, query and body.
 
-## Next.js checks
+## Application rule packs
 
-Controlled by the `nextjs` category: internal middleware headers, development
-endpoints, bodies on `GET` and `HEAD`, action size and private targets on the
-image endpoint. Remote image URLs must use a host listed in
-`sites[].nextjs_image_hosts` (an empty list refuses all remote targets) on port
-80 or 443. Host names are resolved with a 500 ms limit; private or unresolvable
-addresses are refused. Because the result cannot be pinned for the later request
-made by Next.js, also restrict egress and validate redirects in the application.
+Rule packs add checks for a specific application framework. When a site omits
+`rule_packs`, Webxtra sends one bounded probe to the configured upstream root
+when the site receives its first request. The probe sends no visitor headers or
+body and follows no redirects. Next.js response headers or Next.js static asset
+references in the HTML activate the Next.js pack for that site. When the probe
+finds no matching framework, the site uses the general rules. The selected packs
+are kept until the site's runtime is rebuilt. If the upstream is unavailable,
+Webxtra returns `503` and retries detection after a short cooldown.
+
+Use `rule_packs: [nextjs]` when a Next.js deployment hides these signals or its
+root redirects. Set `rule_packs: []` to use only the general rules without a probe.
+
+### Next.js rule pack
+
+The pack checks internal middleware headers, development endpoints, GET or HEAD
+bodies, server action size, and remote image targets. Configure it per site:
+
+```yaml
+rule_packs: [nextjs]
+nextjs:
+  image_hosts: [images.example.com]
+  max_action_bytes: 1048576
+```
+
+An empty image host list refuses all remote targets. Listed domains must resolve
+to public addresses and use the standard HTTP or HTTPS port. The address lookup
+has a 500 ms limit. Also restrict egress and validate redirects in Next.js, since
+its subsequent lookup may resolve a different address. Existing
+`nextjs_image_hosts` and `max_action_bytes` settings remain fallback values for
+the pack settings. The `nextjs` rule category controls enforcement.
 
 ## Shielded paths
 

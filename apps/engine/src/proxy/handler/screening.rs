@@ -34,11 +34,15 @@ impl<'a> Exchange<'a> {
         let mut allowed_ip = modules.is_none() && contains(&state.allow, client_ip);
         let modular_inspection = modules.map(|_| {
             let mut inspection = Inspection::new(&site.site.name, client_ip, &request, &target_uri);
-            inspection.set_nextjs_image_hosts(&site.site.nextjs_image_hosts);
+            inspection.set_rule_packs(
+                admitted.rule_packs,
+                site.site.nextjs_image_hosts(),
+                site.site.nextjs_max_action_bytes(&state.limits),
+            );
             inspection
         });
         let module_rules = self
-            .consult_modules(request, &target_uri, &modular_inspection, &mut allowed_ip)
+            .consult_modules(request, admitted, &modular_inspection, &mut allowed_ip)
             .await?;
         let (inspect_requests, has_detection) = self
             .match_request_head(request, admitted, rules, scope, method, allowed_ip)
@@ -56,7 +60,7 @@ impl<'a> Exchange<'a> {
     async fn consult_modules(
         &self,
         request: &mut Request<Body>,
-        target_uri: &Uri,
+        admitted: &Admitted<'a>,
         modular_inspection: &Option<Inspection<'a>>,
         allowed_ip: &mut bool,
     ) -> Stage<Option<ModuleRules>> {
@@ -65,10 +69,11 @@ impl<'a> Exchange<'a> {
             mode,
             modules,
             client_ip,
+            state,
             ..
         } = self;
         let audit = &self.audit;
-        let target_uri = target_uri.clone();
+        let target_uri = admitted.target_uri.clone();
         let allowed_ip_result = allowed_ip;
         let mut allowed_ip = *allowed_ip_result;
         let mut module_rule_settings: Option<(Option<usize>, Option<usize>, Option<u64>, bool)> =
@@ -147,7 +152,11 @@ impl<'a> Exchange<'a> {
             if &target_uri != request.uri() {
                 let mut original =
                     Inspection::new(&site.site.name, client_ip, &request, request.uri());
-                original.set_nextjs_image_hosts(&site.site.nextjs_image_hosts);
+                original.set_rule_packs(
+                    admitted.rule_packs,
+                    site.site.nextjs_image_hosts(),
+                    site.site.nextjs_max_action_bytes(&state.limits),
+                );
                 original.set_rules_version(rule_settings.2);
                 if let Some(response) = module_gate(
                     clients,
@@ -245,34 +254,28 @@ impl<'a> Exchange<'a> {
             if let Some(rule) = rules.user_agent(&ua, &scope) {
                 break 'checks Some(Detection::Rule(rule));
             }
-            if scope.category_enabled(nextjs::CATEGORY) {
+            if admitted.rule_packs.contains(&rule_packs::Pack::Nextjs)
+                && scope.category_enabled(nextjs::CATEGORY)
+            {
                 let path = nextjs::path(&target_uri);
                 let normalized_scope = (path != target_uri.path()).then(|| {
                     Scope::decoded(&state.categories, &state.exclusions, method.as_str(), &path)
                 });
                 let nextjs_scope = normalized_scope.as_ref().unwrap_or(&scope);
-                if path == "/_next/image"
-                    && nextjs_scope.permits_check(nextjs::CATEGORY, "nextjs-image-private-target")
-                    && nextjs::image_target_dns_denied(
-                        target_uri.query().unwrap_or_default(),
-                        &site.site.nextjs_image_hosts,
-                        Duration::from_millis(500),
-                    )
-                    .await
-                {
-                    break 'checks Some(Detection::NextJs("nextjs-image-private-target"));
-                }
-                if let Some(name) = nextjs::inspect(
+                if let Some(name) = nextjs::inspect_request(
                     &target_uri,
                     &path,
                     &method,
                     request.headers(),
                     content_length.unwrap_or(0),
-                    site.site
-                        .max_action_bytes
-                        .unwrap_or(state.limits.max_action_bytes),
+                    nextjs::RequestPolicy {
+                        image_hosts: site.site.nextjs_image_hosts(),
+                        max_action_bytes: site.site.nextjs_max_action_bytes(&state.limits),
+                    },
                     nextjs_scope,
-                ) {
+                )
+                .await
+                {
                     break 'checks Some(Detection::NextJs(name));
                 }
             }

@@ -1070,6 +1070,17 @@ components:
           type: array
           items: { type: string }
           description: Regular expressions; empty allows every path
+        rule_packs:
+          type: [array, "null"]
+          items: { type: string, enum: [nextjs] }
+          uniqueItems: true
+          description: Omit or set to null to discover packs from the upstream response
+        nextjs:
+          type: [object, "null"]
+          additionalProperties: false
+          properties:
+            image_hosts: { type: [array, "null"], items: { type: string } }
+            max_action_bytes: { type: [integer, "null"], minimum: 1 }
         nextjs_image_hosts: { type: array, items: { type: string } }
         ws_upstream: { type: [string, "null"] }
         ws_routes:

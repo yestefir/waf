@@ -3,7 +3,9 @@ sites:
     listen: "0.0.0.0:8080"
     hosts: ["example.test"]
     allowed_methods: [GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS]
-    nextjs_image_hosts: ["images.example.test"]
+    rule_packs: [nextjs]
+    nextjs:
+      image_hosts: ["images.example.test"]
     upstream: "${WAF_UPSTREAM}"
 
 rules_dir: "${WAF_RULES_DIR}"

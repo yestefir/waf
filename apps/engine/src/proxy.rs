@@ -19,7 +19,7 @@ use reqwest::Url;
 use tokio::{sync::Semaphore, time::timeout};
 use tokio_util::task::TaskTracker;
 use tracing::warn;
-use waf::identity;
+use waf::{identity, rule_packs};
 
 use crate::{
     body_inspect, challenge,
@@ -62,6 +62,7 @@ use replies::*;
 
 struct SiteRuntime {
     site: Site,
+    packs: rule_packs::Detection,
     permits: Arc<Semaphore>,
     modular_active: Arc<AtomicUsize>,
 }

@@ -93,6 +93,8 @@ struct Inspection {
     status: i64,
     rules_version: Option<u64>,
     nextjs_image_hosts: Vec<String>,
+    rule_packs: Vec<waf::rule_packs::Pack>,
+    nextjs_max_action_bytes: Option<u64>,
 }
 
 #[derive(Clone, Copy)]

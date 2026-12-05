@@ -1,3 +1,9 @@
+mod detect;
+mod settings;
+
+pub(super) use detect::detect;
+pub use settings::Settings;
+
 use std::{borrow::Cow, net::IpAddr, sync::OnceLock, time::Duration};
 
 use http::{HeaderMap, Method, Uri};
@@ -22,6 +28,42 @@ pub fn path(uri: &Uri) -> Cow<'_, str> {
     }
     let decoded = decode(raw).replace('\\', "/").to_ascii_lowercase();
     Cow::Owned(format!("/{}", decoded.trim_start_matches('/')))
+}
+
+pub struct RequestPolicy<'a> {
+    pub image_hosts: &'a [String],
+    pub max_action_bytes: u64,
+}
+
+pub async fn inspect_request(
+    uri: &Uri,
+    normalized: &str,
+    method: &Method,
+    headers: &HeaderMap,
+    length: u64,
+    policy: RequestPolicy<'_>,
+    scope: &Scope<'_>,
+) -> Option<&'static str> {
+    if normalized == "/_next/image"
+        && scope.permits_check(CATEGORY, "nextjs-image-private-target")
+        && image_target_dns_denied(
+            uri.query().unwrap_or_default(),
+            policy.image_hosts,
+            Duration::from_millis(500),
+        )
+        .await
+    {
+        return Some("nextjs-image-private-target");
+    }
+    inspect(
+        uri,
+        normalized,
+        method,
+        headers,
+        length,
+        policy.max_action_bytes,
+        scope,
+    )
 }
 
 pub fn inspect(

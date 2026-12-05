@@ -204,6 +204,7 @@ impl Clients {
         site: &str,
         request: &Request<Body>,
         content_length: Option<u64>,
+        nextjs_active: bool,
     ) -> Result<Value, Status> {
         let body = request.body().size_hint().exact() != Some(0);
         let length = match content_length {
@@ -235,7 +236,7 @@ impl Clients {
             "uri": request.uri().path_and_query().map_or("/", |uri| uri.as_str()),
             "path": percent_decode_str(request.uri().path()).decode_utf8_lossy(),
             "content_type": request.headers().get(header::CONTENT_TYPE).map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned()).unwrap_or_default(),
-            "next_action": request.headers().get("next-action").is_some_and(|value| !String::from_utf8_lossy(value.as_bytes()).trim().is_empty()),
+            "next_action": nextjs_active && request.headers().get("next-action").is_some_and(|value| !String::from_utf8_lossy(value.as_bytes()).trim().is_empty()),
             "length": length, "has_body": body, "header_bytes": header_bytes,
         }))
     }

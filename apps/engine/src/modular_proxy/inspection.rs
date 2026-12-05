@@ -12,6 +12,8 @@ impl<'a> Inspection<'a> {
                 .into(),
             header: encode_headers(request.headers(), |_| true),
             nextjs_image_hosts: Vec::new(),
+            rule_packs: Vec::new(),
+            nextjs_max_action_bytes: None,
             rules_version: None,
         }
     }
@@ -20,8 +22,17 @@ impl<'a> Inspection<'a> {
         self.rules_version = version;
     }
 
-    pub fn set_nextjs_image_hosts(&mut self, hosts: &[String]) {
-        self.nextjs_image_hosts = hosts.to_vec();
+    pub fn set_rule_packs(
+        &mut self,
+        packs: &[waf::rule_packs::Pack],
+        hosts: &[String],
+        max_action_bytes: u64,
+    ) {
+        self.rule_packs = packs.to_vec();
+        if packs.contains(&waf::rule_packs::Pack::Nextjs) {
+            self.nextjs_image_hosts = hosts.to_vec();
+            self.nextjs_max_action_bytes = Some(max_action_bytes);
+        }
     }
 
     pub fn response(
@@ -41,6 +52,8 @@ impl<'a> Inspection<'a> {
                 .to_owned(),
             header: Headers::default(),
             nextjs_image_hosts: Vec::new(),
+            rule_packs: Vec::new(),
+            nextjs_max_action_bytes: None,
             rules_version: version,
         }
     }
@@ -99,6 +112,8 @@ impl Clients {
             uri: uri.to_string(),
             header: Headers::default(),
             nextjs_image_hosts: Vec::new(),
+            rule_packs: Vec::new(),
+            nextjs_max_action_bytes: None,
             rules_version: None,
         };
         let mut input =

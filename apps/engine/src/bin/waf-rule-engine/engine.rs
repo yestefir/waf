@@ -271,37 +271,32 @@ impl RuleEngine {
         {
             return Ok(Decision::from_rule(Some(rule)));
         }
-        let normalized = nextjs::path(&uri);
-        let next_scope = Scope::decoded(
-            &current.categories,
-            &self.exclusions,
-            method.as_str(),
-            &normalized,
-        );
-        if normalized == "/_next/image"
-            && next_scope.permits_check(nextjs::CATEGORY, "nextjs-image-private-target")
-            && nextjs::image_target_dns_denied(
-                uri.query().unwrap_or_default(),
-                &request.nextjs_image_hosts,
-                std::time::Duration::from_millis(500),
+        if request.rule_packs.contains(&waf::rule_packs::Pack::Nextjs) {
+            let normalized = nextjs::path(&uri);
+            let next_scope = Scope::decoded(
+                &current.categories,
+                &self.exclusions,
+                method.as_str(),
+                &normalized,
+            );
+            if let Some(rule) = nextjs::inspect_request(
+                &uri,
+                &normalized,
+                &method,
+                &headers,
+                body.len() as u64,
+                nextjs::RequestPolicy {
+                    image_hosts: &request.nextjs_image_hosts,
+                    max_action_bytes: request
+                        .nextjs_max_action_bytes
+                        .unwrap_or(self.max_inspect_bytes as u64),
+                },
+                &next_scope,
             )
             .await
-        {
-            return Ok(Decision::deny(
-                nextjs::CATEGORY,
-                "nextjs-image-private-target",
-            ));
-        }
-        if let Some(rule) = nextjs::inspect(
-            &uri,
-            &normalized,
-            &method,
-            &headers,
-            body.len() as u64,
-            self.max_inspect_bytes as u64,
-            &next_scope,
-        ) {
-            return Ok(Decision::deny(nextjs::CATEGORY, rule));
+            {
+                return Ok(Decision::deny(nextjs::CATEGORY, rule));
+            }
         }
         let content_type = headers
             .get(header::CONTENT_TYPE)

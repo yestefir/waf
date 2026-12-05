@@ -54,7 +54,9 @@ Other sections: [`limits`](#limits), [`timeouts`](#timeouts),
 | `allowed_methods` | `GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS` | Extension methods such as `PROPFIND` must be listed. `CONNECT`, `TRACE` and `TRACK` are always refused |
 | `allowed_paths` | unset | Regular expressions; when set, other paths return `404` |
 | `rules_overlay_dir` | unset | Extra [rules for this site](rules.md#site-overlays) |
-| `nextjs_image_hosts` | `[]` | Hosts the Next.js image endpoint may fetch from |
+| `rule_packs` | Automatic | Explicit list of framework rule packs. An empty list uses only general rules |
+| `nextjs.image_hosts` | `nextjs_image_hosts` or `[]` | Remote hosts the active Next.js pack allows for image optimization |
+| `nextjs.max_action_bytes` | Site or global `max_action_bytes` | Action size limit when the Next.js pack is active |
 | `ws_upstream` | unset | Separate upstream for socket routes |
 | `ws_routes` | `/socket.io` when `ws_upstream` is set | List of `{path, strip_prefix}` |
 | `max_body_bytes`, `max_action_bytes`, `max_upload_bytes`, `max_chunk_bytes`, `chunk_paths` | from `limits` | Per-site body limits |

@@ -159,6 +159,10 @@ impl Config {
             }
             if site.max_body_bytes == Some(0)
                 || site.max_action_bytes == Some(0)
+                || site
+                    .nextjs
+                    .as_ref()
+                    .is_some_and(|settings| settings.max_action_bytes == Some(0))
                 || site.max_concurrent_requests == Some(0)
                 || site
                     .max_concurrent_requests
@@ -173,26 +177,18 @@ impl Config {
             for host in &mut site.hosts {
                 *host = normalize_host(host);
             }
-            let mut image_hosts = std::collections::HashSet::new();
-            for host in &mut site.nextjs_image_hosts {
-                let parsed = url::Host::parse(host.trim()).map_err(|_| {
-                    format!(
-                        "site {}: invalid nextjs_image_hosts entry {host:?}",
-                        site.name
-                    )
-                })?;
-                *host = match parsed {
-                    url::Host::Domain(domain) => domain.trim_end_matches('.').to_ascii_lowercase(),
-                    url::Host::Ipv4(address) => address.to_string(),
-                    url::Host::Ipv6(address) => address.to_string(),
-                };
-                if host.is_empty() || !image_hosts.insert(host.clone()) {
-                    return Err(format!(
-                        "site {}: duplicate or empty nextjs_image_hosts entry {host:?}",
-                        site.name
-                    )
-                    .into());
-                }
+            if site.rule_packs.as_ref().is_some_and(|packs| {
+                packs.iter().collect::<std::collections::HashSet<_>>().len() != packs.len()
+            }) {
+                return Err(format!("site {}: duplicate rule pack", site.name).into());
+            }
+            normalize_image_hosts(&site.name, &mut site.nextjs_image_hosts)?;
+            if let Some(hosts) = site
+                .nextjs
+                .as_mut()
+                .and_then(|settings| settings.image_hosts.as_mut())
+            {
+                normalize_image_hosts(&site.name, hosts)?;
             }
             let hosts = listens.entry(site.listen.clone()).or_default();
             if site.hosts.is_empty() {
@@ -473,4 +469,28 @@ pub(super) fn expand_env(raw: &str) -> Result<String, Box<dyn std::error::Error>
     }
     result.push_str(rest);
     Ok(result)
+}
+
+fn normalize_image_hosts(
+    site: &str,
+    hosts: &mut [String],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut image_hosts = std::collections::HashSet::new();
+    for host in hosts {
+        let parsed = url::Host::parse(host.trim())
+            .map_err(|_| format!("site {}: invalid nextjs_image_hosts entry {host:?}", site))?;
+        *host = match parsed {
+            url::Host::Domain(domain) => domain.trim_end_matches('.').to_ascii_lowercase(),
+            url::Host::Ipv4(address) => address.to_string(),
+            url::Host::Ipv6(address) => address.to_string(),
+        };
+        if host.is_empty() || !image_hosts.insert(host.clone()) {
+            return Err(format!(
+                "site {}: duplicate or empty nextjs_image_hosts entry {host:?}",
+                site
+            )
+            .into());
+        }
+    }
+    Ok(())
 }

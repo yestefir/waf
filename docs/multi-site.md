@@ -37,7 +37,7 @@ sites:
 | Allowed methods and paths | `sites[].allowed_methods`, `allowed_paths` |
 | Extra rules and disabled base rules | `sites[].rules_overlay_dir` |
 | Body size and concurrency limits | `sites[].max_*` |
-| Next.js image hosts | `sites[].nextjs_image_hosts` |
+| Framework rule packs and Next.js settings | `sites[].rule_packs`, `sites[].nextjs` |
 | Identity header | `sites[].identity` |
 | Challenge on or off, scope, exempt paths, **page** | `challenge.sites.<name>` |
 | Maintenance switch, exclusion, **page** | `maintenance.sites.<name>` |

@@ -16,6 +16,7 @@ impl AppState {
         let sites = sites
             .into_iter()
             .map(|site| SiteRuntime {
+                packs: rule_packs::Detection::default(),
                 permits: Arc::new(Semaphore::new(
                     site.max_concurrent_requests
                         .unwrap_or(cfg.limits.max_concurrent_requests),

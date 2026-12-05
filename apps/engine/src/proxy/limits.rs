@@ -48,10 +48,11 @@ pub(super) fn body_limit(
     path: &str,
     media: &str,
     multipart_route: bool,
+    nextjs_active: bool,
 ) -> (u64, bool) {
     let mut limit = site.max_body_bytes.unwrap_or(limits.max_body_bytes);
-    if headers.contains_key("next-action") {
-        limit = site.max_action_bytes.unwrap_or(limits.max_action_bytes);
+    if nextjs_active && headers.contains_key("next-action") {
+        limit = site.nextjs_max_action_bytes(limits);
     }
     let multipart = media.starts_with("multipart/") || multipart_route;
     let upload = site.max_upload_bytes.unwrap_or(limits.max_upload_bytes);
