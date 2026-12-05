@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Webxtra WAF Management API
-  version: 0.1.0-alpha.2
+  version: 0.1.0-alpha.3
   description: |
     Management API of Webxtra WAF, served on `data_api.listen`.
 
