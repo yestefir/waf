@@ -140,7 +140,10 @@ pub fn read_tree(root: &Path) -> io::Result<Tree> {
 
 /// Makes the page files below `root` exactly `tree`. Other files are left alone.
 pub fn write_tree(root: &Path, tree: &Tree) -> io::Result<()> {
-    for stale in read_tree(root)?.keys().filter(|key| !tree.contains_key(*key)) {
+    for stale in read_tree(root)?
+        .keys()
+        .filter(|key| !tree.contains_key(*key))
+    {
         let path = root.join(stale);
         fs::remove_file(&path)?;
         // Tidy up directories that became empty; a directory with other files stays.

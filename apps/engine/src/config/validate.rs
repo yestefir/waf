@@ -299,12 +299,23 @@ impl Config {
         crate::acme::validate(self, config_dir)?;
         self.maintenance.resolve(config_dir);
         self.challenge.resolve(config_dir);
-        if let Some(root) = self.pages_dir.take().filter(|dir| !dir.as_os_str().is_empty()) {
+        if let Some(root) = self
+            .pages_dir
+            .take()
+            .filter(|dir| !dir.as_os_str().is_empty())
+        {
             let root = config_dir.join(root);
             self.maintenance
-                .set_host_pages(crate::page_assets::host_dirs(&root, &self.sites, "maintenance"));
-            self.challenge
-                .set_host_pages(crate::page_assets::host_dirs(&root, &self.sites, "challenge"));
+                .set_host_pages(crate::page_assets::host_dirs(
+                    &root,
+                    &self.sites,
+                    "maintenance",
+                ));
+            self.challenge.set_host_pages(crate::page_assets::host_dirs(
+                &root,
+                &self.sites,
+                "challenge",
+            ));
             self.pages_dir = Some(root);
         }
         self.log.file = self

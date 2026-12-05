@@ -42,7 +42,11 @@ fn builtin_challenge_page_assembles_with_every_marker() {
     let html = load_template(&page_assets::Assets::new(BUILTIN_PAGE))
         .unwrap()
         .source;
-    for marker in ["{{ waf.ray }}", "{{ waf.target }}", "webdriver: automated()"] {
+    for marker in [
+        "{{ waf.ray }}",
+        "{{ waf.target }}",
+        "webdriver: automated()",
+    ] {
         assert!(html.contains(marker), "missing {marker}");
     }
     assert!(!html.contains("__INJECT_"));
@@ -290,7 +294,10 @@ fn challenge_pages_are_liquid_templates() {
             hosts: &hosts,
         })
         .unwrap();
-    assert_eq!(html, "tok7powtgt|Shop|calm|shop.example.com|shop.example.com,");
+    assert_eq!(
+        html,
+        "tok7powtgt|Shop|calm|shop.example.com|shop.example.com,"
+    );
 
     // Without one of the four values a visitor could never finish the challenge.
     let error = load("{{ waf.token }}{{ waf.mode }}{{ waf.target }}", None)
@@ -298,6 +305,12 @@ fn challenge_pages_are_liquid_templates() {
         .unwrap();
     assert!(error.contains("waf.difficulty"), "{error}");
     // Loops are not available to pages.
-    assert!(load(&format!("{required}{{% for i in (1..9) %}}x{{% endfor %}}"), None).is_err());
+    assert!(
+        load(
+            &format!("{required}{{% for i in (1..9) %}}x{{% endfor %}}"),
+            None
+        )
+        .is_err()
+    );
     assert!(load(&format!("{required}{{{{ unclosed"), None).is_err());
 }

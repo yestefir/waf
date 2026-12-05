@@ -199,7 +199,10 @@ async fn pages_follow_the_host_name() {
     let directory = tempfile::tempdir().unwrap();
     for (file, text) in [
         ("shop.example.com/maintenance/index.html", "<h1>shop</h1>"),
-        ("www.shop.example.com/maintenance/index.html", "<h1>www</h1>"),
+        (
+            "www.shop.example.com/maintenance/index.html",
+            "<h1>www</h1>",
+        ),
         ("_default/maintenance/index.html", "<h1>fallback</h1>"),
         ("../escape/maintenance/index.html", "<h1>escape</h1>"),
     ] {
@@ -229,10 +232,26 @@ async fn pages_follow_the_host_name() {
         let body = to_bytes(response.into_body(), 512 * 1024).await.unwrap();
         String::from_utf8(body.to_vec()).unwrap()
     }
-    assert!(page(&store, "shop", "shop.example.com").await.contains("<h1>shop</h1>"));
-    assert!(page(&store, "shop", "Shop.Example.com:8080").await.contains("<h1>shop</h1>"));
-    assert!(page(&store, "shop", "www.shop.example.com").await.contains("<h1>www</h1>"));
-    assert!(page(&store, "fallback", "anything.test").await.contains("<h1>fallback</h1>"));
+    assert!(
+        page(&store, "shop", "shop.example.com")
+            .await
+            .contains("<h1>shop</h1>")
+    );
+    assert!(
+        page(&store, "shop", "Shop.Example.com:8080")
+            .await
+            .contains("<h1>shop</h1>")
+    );
+    assert!(
+        page(&store, "shop", "www.shop.example.com")
+            .await
+            .contains("<h1>www</h1>")
+    );
+    assert!(
+        page(&store, "fallback", "anything.test")
+            .await
+            .contains("<h1>fallback</h1>")
+    );
     // A host without its own directory, and a host that is not a plain name,
     // keep the built-in page.
     let blog = page(&store, "shop", "blog.example.com").await;
@@ -255,8 +274,13 @@ async fn maintenance_pages_are_liquid_templates() {
     let page = page::Page::load(&assets, "/auth/logout", "").unwrap();
 
     async fn body(response: Response<Body>) -> String {
-        String::from_utf8(to_bytes(response.into_body(), 512 * 1024).await.unwrap().to_vec())
-            .unwrap()
+        String::from_utf8(
+            to_bytes(response.into_body(), 512 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap()
     }
     let visitor = body(page.render("shop", "Shop.Example.com:80", None)).await;
     assert!(visitor.contains("<h1>Shop on shop.example.com</h1>"));
@@ -272,8 +296,11 @@ async fn maintenance_pages_are_liquid_templates() {
     assert!(signed_in.contains("action=\"/auth/logout\"") && signed_in.contains("</script>"));
     assert!(!signed_in.contains("sign in"));
 
-    std::fs::write(directory.path().join("index.html"), "{% for i in (1..3) %}x{% endfor %}")
-        .unwrap();
+    std::fs::write(
+        directory.path().join("index.html"),
+        "{% for i in (1..3) %}x{% endfor %}",
+    )
+    .unwrap();
     assert!(page::Page::load(&assets, "/auth/logout", "").is_err());
 }
 
@@ -282,7 +309,12 @@ async fn switches_survive_the_next_generation() {
     let config: Config = serde_yaml::from_str("{enabled: true}").unwrap();
     let before = Maintenance::build(&config, &sites(), "", None).unwrap();
     assert!(before.set(None, switch(true, 5), None).await.is_ok());
-    assert!(before.set(Some("shop"), switch(true, 9), None).await.is_ok());
+    assert!(
+        before
+            .set(Some("shop"), switch(true, 9), None)
+            .await
+            .is_ok()
+    );
 
     // Applying new settings builds a new store; the maintenance window continues.
     let only_shop_and_blog = ["shop", "blog"].map(str::to_owned).to_vec();

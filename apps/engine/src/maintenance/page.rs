@@ -21,12 +21,8 @@ pub(super) const BUILTIN: page_assets::Builtin = &[
     ),
 ];
 /// Files a maintenance page directory may add to the built-in ones.
-pub(super) const OPTIONAL_FILES: &[&str] = &[
-    "vars.json",
-    "src/runtime.js",
-    "src/api.js",
-    "src/app.js",
-];
+pub(super) const OPTIONAL_FILES: &[&str] =
+    &["vars.json", "src/runtime.js", "src/api.js", "src/app.js"];
 
 /// A maintenance page: a Liquid template, the free-form `vars` that come with
 /// it, and the account settings it may print.

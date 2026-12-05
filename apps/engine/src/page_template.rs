@@ -108,7 +108,10 @@ impl Template {
 /// `vars.json` of the page directories: free-form values for the template, such
 /// as a title, a logo URL or colors, available as `vars`.
 pub fn vars(assets: &Assets) -> Result<Object, String> {
-    let Some(text) = assets.optional("vars.json").map_err(|error| error.to_string())? else {
+    let Some(text) = assets
+        .optional("vars.json")
+        .map_err(|error| error.to_string())?
+    else {
         return Ok(Object::new());
     };
     let json: serde_json::Value =
@@ -190,7 +193,9 @@ mod tests {
     fn vars_must_be_an_object() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("vars.json"), "[1]").unwrap();
-        let assets = Assets::new(&[]).overlay(dir.path(), &["vars.json"]).unwrap();
+        let assets = Assets::new(&[])
+            .overlay(dir.path(), &["vars.json"])
+            .unwrap();
         assert!(vars(&assets).is_err());
         std::fs::write(dir.path().join("vars.json"), "{\"title\": \"Shop\"}").unwrap();
         let object = vars(&assets).unwrap();

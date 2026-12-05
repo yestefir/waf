@@ -166,7 +166,10 @@ impl Manager {
     /// Settings as the proxy has them now, with the draft if there is one.
     pub fn view(&self) -> Result<View, Failure> {
         let draft = self.store.draft().map_err(storage)?;
-        let live = match (draft.as_ref().and_then(|draft| draft.pages.as_ref()), &self.pages_root) {
+        let live = match (
+            draft.as_ref().and_then(|draft| draft.pages.as_ref()),
+            &self.pages_root,
+        ) {
             (Some(_), Some(root)) => pages::read_tree(root).map_err(storage)?,
             _ => Tree::new(),
         };
@@ -248,7 +251,11 @@ impl Manager {
             base_revision: lock(&self.running).revision,
             updated_at: now(),
             sites: user_form(cfg.sites, &self.config_dir),
-            pages: self.store.draft().map_err(storage)?.and_then(|draft| draft.pages),
+            pages: self
+                .store
+                .draft()
+                .map_err(storage)?
+                .and_then(|draft| draft.pages),
         };
         self.store.save_draft(&draft).map_err(storage)?;
         self.view()
@@ -355,7 +362,10 @@ impl Manager {
             sites: user_form(cfg.sites.clone(), &self.config_dir),
             pages: snapshot,
         };
-        self.store.record(&document).map_err(storage).map_err(&undo)?;
+        self.store
+            .record(&document)
+            .map_err(storage)
+            .map_err(&undo)?;
         let report = match applier(cfg).await {
             Ok(report) => report,
             Err(message) => {
@@ -390,7 +400,11 @@ impl Manager {
 
     pub fn pages(&self) -> Result<PageList, Failure> {
         let live = pages::read_tree(self.root()?).map_err(storage)?;
-        let draft = self.store.draft().map_err(storage)?.and_then(|draft| draft.pages);
+        let draft = self
+            .store
+            .draft()
+            .map_err(storage)?
+            .and_then(|draft| draft.pages);
         Ok(PageList {
             published: pages::files(&live),
             changes: draft

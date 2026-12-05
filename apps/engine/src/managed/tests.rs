@@ -307,9 +307,15 @@ async fn page_edits_wait_in_the_draft_and_go_live_with_the_sites() {
     let (manager, seen) = manager_with_pages(dir.path(), true);
     assert!(manager.view().unwrap().pages.enabled);
 
-    let view = manager.save_page(INDEX, "<h1>one</h1>".into()).await.unwrap();
+    let view = manager
+        .save_page(INDEX, "<h1>one</h1>".into())
+        .await
+        .unwrap();
     let changes = &view.draft.as_ref().unwrap().page_changes;
-    assert_eq!((changes[0].path.as_str(), changes[0].kind), (INDEX, "added"));
+    assert_eq!(
+        (changes[0].path.as_str(), changes[0].kind),
+        (INDEX, "added")
+    );
     // Saving only touches the draft.
     assert_eq!(live_index(dir.path()), "");
     assert_eq!(manager.page(INDEX, None).unwrap().source, "draft");
@@ -328,7 +334,10 @@ async fn page_edits_wait_in_the_draft_and_go_live_with_the_sites() {
     assert_eq!(seen.lock().unwrap().last().unwrap(), "<h1>one</h1>");
     assert_eq!(manager.revisions().unwrap().revisions[0].pages, 1);
 
-    manager.save_page(INDEX, "<h1>two</h1>".into()).await.unwrap();
+    manager
+        .save_page(INDEX, "<h1>two</h1>".into())
+        .await
+        .unwrap();
     manager.publish("edit".into(), None).await.unwrap();
     assert_eq!(live_index(dir.path()), "<h1>two</h1>");
 
@@ -348,10 +357,16 @@ async fn page_edits_wait_in_the_draft_and_go_live_with_the_sites() {
 async fn a_refused_apply_puts_the_old_pages_back() {
     let dir = tempfile::tempdir().unwrap();
     let (manager, _) = manager_with_pages(dir.path(), true);
-    manager.save_page(INDEX, "<h1>live</h1>".into()).await.unwrap();
+    manager
+        .save_page(INDEX, "<h1>live</h1>".into())
+        .await
+        .unwrap();
     manager.publish(String::new(), None).await.unwrap();
 
-    manager.save_page(INDEX, "<h1>new</h1>".into()).await.unwrap();
+    manager
+        .save_page(INDEX, "<h1>new</h1>".into())
+        .await
+        .unwrap();
     manager
         .save_draft(vec![site("refused", "refused.test")])
         .await
