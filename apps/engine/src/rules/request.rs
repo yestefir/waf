@@ -69,27 +69,31 @@ impl RuleSet {
             .flat_map(|(target, value)| {
                 base64_targets(value, false)
                     .into_iter()
-                    .map(|decoded| (*target, decoded))
+                    .map(|(decoded, binary)| (*target, decoded, binary))
             })
             .collect::<Vec<_>>();
         let base64_url_inputs = base64_inputs
             .iter()
-            .filter_map(|(target, value)| {
+            .filter_map(|(target, value, binary)| {
                 let decoded = decode_request_url_layers(value);
-                (decoded != *value).then_some((*target, decoded))
+                (decoded != *value).then_some((*target, decoded, *binary))
             })
+            .collect::<Vec<_>>();
+        let mut inputs = inputs
+            .into_iter()
+            .map(|(target, value)| (target, value, false))
             .collect::<Vec<_>>();
         inputs.extend(base64_inputs);
         inputs.extend(base64_url_inputs);
         let scan_xss = self.requests.iter().any(|rule| {
             rule.category == "xss"
-                && inputs
-                    .iter()
-                    .any(|(target, _)| rule.targets(*target) && scope.permits(rule, Some(*target)))
+                && inputs.iter().any(|(target, _, _)| {
+                    rule.targets(*target) && scope.permits(rule, Some(*target))
+                })
         });
         let sqli_targets = inputs
             .iter()
-            .filter_map(|(target, value)| {
+            .filter_map(|(target, value, _)| {
                 let enabled = self.requests.iter().any(|rule| {
                     rule.category == "sql_injection"
                         && rule.targets(*target)
@@ -102,7 +106,7 @@ impl RuleSet {
         let xss_inputs = if scan_xss {
             inputs
                 .iter()
-                .flat_map(|(target, value)| {
+                .flat_map(|(target, value, _)| {
                     xss_entity_targets(value)
                         .into_iter()
                         .map(|value| (*target, value))
@@ -113,7 +117,7 @@ impl RuleSet {
         };
         let mut url_inputs = Vec::new();
         url_inputs.extend(raw_url_inputs);
-        for (target, value) in &inputs {
+        for (target, value, _) in &inputs {
             url_inputs.extend(
                 ssrf_url_targets(value)
                     .into_iter()
@@ -142,10 +146,14 @@ impl RuleSet {
         self.requests
             .iter()
             .find(|rule| {
-                let matches_input = inputs.iter().any(|(target, value)| {
+                let matches_input = inputs.iter().any(|(target, value, binary)| {
                     rule.targets(*target)
                         && scope.permits(rule, Some(*target))
-                        && rule.matches_nonempty(value)
+                        && matches_request_input(
+                            rule,
+                            value,
+                            *binary && matches!(target, Target::Headers | Target::Body),
+                        )
                 });
                 matches_input
                     || (rule.category == "sql_injection"
@@ -296,7 +304,7 @@ impl RuleSet {
             return matched.map(|index| &self.requests[index]);
         }
         for input in [&*text, decoded.as_str()] {
-            visit_base64_targets(input, align_partial_prefix, |candidate| {
+            visit_base64_targets(input, align_partial_prefix, |candidate, binary| {
                 let xss_inputs = if scan_xss {
                     xss_entity_targets(candidate)
                 } else {
@@ -313,7 +321,7 @@ impl RuleSet {
                     if matched.is_some_and(|matched| *index >= matched) {
                         continue;
                     }
-                    if rule.matches_nonempty(candidate)
+                    if matches_request_input(rule, candidate, binary)
                         || (rule.category == "sql_injection" && sqli_match)
                         || (rule.category == "xss"
                             && xss_inputs.iter().any(|input| rule.matches_nonempty(input)))
@@ -335,5 +343,15 @@ impl RuleSet {
         matched
             .map(|index| &self.requests[index])
             .or_else(|| self.stored_leak(&text, scope))
+    }
+}
+
+fn matches_request_input(rule: &Rule, input: &str, binary_base64: bool) -> bool {
+    // A zero inside decoded binary data can belong to a signature, not a path.
+    // Keep checking explicit percent-encoded markers and leave other rules intact.
+    if binary_base64 && rule.name == "traversal-null-byte" {
+        input.split('\0').any(|part| rule.matches_nonempty(part))
+    } else {
+        rule.matches_nonempty(input)
     }
 }

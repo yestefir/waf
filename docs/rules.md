@@ -78,6 +78,10 @@ An exclusion with neither `rules` nor `categories` skips **every** rule for the
 path. Exclusions narrowed by method or target do not apply to response leak
 rules.
 
+For headers and bodies, the default null-byte rule treats Base64-decoded null
+bytes as traversal indicators only in textual data. The rule continues to
+check explicit percent-encoded null markers.
+
 ## Site overlays
 
 `sites[].rules_overlay_dir` loads additional rule files for one site. An overlay

@@ -17,6 +17,66 @@ fn default_rule_set() -> RuleSet {
 }
 
 #[test]
+fn default_rules_accept_opaque_signatures_in_login_requests() {
+    let rules = default_rule_set();
+    let categories = HashMap::new();
+    let signature = URL_SAFE_NO_PAD.encode([0xff, 0, 0x81, 0x02, 0x06, 0x93].repeat(5));
+    let credential = format!("header.payload.{signature}");
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        http::header::COOKIE,
+        format!("session={credential}").parse().unwrap(),
+    );
+    let uri: Uri = "/".parse().unwrap();
+    let scope = Scope::new(&categories, &[], &Method::GET, uri.path());
+    assert!(rules.request_head(&uri, &headers, &scope).is_none());
+
+    let uri: Uri = "/auth/signin".parse().unwrap();
+    let scope = Scope::new(&categories, &[], &Method::POST, uri.path());
+    let body = serde_json::json!({"credential": credential}).to_string();
+    assert!(
+        rules
+            .request_sample(
+                &uri,
+                &HeaderMap::new(),
+                body.as_bytes(),
+                "application/json",
+                &scope,
+            )
+            .is_none()
+    );
+    assert!(
+        rules
+            .request_body_window(body.as_bytes(), "application/json", &scope)
+            .is_none()
+    );
+}
+
+#[test]
+fn default_null_byte_rule_still_checks_textual_request_data() {
+    let rules = default_rule_set();
+    let categories = HashMap::new();
+    let uri: Uri = "/api/files".parse().unwrap();
+    let scope = Scope::new(&categories, &[], &Method::POST, uri.path());
+    let encoded_text = STANDARD.encode(b"document-name\0suffix");
+    let body = serde_json::json!({"name": encoded_text}).to_string();
+    for matched in [
+        rules.request_sample(
+            &uri,
+            &HeaderMap::new(),
+            body.as_bytes(),
+            "application/json",
+            &scope,
+        ),
+        rules.request_body_window(body.as_bytes(), "application/json", &scope),
+        rules.request_body(br#"{"name":"document%00name"}"#, "application/json", &scope),
+    ] {
+        assert_eq!(matched.unwrap().name, "traversal-null-byte");
+    }
+}
+
+#[test]
 fn default_rule_corpus_allows_normal_web_flows_and_blocks_attacks() {
     let rules = default_rule_set();
     let categories = HashMap::new();

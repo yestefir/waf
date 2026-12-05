@@ -126,7 +126,7 @@ impl RuleSet {
             return Some(rule);
         }
         let mut matched = None;
-        visit_base64_targets(&text, continuation, |decoded| {
+        visit_base64_targets(&text, continuation, |decoded, _| {
             matched = self.response_body_text_rule(status, decoded, scope);
             matched.is_none()
         });

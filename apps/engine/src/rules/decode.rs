@@ -28,10 +28,10 @@ pub(super) fn push_decoded_request_input(
     }
 }
 
-pub(super) fn base64_targets(input: &str, align_partial_prefix: bool) -> Vec<String> {
+pub(super) fn base64_targets(input: &str, align_partial_prefix: bool) -> Vec<(String, bool)> {
     let mut targets = Vec::new();
-    visit_base64_targets(input, align_partial_prefix, |decoded| {
-        targets.push(decoded.to_owned());
+    visit_base64_targets(input, align_partial_prefix, |decoded, binary| {
+        targets.push((decoded.to_owned(), binary));
         true
     });
     targets
@@ -40,7 +40,7 @@ pub(super) fn base64_targets(input: &str, align_partial_prefix: bool) -> Vec<Str
 pub(super) fn visit_base64_targets(
     input: &str,
     align_partial_prefix: bool,
-    mut visit: impl FnMut(&str) -> bool,
+    mut visit: impl FnMut(&str, bool) -> bool,
 ) {
     const MIN_TOKEN_BYTES: usize = 16;
     const TOKEN_WINDOW_BYTES: usize = 64 * 1024;
@@ -91,8 +91,8 @@ pub(super) fn visit_base64_targets(
                 continue;
             }
             if token.len() <= TOKEN_WINDOW_BYTES {
-                if let Some(decoded) = decode_base64(token) {
-                    if !visit(&decoded) {
+                if let Some((decoded, binary)) = decode_base64(token) {
+                    if !visit(&decoded, binary) {
                         return;
                     }
                 }
@@ -101,8 +101,8 @@ pub(super) fn visit_base64_targets(
             let mut window_start = 0;
             while window_start < token.len() {
                 let end = (window_start + TOKEN_WINDOW_BYTES).min(token.len());
-                if let Some(decoded) = decode_base64(&token[window_start..end]) {
-                    if !visit(&decoded) {
+                if let Some((decoded, binary)) = decode_base64(&token[window_start..end]) {
+                    if !visit(&decoded, binary) {
                         return;
                     }
                 }
@@ -115,14 +115,21 @@ pub(super) fn visit_base64_targets(
     }
 }
 
-pub(super) fn decode_base64(input: &str) -> Option<String> {
+fn decode_base64(input: &str) -> Option<(String, bool)> {
     STANDARD
         .decode(input)
         .or_else(|_| STANDARD_NO_PAD.decode(input))
         .or_else(|_| URL_SAFE.decode(input))
         .or_else(|_| URL_SAFE_NO_PAD.decode(input))
         .ok()
-        .map(|decoded| String::from_utf8_lossy(&decoded).into_owned())
+        .map(|decoded| {
+            let text = String::from_utf8_lossy(&decoded);
+            let binary = matches!(&text, std::borrow::Cow::Owned(_))
+                || text
+                    .chars()
+                    .any(|ch| ch.is_control() && !matches!(ch, '\0' | '\t' | '\r' | '\n'));
+            (text.into_owned(), binary)
+        })
 }
 
 pub(super) fn is_base64_byte(byte: u8) -> bool {
